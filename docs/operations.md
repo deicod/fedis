@@ -42,6 +42,9 @@ time to drain the backlog. A missed objective must never bypass access checks.
 Use ordinary roles without elevated privileges or membership in each other.
 The migrator owns the tables. Runtime receives schema usage and read access
 to `fedis.instance` and `fedis._sqlx_migrations` for identity and version checks.
+It can read `fedis.oauth_applications` and insert public registrations.
+Column grants exclude both the generated ID and confidential status from
+inserts, and runtime cannot update registrations.
 A transaction advisory lock serializes initialization with a two-second
 limit per lock wait. Under that lock the runner rejects a conflicting
 domain before applying migrations. History, schema and the initial domain

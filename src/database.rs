@@ -39,6 +39,7 @@ pub async fn preflight(connection: &mut PgConnection) -> Result<(), &'static str
     Ok(())
 }
 
+pub mod applications;
 mod migration;
 
 /// Initialize a writable primary and bind its canonical hostname atomically.
@@ -60,15 +61,19 @@ pub async fn check(pool: &sqlx::PgPool, domain: &str) -> Result<(), &'static str
     preflight(&mut connection).await?;
 
     // Read history and binding in one snapshot, even during a release.
-    let expected = migration::instance_migration();
+    let expected = migration::migrations();
+    let versions: Vec<_> = expected.iter().map(|m| m.version).collect();
+    let checksums: Vec<_> = expected.iter().map(|m| m.checksum.as_ref()).collect();
     let (runtime, compatible, stored): (bool, bool, Option<String>) = sqlx::query_as(
         "SELECT current_user = 'fedis_runtime' AND session_user = 'fedis_runtime',
-                (SELECT count(*) = 1 AND bool_and(version = $1 AND success AND checksum = $2)
+                (SELECT coalesce(bool_and(success)
+                        AND array_agg(version ORDER BY version) = $1
+                        AND array_agg(checksum ORDER BY version) = $2, false)
                  FROM fedis._sqlx_migrations),
                 (SELECT domain FROM fedis.instance WHERE singleton)",
     )
-    .bind(expected.version)
-    .bind(expected.checksum.as_ref())
+    .bind(versions)
+    .bind(checksums)
     .fetch_one(&mut *connection)
     .await
     .map_err(|_| "PostgreSQL schema check failed")?;
