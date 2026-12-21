@@ -121,7 +121,7 @@ OAuth metadata have been tested. Advertise only verified API levels.
 - [x] Startup fails with a nonzero exit on a missing or incompatible schema,
       wrong domain, unavailable database, standby or read-only transaction.
       No credentials appear in output.
-- [ ] The three routes satisfy the table over a real socket. A changed
+- [x] The three routes satisfy the table over a real socket. A changed
       `Host` cannot change the domain. Unimplemented OAuth routes return
       `404`. No response advertises streaming, signup or federation.
 - [x] Stop PostgreSQL under load. Liveness remains responsive, readiness
