@@ -124,7 +124,7 @@ OAuth metadata have been tested. Advertise only verified API levels.
 - [ ] The three routes satisfy the table over a real socket. A changed
       `Host` cannot change the domain. Unimplemented OAuth routes return
       `404`. No response advertises streaming, signup or federation.
-- [ ] Stop PostgreSQL under load. Liveness remains responsive, readiness
+- [x] Stop PostgreSQL under load. Liveness remains responsive, readiness
       fails and the connection count stays bounded. Restore the same
       database without data loss and recheck identity and schema before
       resuming service. A rollback requires the separate

@@ -21,11 +21,27 @@ async fn only_health_is_available_without_a_database() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, shutdown) = oneshot::channel();
-        let server = tokio::spawn(fedis::serve(listener, async move {
-            shutdown.await.unwrap();
-        }));
+        // Accept TCP connections but never answer the database handshake.
+        let stalled = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let options = sqlx::postgres::PgConnectOptions::new_without_pgpass()
+            .host("127.0.0.1")
+            .port(stalled.local_addr().unwrap().port())
+            .username("fedis_runtime")
+            .password("synthetic-secret");
+        let pool = sqlx::PgPool::connect_lazy_with(options);
+        let server = tokio::spawn(fedis::serve(
+            listener,
+            pool,
+            "one.test".into(),
+            async move {
+                shutdown.await.unwrap();
+            },
+        ));
 
+        let ready = tokio::spawn(request(addr, "GET", "/ready"));
+        let _connection = stalled.accept().await.unwrap();
         let response = request(addr, "GET", "/health").await;
+        assert!(!ready.is_finished());
         let (headers, body) = response.split_once("\r\n\r\n").unwrap();
         assert!(headers.starts_with("HTTP/1.1 200 "));
         assert!(
@@ -34,21 +50,18 @@ async fn only_health_is_available_without_a_database() {
                 .any(|line| line.eq_ignore_ascii_case("content-type: text/plain; charset=utf-8"))
         );
         assert_eq!(body, "OK");
-        assert!(
-            request(addr, "GET", "/ready")
-                .await
-                .starts_with("HTTP/1.1 404 ")
-        );
-        for method in ["POST", "HEAD"] {
-            let response = request(addr, method, "/health").await;
-            assert!(response.starts_with("HTTP/1.1 405 "));
-            assert!(
-                response
-                    .lines()
-                    .any(|line| line.eq_ignore_ascii_case("allow: GET"))
-            );
+        assert!(ready.await.unwrap().starts_with("HTTP/1.1 503 "));
+        for path in ["/health", "/ready"] {
+            for method in ["POST", "HEAD"] {
+                let response = request(addr, method, path).await;
+                assert!(response.starts_with("HTTP/1.1 405 "));
+                assert!(
+                    response
+                        .lines()
+                        .any(|line| line.eq_ignore_ascii_case("allow: GET"))
+                );
+            }
         }
-
         stop.send(()).unwrap();
         server.await.unwrap().unwrap();
     })
