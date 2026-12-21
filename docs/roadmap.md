@@ -70,7 +70,7 @@ sessions, starting with [the build and version command](tasks/m1.md#m1-01).
 
 ### Proposed commands
 
-These are the target interface for M1. The repository is still in planning.
+See the [disposable startup guide](../README.md#rehearse-local-startup).
 Provide `DATABASE_URL` separately to each process using its own database role.
 
 ```sh
@@ -113,7 +113,7 @@ OAuth metadata have been tested. Advertise only verified API levels.
 
 ## M1 acceptance checks
 
-- [ ] A clean checkout builds from the lockfile. Formatting, Clippy, unit
+- [x] A clean checkout builds from the lockfile. Formatting, Clippy, unit
       tests and integration tests pass. Document one local start sequence.
 - [x] A fresh PostgreSQL 19 database initializes twice with one identity.
       PostgreSQL 18 is rejected before any schema change. Concurrent
@@ -135,6 +135,26 @@ OAuth metadata have been tested. Advertise only verified API levels.
       peak connections, throughput, errors and p50/p95/p99 latency for
       discovery at 1 and 32 concurrent clients. Record hardware, pool size,
       warmup and test duration so later milestones can repeat the baseline.
+
+### M1 startup evidence
+
+Run the [full local checks](../README.md#full-local-checks) including
+ignored Docker tests. The first six checks map to these results in order.
+
+1. [M1-11](tasks/m1.md#m1-11) covers the clean build and command sequence.
+2. [Migration tests](../src/database/migration.rs) exercise repeat and
+   concurrent claims. [Preflight](../tests/preflight.rs) compares schema
+   dumps before and after rejecting PostgreSQL 18.
+3. [Server startup tests](../tests/serve.rs) check exit status, exact
+   errors, empty stdout and absence of a listener on rejected starts.
+4. [Socket probes](../tests/serve.rs) compare discovery JSON under spoofed
+   headers. [HTTP tests](../tests/health.rs) cover OAuth paths and methods.
+5. [The outage test](../tests/serve.rs) blocks 16 probes, counts at most
+   eight runtime sessions, stops and restores PostgreSQL and checks that
+   replacement identity and invalid migration history prevent readiness.
+6. [Shutdown tests](../tests/serve.rs) cover idle and blocked requests,
+   session cleanup, unchanged migration history and all three routes
+   across a restart without migration.
 
 ## Database experiment
 

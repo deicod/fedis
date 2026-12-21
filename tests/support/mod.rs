@@ -12,7 +12,7 @@ pub fn options(directory: &Path) -> PgConnectOptions {
         .ssl_mode(PgSslMode::Disable)
 }
 
-// Only binary tests publish loopback ports for the runtime login. All
+// Only binary tests publish loopback ports for the two Fedis logins. All
 // administrative commands run inside the newly created container by ID.
 pub struct Cluster {
     id: String,
@@ -71,7 +71,7 @@ impl Cluster {
         cluster.run("initdb --no-locale --encoding=UTF8 --auth-local=trust --auth-host=reject");
         if tcp {
             cluster.run(
-                r#"echo 'host postgres fedis_runtime all scram-sha-256' >> "$PGDATA/pg_hba.conf""#,
+                r#"echo 'host postgres fedis_runtime,fedis_migrator all scram-sha-256' >> "$PGDATA/pg_hba.conf""#,
             );
         }
         cluster.start_primary();
