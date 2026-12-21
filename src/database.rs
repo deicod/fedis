@@ -58,7 +58,14 @@ pub async fn check(pool: &sqlx::PgPool, domain: &str) -> Result<(), &'static str
         .acquire()
         .await
         .map_err(|_| "PostgreSQL connection failed")?;
-    preflight(&mut connection).await?;
+    check_session(&mut connection, domain).await
+}
+
+pub(crate) async fn check_session(
+    connection: &mut PgConnection,
+    domain: &str,
+) -> Result<(), &'static str> {
+    preflight(connection).await?;
 
     // Read history and binding in one snapshot, even during a release.
     let expected = migration::migrations();
@@ -74,7 +81,7 @@ pub async fn check(pool: &sqlx::PgPool, domain: &str) -> Result<(), &'static str
     )
     .bind(versions)
     .bind(checksums)
-    .fetch_one(&mut *connection)
+    .fetch_one(connection)
     .await
     .map_err(|_| "PostgreSQL schema check failed")?;
     if !runtime {
