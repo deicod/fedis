@@ -110,6 +110,60 @@ PKCE, enforce that binding at exchange. The separate [`client_credentials`
 grant](https://www.rfc-editor.org/rfc/rfc6749.html#section-4.4) is for confidential
 clients and conveys no user authority.
 
+### Confidential client enrollment
+
+**M2 proposal.** Only the instance operator may enroll or withdraw a
+specific local registration. For tests, the operator controls both the
+disposable instance and the synthetic server app. Keep every registration
+public until explicitly enrolled. Neither registration nor token requests
+can change that status. Enrollment permits the app to request its own
+token within registered scopes. It grants no additional scopes or user
+access and changes no PKCE binding.
+
+Use a local PostgreSQL session with a dedicated operator role. Give that
+role access to two proposed routines, `enroll_client(client_id)` and
+`withdraw_client(client_id)`. Deny execution to `PUBLIC` and the runtime
+role. Let the runtime read enrollment but never write it, even when
+creating an app. Reject unknown IDs. Commit each change together with
+its history entry (database login, client ID, action and time). Keep
+credentials out of arguments and history.
+
+**Test walkthrough**
+
+1. **Native app.** A phone app claims to be confidential and presents
+   the secret bundled with every copy. It stays public. Deny
+   `client_credentials` and require S256 for authorization codes.
+2. **Unknown deployment.** A registration lists the same website and
+   callback as a trusted service and supplies its own valid secret.
+   The operator cannot verify who received it. Leave that ID public and
+   deny the app grant.
+3. **Controlled server.** Run the server fixture over loopback. Have it
+   register a fresh app with `read` and retain the returned secret only
+   on the server. Verify the client ID directly from that run and check
+   that the secret never reaches a browser, distributed build or log.
+   Confirm the app grant fails before enrollment. As operator, call
+   `enroll_client` with that ID and commit. Retry with the same credentials
+   and expect a `read` app token. The other registrations stay public.
+
+**Withdrawal.** If control ends or disclosure is suspected, call
+`withdraw_client` for that ID. Serialize withdrawal with app token issuance
+for the client. In one transaction restore public status and revoke all
+its app tokens. After commit, check from another process that the old
+bearer fails verification and the same credentials cannot obtain a new
+app token. Never revive revoked tokens. If the secret may have escaped,
+use a fresh registration for any future enrollment.
+
+**Compatibility.** [C02](compatibility.md#first-compatibility-matrix)
+on Mastodon v5.0.4 proceeds directly from registration to an app grant.
+Record the Fedis denial for an ordinary registration as an intentional
+difference when tested. Report the operator step separately before
+comparing the enrolled app's verification responses. Both Fedis runs are pending.
+
+**Open product decision.** Should operators ever enroll third-party
+servers? Limit M2 to operator-controlled fixtures until the project
+defines what independent evidence of server control and secret custody
+would suffice.
+
 ### OAuth acceptance tests
 
 | Request | Expected Fedis behavior |
