@@ -408,8 +408,8 @@ async fn validates_before_listening_and_on_each_readiness_probe() {
 
     for change in [
         "INSERT INTO fedis._sqlx_migrations (version, description, success, checksum, execution_time)
-         VALUES (2, 'future', true, 'future', 0)",
-        "DELETE FROM fedis._sqlx_migrations WHERE version = 2;
+         VALUES (3, 'future', true, 'future', 0)",
+        "DELETE FROM fedis._sqlx_migrations WHERE version = 3;
          UPDATE fedis._sqlx_migrations SET success = false",
         "UPDATE fedis._sqlx_migrations SET success = true, checksum = 'changed'",
         "DELETE FROM fedis._sqlx_migrations",
