@@ -1,5 +1,6 @@
 pub mod config;
 pub mod database;
+mod registration;
 
 use axum::{
     Json, Router,
@@ -18,6 +19,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 struct Instance {
     pool: sqlx::PgPool,
     domain: String,
+    registrations: registration::Limit,
 }
 
 impl Instance {
@@ -62,7 +64,7 @@ async fn discovery(State(instance): State<Instance>) -> (StatusCode, Json<Value>
     )
 }
 
-/// Serve health, readiness and instance information on a pre-bound loopback listener.
+/// Serve the instance API on a pre-bound loopback listener.
 pub async fn serve(
     listener: TcpListener,
     pool: sqlx::PgPool,
@@ -85,7 +87,16 @@ pub async fn serve(
         .route("/health", health)
         .route("/ready", ready)
         .route("/api/v2/instance", instance)
-        .with_state(Instance { pool, domain });
+        .route(
+            "/api/v1/apps",
+            axum::routing::post(registration::register)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .with_state(Instance {
+            pool,
+            domain,
+            registrations: Default::default(),
+        });
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await

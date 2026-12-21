@@ -418,3 +418,100 @@ async fn validates_before_listening_and_on_each_readiness_probe() {
         rejected(&primary, domain, "incompatible PostgreSQL migration history");
     }
 }
+
+fn register(media: &str, body: &str, status: u16) -> serde_json::Value {
+    let mut socket = TcpStream::connect(HTTP).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    write!(socket, "POST /api/v1/apps HTTP/1.1\r\nHost: one.test\r\nContent-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(
+        headers.starts_with(&format!("HTTP/1.1 {status} ")),
+        "{headers}"
+    );
+    if status == 200 {
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("cache-control: no-store")
+        );
+    }
+    assert!(!body.contains("supplied-secret"));
+    serde_json::from_str(body).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn public_registration() {
+    use serde_json::json;
+    let _port = HTTP_PORT.lock().await;
+    drop(TcpListener::bind(HTTP).unwrap());
+    let cluster = Cluster::for_binary();
+    let mut admin = provision(&cluster).await;
+    migrate(&cluster.primary().username("fedis_migrator"), "one.test")
+        .await
+        .unwrap();
+    let mut server = serving(&cluster.address(5432), "one.test");
+    let media = "application/json";
+    let callbacks = ["https://client.test/cb", "urn:ietf:wg:oauth:2.0:oob"];
+    let mut input = json!({"client_name":"Example","redirect_uris":callbacks,"scopes":"read write",
+        "client_secret":"supplied-secret","confidential":true});
+    for (field, invalid) in [
+        ("redirect_uris", json!([callbacks[0], "javascript:bad"])),
+        ("scopes", json!("read invalid")),
+    ] {
+        let mut bad = input.clone();
+        bad[field] = invalid;
+        register(media, &bad.to_string(), 422);
+    }
+    input["client_name"] = json!("a".repeat(17000));
+    register(media, &input.to_string(), 413);
+    input["client_name"] = json!("Example");
+    let form = "client_name=Example&redirect_uris=https%3A%2F%2Fclient.test%2Fcb%0D%0Aurn:ietf:wg:oauth:2.0:oob&scopes=read+write&confidential=true";
+    let mut secrets = vec!["supplied-secret".to_string()];
+    for app in [
+        register(media, &input.to_string(), 200),
+        register("application/x-www-form-urlencoded", form, 200),
+    ] {
+        let id: i64 = app["id"].as_str().unwrap().parse().unwrap();
+        let secret = app["client_secret"].as_str().unwrap();
+        assert_eq!(secret.len(), 64);
+        assert!(app["client_id"].as_str().unwrap().len() == 64);
+        assert!(!secrets.iter().any(|s| s == secret));
+        secrets.push(secret.to_string());
+        assert!(
+            app == json!({"id":id.to_string(),"name":"Example","website":null,"scopes":["read","write"],
+            "redirect_uris":callbacks,"redirect_uri":callbacks.join("\n"),"client_id":app["client_id"],
+            "client_secret":secret,"client_secret_expires_at":0})
+        );
+        assert!(
+            !sqlx::query_scalar::<_, bool>(
+                "SELECT confidential FROM fedis.oauth_applications WHERE id=$1"
+            )
+            .bind(id)
+            .fetch_one(&mut admin)
+            .await
+            .unwrap()
+        );
+    }
+    for _ in 2..10 {
+        register(media, &input.to_string(), 200);
+    }
+    register(media, &input.to_string(), 429);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.oauth_applications")
+            .fetch_one(&mut admin)
+            .await
+            .unwrap(),
+        10
+    );
+    let mut stdout = server.0.stdout.take().unwrap();
+    let mut stderr = server.0.stderr.take().unwrap();
+    let start = server.terminate();
+    server.assert_drained(start, &mut admin).await;
+    let mut logs = String::new();
+    stdout.read_to_string(&mut logs).unwrap();
+    stderr.read_to_string(&mut logs).unwrap();
+    assert!(secrets.iter().all(|secret| !logs.contains(secret)));
+}
