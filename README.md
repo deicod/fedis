@@ -24,7 +24,7 @@ PostgreSQL 19+ primary. Repeating the command with the same domain is safe.
 A different domain fails before pending migrations run. Leave `PGHOSTADDR`
 unset so the URL selects the server. Use a trusted local connection as
 this build has no PostgreSQL TLS support.
-`fedis serve` still exits after validating configuration.
+Run `fedis serve` as `fedis_runtime` with the same domain on 127.0.0.1:8080.
 
 - Set `FEDIS_DOMAIN` to a lowercase ASCII DNS hostname such as
   `social.example`. Omit the scheme, port, path and trailing dot.
@@ -35,16 +35,81 @@ this build has no PostgreSQL TLS support.
   credentials. The initial parser accepts a single TCP host and database
   without query parameters or fragments.
 
-## PostgreSQL preflight and migration tests
+## Rehearse local startup
 
-On Linux with a local Docker daemon, run the database tests explicitly.
+Use Linux with a local Docker daemon, the `postgres:19` image and free
+loopback port 8080. After the locked build above, run the complete
+rehearsal with disposable data and no existing database or credentials.
 
 ```sh
-cargo test --locked --test preflight -- --include-ignored
-cargo test --locked --lib migration -- --ignored
+cargo test --locked --test serve local_startup_and_restart -- --ignored --exact
 ```
 
-The fixture starts disposable `postgres:18` and `postgres:19` containers
-without networking. It uses private Unix sockets and in-memory data
-directories. No operator database or `DATABASE_URL` is needed. The default
-test suite covers unavailable and stalled sockets without Docker on Unix.
+To see the responses yourself, run this Bash block from the repository root
+with OpenSSL and curl installed. Use a trusted development host with shell
+tracing off. The database has no TLS. The block creates a fresh cluster in
+memory, publishes a random loopback port and removes the container on exit.
+Only the two temporary Fedis logins can connect over TCP.
+
+```bash
+(
+  set -eu
+  unset PGHOSTADDR
+  export FEDIS_DOMAIN=one.test
+  db=$(docker run --rm -d --user=postgres --tmpfs=/tmp:mode=1777,size=512m \
+    -e PGDATA=/tmp/primary -e PGHOST=/tmp -p 127.0.0.1::5432 postgres:19 sleep 300)
+  pid=
+  cleanup() {
+    if [[ -n $pid ]]; then kill -TERM "$pid" 2>/dev/null || true; fi
+    docker rm -f "$db" >/dev/null
+  }
+  trap cleanup EXIT
+  docker exec "$db" bash -ec '
+    initdb --no-locale --encoding=UTF8 --auth-local=trust --auth-host=reject
+    echo "host postgres fedis_migrator,fedis_runtime all scram-sha-256" >> "$PGDATA/pg_hba.conf"
+    pg_ctl -o "-k /tmp -h 0.0.0.0" -l /tmp/server.log -w start
+  '
+  address=$(docker port "$db" 5432)
+  migration_password=$(openssl rand -hex 24)
+  runtime_password=$(openssl rand -hex 24)
+  docker exec -i "$db" psql -X -v ON_ERROR_STOP=1 postgres <<SQL
+CREATE ROLE fedis_migrator LOGIN PASSWORD '$migration_password';
+CREATE ROLE fedis_runtime LOGIN PASSWORD '$runtime_password';
+CREATE SCHEMA fedis AUTHORIZATION fedis_migrator;
+SQL
+  DATABASE_URL="postgres://fedis_migrator:$migration_password@$address/postgres" \
+    ./target/debug/fedis migrate
+  unset migration_password
+  for run in first restart; do
+    DATABASE_URL="postgres://fedis_runtime:$runtime_password@$address/postgres" \
+      ./target/debug/fedis serve &
+    pid=$!
+    for path in health ready api/v2/instance; do
+      printf '%s /%s ' "$run" "$path"
+      curl --noproxy '*' -fsS --retry-connrefused --retry 4 --retry-delay 1 \
+        --max-time 2 -w ' HTTP %{http_code}\n' "http://127.0.0.1:8080/$path"
+    done
+    kill -TERM "$pid"
+    wait "$pid"
+    pid=
+  done
+)
+```
+
+Expect six HTTP 200 responses. Health returns `OK` and discovery reports
+`one.test` as both domain and title with registration disabled on both
+runs. Only the server restarts. The second start uses the original database
+without another migration.
+
+## Full local checks
+
+Also have `postgres:18` available for the old-server rejection test.
+The Docker fixtures use private Unix sockets for administration and
+temporary loopback ports for binary tests. Run one suite at a time.
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked -- --include-ignored
+python3 docs/tasks/brief.py --check
+```

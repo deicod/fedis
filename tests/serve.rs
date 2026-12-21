@@ -12,6 +12,7 @@ use std::{
 };
 use support::Cluster;
 
+static HTTP_PORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const HTTP: &str = "127.0.0.1:8080";
 const LIMIT: Duration = Duration::from_secs(6);
 
@@ -281,9 +282,55 @@ async fn drain_during_request(cluster: &Cluster, server: Server, admin: &mut sql
     server.assert_drained(start, admin).await;
 }
 
+async fn provision(cluster: &Cluster) -> sqlx::PgConnection {
+    let mut admin = connect(&cluster.primary()).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE ROLE fedis_migrator LOGIN PASSWORD 'migration-secret';
+         CREATE ROLE fedis_runtime LOGIN PASSWORD 'synthetic-secret';
+         CREATE SCHEMA fedis AUTHORIZATION fedis_migrator;",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    admin
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn local_startup_and_restart() {
+    let _port = HTTP_PORT.lock().await;
+    drop(TcpListener::bind(HTTP).unwrap());
+    let cluster = Cluster::for_binary();
+    let mut admin = provision(&cluster).await;
+    let primary = cluster.address(5432);
+    let domain = "one.test";
+    let migration = Command::new(env!("CARGO_BIN_EXE_fedis"))
+        .env_clear()
+        .env(
+            "DATABASE_URL",
+            format!("postgres://fedis_migrator:migration-secret@{primary}/postgres"),
+        )
+        .env("FEDIS_DOMAIN", domain)
+        .arg("migrate")
+        .output()
+        .unwrap();
+    assert!(migration.status.success());
+    assert!(migration.stdout.is_empty() && migration.stderr.is_empty());
+
+    for _ in 0..2 {
+        let server = serving(&primary, domain);
+        probe("/health", 200);
+        probe("/ready", 200);
+        probe("/api/v2/instance", 200);
+        let start = server.terminate();
+        server.assert_drained(start, &mut admin).await;
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
 async fn validates_before_listening_and_on_each_readiness_probe() {
+    let _port = HTTP_PORT.lock().await;
     drop(TcpListener::bind(HTTP).unwrap());
     let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
     rejected(
@@ -292,15 +339,7 @@ async fn validates_before_listening_and_on_each_readiness_probe() {
         "PostgreSQL startup check timed out",
     );
     let cluster = Cluster::for_binary();
-    let mut admin = connect(&cluster.primary()).await.unwrap();
-    sqlx::raw_sql(
-        "CREATE ROLE fedis_migrator LOGIN;
-         CREATE ROLE fedis_runtime LOGIN PASSWORD 'synthetic-secret';
-         CREATE SCHEMA fedis AUTHORIZATION fedis_migrator;",
-    )
-    .execute(&mut admin)
-    .await
-    .unwrap();
+    let mut admin = provision(&cluster).await;
     let primary = cluster.address(5432);
     let domain = "one.test";
     rejected(&primary, domain, "PostgreSQL schema check failed");
