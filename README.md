@@ -86,7 +86,7 @@ SQL
     pid=$!
     for path in health ready api/v2/instance; do
       printf '%s /%s ' "$run" "$path"
-      curl --noproxy '*' -fsS --retry-connrefused --retry 4 --retry-delay 1 \
+      curl --noproxy '*' -fs --retry-connrefused --retry 4 --retry-delay 1 \
         --max-time 2 -w ' HTTP %{http_code}\n' "http://127.0.0.1:8080/$path"
     done
     kill -TERM "$pid"
