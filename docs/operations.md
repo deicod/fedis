@@ -40,10 +40,16 @@ time to drain the backlog. A missed objective must never bypass access checks.
 `fedis_migrator` and `fedis_runtime`, and an empty schema created with
 `CREATE SCHEMA fedis AUTHORIZATION fedis_migrator` before the first run.
 Use ordinary roles without elevated privileges or membership in each other.
+Before migration 0003, including on an existing installation, run
+`CREATE ROLE fedis_operator NOLOGIN` once per cluster. Grant membership
+only to trusted local operator logins for [client enrollment](authentication.md#confidential-client-enrollment).
+Membership applies across databases in the cluster, so keep unrelated
+instances in separate clusters.
+
 The migrator owns the tables. Runtime receives schema usage and read access
 to `fedis.instance` and `fedis._sqlx_migrations` for identity and version checks.
 It can read `fedis.oauth_applications` and insert public registrations.
-Column grants exclude both the generated ID and confidential status from
+Column grants exclude the generated ID, confidential status and grant generation from
 inserts, and runtime cannot update registrations.
 A transaction advisory lock serializes initialization with a two-second
 limit per lock wait. Under that lock the runner rejects a conflicting

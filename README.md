@@ -75,6 +75,7 @@ Only the two temporary Fedis logins can connect over TCP.
   docker exec -i "$db" psql -X -v ON_ERROR_STOP=1 postgres <<SQL
 CREATE ROLE fedis_migrator LOGIN PASSWORD '$migration_password';
 CREATE ROLE fedis_runtime LOGIN PASSWORD '$runtime_password';
+CREATE ROLE fedis_operator NOLOGIN;
 CREATE SCHEMA fedis AUTHORIZATION fedis_migrator;
 SQL
   DATABASE_URL="postgres://fedis_migrator:$migration_password@$address/postgres" \
