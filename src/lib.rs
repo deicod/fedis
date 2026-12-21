@@ -1,3 +1,5 @@
+pub mod database;
+
 use axum::{
     Router,
     http::{StatusCode, header},

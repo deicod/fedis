@@ -30,3 +30,16 @@ or listener.
   scheme. The port is optional. Percent-encode reserved characters in
   credentials. The initial parser accepts a single TCP host and database
   without query parameters or fragments.
+
+## PostgreSQL preflight tests
+
+On Linux with a local Docker daemon, run the database tests explicitly.
+
+```sh
+cargo test --locked --test preflight -- --include-ignored
+```
+
+The fixture starts disposable `postgres:18` and `postgres:19` containers
+without networking. It uses private Unix sockets and in-memory data
+directories. No operator database or `DATABASE_URL` is needed. The default
+test suite covers unavailable and stalled sockets without Docker on Unix.
