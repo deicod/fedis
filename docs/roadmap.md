@@ -129,7 +129,7 @@ OAuth metadata have been tested. Advertise only verified API levels.
       database without data loss and recheck identity and schema before
       resuming service. A rollback requires the separate
       [reopening checks](operations.md#reopening-after-a-rollback).
-- [ ] On `SIGTERM`, stop accepting requests and exit within the drain
+- [x] On `SIGTERM`, stop accepting requests and exit within the drain
       deadline. Restart without migration and verify the same identity.
 - [ ] Record release-build idle memory and CPU for Fedis and PostgreSQL,
       peak connections, throughput, errors and p50/p95/p99 latency for

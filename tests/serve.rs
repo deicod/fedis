@@ -198,6 +198,89 @@ async fn exercise_outage(cluster: &Cluster, admin: &mut sqlx::PgConnection) {
     probe("/api/v2/instance", 200);
 }
 
+fn serving(primary: &str, domain: &str) -> Server {
+    let mut server = start(primary, domain);
+    let deadline = Instant::now() + LIMIT;
+    while TcpStream::connect(HTTP).is_err() {
+        assert!(server.0.try_wait().unwrap().is_none());
+        assert!(Instant::now() < deadline);
+        sleep(Duration::from_millis(10));
+    }
+    server
+}
+
+impl Server {
+    fn terminate(&self) -> Instant {
+        let start = Instant::now();
+        assert!(
+            Command::new("kill")
+                .arg("-TERM")
+                .arg(self.0.id().to_string())
+                .status()
+                .unwrap()
+                .success()
+        );
+        start
+    }
+
+    async fn assert_drained(mut self, start: Instant, admin: &mut sqlx::PgConnection) {
+        loop {
+            let status = self.0.try_wait().unwrap();
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "shutdown exceeded deadline"
+            );
+            if let Some(status) = status {
+                assert!(status.success(), "{status}");
+                break;
+            }
+            sleep(Duration::from_millis(5));
+        }
+        assert!(TcpStream::connect(HTTP).is_err());
+        let deadline = Instant::now() + LIMIT;
+        while sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE usename = 'fedis_runtime')",
+        )
+        .fetch_one(&mut *admin)
+        .await
+        .unwrap()
+        {
+            assert!(Instant::now() < deadline, "runtime sessions still open");
+            sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+async fn drain_during_request(cluster: &Cluster, server: Server, admin: &mut sqlx::PgConnection) {
+    let mut monitor = connect(&cluster.primary()).await.unwrap();
+    sqlx::raw_sql("BEGIN; LOCK TABLE fedis.instance IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *admin)
+        .await
+        .unwrap();
+    let pending = std::thread::spawn(|| probe("/api/v2/instance", 200));
+    let deadline = Instant::now() + LIMIT;
+    while !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT FROM pg_stat_activity
+         WHERE usename = 'fedis_runtime' AND wait_event_type = 'Lock')",
+    )
+    .fetch_one(&mut monitor)
+    .await
+    .unwrap()
+    {
+        assert!(Instant::now() < deadline, "request never blocked");
+        sleep(Duration::from_millis(5));
+    }
+    let start = server.terminate();
+    // The listener must close while the existing request is still in flight.
+    while TcpStream::connect(HTTP).is_ok() {
+        assert!(start.elapsed() < Duration::from_secs(1));
+        sleep(Duration::from_millis(5));
+    }
+    sqlx::query("COMMIT").execute(&mut *admin).await.unwrap();
+    pending.join().unwrap();
+    server.assert_drained(start, admin).await;
+}
+
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
 async fn validates_before_listening_and_on_each_readiness_probe() {
@@ -247,13 +330,7 @@ async fn validates_before_listening_and_on_each_readiness_probe() {
         sqlx::query_scalar::<_, String>("SELECT row_to_json(m)::text FROM fedis._sqlx_migrations m")
     };
     let before = history().fetch_all(&mut admin).await.unwrap();
-    let mut server = start(&primary, domain);
-    let deadline = Instant::now() + LIMIT;
-    while TcpStream::connect(HTTP).is_err() {
-        assert!(server.0.try_wait().unwrap().is_none());
-        assert!(Instant::now() < deadline);
-        sleep(Duration::from_millis(10));
-    }
+    let server = serving(&primary, domain);
     probe("/health", 200);
     exercise_outage(&cluster, &mut admin).await;
     let mut admin = connect(&cluster.primary()).await.unwrap();
@@ -269,7 +346,15 @@ async fn validates_before_listening_and_on_each_readiness_probe() {
         .unwrap();
     probe("/ready", 200);
     probe("/api/v2/instance", 200);
-    drop(server);
+    let start = server.terminate();
+    server.assert_drained(start, &mut admin).await;
+    let server = serving(&primary, domain);
+    probe("/api/v2/instance", 200);
+    drain_during_request(&cluster, server, &mut admin).await;
+    let server = serving(&primary, domain);
+    probe("/api/v2/instance", 200);
+    let start = server.terminate();
+    server.assert_drained(start, &mut admin).await;
     assert_eq!(before, history().fetch_all(&mut admin).await.unwrap());
 
     sqlx::query("ALTER ROLE fedis_runtime SET default_transaction_read_only = on")

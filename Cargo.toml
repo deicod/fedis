@@ -8,9 +8,9 @@ axum = { version = "0.8", default-features = false, features = ["tokio", "http1"
 percent-encoding = "2"
 serde_json = "1"
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "migrate"] }
-tokio = { version = "1", features = ["net", "time", "rt"] }
+tokio = { version = "1", features = ["net", "time", "rt", "signal", "sync", "macros"] }
 url = "2"
 
 [dev-dependencies]
 tempfile = "3.27.0"
-tokio = { version = "1", features = ["macros", "rt", "time", "io-util", "sync"] }
+tokio = { version = "1", features = ["io-util"] }
