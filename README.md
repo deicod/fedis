@@ -31,12 +31,13 @@ or listener.
   credentials. The initial parser accepts a single TCP host and database
   without query parameters or fragments.
 
-## PostgreSQL preflight tests
+## PostgreSQL preflight and migration tests
 
 On Linux with a local Docker daemon, run the database tests explicitly.
 
 ```sh
 cargo test --locked --test preflight -- --include-ignored
+cargo test --locked --lib migration -- --ignored
 ```
 
 The fixture starts disposable `postgres:18` and `postgres:19` containers

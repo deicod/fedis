@@ -153,5 +153,6 @@ The other four reported conflicts. The runtime role could read the domain
 and could not change it. Restarting PostgreSQL preserved the binding.
 The check also rejected a readable standby with the same domain.
 
-The experiment tests SQL behavior in isolation. The Rust startup path,
-actual migration runner and HTTP checks remain open.
+The experiment tests SQL behavior in isolation. [M1-05](tasks/m1.md#m1-05)
+also verifies the internal Rust migration runner. Domain binding, the Rust
+startup path and HTTP integration remain open.

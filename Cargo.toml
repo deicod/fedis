@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
 percent-encoding = "2"
-sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "migrate"] }
 tokio = { version = "1", features = ["net", "time"] }
 url = "2"
 
