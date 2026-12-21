@@ -1,2 +1,4 @@
 # Local checkout of the upstream Mastodon release
 /.reference/mastodon/
+
+/target/
