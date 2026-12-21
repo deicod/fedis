@@ -20,8 +20,9 @@ on the `Requires` line are prerequisites.
 
 ## Starting a session
 
-Open the working tree containing the planning files, prior changes and test
-results. A new chat can start with one sentence.
+Select new work from up-to-date `main`. A checked box on a task branch is
+provisional until its PR merges. Resume an existing task on its branch
+using its PR and handoff. A new chat can start with one sentence.
 
 > Work only on M1-01 using docs/tasks/README.md and docs/tasks/m1.md.
 
@@ -43,6 +44,13 @@ results of its prerequisites. Inspect `git status` and the relevant code
 and tests. Confirm that the starting behavior exists. Preserve unrelated
 work. Do not assume a clean clone includes local changes.
 
+Choose new work only from up-to-date `main`. Checkboxes on other branches
+are provisional. For an active assignment, remember the starting branch
+(normally `main`) and fetch `origin/main`. Create a branch from it before editing,
+for example `task/m1-01-rust-package`. When resuming, reuse the existing
+branch and PR and retain the original return branch. A preview or read-only
+review never starts this workflow.
+
 Fedis is a Rust Fediverse backend. Use one package, a library and one
 binary, Tokio, Axum and SQLx with PostgreSQL 19+. Keep security ahead of
 Mastodon compatibility. Bound concurrency and memory. Test with disposable
@@ -62,7 +70,7 @@ once the package exists. Record any unavailable check explicitly.
 ### Context budget
 
 Aim well below **200,000 tokens for the entire session**. Count instructions,
-source, tool output, edits, retries, tests and the final handoff. A useful
+source, tool output, edits, tests, review rounds and the final handoff. A useful
 planning target is 40,000–80,000 tokens. Use the smaller available window
 when necessary. Prefer relevant sections, focused searches and short
 failure excerpts. Keep full build logs outside the conversation.
@@ -75,7 +83,7 @@ Keep existing IDs stable. Insert a follow-up such as `M1-04a` with its own
 inputs and checks and update the next dependency. Preserve all original
 acceptance criteria. No estimate guarantees actual model usage.
 
-### Finish this assignment
+### Prepare the task result
 
 Update the selected section in its milestone file. Check its box only
 when its acceptance criteria pass. Append a short paragraph starting
@@ -88,8 +96,54 @@ the result even for a task that only changes documentation.
 
 Record cross-cutting decisions in their design document. Keep [compatibility
 results](../compatibility.md#comparing-results) and [M1 checks](../roadmap.md#m1-acceptance-checks)
-aligned with actual evidence. Tell the user what passed, what remains and
-which task follows. Leave the next assignment for a new session.
+aligned with actual evidence. Include the checkbox and result in the task
+PR so that they reach `main` with the reviewed change. Select dependent
+work only after the merge.
+
+### Pull request and Codex review
+
+1. **Open one PR.** Run affected tests and `python3 docs/tasks/brief.py --check`.
+   Inspect the diff, commit only task files, push the branch and open a
+   ready-for-review PR into `main` in `deicod/fedis`. Include the task ID,
+   summary and test results. Keep all fixes in this PR. Never push the task
+   directly to `main`.
+2. **Wait for the automatic Codex review.** Track the PR head SHA and the
+   start of this round. Poll the PR conversation, submitted reviews, inline
+   threads and reactions on the PR and the latest review request. Use a
+   delay between checks. Only count signals from the Codex GitHub app.
+   👀 means work is in progress. A new 👍 or an explicit clean review can
+   indicate completion. Silence, a disappearing 👀 and reactions from
+   other users do not establish a clean result.
+3. **Verify every finding.** Check it against the current diff, behavior
+   and tests. Fix confirmed issues, add regression coverage where applicable
+   and record the evidence for any finding that does not apply. Recheck
+   affected tests and update the task result if needed. Commit and push
+   fixes together. Never discard an unresolved finding to unblock a merge.
+4. **Request another round.** After every round with findings, even when
+   all were disproved, post one top-level PR comment containing exactly
+   `@codex review`. Record that comment's ID, time and the current head.
+   Wait again from step 2. Repeat until Codex reports no findings. If the
+   automatic review never starts, request it once in the same way. Avoid
+   duplicate requests while a review is running.
+5. **Confirm the reviewed commit.** A new push invalidates earlier results,
+   including a push to resolve conflicts. Check the reviewed SHA when
+   available. Reactions have no commit ID. Accept a fresh Codex 👍 only
+   when it unambiguously belongs to the current round on an unchanged
+   head. If unclear, request a fresh review after pending reviews finish.
+   Recheck threads, findings, required checks and merge rules immediately
+   before merging. Wait for in-progress checks and handle failures.
+6. **Merge and return.** Pin the merge to the clean head, for example
+   `gh pr merge "$pr" --merge --match-head-commit "$reviewed_sha"`.
+   If the head changed, review it again. Verify GitHub reports the PR
+   merged, fetch `origin/main` and switch back to the original branch.
+   On `main` run `git merge --ff-only origin/main`. Preserve unrelated work.
+   Report the PR URL, review outcome, tests, merge commit and current
+   branch. Leave the next assignment for a new session.
+
+If review or merge cannot proceed, leave the PR open. Preserve the PR URL,
+branch, head SHA, latest request, outstanding findings and return branch
+in the session handoff. Resume the same PR. An interruption, timeout or
+review service error never counts as approval.
 
 ## Maintaining the list
 

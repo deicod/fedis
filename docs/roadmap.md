@@ -10,8 +10,10 @@ Each milestone ends with a reproducible test on a running build.
 Use the [task index](tasks/README.md) for implementation. Each task has
 a stable ID, linked inputs, prerequisites, a bounded change and acceptance
 checks. Start a fresh session for each ID. Plan well below 200,000 tokens
-including tools, testing and handoff. The checkboxes in the task files
-record progress. The checks below cover the assembled milestone.
+including tools, testing, review and handoff. Each task goes through
+[one PR and a clean Codex review](tasks/README.md#pull-request-and-codex-review).
+The checkboxes on `main` record merged progress. The checks below cover
+the assembled milestone.
 
 ## Milestones
 

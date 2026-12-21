@@ -76,7 +76,11 @@ def brief(tasks, name):
         f"## {name}\n\n{task.body}",
     ]
     if task.done:
-        parts[0] = f"{name} is already complete. Review only."
+        parts[0] = (
+            f"{name} is checked in docs/tasks/{task.page.name}. "
+            "If its PR is still open, resume the review loop on that PR. "
+            "If merged into main, review only."
+        )
     missing = [d for d in task.needs if not tasks[d].done]
     if missing:
         parts[0] = (
@@ -101,7 +105,7 @@ def main():
     except ValueError as error:
         parser.error(str(error))
     if args.check:
-        print(f"{len(tasks)} tasks, {sum(t.done for t in tasks.values())} completed")
+        print(f"{len(tasks)} tasks, {sum(t.done for t in tasks.values())} checked")
         return
     name = args.task or next(
         (
