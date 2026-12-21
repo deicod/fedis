@@ -48,7 +48,7 @@ fn reject_missing_unknown_and_extra_arguments() {
 }
 
 #[test]
-fn actions_validate_before_reporting_unavailable() {
+fn actions_validate_before_running() {
     let domain = ("FEDIS_DOMAIN", "social.example");
     for action in ["migrate", "serve"] {
         assert!(failure(run(&[action], &[])).contains("FEDIS_DOMAIN"));
@@ -60,13 +60,27 @@ fn actions_validate_before_reporting_unavailable() {
         let message = failure(run(&[action], &[domain, invalid]));
         assert!(message.contains("DATABASE_URL"));
         assert!(!message.contains("synthetic-secret"));
-        let valid = (
-            "DATABASE_URL",
-            "postgresql://role:synthetic-secret@localhost/db",
-        );
-        assert_eq!(
-            failure(run(&[action], &[domain, valid])),
-            format!("{action} is not implemented yet\n")
-        );
     }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "postgresql://role:synthetic-secret@{}/db",
+        listener.local_addr().unwrap()
+    );
+    let settings = [domain, ("DATABASE_URL", url.as_str())];
+    assert_eq!(
+        failure(run(&["serve"], &settings)),
+        "serve is not implemented yet\n"
+    );
+    assert_eq!(
+        failure(run(
+            &["migrate"],
+            &[domain, settings[1], ("PGHOSTADDR", "127.0.0.1")]
+        )),
+        "unset PGHOSTADDR before migration\n"
+    );
+    drop(listener);
+    assert_eq!(
+        failure(run(&["migrate"], &settings)),
+        "PostgreSQL connection failed\n"
+    );
 }

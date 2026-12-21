@@ -115,7 +115,7 @@ OAuth metadata have been tested. Advertise only verified API levels.
 
 - [ ] A clean checkout builds from the lockfile. Formatting, Clippy, unit
       tests and integration tests pass. Document one local start sequence.
-- [ ] A fresh PostgreSQL 19 database initializes twice with one identity.
+- [x] A fresh PostgreSQL 19 database initializes twice with one identity.
       PostgreSQL 18 is rejected before any schema change. Concurrent
       initialization cannot silently switch the domain.
 - [ ] Startup fails with a nonzero exit on a missing or incompatible schema,

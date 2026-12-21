@@ -1,4 +1,4 @@
-mod config;
+use fedis::{config, database};
 
 use std::{env, ffi::OsString, process::ExitCode};
 
@@ -28,18 +28,26 @@ fn run() -> Result<(), &'static str> {
     let command = parse(env::args_os().skip(1))?;
     match command {
         Command::Help => println!(
-            "{USAGE}\n\nBoth migrate and serve require FEDIS_DOMAIN and DATABASE_URL.\nNeither action is implemented yet."
+            "{USAGE}\n\nBoth migrate and serve require FEDIS_DOMAIN and DATABASE_URL.\nmigrate initializes the database and binds the domain. serve is not implemented yet."
         ),
         Command::Version => println!("fedis {}", fedis::VERSION),
         Command::Migrate | Command::Serve => {
             let domain = env::var("FEDIS_DOMAIN").ok();
             let database = env::var("DATABASE_URL").ok();
-            config::validate(domain.as_deref(), database.as_deref())?;
-            return Err(if matches!(command, Command::Migrate) {
-                "migrate is not implemented yet"
-            } else {
-                "serve is not implemented yet"
-            });
+            let (domain, url) = config::validate(domain.as_deref(), database.as_deref())?;
+            if matches!(command, Command::Serve) {
+                return Err("serve is not implemented yet");
+            }
+            // SQLx can otherwise route credentials to an address outside the URL.
+            if env::var_os("PGHOSTADDR").is_some() {
+                return Err("unset PGHOSTADDR before migration");
+            }
+            let options = url.parse().map_err(|_| "invalid DATABASE_URL")?;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| "could not start Tokio")?
+                .block_on(database::migrate(&options, domain))?;
         }
     }
     Ok(())

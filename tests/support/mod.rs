@@ -65,6 +65,11 @@ impl Cluster {
         options(&self.directory.path().join("sockets"))
     }
 
+    #[allow(dead_code)]
+    pub fn restart(&self) {
+        self.run("pg_ctl -w -m fast restart -l /tmp/primary.log");
+    }
+
     pub fn standby(&self) -> PgConnectOptions {
         self.run(r#"
             pg_basebackup -D /tmp/standby -p 5432 -R -X stream --checkpoint=fast
