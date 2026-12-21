@@ -131,7 +131,7 @@ OAuth metadata have been tested. Advertise only verified API levels.
       [reopening checks](operations.md#reopening-after-a-rollback).
 - [x] On `SIGTERM`, stop accepting requests and exit within the drain
       deadline. Restart without migration and verify the same identity.
-- [ ] Record release-build idle memory and CPU for Fedis and PostgreSQL,
+- [x] Record release-build idle memory and CPU for Fedis and PostgreSQL,
       peak connections, throughput, errors and p50/p95/p99 latency for
       discovery at 1 and 32 concurrent clients. Record hardware, pool size,
       warmup and test duration so later milestones can repeat the baseline.
@@ -155,6 +155,43 @@ ignored Docker tests. The first six checks map to these results in order.
 6. [Shutdown tests](../tests/serve.rs) cover idle and blocked requests,
    session cleanup, unchanged migration history and all three routes
    across a restart without migration.
+
+### M1 resource baseline
+
+Run `bash docs/experiments/baseline.sh` twice from the repository root.
+Use the [local startup prerequisites](../README.md#rehearse-local-startup)
+plus Python 3 and wrk on a Linux host with unified cgroup v2 and readable
+container process titles in `/proc`. Keep port 8080 free and tracing off.
+Each run builds the locked release, starts a fresh disposable database
+and probes discovery once. Allow 3 s to settle before measuring idle for
+10 s. At each load, one local wrk thread warms up for 3 s then a new wrk
+process measures 10 s of continuous HTTP/1.1 GETs to
+`/api/v2/instance` over loopback. Use the 10 s summaries below each warmup.
+
+Measured Fedis 0.1.0 at `8648a11` (rustc 1.100.1, pool limit 8),
+PostgreSQL 19.0 (Docker, tmpfs) and wrk f8eb608 on one Intel Core i9-14900K
+host with 24 cores, 32 hardware threads, 124 GiB usable RAM and Linux 7.3.9.
+
+| Run | Clients | CPU % Fedis / PG | Peak MiB Fedis / PG | Peak sessions | Req/s | Errors | p50 / p95 / p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Idle | 0.00 / 0.02 | 4.9 / 71.1 | 1 | — | — | — |
+| 2 | Idle | 0.00 / 0.03 | 5.2 / 72.6 | 1 | — | — | — |
+| 1 | 1 | 31.47 / 31.91 | 4.9 / 77.0 | 3 | 6,941 | 0 | 0.149 / 0.236 / 0.540 |
+| 2 | 1 | 31.57 / 31.97 | 5.2 / 77.5 | 3 | 6,584 | 0 | 0.153 / 0.256 / 0.584 |
+| 1 | 32 | 75.48 / 142.43 | 5.4 / 88.4 | 8 | 27,140 | 0 | 1.097 / 1.509 / 1.577 |
+| 2 | 32 | 75.45 / 141.28 | 5.9 / 88.6 | 8 | 27,271 | 0 | 1.058 / 1.536 / 1.606 |
+
+CPU averages count one logical CPU as 100%. Fedis uses process ticks
+(0.00 can mean below resolution) and RSS. PostgreSQL uses container
+CPU time and total memory including tmpfs and cache. Sample memory and
+runtime backend counts every 100 ms, so brief peaks may be missed.
+Errors sum wrk socket, timeout and HTTP status errors. Latencies use
+wrk's corrected histogram.
+
+At one client, throughput fell 5% and p99 rose 8% on repeat. With 32
+clients, throughput changed by less than 1% and p99 by about 2%.
+Treat small differences as noise given two short runs and a shared host
+with the load generator. Discovery says nothing about federation capacity.
 
 ## Database experiment
 
