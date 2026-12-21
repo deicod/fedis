@@ -1,0 +1,136 @@
+# Timeline architecture
+
+## Decision
+
+Keep one copy of each [post](posts.md). For recently active
+local accounts, prepare a short list of home timeline IDs in PostgreSQL.
+Merge posts from high-reach authors at read time. Both paths use the same
+visibility rules. PostgreSQL remains the only required external service.
+
+## What a million followers means
+
+Three different counts determine the work for a new post.
+
+| Work | What determines its cost |
+| --- | --- |
+| Local home timelines | Eligible, active local accounts that would receive an entry |
+| Live updates | Connected clients entitled to see the event |
+| Outbound federation | Distinct eligible destination inboxes and retries |
+
+A remote author with a million followers and twelve on Fedis can require
+just twelve local home entries. A local author with a million active local
+followers can instead be read through the author index. That saves up to
+a million home entries per post. Connected readers still need live events.
+
+For eligible follower delivery, group by the exact advertised
+[`sharedInbox` URL](https://www.w3.org/TR/activitypub/#shared-inbox-delivery)
+and fall back to individual inboxes. Two accounts on one domain can have
+different destinations. Preserve explicit addressing for restricted messages.
+Changing local timeline strategy never changes the ActivityPub audience.
+
+## From publication to a home page
+
+1. **Commit once.** Save the post and [durable work records](jobs.md#publishing)
+   together. The request can return before enumerating followers or contacting a peer.
+2. **Prepare ordinary posts.** A worker visits eligible local followers in
+   bounded batches. Insert `(account_id, post_id)` into `home_entries` with
+   that pair as the primary key. Duplicate retries are harmless. Keep one
+   window per account, shared by its team, and trim old entries in batches.
+3. **Handle high reach.** Skip per-follower inserts for these authors.
+   At read time, intersect the reader's follows with the on-demand authors
+   and use the existing `(author_id, id DESC)` index. One batched
+   [lateral query](https://www.postgresql.org/docs/19/queries-table-expressions.html#QUERIES-LATERAL)
+   can fetch recent IDs from multiple authors.
+4. **Merge candidates.** Combine prepared IDs, on-demand authors, the
+   account's own posts and eligible followed hashtags. Deduplicate by
+   status ID. Apply boost aggregation separately from duplicate removal.
+5. **Authorize and fill the page.** Recheck current follows, exclusive lists,
+   reply rules, languages, mutes, blocks, [audience](posts.md#who-can-read-a-post)
+   and [membership permissions](accounts.md#individual-permissions). Check
+   embedded content too. Hydrate allowed posts in batches. A stored entry
+   alone cannot confer access.
+
+Use [exclusive ID bounds](identifiers.md#timeline-pagination) on every source.
+Read in descending order for `max_id` and `since_id`. For `min_id`, select
+the nearest newer visible IDs first and reverse the final page. If filtering
+removes candidates, advance an internal cursor past the scanned IDs and
+refill in bounded batches. Build client links from returned IDs. Use integer
+comparisons throughout.
+
+## Choosing and changing the path
+
+Estimate the number of eligible local entries per post and the author's
+posting rate. Compare both against measured batch throughput and acceptable
+queue delay. A single burst can exceed the budget even for an infrequent
+author. Also track the number of on-demand authors each reader follows.
+The [experiment below](#postgresql-19-experiment) shows why a global follower
+threshold alone would miss important costs.
+
+- Switch to on-demand reads before stopping writes. To switch back, resume
+  writes and backfill the retained window before dropping the read path.
+  Keep both paths during the handover and deduplicate by ID. Use separate
+  entry and exit thresholds to prevent frequent switches.
+- Rebuild a cold or evicted feed from indexed sources. Fall back to the
+  same sources for pages outside the prepared window. Track covered work
+  explicitly because a late federated post can have an older ID.
+- A follow change can trigger a backfill or cleanup. Recheck eligibility
+  immediately on reads. An edit keeps its position. Hide deleted posts and
+  dependent boosts immediately, then remove stale entries asynchronously.
+
+## Other timelines and Mastodon compatibility
+
+Mastodon v5.0.4 [batches distribution](https://github.com/mastodon/mastodon/blob/v5.0.4/app/services/fan_out_on_write_service.rb#L101-L117)
+to [recently active local followers](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/concerns/account/interactions.rb#L216-L221).
+Its [feed manager](https://github.com/mastodon/mastodon/blob/v5.0.4/app/lib/feed_manager.rb#L5-L13)
+keeps 800 items. Fedis uses that figure only for the experiment.
+
+- **Home.** Support the [v5 filters](https://docs.joinmastodon.org/methods/timelines/#home)
+  `exclude_direct`, `exclude_reblogs`, `exclude_quotes` and `exclude_replies`.
+  Test pagination links and the `206` response during partial regeneration.
+- **Lists.** Query list members with their reply policy. An exclusive list
+  can contain posts deliberately excluded from home.
+- **Public, local, hashtag and profile feeds.** Query indexed posts or tag
+  relations directly. Apply discovery rules and viewer restrictions.
+- **Streaming.** Deliver [new posts, edits and deletions](https://docs.joinmastodon.org/methods/streaming/#events)
+  to eligible connections independently of home writes. The [streaming
+  architecture](streaming.md) describes how to bound buffers and recover after
+  a disconnect.
+
+## PostgreSQL 19 experiment
+
+Run the [SQL script](experiments/timelines.sql) in a disposable, empty
+PostgreSQL 19 database. Use a fresh database container for each run because
+rolling back the tables still generates write-ahead logs.
+
+```sh
+psql -X -v ON_ERROR_STOP=1 -v pull_count=10 -f docs/experiments/timelines.sql
+```
+
+In six completed runs, inserting one million pairs of `bigint` values into
+an empty table with its primary index occupied **72.33 MiB** and took a
+median **1.62 seconds**. This measures a single insert statement. It excludes
+recipient selection, commit, delivery, cleanup and the rest of the application.
+
+For reads, both accounts followed 500 authors. One saw posts from all 500
+in the dataset, the other from only five. The fixture contained one million
+posts by 10,000 authors. Each strategy returned the same 20 IDs on each of
+the first ten pages.
+
+| ID selection strategy | 500 active authors, p50 / p95 (ms) | 5 active authors, p50 / p95 (ms) |
+| --- | ---: | ---: |
+| Prepared entries only | 0.010 / 0.018 | 0.009 / 0.016 |
+| Prepared plus 10 on-demand authors | 0.091 / 0.165 | 0.044 / 0.079 |
+| Join posts to follows on each read | 0.193 / 0.347 | 7.793 / 13.034 |
+| Fetch up to 20 IDs per author and merge | 2.816 / 4.652 | 0.285 / 0.508 |
+
+These are medians of four runs with ten on-demand authors. Each run used
+100 timed reads per cell after ten warm-ups. Two exploratory runs increased
+the on-demand count to 100 and 250. For the reader with 500 active authors,
+hybrid p50 rose to 0.584 and 1.358 ms respectively. The direct join took
+0.193 and 0.194 ms in those runs.
+
+The test used PostgreSQL 19.0, two CPUs, a 2 GiB container limit, memory-backed
+storage and one session. It measured candidate IDs only. The next test needs
+concurrent readers and writers, realistic activity skew, access filters,
+storage latency, cache rebuilds and sustained write and cleanup costs. Choose
+operational thresholds after measuring that workload.

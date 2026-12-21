@@ -1,0 +1,165 @@
+# Search
+
+## Decision
+
+Use PostgreSQL 19 for accounts, hashtags and posts. Maintain
+one search document per eligible post. Give public search a partial GIN
+index and use the account's existing relationships for personal search.
+This keeps [both deployment sizes](architecture.md#deployment) on the same
+backend without a separate search service.
+
+## What a reader can find
+
+For post searches, require an authenticated account. Follow the
+[Mastodon v5.0.4 eligibility rules](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/concerns/status/search_concern.rb#L6-L24).
+
+| Scope | Candidate posts |
+| --- | --- |
+| `in:public` | Public posts, including replies, whose author opted in with `indexable`. Exclude unlisted posts and boost wrappers. |
+| `in:library` | Posts the acting account authored, was actively mentioned in, favourited, boosted, bookmarked or voted on. |
+| Neither specified | Union of the two sets, with each original returned once. |
+
+An eligible post must also pass the [current read policy](posts.md#who-can-read-a-post).
+For example, Jo bookmarks a followers-only post. It appears in Jo's library
+until Jo unfollows the author, unless Jo still has access through explicit
+addressing. Following alone never adds a post to the library. A
+[silent recipient](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/mention.rb#L23-L24)
+can read a post without being [actively mentioned](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/status.rb#L101-L107).
+
+Apply [membership permissions](accounts.md#individual-permissions), account
+restrictions, blocks, domain policy, mutes and deletions before pagination.
+Two team members searching as the same account can see different results.
+Require direct-message access for `limited` and `direct`, even when the team
+authored the post. Check access again when loading results if that happens
+in a later statement. Never expose unfiltered totals or snippets. Keep
+personal responses out of shared caches and redact queries from logs.
+
+## Storage and changes
+
+Build a [`tsvector`](https://www.postgresql.org/docs/19/textsearch-controls.html)
+from the current content warning, plain-text body, poll options and
+[attachment descriptions](media.md#from-upload-to-post), matching the
+[reference fields](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/concerns/status/search_concern.rb#L26-L47).
+Exclude earlier revisions, boost wrappers and embedded copies of other posts.
+Keep the vector only when the post qualifies for public search or at least
+one local library. Treat it as sensitive data, including in backups.
+
+```sql
+CREATE TABLE post_search (
+    post_id bigint PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE,
+    public_entry boolean NOT NULL,
+    terms tsvector NOT NULL
+);
+CREATE INDEX public_search_terms ON post_search USING gin (terms) WHERE public_entry;
+```
+
+- **Public search.** Include `public_entry` in the SQL predicate so the
+  [partial index](https://www.postgresql.org/docs/19/indexes-partial.html)
+  is usable. Always join the live post and author to verify audience and
+  consent. Default missing [remote consent](https://github.com/mastodon/mastodon/blob/v5.0.4/app/services/activitypub/process_account_service.rb#L249-L256)
+  to false. Keep `indexable` independent of profile discovery.
+- **Personal search.** Find candidate IDs through the author's posts and
+  interaction tables indexed by account and post ID. Match their vectors
+  by primary key. All bookmarks share the same document. Removing one
+  leaves other reasons such as a poll vote intact.
+- **Writes.** Update the document on publish or edit in the post
+  transaction. Create it on the first qualifying interaction if missing.
+  Remove it on deletion. After the last interaction is removed, prune the
+  document if no search path still needs it. Serialize updates for a post
+  and recheck eligibility under the lock.
+- **Account changes.** Apply an opt-out immediately in the read predicate.
+  Reconcile the author's documents in bounded [jobs](jobs.md#claiming-and-finishing-work)
+  using current consent and content. Opt-in can take time to backfill.
+  A stale job must never restore old content or an old permission.
+
+## Mastodon client contract
+
+Support [`GET /api/v2/search`](https://docs.joinmastodon.org/methods/search/)
+with `q`, optional `type` and the [v5 response arrays](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/rest/search_serializer.rb#L3-L8).
+Return up to 20 results per category by default, at most 40. Apply `offset`
+only with a type. With no user token, search known accounts and hashtags,
+return no statuses and [reject `offset` and `resolve=true` with 401](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/api/v2/search_controller.rb#L7-L39).
+Require `read:search` or `read` for authorized searches.
+
+- **Accounts.** Prefer exact handles, then prefix matches on names. Include
+  [profile text](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/concerns/account/search.rb#L111-L113)
+  only for discoverable profiles. Support `following`. Preserve the separate
+  permissions for [account search](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/api/v1/accounts/search_controller.rb#L3-L22)
+  and [local lookup](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/api/v1/accounts/lookup_controller.rb#L3-L19).
+- **Hashtags.** Use normalized exact and prefix matching, prefer exact hits
+  on the first page and respect `exclude_unreviewed`. Never derive public
+  suggestions or counts from restricted posts.
+- **Resolution.** Use WebFinger for a complete remote handle or resolve
+  a specific HTTPS URL only with `resolve=true`. Apply the [federation
+  request policy](federation.md#request-signatures-and-remote-fetches).
+  Check access to any resolved [account, post or collection](https://github.com/mastodon/mastodon/blob/v5.0.4/app/services/resolve_url_service.rb#L24-L34).
+  A readable URL can identify a post outside the search index.
+- **Statuses.** Filter by `account_id`, merge eligible matches, deduplicate
+  and [order by descending ID](https://github.com/mastodon/mastodon/blob/v5.0.4/app/services/statuses_search_service.rb#L31-L39).
+  The reference [converts `min_id` and `max_id` to times](https://github.com/mastodon/mastodon/blob/v5.0.4/app/services/statuses_search_service.rb#L48-L66).
+  Decode Fedis IDs with [our layout](identifiers.md#allocating-local-ids).
+  Test posts within the same millisecond and late imports separately.
+
+## Parsing and cost limits
+
+Parse [Mastodon's search syntax](https://docs.joinmastodon.org/user/network/)
+into typed clauses in Rust. Bind values through SQLx. Combine required
+terms with AND, exclude negated terms and match quoted phrases using
+[`plainto_tsquery` and `phraseto_tsquery`](https://www.postgresql.org/docs/19/functions-textsearch.html).
+Match `#tags` through tag relations. Translate `from:`, `has:`, `is:`,
+`language:` and `before:`, `after:`, `during:` into explicit predicates.
+Handle dates in the searching user's time zone, falling back to UTC.
+Require a positive term or phrase except for [library and self searches](https://github.com/mastodon/mastodon/blob/v5.0.4/app/lib/search_query_transformer.rb#L41-L48).
+
+Start with PostgreSQL's [`simple` dictionary](https://www.postgresql.org/docs/19/textsearch-dictionaries.html)
+and keep word positions. This supports mixed-language posts but misses
+inflections. In the fixture `Haus` finds `Häuser` with `german` and misses
+it with `simple`. Compare with [Mastodon's analyzers](https://github.com/mastodon/mastodon/blob/v5.0.4/app/chewy/public_statuses_index.rb#L24-L51)
+using multilingual posts before adding more indexes. Test accents, German
+compounds, CJK text, emoji, URLs and punctuation.
+
+Bound query length, clause count, offsets, concurrent searches and database
+time per request. Keep search from consuming all available connections.
+Validate documents against [PostgreSQL limits](https://www.postgresql.org/docs/19/textsearch-limitations.html)
+before indexing. Track oversized documents without logging their contents.
+
+## PostgreSQL 19 experiment
+
+Run [`bash docs/experiments/search.sh`](experiments/search.sh) with Docker.
+Three fresh PostgreSQL 19.0 containers each used two CPUs, 2 GiB of memory
+and temporary storage in RAM. Each had one million short synthetic posts
+from 10,000 local authors, 80% opted in. The partial GIN index used
+**9.11 MiB** against **11.35 MiB** for all posts. The vector table including
+its primary key and partial GIN used **132.09 MiB**. The repetitive text
+limits how well these sizes predict real storage costs.
+
+The table gives milliseconds for planning and selecting up to 20 IDs.
+Each cell is the median of three run medians, with seven warm measurements
+per run. `berlin` occurs in 333,333 posts, `kieselregen` in 100 and `nirgends`
+in none. The bookmark rows measure a single relationship covering readable
+posts outside the public index, using a custom plan.
+
+| Search path | Common | Rare | No match |
+| --- | ---: | ---: | ---: |
+| Public, no GIN, custom plan | 0.221 | 19.601 | 56.724 |
+| Public, partial GIN, automatic plan choice | 0.051 | 19.348 | 81.003 |
+| Public, partial GIN, generic plan | 0.051 | 19.652 | 82.496 |
+| Public, partial GIN, custom plan | 0.137 | 0.229 | 0.107 |
+| 1,000 bookmarks | 0.211 | 0.888 | 0.928 |
+| 50,000 bookmarks | 0.360 | 63.678 | 62.724 |
+
+With [automatic planning](https://www.postgresql.org/docs/19/sql-prepare.html),
+two runs switched to a generic plan after five executions. The third kept
+custom plans. Custom plans used GIN for the rare and absent words and an
+ordered scan for the common word. Test [`SET LOCAL`](https://www.postgresql.org/docs/19/sql-set.html)
+`plan_cache_mode = force_custom_plan` inside the public text search transaction.
+Keep the pool default unchanged. Recheck with the actual SQLx queries.
+
+Separate assertions cover overlapping scopes, stale entries after opt-out
+and deletion, an unfollow, a block, a silent recipient, lost team permissions,
+removal of a membership and edits. The timing tests omit these full checks,
+concurrent writes, response rendering and network costs.
+
+Next, compare the same searches with a running Mastodon v5.0.4 instance
+with full-text search enabled. Measure large personal libraries, combined
+results, index maintenance, tail latency and impact on publishing under load.

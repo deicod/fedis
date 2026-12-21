@@ -1,0 +1,153 @@
+# ActivityPub federation
+
+## Decision
+
+Keep ActivityPub at the edge of the [Rust backend](architecture.md).
+The federation module authenticates requests and translates activities into
+operations on accounts, follows and posts. Those features enforce ownership
+and visibility. PostgreSQL holds accepted work and delivery progress.
+
+## Finding an account
+
+1. A search for `@jo@social.example` starts with [WebFinger](https://docs.joinmastodon.org/spec/webfinger/#mastodons-requirements-for-webfinger)
+   at `https://social.example/.well-known/webfinger?resource=acct:jo@social.example`.
+   Select the `self` link by its ActivityPub media type. If the canonical account differs,
+   verify that its WebFinger record identifies the same actor.
+2. Resolve the [actor](https://www.w3.org/TR/activitypub/#actor-objects)
+   and validate its ID, key ownership and endpoints. Use the full actor URI
+   as identity. Cache the handle, keys and inbox URLs as changeable data.
+   A handle reassigned to a new actor never inherits the old actor's rights.
+3. Serve local actors, keys, inboxes, outboxes, follower collections and
+   posts at stable HTTPS URLs. Publish an individual inbox per actor and a
+   shared inbox for the instance. Support both [ActivityStreams media types](https://www.w3.org/TR/activitypub/#server-to-server-interactions).
+   Return only objects the requester may read. Keep restricted responses
+   out of shared caches. A signed fetch by an instance actor grants no
+   follower or direct-message access on behalf of its users.
+
+The v5.0.4 [WebFinger fixture](https://github.com/mastodon/mastodon/blob/v5.0.4/spec/fixtures/requests/activitypub-webfinger.txt)
+contains three `self` links. The ActivityPub link is the second. Both the
+single-type and [multiple-type actor fixtures](https://github.com/mastodon/mastodon/blob/v5.0.4/spec/services/resolve_account_service_spec.rb#L165-L194)
+resolve to the same `Person`, key owner and inboxes. Reject an actor with
+[no individual inbox](https://github.com/mastodon/mastodon/blob/v5.0.4/app/services/activitypub/process_account_service.rb#L22-L25).
+
+## Receiving an activity
+
+Consider Jo editing a remote note that Alex follows. The HTTP signature
+identifies who sent the request. Fedis must also establish who authored
+the activity and whether that actor owns the note.
+
+1. **Limit work first.** Apply domain policy, rate limits, a deadline and
+   size limits while reading the body. Bound JSON nesting and collection
+   traversal. Resolve supported JSON-LD contexts locally. Never let a document
+   initiate arbitrary context fetches.
+2. **Verify the request.** Require signed inbox POSTs. Validate the signature,
+   timestamp, covered method and full request target, destination and digest
+   of the received body. Bind the key to its verified actor. On possible
+   rotation, allow one rate-limited refresh shared by concurrent requests.
+   Never hold a database transaction during remote I/O.
+3. **Establish authorship.** For direct delivery, match the signer to the
+   activity's `actor`. For [forwarded activities](https://github.com/mastodon/mastodon/blob/v5.0.4/app/services/activitypub/process_activity_service.rb#L42-L89),
+   require independent proof from the original actor. Process only the
+   verified document. Until a proof format is supported, leave the forwarded
+   activity unapplied. A signed `Announce` authorizes the boost alone.
+4. **Accept durably.** Store the verified envelope, delivery context and
+   [pending work](jobs.md) in one transaction. Return [HTTP 202](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.3)
+   after commit. If storage is unavailable, return a retryable failure.
+   Mastodon v5.0.4 also [queues incoming work](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/activitypub/inboxes_controller.rb#L6-L17).
+   Bound retention of raw bodies and keep private content out of logs.
+5. **Apply the operation.** Recheck policy and permissions. Commit domain
+   changes, recipient effects, [live events](streaming.md) and job completion
+   together. Sanitize [remote HTML](posts.md#what-goes-in-a-post) before
+   exposing it. Unknown activity types must have no domain side effects.
+
+### Request signatures and remote fetches
+
+Support verification of [RFC 9421 HTTP Message Signatures](https://docs.joinmastodon.org/spec/security/#http-message-signatures)
+and [Mastodon's earlier HTTP signature format](https://docs.joinmastodon.org/spec/security/#http-signatures)
+with maintained libraries. Mastodon v5.0.4 [sends the earlier format first](https://github.com/mastodon/mastodon/blob/v5.0.4/app/lib/request.rb#L132-L143)
+and can retry with RFC 9421. Prefer RFC 9421 when sending to supported peers.
+Require signed `Content-Digest` or `Digest` as appropriate for inbox POSTs.
+Reject ambiguous or invalid signatures. Never retry unsigned. Sign outgoing
+ActivityPub reads and writes with the appropriate local actor's key.
+
+Use one [outbound request policy](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)
+for WebFinger, actors, keys, objects, media and deliveries. Require HTTPS,
+verify TLS for the requested host and reject credentials in URLs. Check
+IPv4 and IPv6 destinations, exclude private, local, reserved and metadata
+addresses and connect only to a validated address. Recheck every permitted
+redirect on reads. Never automatically redirect a signed inbox POST.
+Bound response bytes after decompression, concurrent requests and time per
+origin. Reserve capacity for healthy peers.
+
+## Who can change what
+
+Use separate [activity and object URIs](identifiers.md#one-post-on-two-servers).
+Preserve fragments. Verify authority over new IDs before recording them.
+For notes, require an origin consistent with the actor and a matching
+`attributedTo`. A remote actor cannot claim a local URI.
+
+| Incoming activity | Required check and effect |
+| --- | --- |
+| `Follow` | Target a local actor. Record a pending request for a locked profile. Send `Accept` or `Reject` according to the owner's decision and policy. |
+| `Accept` or `Reject` of a follow | Match the target actor and the exact outstanding `Follow`. A delayed reply cannot approve a later request. |
+| `Create` | Store the note once. Determine the [audience](posts.md#who-can-read-a-post) from verified addressing. A mention in the text grants no access. |
+| [`Update`](https://www.w3.org/TR/activitypub/#update-activity-inbox) | Require the stored author and the same object URI. Reject changes of author and stale edits. Reconcile ambiguous versions with the origin before replacing content. |
+| [`Delete`](https://www.w3.org/TR/activitypub/#delete-activity-inbox) | Require the stored author for a known note. Hide it and dependent boosts. Retain a minimal deletion marker. |
+| `Like` or `Announce` | Check access to the target and permission for the interaction. Resolve the original separately when necessary. |
+| `Flag` | Apply [report policy](moderation.md#federated-reports) and verify the target of each reference. A report can request local review only. |
+| [`Undo`](https://www.w3.org/TR/activitypub/#undo-activity-outbox) | Match the original activity ID and actor. Reverse only that operation. |
+
+Serialize changes to one object URI, including the first insertion. If a
+`Delete` arrives first, record the verified actor and URI together without
+assigning ownership. Suppress later creates or edits for that pair. An
+`Update` arriving before creation waits for the original or an authoritative
+fetch. Network arrival time cannot determine which version wins.
+
+Deduplicate [inbox activities](https://www.w3.org/TR/activitypub/#inbox) by
+activity URI. Keep a separate record of independently verified recipient
+effects. The [same note can arrive at another personal inbox](https://github.com/mastodon/mastodon/blob/v5.0.4/app/lib/activitypub/activity/create.rb#L34-L44).
+Add a newly authorized recipient once, without reapplying the post. A
+signed personal inbox target from the original author can identify a
+silent recipient. Apply [limited visibility](posts.md#who-can-read-a-post)
+to otherwise direct content in this case. Never infer recipients from a
+shared inbox URL. Reject conflicting reuse of an activity ID before
+applying any new effect.
+
+## Sending a post
+
+Save the activity ID, version and audience with the post. Expand eligible
+remote recipients in batches. Group follower deliveries by the exact
+advertised [`sharedInbox` URL](https://www.w3.org/TR/activitypub/#shared-inbox-delivery).
+Use personal inboxes for other followers and for direct or limited messages.
+Resolve blind recipients before removing `bto` and `bcc` from wire payloads.
+Never expand a restricted audience on retry.
+
+The [delivery queue](jobs.md#keeping-slow-peers-isolated) schedules by origin
+and deduplicates sends by activity and inbox. Sign each attempt afresh with
+the same activity ID. A successful response records acceptance by the peer.
+After a local deletion, cancel obsolete content and send a separate `Delete`
+to destinations that may have received it. Fedis cannot guarantee removal
+of copies already held by remote servers.
+
+## PostgreSQL 19 experiment
+
+Run `bash docs/experiments/federation.sh` with Docker. The [experiment](experiments/federation.sh)
+starts after authentication and audience checks. It uses synthetic revisions
+with known ordering. ActivityPub provides no equivalent revision counter.
+
+- In each of three runs, eight concurrent deliveries produced one note and
+  two authorized recipient records. A conflicting activity ID added none.
+- Across 1,500 concurrent create/delete pairs, deletion arrived first 752
+  times. No note remained visible. A second actor could neither edit nor
+  delete the author's note or prevent its creation with an early deletion.
+- One million followers on 1,000 origins yielded 2,000 shared endpoints and
+  1,000 personal endpoints in this fixture. Repeating expansion added no
+  sends. A direct message to two followers used two personal inboxes.
+
+The [two-server test](compatibility.md#two-server-scenario) needs a running
+Mastodon v5.0.4 peer. Follow a locked account
+in both directions, approve it and deliver a followers-only post. Verify
+that a second account on the same host cannot fetch it. Interrupt the sender
+after acceptance, retry, edit and delete. Check both timelines and direct
+fetches. Repeat with key rotation, forwarded activities and a slow peer.
+Measure queue age, retained bytes and end-to-end delay for healthy servers.

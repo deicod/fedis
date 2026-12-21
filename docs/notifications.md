@@ -1,0 +1,195 @@
+# Notifications and Web Push
+
+## Decision
+
+Keep one durable notification per event and recipient account.
+Each membership has its own read position, dismissals and authorized view.
+Each access token can have one push subscription. The inbox works even if
+the push service is offline.
+
+Jo and Sam manage `@project`. Both can see a favourite. Only Sam may read
+direct messages. A private mention contributes nothing to Jo's list, group
+samples, unread count, live stream or push queue. Clearing Jo's inbox does
+not change Sam's view.
+
+## From an event to the inbox
+
+1. Commit the source change and [pending work](jobs.md#publishing) together.
+   Identify the event independently of the job attempt. A retry of a
+   favourite keeps its event ID. A new favourite after an undo gets a new ID.
+2. Expand local recipients in bounded batches. For alerts about a followed
+   author's new posts, read only opted-in follows using a partial index on
+   `(author_id, follower_id) WHERE notify`. Resume by follower ID. Check
+   [post access](posts.md#who-can-read-a-post) and current preferences.
+3. Apply the account's [notification policy](#filtering-and-requests).
+   For accepted and filtered events, store the recipient, type, source ID,
+   sender, optional target, group key, filter state and creation time.
+   Enforce uniqueness on `(recipient_id, type, source_event_id)`. Load the
+   current post or other target when reading. Avoid copying message bodies.
+4. For newly accepted rows, record [streaming work](streaming.md#from-a-post-to-a-live-update)
+   and pending sends for eligible subscriptions in the same transaction.
+   Commit the batch cursor with the effects. An undo or deletion withdraws
+   the affected alert and cancels unsent work. Keep deduplication records
+   through the retry window so cleanup cannot recreate an old alert.
+
+Serialize short writes per recipient. Lock inbox rows in account ID order
+before allocating notification IDs with a PostgreSQL `bigint` identity
+and [`CACHE 1`](https://www.postgresql.org/docs/19/sql-createsequence.html).
+Otherwise an older ID might commit after a reader has already marked a
+newer ID as read. Batch work for busy recipients. Never hold these locks
+during external calls. Measure contention on popular accounts.
+
+## Filtering and requests
+
+Apply blocks, notification mutes, muted conversations, [moderation rules](moderation.md#restrictions-and-appeals)
+and access restrictions first. A sender exception may waive optional
+filtering only. Follow the [v5.0.4 type flags](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/notification.rb#L36-L108)
+and [policy conditions](https://github.com/mastodon/mastodon/blob/v5.0.4/app/services/notify_service.rb#L106-L212)
+for follows in both directions, new accounts, unsolicited private mentions,
+limited accounts and bots. Check the [30-day account and three-day follow thresholds](https://github.com/mastodon/mastodon/blob/v5.0.4/app/services/notify_service.rb#L21-L51).
+Apply the strongest matching action.
+
+| Action | Result |
+| --- | --- |
+| `drop` | Keep the underlying activity but create no notification. |
+| `filter` | Store an ungrouped row outside the ordinary inbox. Suppress live alerts, push and email. |
+| `accept` | Show the notification to eligible members and evaluate each delivery channel. |
+
+Use the [v2 policy](https://docs.joinmastodon.org/entities/NotificationPolicy/)
+and translate the older [v1 boolean settings](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/notification_policy.rb#L28-L59).
+For [filtered mentions and quotes](https://github.com/mastodon/mastodon/blob/v5.0.4/app/services/notify_service.rb#L255-L261),
+maintain one request per recipient and sender. Compute counts and the latest
+preview only from rows the viewer may see.
+
+Managing the account's policy or accepting and dismissing requests affects
+the whole profile. Require a separate management permission and access to
+the affected items. Serialize changes for the sender and recipient. On
+acceptance, allow future notifications from the sender and merge the pending
+rows in batches. Emit [`notifications_merged`](https://github.com/mastodon/mastodon/blob/v5.0.4/app/workers/unfilter_notifications_worker.rb#L35-L43)
+on completion, without replaying old pushes. Dismissal removes only the
+pending request and its filtered rows. Keep later arrivals outside that batch.
+
+## Reading and grouping
+
+Support the [individual API](https://docs.joinmastodon.org/methods/notifications/)
+and the [grouped API](https://docs.joinmastodon.org/methods/grouped_notifications/).
+Check `read:notifications` and `write:notifications` or their parent scopes
+as appropriate. Apply [current membership rights](accounts.md#individual-permissions)
+before counting, sampling, paginating or returning related objects. For
+`admin.report` and `admin.sign_up` also require the relevant [staff grant](moderation.md#who-can-act).
+
+- **v1.** List and fetch individual notifications by decimal string ID.
+  Support sender, type and filtered-item controls. Preserve `supported_types`
+  and the [reference fallbacks](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/concerns/notification_fallback_concern.rb#L14-L29).
+- **v2.** [Group](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/concerns/notification/groups.rb#L6-L35)
+  favourites and boosts separately per post, and follows and admin sign-ups
+  separately per type. Anchor the group at the first event's UTC hour.
+  Reuse it for hours 0 through 11. Look up the latest anchor under the
+  inbox lock. Use `ungrouped-<id>` for individual results.
+- **Pages.** Apply `grouped_types`, `types`, `exclude_types` and
+  `include_filtered`. Return [group and page IDs](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/rest/notification_group_serializer.rb#L8-L18),
+  counts, [up to eight sample accounts](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/notification_group.rb#L3-L26)
+  and [deduplicated objects](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/rest/dedup_notification_group_serializer.rb#L3-L11).
+  Preserve `expand_accounts=partial_avatars` and pagination links. Test
+  group lookup and the accounts endpoint with groups crossing page boundaries.
+- **Unread.** Count visible events in v1 and distinct visible groups in v2
+  after the marker. [Default to 100 and cap at 1,000](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/api/v2/notifications_controller.rb#L9-L11).
+  A new event in an already read group makes that group unread again.
+
+Share [markers](https://docs.joinmastodon.org/methods/markers/) across devices
+of one membership. Preserve the [marker scopes and conflict response](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/api/v1/markers_controller.rb#L3-L30).
+Dismiss a single alert or the visible members of a group at a snapshot.
+Clear through the current inbox ID under the same lock as insertion. Store
+these changes per membership. This adapts the [account-wide clear operation](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/api/v2/notifications_controller.rb#L54-L62)
+to shared accounts. Later arrivals remain visible.
+
+## Web Push
+
+Follow [`/api/v1/push/subscription`](https://docs.joinmastodon.org/methods/push/)
+with a user token carrying `push`. Keep a unique row per token ID, linked
+to its membership through the grant. `POST` replaces the subscription under
+the token lock, `GET` reads it, `PUT` changes preferences and `DELETE` cancels
+it. Preserve the [response fields](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/rest/web_push_subscription_serializer.rb#L3-L18).
+Treat endpoints as secrets. Protect endpoint URLs and subscription keys at
+rest, redact logs and keep private VAPID keys outside PostgreSQL.
+
+1. Validate HTTPS endpoints at registration and again on every send under
+   the [outbound policy](federation.md#request-signatures-and-remote-fetches).
+   Never follow redirects. Validate `p256dh` and `auth` with a maintained
+   Web Push library. Use [VAPID](https://www.rfc-editor.org/rfc/rfc8292.html)
+   and [RFC 8291](https://www.rfc-editor.org/rfc/rfc8291.html) for standard
+   subscriptions. Mastodon [defaults an omitted `standard` to false](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/api/v1/push/subscriptions_controller.rb#L49-L62).
+   Verify the [legacy path](https://github.com/mastodon/mastodon/blob/v5.0.4/app/workers/web/push_notification_worker.rb#L42-L80)
+   separately before advertising it. Reject unsupported modes at registration.
+2. Check enabled alert types and [subscription policy](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/web/push_subscription.rb#L49-L63).
+   `followed` means the recipient follows the sender. `follower` means the
+   sender follows the recipient. `all` and `none` still respect alert settings.
+3. Keep at most one pending send per notification and subscription revision. Store
+   IDs only. Use a fresh revision on replacement, including delete and
+   recreate. Recheck the grant, membership, subscription revision, alert
+   settings, current target visibility and dismissal before each attempt.
+   Cancel on revocation. An in-flight request may still reach the device.
+4. Bound concurrency per provider independently of federation. Set the
+   [TTL](https://www.rfc-editor.org/rfc/rfc8030.html#section-5.2) to the
+   remaining lifetime. Start with the [48-hour reference ceiling](https://github.com/mastodon/mastodon/blob/v5.0.4/app/workers/web/push_notification_worker.rb#L7-L16).
+   A successful response means provider acceptance. On `404` or `410`,
+   retire only the matching subscription revision. Back off with jitter
+   for timeouts, `429` and `5xx`, respecting `Retry-After` and expiry.
+   Investigate authorization errors before deleting subscriptions. A lost
+   response can cause a repeat push. Clients can deduplicate by account
+   and notification ID.
+
+### When a provider falls behind
+
+Schedule ready subscriptions fairly within each provider. Bound pending work
+per subscription and per provider. Discard expired or revoked attempts first.
+If the queue is still full, skip new device alerts, count the omissions and
+commit the inbox rows and streaming work normally. Never turn a hundred
+missed alerts into a burst of retries on reconnect. A client can recover the
+complete visible inbox through the [REST API](#reading-and-grouping).
+Measure omissions, oldest pending age and provider throttling before fixing
+the limits. Keep ordinary push delivery independent of the grouping option
+chosen by a client on a particular page.
+
+## Push privacy and client compatibility
+
+**Security difference.** Send a localized generic title and body,
+an instance icon, preferred locale, notification ID and type. Omit the
+sender, message, attachments, report details and OAuth token even inside
+the encrypted payload. The [reference payload](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/web/notification_serializer.rb#L8-L37)
+includes the access token. Fedis stores [token digests](authentication.md#mastodon-5-client-contract).
+Clients can load details using their locally stored authorization.
+The `push` scope alone grants no permission to fetch notification details.
+The client and operating system control what appears on a locked screen.
+
+| Client source inspected | Expected effect of omitting `access_token` |
+| --- | --- |
+| [Mastodon web v5.0.4](https://github.com/mastodon/mastodon/blob/v5.0.4/app/javascript/mastodon/service_worker/web_push_notifications.js#L81-L130) | Loading details with the supplied token fails. A generic fallback exists. [Quick actions](https://github.com/mastodon/mastodon/blob/v5.0.4/app/javascript/mastodon/service_worker/web_push_notifications.js#L188-L198) depend on the token. |
+| [Mastodon for iOS](https://github.com/mastodon/mastodon-ios/blob/6891b7dfeced1dfca5161ed918dd48210a059dc4/MastodonSDK/Sources/MastodonCore/Service/Notification/MastodonPushNotification.swift#L10-L26) | The decoder requires a string token. Without it, the [notification extension](https://github.com/mastodon/mastodon-ios/blob/6891b7dfeced1dfca5161ed918dd48210a059dc4/NotificationService/NotificationService.swift#L49-L64) returns the original content before setting the title, body and badge. |
+| [Mastodon for Android](https://github.com/mastodon/mastodon-android/blob/4f503d66bb5a67cd34895325ca41b5e5c6eb03dd/mastodon/src/main/java/org/joinmastodon/android/model/PushNotification.java#L10-L21) | The token field is optional. The [receiver](https://github.com/mastodon/mastodon-android/blob/4f503d66bb5a67cd34895325ca41b5e5c6eb03dd/mastodon/src/main/java/org/joinmastodon/android/PushNotificationReceiver.java#L128-L146) loads details using the local account. Verify actual delivery for each supported type. |
+
+These are source observations. Test registration, background delivery,
+locked-screen display, tapping and actions on real clients. Track any
+unsupported clients explicitly.
+
+## PostgreSQL 19 experiment
+
+Run [`bash docs/experiments/notifications.sh`](experiments/notifications.sh)
+with Docker. Three fresh databases produced the same results.
+
+- Eight concurrent sessions submitted the same 125 favourites each.
+  The 1,000 attempts created 125 notifications, one group and 375 pending
+  sends for three eligible subscriptions. Grouping changes the API response.
+  It does not reduce device deliveries on its own.
+- Checks covered hours 11 and 12, separate read markers, dismissals, clearing,
+  blocking, filtered and dropped events. A private mention was eligible for
+  two devices of one member. Replacement, token revocation and membership
+  removal excluded obsolete work. A late failure left the replacement intact.
+- Among a million followers, 10,000 had opted into new post alerts.
+  PostgreSQL used the **328 KiB** additional partial index for a 500-ID page.
+  This measures candidate selection only.
+
+The fixture uses synthetic eligibility decisions. Next, measure lock waits,
+group pagination under a burst, push queue age and provider failures.
+Race a private post deletion with a retry and confirm that a revoked
+membership receives no newly authorized delivery.

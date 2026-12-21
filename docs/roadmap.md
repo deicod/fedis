@@ -1,0 +1,155 @@
+# Development roadmap
+
+**Proposal.** Start with a local instance that survives a restart. Add
+client authorization, then a private post and its audience. Keep that
+post as the running example when delivery crosses a server boundary.
+Each milestone ends with a reproducible test on a running build.
+
+## One task per session
+
+Use the [task index](tasks/README.md) for implementation. Each task has
+a stable ID, linked inputs, prerequisites, a bounded change and acceptance
+checks. Start a fresh session for each ID. Plan well below 200,000 tokens
+including tools, testing and handoff. The checkboxes in the task files
+record progress. The checks below cover the assembled milestone.
+
+## Milestones
+
+The case numbers refer to the [compatibility matrix](compatibility.md#first-compatibility-matrix).
+Follow a milestone link to its individual tasks. The order is a recommendation.
+All Fedis cases are still pending.
+
+| Milestone | What should work by the end | How to demonstrate it |
+| --- | --- | --- |
+| [M1](tasks/m1.md) · Local instance | One Rust binary initializes PostgreSQL and serves instance information. | Restart it, interrupt database access and run the [acceptance checks](#m1-acceptance-checks). Covers part of C01. |
+| [M2](tasks/m2.md) · App access | Register an app, issue an app token to a confidential client and revoke it. | Run C02 and C03. An app token has no user authority. Reject unauthorized grants and never expose the client secret on verification. |
+| [M3](tasks/m3.md) · User access | Sign in, choose a profile, approve an app and complete the [S256 exchange](authentication.md#pkce-requirement). Publish the supported OAuth metadata. | Revisit C01. Verify the selected account. Reject code reuse, a wrong verifier and a removed membership. Other memberships keep working. |
+| [M4](tasks/m4.md) · Local posts | Alice publishes a private post while Bob's follow request is pending. She approves Bob, edits the post and eventually deletes it. | Run C05, C06, C07 and C08. Check Bob's and Carol's access. Retry publication. Force a queue failure and verify the whole write rolls back. |
+| [M5](tasks/m5.md) · Federation | Resolve an actor and exchange signed follows, posts, updates and deletions. | Run C04 and the [two-server test](compatibility.md#two-server-scenario) in both directions. Lose an acknowledgement, restart a worker and check the recipient sees one post. |
+| [M6](tasks/m6.md) · Feeds and live updates | Page through [timelines](timelines.md) and subscribe over [WebSocket and SSE](streaming.md). | Disconnect, resume, revoke access and compare both transports. Test a high-follower account with combined and separate workers. |
+| [M7](tasks/m7.md) · Rich posts | Add replies, boosts, quotes, polls and [media](media.md) in separate increments. | Verify visibility through nested posts, history, file previews and byte ranges after edits and blocks. |
+| [M8](tasks/m8.md) · Discovery and notifications | Add [search](search.md), [inbox grouping and push](notifications.md). | Verify that two members with different permissions only see authorized results, counts and notifications. |
+| [M9](tasks/m9.md) · Operator workflows | Complete [moderation](moderation.md), appeals, audit export and [recovery drills](operations.md). | Handle a report across servers. Restore a backup without reviving access, deleted posts or cancelled deliveries. |
+
+Start M2 with the [confidential client policy](tasks/m2.md#m2-01). Default
+unclassified clients to [public](authentication.md#pkce-requirement).
+Start M3 by settling the [sign-in and recovery flow](tasks/m3.md#m3-01).
+
+Use synthetic accounts and isolated peers for these tests. Apply
+permission checks and resource limits as each feature lands. Before M5
+contacts any peer, enforce [outbound request restrictions](federation.md#request-signatures-and-remote-fetches),
+domain blocks, signature checks and bounded retries. Public operation
+requires abuse controls, working reports and suspensions, tested recovery
+and measured capacity. Completing the table alone establishes no release
+or compatibility guarantee.
+
+## First runnable instance
+
+An operator can initialize an empty database, start Fedis on loopback and
+retrieve the same instance identity after a restart. Use the agreed
+[single package](project-structure.md) with Tokio, Axum and SQLx.
+PostgreSQL 19+ is the only service. No users, tokens, background workers,
+outbound requests or public listener are needed for this milestone.
+
+### Build in three steps
+
+The [M1 task list](tasks/m1.md) splits these three steps into individual
+sessions, starting with [the build and version command](tasks/m1.md#m1-01).
+
+1. **Process.** Add the binary and library, validated configuration, a
+   loopback listener and graceful shutdown. Test the router and a real
+   socket. Reject invalid configuration before opening a listener.
+2. **Database.** Embed the first migration in the binary. Separate
+   migration and runtime credentials. Persist the canonical domain once.
+   Verify startup, readiness and failure handling against real PostgreSQL.
+3. **Discovery.** Serve the first public JSON response. Exercise the
+   binary from an empty database through a restart, then compare the
+   shared fields with the [reference test](experiments/mastodon.sh).
+
+### Proposed commands
+
+These are the target interface for M1. The repository is still in planning.
+Provide `DATABASE_URL` separately to each process using its own database role.
+
+```sh
+export FEDIS_DOMAIN=social.example
+fedis migrate
+fedis serve
+```
+
+- `migrate` checks the database, applies pending migrations as a single
+  runner and initializes one instance row. A repeat with the same domain
+  succeeds. A conflicting domain fails without changing the existing
+  identity. Check an existing binding before applying further migrations.
+- `serve` uses a bounded connection pool. Require the expected schema
+  and matching domain at startup. The runtime role can read the binding
+  and cannot modify it or run migrations. Serve on `127.0.0.1:8080`.
+- Keep the public domain independent of the bind address and incoming
+  `Host` or forwarding headers. Keep database credentials out of command
+  arguments, responses and logs.
+
+Start the local tests with at most eight pool connections, a one-second
+deadline for readiness including pool wait and a ten-second shutdown
+deadline. These are initial test settings. Revisit them with measurements.
+
+### HTTP contract
+
+| Request | Normal response | Database lost after startup |
+| --- | --- | --- |
+| `GET /health` | `200` and plain text `OK`, as in [Mastodon](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/health_controller.rb#L3-L6) | Still `200` while the process can respond |
+| `GET /ready` | `200` when the instance can serve requests | `503` within a bounded deadline |
+| `GET /api/v2/instance` | `200` and the JSON subset below, without authentication | `503` and a generic JSON error |
+
+For [instance discovery](https://docs.joinmastodon.org/methods/instance/)
+start with `domain`, `title`, `version`, `registrations.enabled`,
+`configuration` and `api_versions`. Default the title to the domain.
+Report the Fedis build version, keep registration closed and return empty
+objects for configuration and API levels until capabilities are available.
+This is a partial response. The [reference](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/rest/instance_serializer.rb#L13-L18)
+includes further fields. Keep C01 pending until the client contract and
+OAuth metadata have been tested. Advertise only verified API levels.
+
+## M1 acceptance checks
+
+- [ ] A clean checkout builds from the lockfile. Formatting, Clippy, unit
+      tests and integration tests pass. Document one local start sequence.
+- [ ] A fresh PostgreSQL 19 database initializes twice with one identity.
+      PostgreSQL 18 is rejected before any schema change. Concurrent
+      initialization cannot silently switch the domain.
+- [ ] Startup fails with a nonzero exit on a missing or incompatible schema,
+      wrong domain, unavailable database, standby or read-only transaction.
+      No credentials appear in output.
+- [ ] The three routes satisfy the table over a real socket. A changed
+      `Host` cannot change the domain. Unimplemented OAuth routes return
+      `404`. No response advertises streaming, signup or federation.
+- [ ] Stop PostgreSQL under load. Liveness remains responsive, readiness
+      fails and the connection count stays bounded. Restore the same
+      database without data loss and recheck identity and schema before
+      resuming service. A rollback requires the separate
+      [reopening checks](operations.md#reopening-after-a-rollback).
+- [ ] On `SIGTERM`, stop accepting requests and exit within the drain
+      deadline. Restart without migration and verify the same identity.
+- [ ] Record release-build idle memory and CPU for Fedis and PostgreSQL,
+      peak connections, throughput, errors and p50/p95/p99 latency for
+      discovery at 1 and 32 concurrent clients. Record hardware, pool size,
+      warmup and test duration so later milestones can repeat the baseline.
+
+## Database experiment
+
+Run [`bash docs/experiments/bootstrap.sh`](experiments/bootstrap.sh) with
+Docker. The fixture checks [server version](https://www.postgresql.org/docs/19/runtime-config-preset.html),
+[recovery state](https://www.postgresql.org/docs/19/functions-admin.html)
+and [transaction mode](https://www.postgresql.org/docs/19/runtime-config-client.html).
+It uses a single-row constraint and `INSERT … ON CONFLICT DO NOTHING`.
+A separate `SELECT` in the same [Read Committed transaction](https://www.postgresql.org/docs/19/transaction-iso.html)
+checks which domain won the race.
+
+In three runs the check rejected PostgreSQL 18 and a read-only PostgreSQL
+19 session. A rolled-back insert left no binding. Of eight initializers
+requesting two domains, the four requesting the stored domain succeeded.
+The other four reported conflicts. The runtime role could read the domain
+and could not change it. Restarting PostgreSQL preserved the binding.
+The check also rejected a readable standby with the same domain.
+
+The experiment tests SQL behavior in isolation. The Rust startup path,
+actual migration runner and HTTP checks remain open.

@@ -1,0 +1,175 @@
+# Users, accounts and team access
+
+## Decision
+
+One user can manage several accounts. Several users can manage the same
+account, each with a separate login. Each membership has one role and can
+have individual permissions. Personal and team accounts use the same model.
+The [authentication proposal](authentication.md) explains how a user signs
+in and grants an app access to one selected profile.
+
+```text
+users                  account_memberships                  accounts
+Alex  ───────────────────── owner ─────────────────────────── @alex
+Alex  ───────────────────── owner ────────────────────────┐
+Sam   ───────────────────── manager ──────────────────────┼── @project
+Jo    ───────────────────── editor ───────────────────────┘
+```
+
+| Concept | Responsibility |
+| --- | --- |
+| User | Login email, authentication methods, recovery and login sessions |
+| Membership | One user's authority to act for one account |
+| Account | Profile, posts, follows, blocks, bookmarks, notifications and posting defaults |
+
+The [ActivityPub actor](https://www.w3.org/TR/activitypub/#actor-objects)
+represents the account. Its unique, stable URI stays on the account through
+membership changes. When Jo posts as `@project`, clients and peers see
+`@project` as the author. A private audit record can identify Jo as the
+initiator without exposing the team roster.
+
+## Memberships
+
+Use an [identity key](identifiers.md) for each membership. Allow only one
+current membership per user and account. The following sketch uses the
+proposed initial roles.
+
+```sql
+CREATE TABLE account_memberships (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    account_id bigint NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
+    user_id bigint NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    role text NOT NULL CHECK (role IN ('owner', 'manager', 'editor')),
+    UNIQUE (account_id, user_id)
+);
+
+CREATE INDEX memberships_by_user ON account_memberships (user_id);
+```
+
+Only user-managed local accounts accept memberships. Remote accounts and
+the instance actor have none. A locally managed bot can have members.
+Enforce these rules in the membership operation. The foreign keys alone
+cannot enforce account kind or the presence of an owner.
+
+## Proposed role defaults
+
+| Role | Default permissions |
+| --- | --- |
+| Editor | Upload media and publish or edit public and unlisted posts |
+| Manager | Editor actions plus profile changes, follows, blocks, private correspondence and routine account management |
+| Owner | Manager actions plus invitations, membership changes, ownership transfer and account deletion |
+
+## Individual permissions
+
+Owners can set exceptions for other members. Members cannot grant themselves
+additional rights. Each action can inherit the role default, be explicitly
+allowed or be explicitly denied. Store one row per exception. Deleting a row
+restores inheritance.
+
+```sql
+CREATE TABLE membership_permissions (
+    membership_id bigint NOT NULL REFERENCES account_memberships(id) ON DELETE CASCADE,
+    permission text NOT NULL,
+    allowed boolean NOT NULL,
+    PRIMARY KEY (membership_id, permission)
+);
+```
+
+For example, Jo can edit the project profile while Sam can manage follows
+without reading direct messages.
+
+| Member | Base role | Action | Override | Result |
+| --- | --- | --- | --- | --- |
+| Jo | Editor | Publish a public post | Inherit | Allow |
+| Jo | Editor | Edit profile | Allow | Allow |
+| Jo | Editor | Read direct messages | Inherit | Deny |
+| Sam | Manager | Read direct messages | Deny | Deny |
+| Sam | Manager | Manage follows | Inherit | Allow |
+
+Use a fixed list of actions in Rust. Reject unknown overrides and deny
+unrecognized actions. Keep team management, ownership transfer and account
+deletion exclusive to owners. Memberships grant no server administration
+rights or access to another user's login credentials.
+
+For each action, resolve the override first and fall back to the role default.
+Then apply the account, login, resource and OAuth checks. All required checks
+must pass. For example, an editor with `edit_profile` still needs a user token
+whose scopes cover [`write:accounts`](https://docs.joinmastodon.org/methods/accounts/#update_credentials).
+Permission on one profile never changes access to another.
+
+Treat reading direct messages separately from reading followers-only posts.
+Enforce the same rules on API responses, search, [notifications](notifications.md),
+streaming and push previews. Show whether a change grants access to prior correspondence
+before the owner confirms it.
+
+## Ownership and access changes
+
+- Create the account and its first owner in one transaction. Invitations
+  confer no access until the intended user accepts. Recheck the invitation
+  and the inviter's authority on acceptance.
+- Serialize membership changes for one account at a time. At PostgreSQL
+  [Read Committed](https://www.postgresql.org/docs/19/transaction-iso.html),
+  [lock the account row](https://www.postgresql.org/docs/19/explicit-locking.html)
+  with `SELECT ... FOR UPDATE`. In a subsequent statement, recheck the
+  initiating user's authority and remaining owners. Reject removal or
+  demotion of the last owner. Promote the successor before demoting the
+  previous owner in the same transaction.
+- Clear previous overrides on a role change. Show the resulting permissions
+  before saving. Apply changes and revoke grants and pending codes for the
+  affected membership in one transaction. This applies to role changes,
+  override changes and membership removal. Close its live streams and remove
+  its push access.
+  A returning member gets a new membership ID and authorizes apps again.
+  Other memberships retain their grants.
+- Disabling a login blocks all that user's memberships. Suspending an account
+  blocks all members from acting as that account. Preserve the ability to
+  lock a compromised login even if it is the only owner. Keep [staff
+  permissions](moderation.md#who-can-act) independent of membership roles.
+- Record who changed access, the affected account and user, the old and new
+  roles and overrides, and the time. Keep that history independent of active
+  membership rows.
+
+## What a Mastodon client sees
+
+Mastodon v5.0.4 [links a user to one account](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/user.rb#L71)
+and [derives the current account from that user](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/application_controller.rb#L121-L125).
+Fedis can preserve one active account per authorization while supporting
+several accounts per login.
+
+1. During [OAuth authorization](https://docs.joinmastodon.org/methods/oauth/#authorize),
+   show the account being authorized. Let the user choose when several are
+   available. Honor requests for reauthentication.
+2. Bind the authorization code and user token to the membership, client
+   and granted [OAuth scopes](https://docs.joinmastodon.org/api/oauth-scopes/).
+   Recheck the membership when exchanging a code. The user and account on
+   a membership are immutable. App-only tokens have no acting account.
+3. Check each request against the live membership, login and account state.
+   [Limit token privileges](https://www.rfc-editor.org/rfc/rfc9700.html#section-2.3)
+   to actions allowed by both the effective permissions and the granted
+   scopes. A browser profile switch leaves existing tokens unchanged.
+   Authorizing another profile creates a new grant.
+4. [`verify_credentials`](https://docs.joinmastodon.org/methods/accounts/#verify_credentials)
+   returns the token's account. A post made with that token uses the same
+   author. Keep team roles private and separate from Mastodon server roles.
+
+Map REST [`uri`](https://docs.joinmastodon.org/entities/Account/#uri) to
+`actor_uri`. Keep the profile URL and [WebFinger](https://docs.joinmastodon.org/spec/webfinger/)
+handle separate. Resolve a remote handle to its actor URI before matching
+the account. A change of handle alone must never transfer account history.
+
+## Verification
+
+An isolated PostgreSQL 19 test exercised a membership operation and simulated
+grants. Of two concurrent owner departures, the first succeeded and the
+second was rejected. Duplicate memberships, editor self-promotion and
+membership on remote or instance accounts were rejected. A role change
+revoked only the affected grants. Leaving and rejoining restored no old grants.
+
+Using the tables above and simulated scope checks, an editor could edit one
+profile without reading direct messages or gaining access to edit a second
+profile. A manager could lose direct message access and keep follow management.
+Resetting the exception restored the role default after reauthorization.
+
+End-to-end tests still need to cover simultaneous authorizations for private
+and shared profiles, revocation during an active stream, private content
+filtering and correct author attribution on a federated post.

@@ -1,0 +1,131 @@
+# Background jobs and federation delivery
+
+## Decision
+
+Keep pending work in PostgreSQL 19. Run the same worker loop
+inside the server or in [separate processes](architecture.md#deployment).
+Use short, renewable reservations (leases). A job can run more than once.
+
+## Publishing
+
+In the [publish transaction](project-structure.md#publishing-a-post), save
+the post, its audience, the outgoing activity and the jobs needed to prepare
+home timelines, notifications and remote delivery. Store an immutable reference
+to the content version for each [activity URI](identifiers.md#one-post-on-two-servers).
+Return success after commit. Enumerating followers can wait.
+
+Each feature owns its work records. The shared `jobs` table holds only an
+identity key, a kind, a work ID, a due time, a lease expiry and a generation.
+Enforce one pending row per `(kind, work_id)`. The job kind determines what
+the ID refers to.
+
+| Kind | Work ID | Unit of work |
+| --- | --- | --- |
+| Home | Post event | Insert a batch of [home entries](timelines.md#from-publication-to-a-home-page) |
+| Notifications | Source event | Create a batch of eligible [notifications](notifications.md#from-an-event-to-the-inbox) |
+| Web Push | Pending send | Attempt delivery to one [subscription revision](notifications.md#web-push) |
+| Media | Upload version | Produce one set of [renditions](media.md#from-upload-to-post) |
+| Media fetch | Remote source ID | Fill a [remote cache entry](media.md#remote-cache) |
+| Federation expansion | Activity | Resolve a batch of recipients and record pending sends |
+| Federation delivery | Destination origin | Attempt one eligible send |
+
+Save batch progress and its effects together. On retry, enforce uniqueness
+in the feature tables as well. A completed job row will have been removed.
+For example, inserting the same `(account_id, post_id)` twice must leave
+one home entry. Give media, local work and network calls separate concurrency
+budgets so slow uploads or offline peers leave capacity for local readers.
+
+## Claiming and finishing work
+
+1. Reserve only as many jobs as there are free worker slots. Select due
+   rows by kind with [`FOR UPDATE SKIP LOCKED`](https://www.postgresql.org/docs/19/sql-select.html#SQL-FOR-UPDATE-SHARE).
+   In the same statement set `lease_until`, increment `generation` and return
+   the rows. Commit and release the connection before doing external work.
+2. Use `coalesce(lease_until, run_at)` as the next eligible time. Index it
+   between `kind` and `id`. An abandoned job automatically becomes eligible
+   when its lease expires. Use the [database clock](https://www.postgresql.org/docs/19/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT)
+   for all lease comparisons.
+3. In a short transaction, check ownership before applying results. Guard
+   completion, renewal and rescheduling with the same condition.
+
+   ```sql
+   WHERE id = $1 AND generation = $2 AND lease_until > clock_timestamp()
+   ```
+
+   If the guarded write affects no rows, roll back any local effects.
+   On success remove the job. For another batch or retry set `run_at` and
+   clear `lease_until`. Keep the generation monotonic across batches.
+
+Use an HTTP deadline shorter than the remaining lease. Renew long media
+jobs while processing. A late worker can still have sent an HTTP request.
+If the peer accepted it just before a crash, the next worker retries with
+the same activity URI. [ActivityPub inbox deduplication](https://www.w3.org/TR/activitypub/#inbox)
+uses this ID. Fedis cannot guarantee exactly one remote side effect.
+
+Idle workers poll with a capped, randomized delay. Wake local workers after
+commit. Consider [`LISTEN` and `NOTIFY`](https://www.postgresql.org/docs/19/sql-listen.html)
+if idle polling costs too much or delays work across hosts. Always check
+the table on startup, after reconnecting and when scheduled work falls due.
+
+## Keeping slow peers isolated
+
+Mastodon v5.0.4 [batches inboxes](https://github.com/mastodon/mastodon/blob/v5.0.4/app/workers/activitypub/raw_distribution_worker.rb#L9-L16)
+and [retries delivery with jitter](https://github.com/mastodon/mastodon/blob/v5.0.4/app/workers/activitypub/delivery_worker.rb#L11-L21).
+For Fedis, separate the destination of a message from the unit of scheduling.
+
+- **Delivery.** Store the activity ID, exact [inbox](timelines.md#what-a-million-followers-means)
+  ID, origin ID, attempts, next attempt, outcome and last error category.
+  Deduplicate by activity and inbox. Retain the outcome through expansion
+  and retries so replaying a batch cannot recreate completed sends.
+- **Scheduling.** Start with one leased job per origin (scheme, host and
+  effective port) across all processes. A backlog of 10,000 sends to one
+  origin occupies one slot. Index pending deliveries by origin, due time
+  and ID. Increment the selected delivery's attempt count in the claim
+  transaction. Apply retry limits per delivery, independently of the job
+  generation.
+- **Concurrent arrivals.** Enqueuing and finishing both lock the same
+  scheduling row first. [Upsert](https://www.postgresql.org/docs/19/sql-insert.html)
+  it on enqueue, preserving any live lease. Under [Read Committed](https://www.postgresql.org/docs/19/transaction-iso.html#XACT-READ-COMMITTED),
+  check pending items in a new statement after taking the lock. Remove the
+  row only when empty. Otherwise schedule the next eligible item, respecting
+  any origin cooldown. Put immediately ready origins at the back of the queue.
+  When expanding a batch, lock the affected origins in a consistent order.
+
+Recheck audience and destination before sending content. Preserve order for
+related changes to the same object and inbox. Cancel obsolete content on
+deletion and retain enough routing information to send a `Delete` to peers
+that may already have the object. A delayed `Create` must never be rebuilt
+from the latest edited text.
+
+On transport errors, HTTP 429 or transient server failures, use capped
+exponential backoff with jitter and respect a valid [`Retry-After`](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3).
+Pause the origin on repeated connection failures. A permanent failure of
+one inbox affects only that delivery. Stop exhausted or permanent failures
+and retain a bounded failure record for inspection and deliberate replay.
+
+Bound pending work as well as running tasks. Pause expansion for backlogged
+destinations without blocking healthy ones. If the remaining durable storage
+budget cannot cover a new publication, reject it before commit. Never drop
+an accepted activity to free a worker slot.
+
+## PostgreSQL 19 experiment
+
+Run `bash docs/experiments/jobs.sh` with Docker. The [script](experiments/jobs.sh)
+starts a disposable PostgreSQL container without network access. The lease
+length, batch size and client count are test inputs.
+
+In three PostgreSQL 19.0 runs, eight concurrent sessions each claimed 125
+batches of 16 jobs. All 16,000 IDs were claimed once per run. In a separate
+fixture, the eight oldest deliveries all targeted one origin. With one
+reservation per origin, seven other origins could proceed while the first
+held a lease. Ending that session and forcing expiry allowed recovery.
+The stale completion failed and a delayed retry stayed out of the ready set.
+Two clients also submitted and finished work concurrently for 500 origins.
+Each new delivery retained a ready job after the previous send completed.
+
+This tests scheduling only. Next, exercise [real peer failures](architecture.md#what-must-hold-in-both-deployments)
+and sustained load between two busy instances. One request at a time
+may limit throughput there. Measure the age of the oldest ready job of
+each kind, backlog per origin, retry rates, lease expiries,
+WAL volume and [vacuum activity](https://www.postgresql.org/docs/19/routine-vacuuming.html)
+before increasing per-origin concurrency or setting queue and retry budgets.

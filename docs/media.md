@@ -1,0 +1,191 @@
+# Media attachments
+
+## Decision
+
+Keep attachment metadata in PostgreSQL and files in private
+storage. Process local uploads once. Fetch remote files on demand and cap
+their cache separately. A post with a million followers still needs one
+local copy of each rendition.
+
+## What we store
+
+Use the local filesystem outside the web root on a single host. Multiple
+hosts need shared storage, either a shared filesystem or a private
+S3-compatible bucket. Use the same operations in both deployments to write
+a new object, read a byte range and delete a key. Clients receive Fedis URLs.
+
+| Data | Contents and retention |
+| --- | --- |
+| `media` | Local `bigint` identity, owner account, uploader membership for drafts, type, state and current version |
+| `post_media` and revisions | Ordered attachment references, descriptions and focal points for each version of a post |
+| Private input | Until processing succeeds, fails permanently or the upload expires |
+| Local files | [Back up](operations.md#what-makes-a-usable-backup) the normalized full-size file and any custom thumbnail alongside the database. Generated previews can be rebuilt. |
+| Remote files | Evictable copies. Keep source metadata with the post so a miss can be retried. |
+
+Store the object key, type, dimensions, duration where applicable and byte
+count per rendition. Generate keys on the server. Never reuse a key, even
+on retry. Keep temporary space, durable local files and remote cache usage
+separately accounted for. Reserve capacity for local uploads.
+
+## From upload to post
+
+1. Require a user token with `write:media` or `write` and an active
+   [membership](accounts.md#individual-permissions) with upload permission.
+   Reserve quota for the account and instance. Stream
+   the multipart body into private staging with byte and time limits. Count
+   the bytes actually received, including any custom thumbnail. Commit the
+   input reference and [processing job](jobs.md#claiming-and-finishing-work)
+   together. Release database connections during file transfers.
+2. Run parsers and codecs in a restricted process with access only to the
+   job's files, no network and no credentials. [Validate the contents](https://cheatsheetseries.owasp.org/cheatsheets/File_Upload_Cheat_Sheet.html)
+   against allowed formats. Bound decoded pixels, frames, duration, memory,
+   CPU time, elapsed time and temporary bytes. Limit concurrent video work
+   separately so short image jobs can still run.
+3. Apply orientation, strip embedded metadata including location, and
+   generate a validated full-size output. Keep one small preview and
+   BlurHash where applicable. Accept a custom thumbnail for audio or video
+   through the same checks. Never serve raw input. Benchmark safe remuxing
+   of compatible video before enabling it to save encoding work.
+4. Write completed files under unique keys for this attempt. In a short
+   transaction check the job ID, generation, unexpired lease and current
+   media version. Only a live version can publish its keys. Finish the job
+   in that transaction. Transition from `processing` to `ready` only when all
+   required files exist. Mark permanent failures as `failed`. A late worker
+   cannot overwrite another attempt.
+5. To publish, lock the post and the requested media rows in ID order.
+   Recheck permissions, ownership, readiness and that each new upload is
+   still free. Only the uploading membership may attach its draft. Commit
+   attachment references with the [post](posts.md#edits-media-and-polls).
+   Changing alt text or order requires no new encoding.
+
+## Mastodon client contract
+
+Follow the [media API](https://docs.joinmastodon.org/methods/media/) and test
+against the pinned [v2](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/api/v2/media_controller.rb#L3-L22)
+and [v1](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/api/v1/media_controller.rb#L3-L56) controllers.
+
+| Request | Expected result |
+| --- | --- |
+| `POST /api/v2/media` | Accept `file`, `thumbnail`, `description` and `focus`. Return `200` when ready or `202` with `url: null` while processing. Supply a preview when available. |
+| `POST /api/v1/media` | Wait for processing on the same worker path for older clients. |
+| `GET /api/v1/media/:id` | Poll an owned draft. Return `206` while processing, `200` when ready and `422` after processing failure. |
+| `PUT /api/v1/media/:id` | Update a draft's description, focus or thumbnail. Keep edits to published attachments in post history. |
+| `DELETE /api/v1/media/:id` | Retire an owned draft. Reject removal of an attached file with `422`. |
+
+Serialize [MediaAttachment](https://docs.joinmastodon.org/entities/MediaAttachment/)
+with a string ID and the [v5.0.4 fields](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/rest/media_attachment_serializer.rb#L8-L50).
+Map the verified format to `image`, `gifv`, `audio` or `video`. Treat unverified
+remote types as hints and support `unknown`. For ActivityPub, send a
+`Document` with the file URL, media type, alt text in `name` and available
+dimensions, duration, `focalPoint` and `blurhash`.
+
+Publish the actual [instance limits](https://docs.joinmastodon.org/entities/Instance/)
+from the same configuration used for validation. Test the reference
+[size and format boundaries](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/media_attachment.rb#L43-L68)
+and [attachment rules](https://github.com/mastodon/mastodon/blob/v5.0.4/app/services/post_status_service.rb#L197-L212).
+The reference allows [up to four](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/status.rb#L62)
+attachments. Audio and video each require a single attachment. Test `gifv`
+separately. Reject a local post combining attachments and a poll.
+
+## Who can fetch a file
+
+Apply the [post audience](posts.md#who-can-read-a-post) to previews and full
+files, including `HEAD`, conditional requests and [byte ranges](https://www.rfc-editor.org/rfc/rfc9110.html#section-14).
+Check before scheduling a fetch and again before serving a result. Return
+`404` for missing or unauthorized files. Keep access tokens out of URLs.
+Serve only allowed output types with the verified `Content-Type` and
+[`X-Content-Type-Options: nosniff`](https://cheatsheetseries.owasp.org/cheatsheets/HTTP_Headers_Cheat_Sheet.html).
+Support a single byte range for seeking and bound the work per request.
+
+- **Drafts.** Require the uploading membership and current upload permission.
+  Use `Cache-Control: private, no-store` even for previews.
+- **Public and unlisted posts.** Both allow anonymous reads. Only media
+  available to everyone may use a shared HTTP cache. Use short lifetimes,
+  versioned URLs and purge on removal. Previously delivered copies can persist.
+- **Followers, limited and direct posts.** Serve through Fedis with
+  [`Cache-Control: private, no-store`](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2.2.5).
+  Require a local session or scoped token for an eligible account, or a
+  [signed request](federation.md#request-signatures-and-remote-fetches) from
+  an eligible remote actor. An instance signature alone is insufficient.
+  Never redirect to a [transferable storage URL](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html).
+  Suppress original remote URLs in restricted client responses.
+
+**Security difference.** Mastodon v5.0.4 [downloads remote media](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/concerns/remotable.rb#L10-L28)
+without [selecting a signing actor](https://github.com/mastodon/mastodon/blob/v5.0.4/app/lib/request.rb#L174-L189).
+A recipient can receive the post but see no attachment. Clients that fetch
+protected URLs anonymously have the same limitation. Keep the access check
+even when the peer cannot supply proof. Test this explicitly before claiming
+compatibility.
+
+## Remote cache
+
+Save validated attachment metadata when accepting a post. Let an authorized
+request for a file trigger the download. Never accept an arbitrary URL from
+a client. Apply domain blocks and the [outbound request policy](federation.md#request-signatures-and-remote-fetches)
+to every fetch. Never forward a viewer's credentials. For protected reads,
+sign as the eligible local actor only at the verified origin. Never send
+their identity to a third-party media host. Use the same isolated processing
+path as for uploads.
+
+A [Mastodon activity](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/activitypub/note_serializer.rb#L263-L306)
+can carry a separate thumbnail in `icon`. A REST `preview_url` on the sender
+does not imply that this thumbnail crossed the federation boundary.
+
+- If `icon` is usable, fetch the small file for a preview. Fetch the full
+  file only when requested.
+- Otherwise, use one source for both requests. Derive a preview from the
+  full file on first demand. Keep both within the cache budget to avoid
+  immediately downloading the same file twice.
+
+Give each source an ID scoped to the attachment version and authorization
+context. Use one pending `(fetch, source_id)` job. Recheck the cache and
+policy on claim. Bound waiters and wait time, release database connections
+while waiting and back off after failures. On timeout return a temporary
+error. Never redirect a client to the peer as a fallback. The first viewer
+waits for processing and the origin can observe the time of a cache miss.
+
+For example, assume 10,000 incoming files of 2 MiB each, 1,000 distinct
+previews requested and 100 of those opened at full size. With an empty
+cache and no eviction, the **calculated incoming payload** is as follows.
+
+| Download strategy | Bytes transferred |
+| --- | ---: |
+| Fetch every full file on arrival | 20,000 MiB |
+| On demand, generate all requested previews locally | 2,000 MiB |
+| On demand, each requested preview available separately at 32 KiB | 231.25 MiB |
+
+These are illustrative inputs. Measure actual preview availability, cache
+hit rate, bytes downloaded, processing time and first-view latency on both
+[deployment sizes](README.md#deployment-and-scale).
+
+## Deletion and recovery
+
+- Start with a [24-hour lifetime](https://github.com/mastodon/mastodon/blob/v5.0.4/app/lib/vacuum/media_attachments_vacuum.rb#L3-L45)
+  for unclaimed uploads. Publishing, scheduling and cleanup must lock the
+  same media row and recheck its state. Protect scheduled posts, retained
+  revisions and [moderation holds](moderation.md#from-report-to-decision)
+  from orphan cleanup.
+- On deletion, revoke access in the database immediately. Retire obsolete
+  versions and queue unreferenced keys for deletion in the same transaction.
+  Retry physical deletion idempotently. Reconcile abandoned staging files
+  and unpublished worker outputs after checking for live jobs and references.
+- Evict remote copies in batches by age and total bytes. Retain the source
+  record while its post exists. A miss can fail if the sender has removed
+  the file. Cache pressure must never delete a durable local upload.
+
+## PostgreSQL 19 experiment
+
+Run [`bash docs/experiments/media.sh`](experiments/media.sh) with Docker.
+The fixture uses synthetic access decisions and object keys.
+
+- In each of three runs, eight sessions made 1,000 requests for the same
+  uncached source before completion. One pending fetch remained.
+- Revoking access hid a cached key. Expired and superseded workers could
+  not publish results. Retiring a source also blocked a valid worker.
+- Across 1,500 pairs of competing attachment and cleanup operations, every
+  upload was either attached or queued for deletion. None was both.
+
+Next, run the API and signed and unsigned reads against Mastodon v5.0.4.
+Test a revoked follower requesting a cached preview and a video byte range.
+Measure codec memory on large inputs and interrupt a worker between writing
+files and committing their keys on each storage backend.

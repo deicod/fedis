@@ -1,0 +1,216 @@
+# Moderation
+
+## Decision
+
+Keep reports, decisions and active restrictions separate in
+PostgreSQL. A report asks for review. A staff decision can impose a restriction.
+Reopening the report or lifting a different restriction cannot undo it.
+Apply current policy on every read and write while background jobs clean up.
+
+## Who can act
+
+| Authority | Scope |
+| --- | --- |
+| Account member | Report content the member may read. Mutes, blocks and personal domain blocks affect the acting profile. |
+| Report reviewer | Read, assign and resolve cases. Inspect only the evidence needed for the case. |
+| Moderator | Apply permitted post or account actions and issue warnings. |
+| Federation administrator | Change instance-wide domain rules. |
+| Appeal reviewer or auditor | Review appeals or read the audit trail under separate grants. |
+
+Grant staff permissions to a **user**. Require a staff session or a token
+bound to that user's designated staff profile and the matching admin scope.
+An [account owner](accounts.md#individual-permissions) cannot delegate
+instance privileges by inviting another member. Check current grants and
+target authority [on every request](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html).
+For changes, lock the grant and recheck it in the transaction. Revoke staff
+sessions and tokens on loss of authority. Record the human operator privately.
+
+## From report to decision
+
+1. Accept [`POST /api/v1/reports`](https://docs.joinmastodon.org/methods/reports/)
+   with a user token, `write:reports` or `write` and permission to report as
+   this account. Validate the [v5.0.4 fields](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/api/v1/reports_controller.rb#L21-L27).
+   Check every status and collection against the target and the reporting
+   member's access. Avoid revealing whether a hidden ID exists. The
+   [reference service](https://github.com/mastodon/mastodon/blob/v5.0.4/app/services/report_service.rb#L83-L90)
+   can include discarded statuses. Fedis requires a current read grant to
+   attach evidence to a new report. Allow reporting the account on its own.
+2. Store one report with the reporter, target, time, comment, category and
+   applicable rule versions. Support [`other`, `spam`, `legal` and `violation`](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/report.rb#L53-L67).
+   Rule IDs imply `violation`. Check the rules and enforce the reference
+   1,000-character local comment limit. Return the [client report](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/rest/report_serializer.rb#L3-L24).
+3. Pin the reported revision and just the relevant [media](media.md#deletion-and-recovery)
+   under a case-specific hold. Keep staff notes and evidence outside normal
+   timelines, search and public storage. Require separate, logged access to
+   restricted evidence. A reported message grants no access to the rest of
+   the conversation. Expire holds after review and appeal under an explicit
+   retention policy. Record extensions with a reason and a new deadline.
+4. Support the [admin report API](https://docs.joinmastodon.org/methods/admin/reports/)
+   for filtering, inspecting, updating category and rules, assigning to self,
+   unassigning, resolving and reopening. Require `admin:read:reports` or
+   `admin:write:reports` as appropriate, or the corresponding parent scope.
+   Keep assignment separate from resolution. Index open reports by target
+   and ID. Group notifications for repeated reports while retaining each
+   independent submission.
+5. Check the report target and expected revision. Commit the decision,
+   affected report transitions, restrictions, audit events and
+   [pending work](jobs.md#claiming-and-finishing-work) together. Increment
+   the revision on each change. A reviewer may resolve a case without a
+   sanction. Replaying a completed command must never repeat its effects.
+
+The [v5 admin API](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/api/v1/admin/reports_controller.rb#L37-L68)
+does not require a revision. For clients without one, read the current
+revision at request start and condition the write on it and a valid state
+transition. This detects overlapping changes. Detecting an outdated screen
+also requires a client-supplied precondition.
+
+## Federated reports
+
+Use an ActivityStreams [`Flag`](https://www.w3.org/TR/activitystreams-vocabulary/#dfn-flag)
+with a stable activity URI per destination. Separate payloads allow a retry
+to remain within the original disclosure.
+
+**Outbound.** Default `forward` to false. With explicit forwarding to a remote
+target, default to the target origin only. An explicit `forward_to_domains`
+list replaces that default, including an empty list. Normalize and deduplicate
+domains. Derive eligible inboxes from verified actors and replies, never
+from caller-supplied URLs. Recheck access, routing and policy at send time.
+Cancel a stale delivery if its approved contents are no longer permitted.
+
+| Destination | Allowed contents |
+| --- | --- |
+| Target origin | Target actor URI, selected authorized status and collection URIs and the report comment |
+| Explicitly selected reply domain | Target actor URI and only the selected public replies to that domain |
+| Other domain | No delivery |
+
+Sign as the local instance actor. Omit the reporter's identity, team roster,
+staff notes, raw evidence and private media links. Tell reporters that the
+comment or context can identify them. The API's `forwarded` flag records
+that Fedis queued forwarding to the origin. Track delivery outcomes separately.
+
+**Security difference.** Mastodon v5.0.4 [forwards the same payload](https://github.com/mastodon/mastodon/blob/v5.0.4/app/services/report_service.rb#L55-L81)
+to eligible reply servers. That [payload includes the comment and object URIs](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/activitypub/flag_serializer.rb#L15-L39).
+Fedis withholds the comment, unrelated references and restricted replies
+from additional destinations. They may receive less context.
+
+**Inbound.** Verify the [signer, actor and activity ID](federation.md#receiving-an-activity)
+and enforce `reject_reports`. For each [locally relevant target](https://github.com/mastodon/mastodon/blob/v5.0.4/app/lib/activitypub/activity/flag.rb#L6-L35)
+create at most one report per verified activity URI and target. Match
+objects already known to belong to that target. Missing or unverified
+references cannot trigger arbitrary fetches or unlock private material.
+Treat the comment as untrusted text. Never relay an inbound report, expose
+the case to the sender or impose a restriction solely because of a `Flag`.
+
+## Restrictions and appeals
+
+For [`POST /api/v1/admin/accounts/:id/action`](https://docs.joinmastodon.org/methods/admin/accounts/)
+require account action permission and `admin:write:accounts` or `admin:write`.
+Check that any supplied report concerns the target. Store each active
+restriction with its source decision. Evaluate all applicable restrictions.
+
+| Action | Effect |
+| --- | --- |
+| `none` | Record a warning or close a report without restricting the account. |
+| `sensitive` | Mark the account's media as sensitive. Preserve the author's own markings when lifted. |
+| `silence` | Limit local discovery and unsolicited notifications. Keep existing follows and require approval for new follows from the limited account. |
+| `disable` | Freeze the identified local login across its memberships. Revoke its sessions, grants and live access. Preserve published content. |
+| `suspend` | Hide the profile, posts and files from ordinary access. Prevent all members from acting as that account. Revoke affected grants and close its streams. |
+
+Mastodon [maps `disable` to a user](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/admin/account_action.rb#L86-L90).
+For a shared profile Fedis must never guess which [login](accounts.md#ownership-and-access-changes)
+to freeze. Reject an ambiguous account-based request with `422`. Require an
+explicit user target for a login freeze. Show the affected profiles before
+confirmation. A profile suspension leaves unrelated profiles usable.
+
+For a local suspension, queue an [actor update](https://github.com/mastodon/mastodon/blob/v5.0.4/app/services/suspend_account_service.rb#L44-L52).
+For remote accounts, keep origin state independent of local restrictions.
+An incoming [reinstatement](https://github.com/mastodon/mastodon/blob/v5.0.4/app/services/activitypub/process_account_service.rb#L295-L305)
+can only lift the origin's restriction. For individual posts, allow sensitive
+marking and removal. Never issue an author `Delete` for another server's post.
+
+Notify the affected local user or authorized team owners of the decision,
+reason, rules, deadline and appeal route without disclosing the reporter.
+Keep an authenticated appeal route available even while normal access is
+disabled. Start with the reference's [one appeal per warning](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/appeal.rb#L29-L36),
+[20-day appeal window](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/account_warning.rb#L31-L55)
+and [30-day suspension retention](https://docs.joinmastodon.org/admin/moderation/).
+Pause irreversible cleanup during a pending appeal. Record approval or
+rejection once. Approval reverses only the original decision where possible.
+Never recreate severed follows, deleted data or revoked credentials implicitly.
+
+## Domain rules
+
+Support [admin domain blocks](https://docs.joinmastodon.org/methods/admin/domain_blocks/)
+with distinct read and write scopes. Keep private comments staff-only and
+respect obfuscation in public lists. Normalize hostnames to canonical ASCII
+and compare complete labels. `peer.example` covers `chat.peer.example`,
+while `notpeer.example` and `peer.example.other` remain independent.
+
+Apply the strongest matching severity (`suspend`, then `silence`, then `noop`).
+Combine `reject_media` and `reject_reports` across matching rules. This differs
+from [selecting the longest match](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/domain_block.rb#L70-L78)
+when a parent becomes stricter than an existing child. A child cannot weaken
+its parent. Keep individual restrictions independent of both.
+
+- `reject_media` prevents fetching or serving affected cached files.
+  `reject_reports` drops incoming flags from that domain.
+- A suspension stops federation with the domain and hides affected accounts.
+  Check actor domains and delivery destinations. Enforce the committed rule
+  for new requests, [search](search.md), feeds, streams and worker attempts
+  before clearing any caches. Check again before publishing worker results.
+- Evaluate rules once per distinct origin in a page. Queue bounded cleanup
+  by rule ID and revision. Recheck that the rule still applies before each
+  batch. Removal cannot recall already delivered messages or cached copies.
+
+## Spam controls
+
+Limit request rates and sizes before costly processing. After authentication,
+apply separate budgets per user, acting account and verified remote origin
+for posts, follows, mentions and reports. Use expiring PostgreSQL counters
+with conditional increments for limits shared across processes. Cap local
+queues and reserve capacity for other origins. Return [`429` with `Retry-After`](https://www.rfc-editor.org/rfc/rfc6585.html#section-4)
+for temporary rate limits. Measure contention before choosing window sizes.
+
+Use repeated unsolicited mentions and duplicate content to prioritize
+review and temporarily throttle distribution. Keep the reason and expiry.
+Report volume alone must never suspend a target. Review imported blocklist
+changes before applying them and preserve the source of each rule.
+
+## Audit trail
+
+Append an event with time, actor, target, action, reason code, linked case,
+previous and new state and request ID. Record reversals as new events.
+Fail the change if the event cannot be written. Exclude credentials,
+comments, message bodies and evidence from the audit trail and application
+logs. Restrict and record reads of the trail itself.
+
+Keep table ownership separate from the application. Grant the decision
+writer insert-only access to events. This protects history against ordinary
+application writes. A database owner can still alter it. For independent
+[tamper detection](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html),
+export events to separately controlled, write-once storage and monitor gaps.
+Set retention and test restoration before promising audit guarantees.
+
+## PostgreSQL 19 experiment
+
+Run [`bash docs/experiments/moderation.sh`](experiments/moderation.sh) with
+Docker. In three fresh databases the same checks passed.
+
+- Eight sessions submitted 125 distinct synthetic flags each, all using
+  the same set of IDs. Each run produced 125 reports. In 1,000 competing
+  decision attempts per run, each report received one decision, one event
+  and one job. A revoked grant and a stale revision prevented further action.
+- The fixture allows decisions through a [restricted database function](https://www.postgresql.org/docs/19/sql-createfunction.html).
+  Denying its writer permission to insert an audit event rolled back the
+  decision. The application role lacked direct write access to the events.
+- Forwarding checks covered opt-out, empty and duplicate destinations,
+  unrelated servers, a restricted reply and access lost before delivery.
+- With 10,000 accounts and one million posts, a single domain suspension
+  reduced the eligible set from 999,900 to 500,000 without rewriting posts.
+  Removing it restored 999,900. One account remained suspended and the
+  child domain retained its media restriction.
+
+The fixture starts with verified identities and normalized domains. Next,
+test actual client and admin requests and signed `Flag` exchanges with
+Mastodon v5.0.4. Race an appeal with deletion and a domain change with
+queued delivery. Measure the effect of a report burst on ordinary traffic.

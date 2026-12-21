@@ -1,0 +1,143 @@
+# Streaming
+
+## Decision
+
+Keep client connections and subscriptions in the Rust process
+that accepted them. Share a short log of committed changes in PostgreSQL.
+Every streaming process reads the log independently. One change can reach
+many devices without a database connection or a delivery row per socket.
+
+## From a post to a live update
+
+1. **Record the change.** In the transaction that creates, edits or deletes
+   a post, record pending streaming work. Include the event kind, object ID,
+   revision and routing information. Keep enough of the previous audience
+   to route deletions. Publish [notification events](notifications.md#from-an-event-to-the-inbox)
+   when their own records commit. A [home timeline](timelines.md) entry is
+   optional for live delivery.
+2. **Publish a batch.** A [worker](jobs.md) groups pending changes. In a short
+   transaction, advance one counter row with `UPDATE ... RETURNING`, append
+   the batch at that position and acknowledge its jobs. The [row lock](https://www.postgresql.org/docs/19/explicit-locking.html#LOCKING-ROWS)
+   serializes batch commits. Keep recipient lookups and network calls outside
+   this transaction. Never use the largest [post or job ID](identifiers.md#allocating-local-ids)
+   as a checkpoint. Preserve each object's revision order when grouping work.
+3. **Wake readers.** On a single host with one process, signal the local
+   reader after commit. Across processes, use one [`LISTEN` session](https://www.postgresql.org/docs/19/sql-listen.html)
+   per process. Send an empty [`NOTIFY`](https://www.postgresql.org/docs/19/sql-notify.html)
+   after committing a batch. A missed wake-up costs latency. The batch
+   remains available even if the notification fails.
+4. **Read and route.** Each process fetches consecutive batches through its
+   SQLx pool. Match subscriptions in memory, load common data once, then
+   check viewers in bounded groups. For a popular author, intersect followers
+   with the accounts connected here. Send only to eligible local sockets.
+
+The [job queue](jobs.md) assigns a batch to one worker. Every process that
+holds client connections needs its own read position. Competing for the
+same queue entry would send an update to only one process.
+
+## Mastodon 5 client contract
+
+Advertise `configuration.urls.streaming` through [instance discovery](https://docs.joinmastodon.org/methods/streaming/#hostname-discovery).
+Support both [WebSockets](https://docs.joinmastodon.org/methods/streaming/#websocket)
+and [HTTP server-sent events](https://docs.joinmastodon.org/methods/streaming/#http)
+with one authorization and routing implementation.
+
+| Transport | Behavior to verify against v5.0.4 |
+| --- | --- |
+| WebSocket | Connect at `/api/v1/streaming`. Accept an initial stream and later `subscribe` and `unsubscribe` messages. Multiplex subscriptions. Send text frames with a stream array, event name and the event-specific payload. |
+| HTTP | Use one stream per request. Send `text/event-stream` with `event` and `data` lines, blank separators and heartbeat comments. Map `only_media` to the corresponding public feed. |
+
+Cover [user, notification, direct, list, hashtag and public streams](https://docs.joinmastodon.org/methods/streaming/#streams),
+including local, remote and media variants where supported. Test a post
+from one author followed through both a list and home. Preserve both
+subscriptions while ignoring a repeated subscription to the same channel.
+
+For example, a WebSocket edit on list 7 has this shape. The status is abbreviated.
+
+```json
+{"stream":["list","7"],"event":"status.update","payload":"{\"id\":\"42\",\"content\":\"Edited\"}"}
+```
+
+For [status events](https://docs.joinmastodon.org/methods/streaming/#events),
+`update` carries a new status and `status.update` an edit. Both encode the
+status as a JSON string. A `delete` carries the status ID string. Also compare
+notifications, conversations, announcements, filter changes and notification
+merges, including events with no payload.
+
+## Authorization and slow readers
+
+- Authenticate the connection and authorize each new subscription. Match
+  the [supported token locations](https://docs.joinmastodon.org/methods/streaming/#authorization)
+  and redact them from logs. Apply v5.0.4's [scope checks](https://github.com/mastodon/mastodon/blob/v5.0.4/streaming/index.js#L462-L486).
+  A token with only `read:statuses` can open `user`. Its feed [excludes
+  notifications](https://github.com/mastodon/mastodon/blob/v5.0.4/streaming/index.js#L1057-L1065).
+  Verify list ownership, feed settings and [membership permissions](accounts.md#individual-permissions).
+- Recheck current access, blocks, mutes, languages and filters before sending.
+  Two members of one team can have different rights to a conversation.
+  Share encoded bytes only when their complete authorized views match.
+  A deletion may reveal an ID only to an eligible recipient of the original.
+- Index connections by grant and membership. On [revocation](accounts.md#ownership-and-access-changes),
+  invalidate pending output and close the affected streams. Check the grant
+  again when draining queued work. Stop sending if access cannot be verified.
+- Bound subscriptions, outgoing bytes and write time per connection. Never
+  wait for one client while routing to others. On overflow or a [lagged
+  receiver](https://docs.rs/tokio/latest/tokio/sync/broadcast/index.html),
+  close the affected connection and release its subscriptions.
+
+## Recovering from a gap
+
+Commit `LISTEN` before reading the initial log position and accepting clients.
+Read again on a timer and after a [listener reconnect](https://docs.rs/sqlx/latest/sqlx/postgres/struct.PgListener.html#method.try_recv).
+Drain available batches before sleeping. Keep the log bounded by age and
+bytes. If a reader has fallen behind the retained range, close its affected
+streams and resume at the current position. A slow reader cannot extend
+retention indefinitely.
+
+Clients can reconnect to any process. Refresh the relevant REST timelines,
+notifications or conversations. Reconcile the recent visible window too.
+Fetching only newer IDs misses edits and deletions. Internal log positions
+are private to Fedis. Clients have no guaranteed replay cursor.
+
+## WebSocket experiment
+
+The [Rust probe](experiments/streaming.rs) opened 200,000 real WebSockets
+split evenly between two Axum processes. Both receive the same three
+synthetic 1 KiB public updates. The publisher waits for every client before
+starting the next update. It omits the second wake-up to exercise a one-second
+polling fallback. Each client checks the exact frame and its order.
+
+Run the [script](experiments/streaming.sh) on x86-64 Linux with Docker,
+Rust and the `x86_64-unknown-linux-musl` target. It builds in a temporary
+directory. The default is one run with 10,000 clients.
+
+```sh
+bash docs/experiments/streaming.sh 200000 3
+```
+
+All three runs delivered all three updates to every connection. Times start
+before the database write and end when the client reads the frame. Values
+are medians of the three runs, rounded to milliseconds.
+
+| Update | Median client | 95th percentile | Last client |
+| --- | ---: | ---: | ---: |
+| First, signaled | 145 ms | 271 ms | 285 ms |
+| Second, timer only | 852 ms | 962 ms | 975 ms |
+| Third, signaled | 136 ms | 262 ms | 276 ms |
+
+The two servers used four PostgreSQL sessions in total, one listener and
+one reader each. The publisher used a fifth. Combined server RSS was
+811 MiB before the first update and 1,031 MiB after delivery. Median peak
+memory for the entire container, including clients and database, was 3.80 GiB.
+
+In a separate database check, eight writers attempted 500 batches each
+and rolled back every fifth attempt. The remaining 3,200 positions were
+contiguous. A reader checked 500 snapshots during the run. In each one,
+the counter matched both the row count and the last visible position.
+
+The test ran on loopback with PostgreSQL 19.0, six CPUs and a 10 GiB
+container limit. It measured shared broadcast with one writer. It excluded
+TLS, authentication, personalized feeds, server-sent events and sustained
+traffic. Before sizing a deployment, measure those costs, slow clients,
+revocation during delivery and reconnect bursts. Track contention on the
+batch counter and the cost of each process reading unrelated changes as
+the number of hosts grows.

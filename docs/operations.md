@@ -1,0 +1,200 @@
+# Operations and disaster recovery
+
+## Backup and recovery decision
+
+Keep one writable PostgreSQL primary. Run the same Fedis
+binary on a single host or as [separate roles](architecture.md#deployment).
+Use physical backups and continuous archiving in both layouts. Add a
+standby when rebuilding from backup would take too long. Require the
+[reopening checks](#reopening-after-a-rollback) after any loss of state.
+
+## Recovery objectives
+
+The recovery point objective (RPO) bounds lost committed data. The recovery
+time objective (RTO) bounds time until safe service resumes. Use these
+**provisional drill targets**
+until tests on representative hardware establish what each deployment can meet.
+
+| Failure | Deployment assumption | RPO | RTO |
+| --- | --- | --- | --- |
+| Loss of a small host | Replacement host and off-host backups available | 15 minutes | 4 hours |
+| Loss of one large instance's primary host | Synchronous standby in a separate failure domain and independently durable media | No lost acknowledged writes | 15 minutes |
+
+The small-host target assumes we can account for later access changes and
+deletions. Losing the only copy of the last 15 minutes can make that
+impossible. In that case the [reopening checks](#reopening-after-a-rollback)
+take priority and the outage can exceed four hours. Operators who need a
+bounded recovery even after total disk loss must preserve those changes
+off-host before acknowledging them.
+
+Test a site outage and a bad application write separately. Both fall
+outside these targets. Restoring 10 TiB over a sustained 250 MiB/s link takes at
+least 11.65 hours before validation. Large installations that need a shorter
+outage must be able to attach a surviving copy or restore more quickly.
+Record the last recoverable point, actual data loss, time to reopen and
+time to drain the backlog. A missed objective must never bypass access checks.
+
+## Releases and shutdown
+
+**Proposal.** Keep migrations and releases compatible during a rolling upgrade.
+
+1. **Preflight.** Ship the binary with a supported schema range and job
+   payload versions. Check configuration, keys, free space and the latest
+   tested recovery point. Use a separate migration role. Elect one migration
+   runner and set a short lock timeout. Refuse incompatible startup.
+2. **Expand.** Add compatible columns or tables. Keep explicit column lists
+   in old and new queries. Build large [indexes concurrently](https://www.postgresql.org/docs/19/sql-createindex.html)
+   outside transaction blocks. Inspect failed builds before retrying.
+3. **Roll out.** On a small host, drain and restart in a maintenance window.
+   On multiple hosts, upgrade consumers before producers emit new work.
+   Start with one process, check errors and job age, then replace the rest.
+   Keep both versions able to enforce the same access restrictions.
+4. **Backfill and verify.** Migrate rows in resumable ID batches with a
+   saved cursor. Throttle on replica lag, disk pressure and request latency.
+   Check for missed concurrent writes before switching reads.
+5. **Retire old fields.** Wait for old processes, queued payloads and the
+   rollback window. Until then, rolling back the binary should leave new
+   data intact. After an incompatible change, ship a corrective migration.
+
+On shutdown, stop accepting requests and claiming jobs. Finish short
+transactions, tell streaming clients to reconnect and set a drain deadline.
+Let expired [leases](jobs.md#claiming-and-finishing-work) be reclaimed.
+Never acknowledge uncommitted inbox work or mark interrupted sends complete.
+
+Schedule [PostgreSQL upgrades](https://www.postgresql.org/docs/19/upgrading.html)
+separately. Read release notes even for minor updates. Rehearse a major
+upgrade on a restored copy, including extensions, indexes and rollback.
+Establish a fresh backup and WAL archive for the new major version.
+
+## What makes a usable backup
+
+Follow the [Mastodon backup inventory](https://docs.joinmastodon.org/admin/backups/)
+for data, uploads and application secrets. Track a recovery point across
+all three. A recent database backup alone cannot establish the instance RPO.
+
+| Component | Capture and verify |
+| --- | --- |
+| PostgreSQL | Start with daily [physical base backups](https://www.postgresql.org/docs/19/app-pgbasebackup.html) and continuously archive write-ahead logs (WAL) and timeline history. Include all tablespaces. |
+| Local media | Copy immutable full-size objects, custom thumbnails and held evidence to independent storage. Verify key, length and checksum for the selected database state. |
+| Identity and secrets | Preserve canonical hostnames, actor identity and signing material, VAPID keys, MFA encryption keys and all required key versions. Protect access to backup decryption keys separately. |
+| Runtime | Retain configuration, database access rules, binary version, migrations, backup inventory and the procedure for restoring them. |
+
+Protect [encrypted offline copies](https://www.cisa.gov/sites/default/files/2023-10/StopRansomware-Guide-508C-v3_1.pdf#page=5)
+with independent credentials. Test restoration without the original host
+or its secret store. Keep application roles unable to delete backup history.
+Restrict and log backup access. Preserve the [audit export](moderation.md#audit-trail)
+separately from the database rollback boundary.
+
+Use [continuous archiving](https://www.postgresql.org/docs/19/continuous-archiving.html)
+to storage outside the primary's failure domain. Acknowledge a WAL segment
+only after durable storage. Prevent overwriting different content under
+the same name. On quiet hosts, bound the delay until a segment closes with
+`archive_timeout`, allowing time for upload and verification. Monitor actual
+archive continuity and media copy lag. An interval setting cannot guarantee
+an RPO during an outage.
+
+Record the database system ID, major version, timeline, WAL range, media
+inventory and key versions with each recovery set. Advance the advertised
+recovery point only through verified coverage. Retain the necessary base
+backup, uninterrupted WAL chain and matching files for the full recovery
+window. Coordinate [media cleanup](media.md#deletion-and-recovery) with
+retention. Regenerate previews and fetch remote cache entries on demand.
+Run [`pg_verifybackup`](https://www.postgresql.org/docs/19/app-pgverifybackup.html)
+and automate isolated restore drills on a schedule and before major changes.
+
+## Database failure
+
+1. Stop admitting writes and pause jobs when the primary is unreachable.
+   Return `503` for requests that cannot safely complete. Close streams
+   whose grants cannot be verified. Never authorize a private read or
+   delivery using stale membership or moderation data.
+2. Isolate the previous primary and its workers from clients, storage and
+   outbound delivery. Establish that it cannot accept writes again before
+   [promoting a standby](https://www.postgresql.org/docs/19/warm-standby-failover.html).
+   An unreachable server can still be running. Use a single authorized
+   operator or a failover controller with reliable fencing.
+3. Check replication and replay positions. For a planned switch, stop writes
+   and wait for the standby to replay the final commit. For the zero-loss
+   host failure target, use [synchronous replication](https://www.postgresql.org/docs/19/warm-standby.html)
+   with durable flush and promote a standby known to contain the acknowledged
+   writes. A missing synchronous standby can stall commits. Never silently
+   reduce durability. If the last committed position is uncertain, use the
+   [recovery checks](#reopening-after-a-rollback) before admitting traffic.
+4. Route all roles to the one writable primary. Recreate pools, invalidate
+   old leases and reconnect stream readers. Verify archiving on the new
+   timeline. Rebuild a standby before claiming redundancy again.
+
+## Reopening after a rollback
+
+An application error can replicate to every standby. Prefer restoring the
+affected rows from an isolated copy into the current database when possible.
+For a full point-in-time recovery, use the following order.
+
+1. **Isolate.** Block ingress and egress outside the restored database.
+   Stop API, streaming, federation, email, push, cleanup and other workers.
+   Preserve the latest available state and logs for comparison. An older
+   database can contain both a valid-looking grant and a pending send.
+2. **Restore.** Select a verified base before the target, the intended
+   timeline and a known-good [recovery target](https://www.postgresql.org/docs/19/runtime-config-wal.html).
+   Restore into an empty location and replay archived WAL. Verify the
+   actual stopping point, schema, domain, actor keys and local media against
+   trusted records. Keep missing or mismatched objects inaccessible.
+3. **Reconcile later changes.** Compare with a trusted later copy or an
+   independently retained, complete history. Reapply deletions and tombstones,
+   narrower audiences, blocks, suspensions, membership removals and evidence
+   holds. Preserve the audit history outside the restored timeline. With
+   incomplete history, keep affected accounts, content and sends isolated.
+   If the affected set cannot be bounded, keep the instance offline. A base
+   backup cannot reveal what happened after it was taken.
+4. **Invalidate stale access.** After a rollback, invalidate restored sessions,
+   OAuth grants and codes, recovery links and [push subscriptions](notifications.md#web-push).
+   Verify later changes to login addresses, passwords, MFA, recovery codes,
+   staff grants and team ownership before allowing sign-in. Require trusted
+   account recovery where credentials may have reverted. Rotate exposed
+   secrets. Never silently replace a lost federation identity.
+5. **Reconcile external effects.** Protect [IDs](identifiers.md#allocating-local-ids)
+   and object URIs already issued after the target from reuse. Reconcile
+   queued work against the later state. Retire obsolete sends, enforce the
+   current audience and preserve [activity IDs](jobs.md#keeping-slow-peers-isolated)
+   on safe retries. Assume a peer may already have accepted a delivery.
+   Hold ambiguous sends for review. Expire old leases only after fencing.
+6. **Reopen in stages.** Purge obsolete public caches. Rebuild derived data
+   from verified records and start a fresh [streaming](streaming.md#recovering-from-a-gap)
+   history. Test a revoked login, removed team member, deleted post, protected
+   file and pending delivery. Verify backups on the new timeline. Enable
+   client traffic and then outbound workers with bounded concurrency.
+
+## Health and alerts
+
+**Proposal.** Keep liveness local to the process. Report readiness separately per role
+using schema compatibility, recovery state, database access and required
+storage. A single slow peer must not make the entire instance unready.
+
+Alert on failed or stale [WAL archiving](https://www.postgresql.org/docs/19/monitoring-stats.html),
+disk exhaustion, replication lag, media copy backlog, missing key versions,
+overdue restore tests, saturated pools, queue age and rising API errors.
+Measure end-to-end backup coverage with a periodic known write on quiet
+instances. Keep metrics free of bearer tokens, private URLs and post text.
+
+## PostgreSQL 19 recovery drill
+
+Run [`bash docs/experiments/recovery.sh`](experiments/recovery.sh) with Docker.
+Three fresh PostgreSQL 19.0 runs completed the same sequence.
+
+- Take and verify a physical base backup. Start a streaming standby. Run
+  an old prepared insert after adding a nullable column. Revoke one grant
+  and delete one post. Create a [named restore point](https://www.postgresql.org/docs/19/functions-admin.html).
+- Make a bad edit followed by a second legitimate revocation and deletion.
+  Wait for replay and stop the primary. Promotion preserved both restrictions
+  and the bad edit. Save the verified deletion IDs from this later copy.
+- Withhold the later WAL and confirm that the named recovery fails. Restore
+  with the archive. The bad edit disappeared, but the second grant, deleted
+  post and cancelled job all returned. Reject a mismatched media file and
+  verify the replacement. Invalidate all three grants, reapply the two
+  deletions and confirm that only the intended post remains and no send is pending.
+
+This tests a controlled switchover and recovery in one isolated container.
+The history is known, the media sample is synthetic and storage is in RAM.
+Next, fail a host during concurrent writes, lose a standby, interrupt object
+backups and rehearse a restore with an unknown gap. Measure on representative
+hardware with the actual Fedis roles before committing to recovery times.
