@@ -38,3 +38,5 @@ pub async fn preflight(connection: &mut PgConnection) -> Result<(), &'static str
     }
     Ok(())
 }
+
+mod migration;

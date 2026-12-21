@@ -36,6 +36,15 @@ time to drain the backlog. A missed objective must never bypass access checks.
 
 ## Releases and shutdown
 
+The internal M1 runner expects two separately provisioned login roles,
+`fedis_migrator` and `fedis_runtime`, and an empty schema created with
+`CREATE SCHEMA fedis AUTHORIZATION fedis_migrator` before the first run.
+Use ordinary roles without elevated privileges or membership in each other.
+The migrator owns the tables. Runtime receives schema usage and read access
+to `fedis.instance` and `fedis._sqlx_migrations` for identity and version checks.
+A transaction advisory lock serializes initialization with a two-second
+limit per lock wait. History and schema changes commit together.
+
 **Proposal.** Keep migrations and releases compatible during a rolling upgrade.
 
 1. **Preflight.** Ship the binary with a supported schema range and job
