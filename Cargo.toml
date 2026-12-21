@@ -2,3 +2,7 @@
 name = "fedis"
 version = "0.1.0"
 edition = "2024"
+
+[dependencies]
+percent-encoding = "2"
+url = "2"
