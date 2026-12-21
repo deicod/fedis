@@ -74,11 +74,20 @@ impl Cluster {
                 r#"echo 'host postgres fedis_runtime all scram-sha-256' >> "$PGDATA/pg_hba.conf""#,
             );
         }
-        let host = cluster.listen_address();
-        cluster.run(&format!(
+        cluster.start_primary();
+        cluster
+    }
+
+    #[allow(dead_code)]
+    pub fn stop_primary(&self) {
+        self.run("pg_ctl -w -m fast stop");
+    }
+
+    pub fn start_primary(&self) {
+        let host = self.listen_address();
+        self.run(&format!(
             r#"pg_ctl -o "-k /sockets -c listen_addresses='{host}'" -l /tmp/primary.log -w start"#
         ));
-        cluster
     }
 
     fn listen_address(&self) -> &'static str {

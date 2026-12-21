@@ -28,7 +28,7 @@ fn run() -> Result<(), &'static str> {
     let command = parse(env::args_os().skip(1))?;
     match command {
         Command::Help => println!(
-            "{USAGE}\n\nBoth migrate and serve require FEDIS_DOMAIN and DATABASE_URL.\nmigrate initializes the database and binds the domain. serve checks the database and serves health on 127.0.0.1:8080."
+            "{USAGE}\n\nBoth migrate and serve require FEDIS_DOMAIN and DATABASE_URL.\nmigrate initializes the database and binds the domain. serve checks the database and serves /health and /ready on 127.0.0.1:8080."
         ),
         Command::Version => println!("fedis {}", fedis::VERSION),
         Command::Migrate | Command::Serve => {
@@ -60,7 +60,7 @@ fn run() -> Result<(), &'static str> {
                     let listener = tokio::net::TcpListener::bind("127.0.0.1:8080")
                         .await
                         .map_err(|_| "could not bind 127.0.0.1:8080")?;
-                    fedis::serve(listener, std::future::pending())
+                    fedis::serve(listener, pool, domain.to_owned(), std::future::pending())
                         .await
                         .map_err(|_| "HTTP server failed")
                 })?;

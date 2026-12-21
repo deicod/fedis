@@ -65,9 +65,111 @@ fn rejected(address: &str, domain: &str, expected: &str) {
     assert_eq!(server.0.stdout.take().unwrap().read(&mut [0]).unwrap(), 0);
 }
 
+fn probe(path: &str, status: u16) {
+    let start = Instant::now();
+    let mut socket = TcpStream::connect(HTTP).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    write!(
+        socket,
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{path} exceeded one second"
+    );
+    assert!(
+        response.starts_with(&format!("HTTP/1.1 {status} ")),
+        "{response}"
+    );
+    assert!(!response.contains("synthetic-secret"));
+    if path == "/health" {
+        assert!(response.ends_with("\r\n\r\nOK"));
+    }
+}
+
+async fn exercise_outage(cluster: &Cluster, admin: &mut sqlx::PgConnection) {
+    probe("/ready", 200);
+    sqlx::raw_sql("BEGIN; LOCK TABLE fedis.instance IN ACCESS EXCLUSIVE MODE")
+        .execute(admin)
+        .await
+        .unwrap();
+    let mut monitor = connect(&cluster.primary()).await.unwrap();
+    let probes: Vec<_> = (0..16)
+        .map(|_| std::thread::spawn(|| probe("/ready", 503)))
+        .collect();
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let (total, blocked): (i64, i64) = sqlx::query_as(
+            "SELECT count(*), count(*) FILTER (WHERE wait_event_type = 'Lock')
+             FROM pg_stat_activity WHERE usename = 'fedis_runtime'",
+        )
+        .fetch_one(&mut monitor)
+        .await
+        .unwrap();
+        assert!(total <= 8);
+        if blocked == 8 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "pool never saturated");
+        sleep(Duration::from_millis(10));
+    }
+    probe("/health", 200);
+    for handle in probes {
+        handle.join().unwrap();
+    }
+
+    // Stop with requests in flight, keeping the same Fedis process and port.
+    let pending = std::thread::spawn(|| probe("/ready", 503));
+    sleep(Duration::from_millis(50));
+    cluster.stop_primary();
+    pending.join().unwrap();
+    probe("/health", 200);
+    probe("/ready", 503);
+
+    cluster.start_primary();
+    probe("/ready", 200);
+    // Disconnect pooled sessions, then replace the database at the same URL.
+    cluster.restart();
+    let mut maintenance = connect(&cluster.primary().database("template1"))
+        .await
+        .unwrap();
+    sqlx::query("ALTER DATABASE postgres RENAME TO original")
+        .execute(&mut maintenance)
+        .await
+        .unwrap();
+    sqlx::query("CREATE DATABASE postgres TEMPLATE original")
+        .execute(&mut maintenance)
+        .await
+        .unwrap();
+    let mut admin = connect(&cluster.primary()).await.unwrap();
+    sqlx::query("UPDATE fedis.instance SET domain = 'other.test'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    probe("/ready", 503);
+    probe("/health", 200);
+    probe("/ready", 503);
+
+    cluster.restart();
+    let mut maintenance = connect(&cluster.primary().database("template1"))
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "ALTER DATABASE postgres RENAME TO replacement;
+                   ALTER DATABASE original RENAME TO postgres",
+    )
+    .execute(&mut maintenance)
+    .await
+    .unwrap();
+    probe("/ready", 200);
+}
+
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
-async fn validates_before_listening() {
+async fn validates_before_listening_and_on_each_readiness_probe() {
     drop(TcpListener::bind(HTTP).unwrap());
     let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
     rejected(
@@ -116,22 +218,24 @@ async fn validates_before_listening() {
     let before = history().fetch_all(&mut admin).await.unwrap();
     let mut server = start(&primary, domain);
     let deadline = Instant::now() + LIMIT;
-    let mut socket = loop {
-        if let Ok(stream) = TcpStream::connect(HTTP) {
-            break stream;
-        }
+    while TcpStream::connect(HTTP).is_err() {
         assert!(server.0.try_wait().unwrap().is_none());
         assert!(Instant::now() < deadline);
         sleep(Duration::from_millis(10));
-    };
-    socket.set_read_timeout(Some(LIMIT)).unwrap();
-    socket
-        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    }
+    probe("/health", 200);
+    exercise_outage(&cluster, &mut admin).await;
+    let mut admin = connect(&cluster.primary()).await.unwrap();
+    sqlx::query("UPDATE fedis._sqlx_migrations SET success = false")
+        .execute(&mut admin)
+        .await
         .unwrap();
-    let mut response = String::new();
-    socket.read_to_string(&mut response).unwrap();
-    assert!(response.starts_with("HTTP/1.1 200 "));
-    assert!(response.ends_with("\r\n\r\nOK"));
+    probe("/ready", 503);
+    sqlx::query("UPDATE fedis._sqlx_migrations SET success = true")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    probe("/ready", 200);
     drop(server);
     assert_eq!(before, history().fetch_all(&mut admin).await.unwrap());
 
