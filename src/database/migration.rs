@@ -34,6 +34,16 @@ async fn apply(connection: &mut PgConnection, domain: &str) -> Result<Binding, M
     result
 }
 
+pub(super) fn instance_migration() -> Migration {
+    Migration::new(
+        1,
+        "instance".into(),
+        MigrationType::Simple,
+        SqlStr::from_static(include_str!("../../migrations/0001_instance.sql")),
+        false,
+    )
+}
+
 async fn stored_domain(connection: &mut PgConnection) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar("SELECT domain FROM fedis.instance WHERE singleton")
         .fetch_optional(connection)
@@ -71,13 +81,7 @@ async fn apply_locked(
         return Ok(Binding::Conflict);
     }
 
-    let mut runner = Migrator::with_migrations(vec![Migration::new(
-        1,
-        "instance".into(),
-        MigrationType::Simple,
-        SqlStr::from_static(include_str!("../../migrations/0001_instance.sql")),
-        false,
-    )]);
+    let mut runner = Migrator::with_migrations(vec![instance_migration()]);
     // The transaction lock covers history creation and stays held until
     // commit or rollback, so SQLx's session-level lock is unnecessary.
     runner.dangerous_set_table_name("fedis._sqlx_migrations");

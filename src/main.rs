@@ -28,26 +28,42 @@ fn run() -> Result<(), &'static str> {
     let command = parse(env::args_os().skip(1))?;
     match command {
         Command::Help => println!(
-            "{USAGE}\n\nBoth migrate and serve require FEDIS_DOMAIN and DATABASE_URL.\nmigrate initializes the database and binds the domain. serve is not implemented yet."
+            "{USAGE}\n\nBoth migrate and serve require FEDIS_DOMAIN and DATABASE_URL.\nmigrate initializes the database and binds the domain. serve checks the database and serves health on 127.0.0.1:8080."
         ),
         Command::Version => println!("fedis {}", fedis::VERSION),
         Command::Migrate | Command::Serve => {
             let domain = env::var("FEDIS_DOMAIN").ok();
             let database = env::var("DATABASE_URL").ok();
             let (domain, url) = config::validate(domain.as_deref(), database.as_deref())?;
-            if matches!(command, Command::Serve) {
-                return Err("serve is not implemented yet");
-            }
             // SQLx can otherwise route credentials to an address outside the URL.
             if env::var_os("PGHOSTADDR").is_some() {
-                return Err("unset PGHOSTADDR before migration");
+                return Err("unset PGHOSTADDR before connecting");
             }
             let options = url.parse().map_err(|_| "invalid DATABASE_URL")?;
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|_| "could not start Tokio")?
-                .block_on(database::migrate(&options, domain))?;
+                .block_on(async {
+                    if matches!(command, Command::Migrate) {
+                        return database::migrate(&options, domain).await;
+                    }
+                    let pool = sqlx::postgres::PgPoolOptions::new()
+                        .max_connections(8)
+                        .connect_lazy_with(options);
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        database::check(&pool, domain),
+                    )
+                    .await
+                    .map_err(|_| "PostgreSQL startup check timed out")??;
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:8080")
+                        .await
+                        .map_err(|_| "could not bind 127.0.0.1:8080")?;
+                    fedis::serve(listener, std::future::pending())
+                        .await
+                        .map_err(|_| "HTTP server failed")
+                })?;
         }
     }
     Ok(())

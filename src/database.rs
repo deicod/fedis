@@ -49,3 +49,37 @@ pub async fn migrate(options: &PgConnectOptions, domain: &str) -> Result<(), &'s
     let mut connection = connect(options).await?;
     migration::migrate(&mut connection, domain).await
 }
+
+/// Validate a single pooled session for startup or readiness. The caller
+/// sets the deadline, including acquisition. Never run the migrator here.
+pub async fn check(pool: &sqlx::PgPool, domain: &str) -> Result<(), &'static str> {
+    let mut connection = pool
+        .acquire()
+        .await
+        .map_err(|_| "PostgreSQL connection failed")?;
+    preflight(&mut connection).await?;
+
+    // Read history and binding in one snapshot, even during a release.
+    let expected = migration::instance_migration();
+    let (runtime, compatible, stored): (bool, bool, Option<String>) = sqlx::query_as(
+        "SELECT current_user = 'fedis_runtime' AND session_user = 'fedis_runtime',
+                (SELECT count(*) = 1 AND bool_and(version = $1 AND success AND checksum = $2)
+                 FROM fedis._sqlx_migrations),
+                (SELECT domain FROM fedis.instance WHERE singleton)",
+    )
+    .bind(expected.version)
+    .bind(expected.checksum.as_ref())
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(|_| "PostgreSQL schema check failed")?;
+    if !runtime {
+        return Err("serve requires the fedis_runtime role");
+    }
+    if !compatible {
+        return Err("incompatible PostgreSQL migration history");
+    }
+    if stored.as_deref() != Some(domain) {
+        return Err("FEDIS_DOMAIN does not match the stored instance domain");
+    }
+    Ok(())
+}

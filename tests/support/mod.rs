@@ -12,15 +12,25 @@ pub fn options(directory: &Path) -> PgConnectOptions {
         .ssl_mode(PgSslMode::Disable)
 }
 
-// Only the private socket directory crosses the container boundary. All
+// Only binary tests publish loopback ports for the runtime login. All
 // administrative commands run inside the newly created container by ID.
 pub struct Cluster {
     id: String,
     directory: TempDir,
+    tcp: bool,
 }
 
 impl Cluster {
     pub fn start(major: u8) -> Self {
+        Self::init(major, false)
+    }
+
+    #[allow(dead_code)]
+    pub fn for_binary() -> Self {
+        Self::init(19, true)
+    }
+
+    fn init(major: u8, tcp: bool) -> Self {
         let directory = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()
@@ -29,36 +39,57 @@ impl Cluster {
         fs::create_dir(&sockets).unwrap();
         // Container postgres has a different uid. The parent stays private.
         fs::set_permissions(&sockets, fs::Permissions::from_mode(0o777)).unwrap();
-        let id = docker(&[
-            "run",
-            "--rm",
-            "-d",
-            "--network=none",
+        let network = if tcp {
+            &["-p", "127.0.0.1::5432", "-p", "127.0.0.1::5433"][..]
+        } else {
+            &["--network=none"][..]
+        };
+        let mut args = vec!["run", "--rm", "-d"];
+        args.extend_from_slice(network);
+        let mount = format!("{}:/sockets", sockets.display());
+        let image = format!("postgres:{major}");
+        args.extend_from_slice(&[
             "--user=postgres",
             "--tmpfs=/tmp:size=512m,mode=1777",
             "--memory=1g",
             "--cpus=2",
             "-v",
-            &format!("{}:/sockets", sockets.display()),
+            &mount,
             "-e",
             "PGHOST=/sockets",
             "-e",
             "PGDATA=/tmp/primary",
-            &format!("postgres:{major}"),
+            &image,
             "sleep",
             "300",
         ]);
         let cluster = Self {
-            id: id.trim().to_owned(),
+            id: docker(&args).trim().to_owned(),
+            tcp,
             directory,
         };
-        cluster.run(
-            r#"
-            initdb --no-locale --encoding=UTF8 --auth-local=trust --auth-host=reject
-            pg_ctl -o "-k /sockets -c listen_addresses=''" -l /tmp/primary.log -w start
-        "#,
-        );
+        cluster.run("initdb --no-locale --encoding=UTF8 --auth-local=trust --auth-host=reject");
+        if tcp {
+            cluster.run(
+                r#"echo 'host postgres fedis_runtime all scram-sha-256' >> "$PGDATA/pg_hba.conf""#,
+            );
+        }
+        let host = cluster.listen_address();
+        cluster.run(&format!(
+            r#"pg_ctl -o "-k /sockets -c listen_addresses='{host}'" -l /tmp/primary.log -w start"#
+        ));
         cluster
+    }
+
+    fn listen_address(&self) -> &'static str {
+        if self.tcp { "*" } else { "" }
+    }
+
+    #[allow(dead_code)]
+    pub fn address(&self, port: u16) -> String {
+        docker(&["port", &self.id, &port.to_string()])
+            .trim()
+            .to_owned()
     }
 
     pub fn primary(&self) -> PgConnectOptions {
@@ -71,10 +102,10 @@ impl Cluster {
     }
 
     pub fn standby(&self) -> PgConnectOptions {
-        self.run(r#"
+        self.run(&format!(r#"
             pg_basebackup -D /tmp/standby -p 5432 -R -X stream --checkpoint=fast
-            pg_ctl -D /tmp/standby -o "-k /sockets -p 5433 -c listen_addresses=''" -l /tmp/standby.log -w start
-        "#);
+            pg_ctl -D /tmp/standby -o "-k /sockets -p 5433 -c listen_addresses='{}'" -l /tmp/standby.log -w start
+        "#, self.listen_address()));
         self.primary().port(5433)
     }
 

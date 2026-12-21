@@ -118,7 +118,7 @@ OAuth metadata have been tested. Advertise only verified API levels.
 - [x] A fresh PostgreSQL 19 database initializes twice with one identity.
       PostgreSQL 18 is rejected before any schema change. Concurrent
       initialization cannot silently switch the domain.
-- [ ] Startup fails with a nonzero exit on a missing or incompatible schema,
+- [x] Startup fails with a nonzero exit on a missing or incompatible schema,
       wrong domain, unavailable database, standby or read-only transaction.
       No credentials appear in output.
 - [ ] The three routes satisfy the table over a real socket. A changed
