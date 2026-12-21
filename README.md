@@ -17,5 +17,16 @@ cargo build --locked
 cargo test --locked
 ```
 
-The binary currently supports only `--version`. It prints the package version
-from `Cargo.toml` and needs no configuration or running services.
+`fedis --help` and `fedis --version` work without configuration or services.
+`fedis migrate` and `fedis serve` validate the environment and then exit
+with an error until the actions are implemented. Neither opens a connection
+or listener.
+
+- Set `FEDIS_DOMAIN` to a lowercase ASCII DNS hostname such as
+  `social.example`. Omit the scheme, port, path and trailing dot.
+  IP addresses are unsupported.
+- Supply `DATABASE_URL` separately for each role through the environment.
+  Use `postgresql://user:password@host:5432/database` or the `postgres://`
+  scheme. The port is optional. Percent-encode reserved characters in
+  credentials. The initial parser accepts a single TCP host and database
+  without query parameters or fragments.
