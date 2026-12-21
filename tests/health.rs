@@ -51,7 +51,22 @@ async fn only_health_is_available_without_a_database() {
         );
         assert_eq!(body, "OK");
         assert!(ready.await.unwrap().starts_with("HTTP/1.1 503 "));
-        for path in ["/health", "/ready"] {
+        let response = request(addr, "GET", "/api/v2/instance").await;
+        assert!(response.starts_with("HTTP/1.1 503 "));
+        assert!(!response.contains("synthetic-secret"));
+        for (method, path) in [
+            ("GET", "/.well-known/oauth-authorization-server"),
+            ("GET", "/oauth/authorize"),
+            ("POST", "/oauth/token"),
+            ("POST", "/oauth/revoke"),
+        ] {
+            assert!(
+                request(addr, method, path)
+                    .await
+                    .starts_with("HTTP/1.1 404 ")
+            );
+        }
+        for path in ["/health", "/ready", "/api/v2/instance"] {
             for method in ["POST", "HEAD"] {
                 let response = request(addr, method, path).await;
                 assert!(response.starts_with("HTTP/1.1 405 "));
