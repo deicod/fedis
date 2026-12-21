@@ -18,9 +18,13 @@ cargo test --locked
 ```
 
 `fedis --help` and `fedis --version` work without configuration or services.
-`fedis migrate` and `fedis serve` validate the environment and then exit
-with an error until the actions are implemented. Neither opens a connection
-or listener.
+After [provisioning the roles and schema](docs/operations.md#releases-and-shutdown),
+run `./target/debug/fedis migrate` as `fedis_migrator` on a writable
+PostgreSQL 19+ primary. Repeating the command with the same domain is safe.
+A different domain fails before pending migrations run. Leave `PGHOSTADDR`
+unset so the URL selects the server. Use a trusted local connection as
+this build has no PostgreSQL TLS support.
+`fedis serve` still exits after validating configuration.
 
 - Set `FEDIS_DOMAIN` to a lowercase ASCII DNS hostname such as
   `social.example`. Omit the scheme, port, path and trailing dot.

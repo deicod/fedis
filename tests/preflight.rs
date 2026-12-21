@@ -34,7 +34,10 @@ async fn unavailable_and_unresponsive_servers() {
 async fn reject_old_primary() {
     let cluster = Cluster::start(18);
     let before = cluster.schema();
-    rejected(cluster.primary(), "PostgreSQL 19 or later required").await;
+    assert_eq!(
+        fedis::database::migrate(&cluster.primary(), "one.test").await,
+        Err("PostgreSQL 19 or later required")
+    );
     assert_eq!(before, cluster.schema());
 }
 

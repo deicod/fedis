@@ -2,19 +2,22 @@ use percent_encoding::percent_decode_str;
 use url::{Host, Url};
 
 // Only static diagnostics cross the configuration boundary, even under Debug.
-pub fn validate(domain: Option<&str>, database: Option<&str>) -> Result<(), &'static str> {
-    if !domain.is_some_and(canonical_host) {
+pub fn validate<'a>(
+    domain: Option<&'a str>,
+    database: Option<&'a str>,
+) -> Result<(&'a str, &'a str), &'static str> {
+    let Some(domain) = domain.filter(|name| canonical_host(name)) else {
         return Err("FEDIS_DOMAIN must be a canonical lowercase DNS hostname");
-    }
-    if !database.is_some_and(postgres_url) {
+    };
+    let Some(database) = database.filter(|url| postgres_url(url)) else {
         return Err(
             "DATABASE_URL must be a PostgreSQL URL with a user, password, host and database",
         );
-    }
-    Ok(())
+    };
+    Ok((domain, database))
 }
 
-fn canonical_host(name: &str) -> bool {
+pub(crate) fn canonical_host(name: &str) -> bool {
     name.len() <= 253
         && name.split('.').all(|label| {
             (1..=63).contains(&label.len())

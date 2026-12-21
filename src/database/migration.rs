@@ -6,29 +6,44 @@ use sqlx::{
 // Database-local key reserved for Fedis initialization.
 const LOCK: &str = "SELECT pg_catalog.pg_advisory_xact_lock(1178944585, 1)";
 
-#[cfg_attr(
-    not(all(test, unix)),
-    expect(dead_code, reason = "M1-06 will integrate domain binding")
-)]
-pub(super) async fn migrate(connection: &mut PgConnection) -> Result<(), &'static str> {
-    apply(connection)
-        .await
-        .map_err(|_| "PostgreSQL migration failed")
+#[derive(Debug)]
+enum Binding {
+    Matched,
+    Conflict,
 }
 
-async fn apply(connection: &mut PgConnection) -> Result<(), MigrateError> {
-    let mut tx = connection.begin().await?;
-    // Finish rollback before returning even on client-side errors (for
-    // example a checksum mismatch), so an idle session cannot keep the lock.
-    if let Err(error) = apply_locked(&mut tx).await {
-        tx.rollback().await?;
-        return Err(error);
+pub(super) async fn migrate(
+    connection: &mut PgConnection,
+    domain: &str,
+) -> Result<(), &'static str> {
+    match apply(connection, domain).await {
+        Ok(Binding::Matched) => Ok(()),
+        Ok(Binding::Conflict) => Err("FEDIS_DOMAIN conflicts with the stored instance domain"),
+        Err(_) => Err("PostgreSQL migration failed"),
     }
-    tx.commit().await?;
-    Ok(())
 }
 
-async fn apply_locked(connection: &mut PgConnection) -> Result<(), MigrateError> {
+async fn apply(connection: &mut PgConnection, domain: &str) -> Result<Binding, MigrateError> {
+    let mut tx = connection.begin().await?;
+    let result = apply_locked(&mut tx, domain).await;
+    if matches!(result, Ok(Binding::Matched)) {
+        tx.commit().await?;
+    } else {
+        tx.rollback().await?;
+    }
+    result
+}
+
+async fn stored_domain(connection: &mut PgConnection) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT domain FROM fedis.instance WHERE singleton")
+        .fetch_optional(connection)
+        .await
+}
+
+async fn apply_locked(
+    connection: &mut PgConnection,
+    domain: &str,
+) -> Result<Binding, MigrateError> {
     sqlx::raw_sql(
         "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
          SET LOCAL search_path = pg_catalog, pg_temp;
@@ -45,6 +60,17 @@ async fn apply_locked(connection: &mut PgConnection) -> Result<(), MigrateError>
     .fetch_one(&mut *connection)
     .await?;
 
+    let exists: bool = sqlx::query_scalar("SELECT to_regclass('fedis.instance') IS NOT NULL")
+        .fetch_one(&mut *connection)
+        .await?;
+    if exists
+        && stored_domain(connection)
+            .await?
+            .is_some_and(|stored| stored != domain)
+    {
+        return Ok(Binding::Conflict);
+    }
+
     let mut runner = Migrator::with_migrations(vec![Migration::new(
         1,
         "instance".into(),
@@ -56,7 +82,22 @@ async fn apply_locked(connection: &mut PgConnection) -> Result<(), MigrateError>
     // commit or rollback, so SQLx's session-level lock is unnecessary.
     runner.dangerous_set_table_name("fedis._sqlx_migrations");
     runner.set_locking(false);
-    runner.run(connection).await
+    runner.run(&mut *connection).await?;
+
+    sqlx::query(
+        "INSERT INTO fedis.instance (domain) VALUES ($1) ON CONFLICT (singleton) DO NOTHING",
+    )
+    .bind(domain)
+    .execute(&mut *connection)
+    .await?;
+    // A separate READ COMMITTED statement sees a concurrent winning insert.
+    Ok(
+        if stored_domain(connection).await?.as_deref() == Some(domain) {
+            Binding::Matched
+        } else {
+            Binding::Conflict
+        },
+    )
 }
 
 #[cfg(all(test, unix))]
@@ -95,9 +136,13 @@ mod tests {
         let options = cluster.primary().username("fedis_migrator");
         let mut first = connect(&options).await.unwrap();
         let mut second = connect(&options).await.unwrap();
-        tokio::try_join!(migrate(&mut first), migrate(&mut second)).unwrap();
+        tokio::try_join!(
+            migrate(&mut first, "one.test"),
+            migrate(&mut second, "one.test")
+        )
+        .unwrap();
         let before = cluster.schema();
-        migrate(&mut first).await.unwrap();
+        migrate(&mut first, "one.test").await.unwrap();
         assert_eq!(before, cluster.schema());
 
         let mut runtime = connect(&cluster.primary().username("fedis_runtime"))
@@ -123,9 +168,10 @@ mod tests {
             .fetch_one(&mut runtime)
             .await
             .unwrap();
-        assert_eq!(count, 0);
-        assert!(migrate(&mut runtime).await.is_err());
+        assert_eq!(count, 1);
+        assert!(migrate(&mut runtime, "one.test").await.is_err());
         for statement in [
+            "UPDATE fedis.instance SET domain = 'changed.test'",
             "ALTER TABLE fedis.instance ADD COLUMN extra int",
             "CREATE TABLE fedis.extra (id int)",
             "DELETE FROM fedis._sqlx_migrations",
@@ -142,10 +188,6 @@ mod tests {
         }
 
         let mut tx = first.begin().await.unwrap();
-        sqlx::query("INSERT INTO fedis.instance (domain) VALUES ('one.test')")
-            .execute(&mut *tx)
-            .await
-            .unwrap();
         for (singleton, code) in [(true, "23505"), (false, "23514")] {
             let mut savepoint = tx.begin().await.unwrap();
             let error = sqlx::query(
@@ -175,10 +217,13 @@ mod tests {
         let before = cluster.schema();
         let mut blocker = admin.begin().await.unwrap();
         sqlx::query(LOCK).execute(&mut *blocker).await.unwrap();
-        let error = tokio::time::timeout(Duration::from_secs(5), super::apply(&mut runner))
-            .await
-            .unwrap()
-            .unwrap_err();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::apply(&mut runner, "one.test"),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
         let sqlx::migrate::MigrateError::Execute(error) = error else {
             panic!("{error}")
         };
@@ -190,7 +235,7 @@ mod tests {
 
         // Missing grant target fails after CREATE TABLE.
         assert_eq!(
-            migrate(&mut runner).await,
+            migrate(&mut runner, "one.test").await,
             Err("PostgreSQL migration failed")
         );
         assert_eq!(before, cluster.schema());
@@ -198,7 +243,79 @@ mod tests {
             .execute(&mut admin)
             .await
             .unwrap();
-        migrate(&mut runner).await.unwrap();
-        migrate(&mut runner).await.unwrap();
+        migrate(&mut runner, "one.test").await.unwrap();
+        migrate(&mut runner, "one.test").await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local Docker with postgres:19"]
+    async fn interrupted_claim_race_and_restart() {
+        use crate::database;
+        let cluster = Cluster::start(19);
+        let mut admin = setup(&cluster).await;
+        sqlx::query("CREATE ROLE fedis_runtime LOGIN")
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        let options = cluster.primary().username("fedis_migrator");
+        let before = cluster.schema();
+        let mut interrupted = connect(&options).await.unwrap();
+        let mut tx = interrupted.begin().await.unwrap();
+        assert!(matches!(
+            super::apply_locked(&mut tx, "interrupted.test").await,
+            Ok(super::Binding::Matched)
+        ));
+        drop(tx);
+        interrupted.close_hard().await.unwrap();
+        assert_eq!(before, cluster.schema());
+
+        let local = tokio::task::LocalSet::new();
+        let mut attempts = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            for domain in ["alpha.test", "beta.test"] {
+                let options = options.clone();
+                attempts.spawn_local_on(
+                    async move { (domain, database::migrate(&options, domain).await) },
+                    &local,
+                );
+            }
+        }
+        let results = local.run_until(attempts.join_all()).await;
+        let read = "SELECT domain FROM fedis.instance";
+        let rows: Vec<String> = sqlx::query_scalar(read)
+            .fetch_all(&mut admin)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let winner = rows[0].as_str();
+        assert!(matches!(winner, "alpha.test" | "beta.test"));
+        let conflict = Err("FEDIS_DOMAIN conflicts with the stored instance domain");
+        for (domain, result) in results {
+            assert_eq!(result, if domain == winner { Ok(()) } else { conflict });
+        }
+
+        drop(admin);
+        cluster.restart();
+        database::migrate(&options, winner).await.unwrap();
+        assert_eq!(database::migrate(&options, "other.test").await, conflict);
+        let mut admin = connect(&cluster.primary()).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(read)
+                .fetch_all(&mut admin)
+                .await
+                .unwrap(),
+            rows
+        );
+
+        // A conflict must take precedence over even a broken migration history.
+        sqlx::query("UPDATE fedis._sqlx_migrations SET checksum = 'bad'")
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        assert_eq!(database::migrate(&options, "other.test").await, conflict);
+        assert_eq!(
+            database::migrate(&options, winner).await,
+            Err("PostgreSQL migration failed")
+        );
     }
 }

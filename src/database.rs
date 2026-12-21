@@ -40,3 +40,12 @@ pub async fn preflight(connection: &mut PgConnection) -> Result<(), &'static str
 }
 
 mod migration;
+
+/// Initialize a writable primary and bind its canonical hostname atomically.
+pub async fn migrate(options: &PgConnectOptions, domain: &str) -> Result<(), &'static str> {
+    if !crate::config::canonical_host(domain) {
+        return Err("FEDIS_DOMAIN must be a canonical lowercase DNS hostname");
+    }
+    let mut connection = connect(options).await?;
+    migration::migrate(&mut connection, domain).await
+}
