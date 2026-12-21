@@ -2,17 +2,67 @@ pub mod config;
 pub mod database;
 
 use axum::{
-    Router,
+    Json, Router,
+    extract::State,
     http::{StatusCode, header},
     routing::get,
 };
+use serde_json::{Value, json};
 use std::{io, time::Duration};
 use tokio::net::TcpListener;
 
 /// Fedis package version embedded at build time.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Serve process health and database readiness on a pre-bound loopback listener until shutdown.
+#[derive(Clone)]
+struct Instance {
+    pool: sqlx::PgPool,
+    domain: String,
+}
+
+impl Instance {
+    async fn ready(&self) -> bool {
+        // Leave room in the one-second budget for sending the HTTP response.
+        matches!(
+            tokio::time::timeout(
+                Duration::from_millis(950),
+                database::check(&self.pool, &self.domain)
+            )
+            .await,
+            Ok(Ok(()))
+        )
+    }
+}
+
+async fn readiness(State(instance): State<Instance>) -> StatusCode {
+    if instance.ready().await {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
+async fn discovery(State(instance): State<Instance>) -> (StatusCode, Json<Value>) {
+    if !instance.ready().await {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "Service unavailable"})),
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "domain": instance.domain,
+            "title": instance.domain,
+            "version": VERSION,
+            "registrations": {"enabled": false},
+            "configuration": {},
+            "api_versions": {}
+        })),
+    )
+}
+
+/// Serve health, readiness and instance information on a pre-bound loopback listener.
 pub async fn serve(
     listener: TcpListener,
     pool: sqlx::PgPool,
@@ -29,20 +79,13 @@ pub async fn serve(
     // Axum otherwise handles HEAD implicitly and advertises it in Allow.
     let reject = || async { (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]) };
     let health = get(|| async { "OK" }).head(reject).fallback(reject);
-    let ready = get(move || async move {
-        // Leave room in the one-second budget for sending the HTTP response.
-        match tokio::time::timeout(Duration::from_millis(950), database::check(&pool, &domain))
-            .await
-        {
-            Ok(Ok(())) => StatusCode::OK,
-            _ => StatusCode::SERVICE_UNAVAILABLE,
-        }
-    })
-    .head(reject)
-    .fallback(reject);
+    let ready = get(readiness).head(reject).fallback(reject);
+    let instance = get(discovery).head(reject).fallback(reject);
     let app = Router::new()
         .route("/health", health)
-        .route("/ready", ready);
+        .route("/ready", ready)
+        .route("/api/v2/instance", instance)
+        .with_state(Instance { pool, domain });
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await

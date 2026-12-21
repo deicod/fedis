@@ -30,6 +30,18 @@ Bob's request is pending.
 | C07 | Alice edits the post. Bob and Carol request [history](https://docs.joinmastodon.org/methods/statuses/#history). | ID and visibility stay unchanged. Bob sees the edited text and both versions oldest first. Carol receives `404` for history. | Pending |
 | C08 | Bob unfollows. Alice deletes the post. | Bob loses access to both post and history immediately on unfollow. After deletion Alice also receives `404` on both reads. | Pending |
 
+### C01 partial comparison
+
+The HTTP/1.1 socket client in [tests/serve.rs](../tests/serve.rs) at
+`6df5e3d` queries Fedis 0.1.0 on loopback with PostgreSQL 19 and separate
+roles. Compared with the [Mastodon v5.0.4 assertions](experiments/mastodon.sh),
+both return JSON with status `200`, the configured domain, a nonempty title,
+a version string, a configuration object and a boolean registration flag.
+Fedis uses `one.test` for both domain and title in this test, reports its own
+version and closes registration. It leaves configuration and API versions
+empty. C01 remains pending because OAuth metadata returns `404` and Fedis
+has no verified Mastodon API level.
+
 ### Reproduce the reference results
 
 Run the [reference test](experiments/mastodon.sh) from the repository root

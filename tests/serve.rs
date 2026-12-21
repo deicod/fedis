@@ -71,7 +71,9 @@ fn probe(path: &str, status: u16) {
     socket.set_read_timeout(Some(LIMIT)).unwrap();
     write!(
         socket,
-        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: hostile.test\r\n\
+         Forwarded: for=192.0.2.1;host=proxy.test;proto=http\r\n\
+         X-Forwarded-Host: spoofed.test\r\nX-Forwarded-Proto: http\r\nConnection: close\r\n\r\n"
     )
     .unwrap();
     let mut response = String::new();
@@ -85,6 +87,30 @@ fn probe(path: &str, status: u16) {
         "{response}"
     );
     assert!(!response.contains("synthetic-secret"));
+    if path == "/api/v2/instance" {
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(
+            headers
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("content-type: application/json"))
+        );
+        let expected = match status {
+            200 => serde_json::json!({
+                "domain": "one.test",
+                "title": "one.test",
+                "version": env!("CARGO_PKG_VERSION"),
+                "registrations": {"enabled": false},
+                "configuration": {},
+                "api_versions": {}
+            }),
+            503 => serde_json::json!({"error": "Service unavailable"}),
+            _ => panic!("unexpected instance status"),
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+            expected
+        );
+    }
     if path == "/health" {
         assert!(response.ends_with("\r\n\r\nOK"));
     }
@@ -92,6 +118,7 @@ fn probe(path: &str, status: u16) {
 
 async fn exercise_outage(cluster: &Cluster, admin: &mut sqlx::PgConnection) {
     probe("/ready", 200);
+    probe("/api/v2/instance", 200);
     sqlx::raw_sql("BEGIN; LOCK TABLE fedis.instance IN ACCESS EXCLUSIVE MODE")
         .execute(admin)
         .await
@@ -128,9 +155,11 @@ async fn exercise_outage(cluster: &Cluster, admin: &mut sqlx::PgConnection) {
     pending.join().unwrap();
     probe("/health", 200);
     probe("/ready", 503);
+    probe("/api/v2/instance", 503);
 
     cluster.start_primary();
     probe("/ready", 200);
+    probe("/api/v2/instance", 200);
     // Disconnect pooled sessions, then replace the database at the same URL.
     cluster.restart();
     let mut maintenance = connect(&cluster.primary().database("template1"))
@@ -152,6 +181,7 @@ async fn exercise_outage(cluster: &Cluster, admin: &mut sqlx::PgConnection) {
     probe("/ready", 503);
     probe("/health", 200);
     probe("/ready", 503);
+    probe("/api/v2/instance", 503);
 
     cluster.restart();
     let mut maintenance = connect(&cluster.primary().database("template1"))
@@ -165,6 +195,7 @@ async fn exercise_outage(cluster: &Cluster, admin: &mut sqlx::PgConnection) {
     .await
     .unwrap();
     probe("/ready", 200);
+    probe("/api/v2/instance", 200);
 }
 
 #[tokio::test]
@@ -231,11 +262,13 @@ async fn validates_before_listening_and_on_each_readiness_probe() {
         .await
         .unwrap();
     probe("/ready", 503);
+    probe("/api/v2/instance", 503);
     sqlx::query("UPDATE fedis._sqlx_migrations SET success = true")
         .execute(&mut admin)
         .await
         .unwrap();
     probe("/ready", 200);
+    probe("/api/v2/instance", 200);
     drop(server);
     assert_eq!(before, history().fetch_all(&mut admin).await.unwrap());
 
