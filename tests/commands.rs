@@ -67,20 +67,23 @@ fn actions_validate_before_running() {
         listener.local_addr().unwrap()
     );
     let settings = [domain, ("DATABASE_URL", url.as_str())];
-    assert_eq!(
-        failure(run(&["serve"], &settings)),
-        "serve is not implemented yet\n"
-    );
-    assert_eq!(
-        failure(run(
-            &["migrate"],
-            &[domain, settings[1], ("PGHOSTADDR", "127.0.0.1")]
-        )),
-        "unset PGHOSTADDR before migration\n"
-    );
+    for action in ["migrate", "serve"] {
+        assert_eq!(
+            failure(run(
+                &[action],
+                &[domain, settings[1], ("PGHOSTADDR", "127.0.0.1")]
+            )),
+            "unset PGHOSTADDR before connecting\n"
+        );
+    }
     drop(listener);
     assert_eq!(
         failure(run(&["migrate"], &settings)),
         "PostgreSQL connection failed\n"
     );
+    let error = failure(run(&["serve"], &settings));
+    assert!(matches!(
+        error.as_str(),
+        "PostgreSQL startup check timed out\n" | "PostgreSQL connection failed\n"
+    ));
 }
