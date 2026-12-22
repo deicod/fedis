@@ -355,7 +355,20 @@ A decision consumes the interaction. Approval rechecks enrollment and
 membership, and saves only the digest of a random one-minute code with
 the grant details. A 303 carries `code` or `error=access_denied` and any
 caller state. The out-of-band flow displays the result locally instead.
-Code exchange and replay detection at the token endpoint belong to M3-14.
+
+### Authorization code exchange
+
+Send a URL-encoded form to `POST /oauth/token` with
+`grant_type=authorization_code`, the `code` and the exact `redirect_uri`.
+Authenticate with HTTP Basic or form fields `client_id` and `client_secret`.
+Include `code_verifier` exactly when the request used S256. Any supplied
+`scope` leaves the approved scopes unchanged.
+
+`fedis.exchange_code` consumes the code and stores a fresh bearer digest in
+`fedis.user_tokens` with the membership, application generation and approved
+scopes. The row retains the code digest, callback and challenge so a verified
+replay can revoke just that grant even after the code's original deadline.
+An invalid or reused code returns `invalid_grant`.
 
 ### Public application registration
 

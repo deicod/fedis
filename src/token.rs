@@ -22,6 +22,11 @@ enum Endpoint {
 
 enum Action {
     Issue(Vec<String>),
+    Exchange {
+        code: String,
+        callback: String,
+        verifier: Option<String>,
+    },
     Revoke(String),
 }
 
@@ -34,6 +39,7 @@ struct Request {
 const INVALID: &str = "invalid_request";
 const CLIENT: &str = "invalid_client";
 const SCOPE: &str = "invalid_scope";
+const GRANT: &str = "invalid_grant";
 const SERVER: &str = "server_error";
 
 fn parse(endpoint: Endpoint, headers: &HeaderMap, body: &[u8]) -> Result<Request, &'static str> {
@@ -54,11 +60,17 @@ fn parse(endpoint: Endpoint, headers: &HeaderMap, body: &[u8]) -> Result<Request
     let mut secret = None;
     let mut scope = None;
     let mut token = None;
+    let mut code = None;
+    let mut callback = None;
+    let mut verifier = None;
     for (name, value) in url::form_urlencoded::parse(body) {
         let field = match name.as_ref() {
             "client_id" => &mut id,
             "client_secret" => &mut secret,
             "grant_type" => &mut grant,
+            "code" => &mut code,
+            "redirect_uri" => &mut callback,
+            "code_verifier" => &mut verifier,
             "scope" => &mut scope,
             "token" if matches!(endpoint, Endpoint::Revoke) => &mut token,
             _ => continue,
@@ -68,7 +80,10 @@ fn parse(endpoint: Endpoint, headers: &HeaderMap, body: &[u8]) -> Result<Request
         }
     }
     if matches!(endpoint, Endpoint::Issue)
-        && grant.as_deref().ok_or(INVALID)? != "client_credentials"
+        && !matches!(
+            grant.as_deref().ok_or(INVALID)?,
+            "client_credentials" | "authorization_code"
+        )
     {
         return Err("unsupported_grant_type");
     }
@@ -109,6 +124,11 @@ fn parse(endpoint: Endpoint, headers: &HeaderMap, body: &[u8]) -> Result<Request
         return Err(CLIENT);
     }
     let action = match endpoint {
+        Endpoint::Issue if grant.as_deref() == Some("authorization_code") => Action::Exchange {
+            code: code.ok_or(INVALID)?,
+            callback: callback.ok_or(INVALID)?,
+            verifier,
+        },
         Endpoint::Issue => {
             Action::Issue(registration::scopes(scope.as_deref().unwrap_or("read")).ok_or(SCOPE)?)
         }
@@ -130,6 +150,39 @@ async fn execute(instance: Instance, request: Request) -> Result<Value, &'static
         return Err(CLIENT);
     }
     let scopes = match action {
+        Action::Exchange {
+            code,
+            callback,
+            verifier,
+        } => {
+            let proof = verifier
+                .map(|v| {
+                    if !(43..=128).contains(&v.len())
+                        || !v
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+                    {
+                        return Err(GRANT);
+                    }
+                    Ok(Sha256::digest(v.as_bytes()).to_vec())
+                })
+                .transpose()?;
+            let bearer = applications::random_value().map_err(|_| SERVER)?;
+            // One autocommitted call, including revocation on verified replay.
+            let (scopes, created_at): (Vec<String>, i64) =
+                sqlx::query_as("SELECT approved, issued FROM fedis.exchange_code($1,$2,$3,$4,$5)")
+                    .bind(id)
+                    .bind(Sha256::digest(code.as_bytes()).as_slice())
+                    .bind(callback)
+                    .bind(proof)
+                    .bind(Sha256::digest(bearer.as_bytes()).as_slice())
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(|_| SERVER)?
+                    .pop()
+                    .ok_or(GRANT)?;
+            return Ok(token_response(bearer, &scopes, created_at));
+        }
         Action::Issue(scopes) => scopes,
         Action::Revoke(token) => {
             sqlx::query("SELECT fedis.revoke_app_token($1, $2)")
@@ -153,9 +206,11 @@ async fn execute(instance: Instance, request: Request) -> Result<Value, &'static
     if created_at == -1 {
         return Err(SCOPE);
     }
-    Ok(
-        json!({"access_token":bearer, "token_type":"Bearer", "scope":scopes.join(" "), "created_at":created_at}),
-    )
+    Ok(token_response(bearer, &scopes, created_at))
+}
+
+fn token_response(bearer: String, scopes: &[String], created_at: i64) -> Value {
+    json!({"access_token":bearer, "token_type":"Bearer", "scope":scopes.join(" "), "created_at":created_at})
 }
 
 pub(super) async fn issue(
