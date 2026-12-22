@@ -130,6 +130,24 @@ Pause the origin on repeated connection failures. A permanent failure of
 one inbox affects only that delivery. Stop exhausted or permanent failures
 and retain a bounded failure record for inspection and deliberate replay.
 
+[Migration 0040](../migrations/0040_delivery.sql) schedules existing and
+new deliveries using the authority of each canonical HTTPS inbox. Claim
+with `fedis.claim_deliveries(slots)` and commit before simulation. Each row
+returns the job ID, generation token and delivery ID. Pass the first two
+to `fedis.finish_delivery(job, token, result, retry_after)` with a delay
+in seconds (default zero). Generic claims and completions exclude this queue.
+
+- `sent` and `permanent` finish one delivery.
+- `temporary`, `connection` and `limited` retry with jitter starting at
+  10–20 seconds, doubling up to 300 seconds. A longer peer delay wins.
+  Rate limits, temporary failures with a peer delay and consecutive
+  connection failures pause the origin until the retry time.
+- Six claims exhaust one delivery, including abandoned attempts. Recovery
+  after the last lease expires records exhaustion without another send.
+
+These are initial simulation settings. The worker does not claim delivery
+jobs until signed transport and authorization checks are connected.
+
 Bound pending work as well as running tasks. Pause expansion for backlogged
 destinations without blocking healthy ones. If the remaining durable storage
 budget cannot cover a new publication, reject it before commit. Never drop
