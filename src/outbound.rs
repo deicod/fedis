@@ -2,10 +2,11 @@
 
 pub mod discovery;
 
+use crate::actors::Signer;
 use crate::domain_policy::{Operation, Policy};
 use axum::{
     body::Bytes,
-    http::{self, HeaderMap, HeaderValue, Method, Response, header},
+    http::{self, HeaderValue, Method, Response, header},
 };
 use flate2::bufread::GzDecoder;
 use http_body_util::{BodyExt, Full};
@@ -35,6 +36,7 @@ const MAX_REDIRECTS: usize = 3;
 pub enum Error {
     Denied,
     InvalidRequest,
+    Signing,
     Busy,
     Timeout,
     Resolution,
@@ -51,8 +53,8 @@ pub enum Error {
 /// supplies Host (the URL authority), encoding negotiation and framing.
 pub enum Request {
     Get { accept: HeaderValue },
-    SignedGet { headers: HeaderMap },
-    Post { headers: HeaderMap, body: Bytes },
+    SignedGet { signer: Signer },
+    Post { signer: Signer, body: Bytes },
 }
 
 type Active = Arc<Mutex<HashSet<(String, u16)>>>;
@@ -174,7 +176,7 @@ impl Transport {
         }
         let name = ServerName::try_from(host.to_owned()).map_err(|_| Error::Denied)?;
         let slot = Slot::reserve(&self.active, host, port)?;
-        let outgoing = build(request, url)?;
+        let outgoing = build(request, url).await?;
 
         // Keep the reservation in blocking work, even if its caller times out.
         let resolve = self.resolve.clone();
@@ -271,7 +273,7 @@ fn public(address: IpAddr) -> bool {
     }
 }
 
-fn build(request: &Request, url: &Url) -> Result<http::Request<Full<Bytes>>, Error> {
+async fn build(request: &Request, url: &Url) -> Result<http::Request<Full<Bytes>>, Error> {
     let (method, body) = match request {
         Request::Post { body, .. } => (Method::POST, body.clone()),
         _ => (Method::GET, Bytes::new()),
@@ -287,39 +289,35 @@ fn build(request: &Request, url: &Url) -> Result<http::Request<Full<Bytes>>, Err
             &url[Position::BeforeHost..Position::AfterPort],
         )
         .header(header::ACCEPT_ENCODING, "gzip");
-    match request {
+    let signer = match request {
         Request::Get { accept } => {
             if accept.len() > MAX_HEADERS {
                 return Err(Error::TooLarge);
             }
-            builder = builder.header(header::ACCEPT, accept);
+            return builder
+                .header(header::ACCEPT, accept)
+                .body(Full::new(body))
+                .map_err(|_| Error::InvalidRequest);
         }
-        Request::SignedGet { headers } | Request::Post { headers, .. } => {
-            let mut remaining = MAX_HEADERS;
-            for (name, value) in headers {
-                if !matches!(
-                    name.as_str(),
-                    "accept"
-                        | "content-type"
-                        | "date"
-                        | "signature"
-                        | "signature-input"
-                        | "digest"
-                        | "content-digest"
-                        | "authorization"
-                ) {
-                    return Err(Error::InvalidRequest);
-                }
-                remaining = remaining
-                    .checked_sub(name.as_str().len() + value.len() + 4)
-                    .ok_or(Error::TooLarge)?;
-                builder = builder.header(name, value);
-            }
+        Request::SignedGet { signer } => {
+            builder = builder.header(header::ACCEPT, discovery::ACCEPT);
+            signer
         }
-    }
-    builder
+        Request::Post { signer, .. } => {
+            builder = builder
+                .header(header::CONTENT_TYPE, "application/activity+json")
+                .header("digest", actpub_httpsig::sha256_digest_header(&body));
+            signer
+        }
+    };
+    let outgoing = builder
+        .header(
+            header::DATE,
+            httpdate::fmt_http_date(std::time::SystemTime::now()),
+        )
         .body(Full::new(body))
-        .map_err(|_| Error::InvalidRequest)
+        .map_err(|_| Error::InvalidRequest)?;
+    signer.sign(outgoing).await.map_err(|_| Error::Signing)
 }
 
 async fn receive(response: Response<hyper::body::Incoming>) -> Result<Response<Bytes>, Error> {

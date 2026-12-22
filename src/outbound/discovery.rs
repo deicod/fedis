@@ -1,19 +1,18 @@
-//! Remote account discovery. No route or runtime signer is installed.
+//! Remote account discovery. No HTTP route is installed.
 use super::{Operation, Request, Transport};
-use axum::http::{HeaderMap, HeaderValue, header};
+use axum::http::{HeaderValue, header};
 use openssl::pkey::PKey;
 use serde::{Deserialize, de::DeserializeOwned};
 use url::Url;
 
 const PROFILE: &str = "https://www.w3.org/ns/activitystreams";
-const ACCEPT: &str = "application/activity+json, application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\"";
+pub(super) const ACCEPT: &str = "application/activity+json, application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\"";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     Invalid,
     Transport(super::Error),
     Database,
-    Signing,
 }
 
 #[derive(Deserialize)]
@@ -222,13 +221,12 @@ impl Actor {
     }
 }
 
-/// Resolve name@host and return its stable account ID. The caller must sign
-/// the exact actor GET including the supplied Accept value. No unsigned fallback.
+/// Resolve name@host and return its stable account ID. No unsigned fallback.
 pub async fn resolve(
     pool: &sqlx::PgPool,
     transport: &Transport,
     address: &str,
-    sign: impl FnOnce(&Url, &str) -> Result<HeaderMap, Error>,
+    signer: &crate::actors::Signer,
 ) -> Result<i64, Error> {
     let local: String = sqlx::query_scalar("SELECT domain FROM fedis.instance WHERE singleton")
         .fetch_one(pool)
@@ -245,12 +243,14 @@ pub async fn resolve(
     {
         return Err(Error::Invalid);
     }
-    let headers = sign(&url, ACCEPT)?;
-    if !headers.contains_key("signature") || headers.get(header::ACCEPT).is_none_or(|v| v != ACCEPT)
-    {
-        return Err(Error::Signing);
-    }
-    let actor: Actor = read(transport, &url, Request::SignedGet { headers }).await?;
+    let actor: Actor = read(
+        transport,
+        &url,
+        Request::SignedGet {
+            signer: signer.clone(),
+        },
+    )
+    .await?;
     let pem = actor.validate(&url, name, transport)?;
     sqlx::query_scalar("SELECT fedis.cache_actor($1,$2,$3,$4,$5,$6,$7)")
         .bind(&actor.id)
