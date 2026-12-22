@@ -27,6 +27,7 @@ fn help_needs_no_configuration() {
             "serve",
             "--version",
             "FEDIS_DOMAIN",
+            "FEDIS_LISTEN_ADDR",
             "DATABASE_URL",
         ] {
             assert!(help.contains(word));
@@ -86,4 +87,19 @@ fn actions_validate_before_running() {
         error.as_str(),
         "PostgreSQL startup check timed out\n" | "PostgreSQL connection failed\n"
     ));
+}
+
+#[test]
+fn serve_rejects_invalid_listen_address_before_connecting() {
+    for address in ["", "synthetic-secret:8080", "127.0.0.1:0", "0.0.0.0:65536"] {
+        let settings = [
+            ("FEDIS_DOMAIN", "social.example"),
+            ("DATABASE_URL", "postgres://role:password@127.0.0.1:1/db"),
+            ("FEDIS_LISTEN_ADDR", address),
+        ];
+        assert_eq!(
+            failure(run(&["serve"], &settings)),
+            "FEDIS_LISTEN_ADDR must be an IP address with a nonzero port\n"
+        );
+    }
 }

@@ -60,6 +60,12 @@ commit together after a separate read verifies the stored value.
 `fedis worker` runs the same loop without a listener. Both commands use
 `FEDIS_DOMAIN` and the runtime login in `DATABASE_URL`.
 
+By default `serve` listens on `127.0.0.1:8080`. Set `FEDIS_LISTEN_ADDR` to
+a numeric IP address and nonzero port to change it. The [container
+image](../README.md#container-image) sets `0.0.0.0:8080` for Docker bridge
+networking. Restrict access to trusted peers and terminate TLS at the proxy.
+The worker and migrator ignore this setting.
+
 On Unix, send `SIGTERM` to either role. The process stops accepting
 connections and starting new claims. Active requests, in-flight claims
 and their handlers share eight seconds to finish. It then

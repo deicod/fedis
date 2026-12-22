@@ -1,5 +1,18 @@
 use percent_encoding::percent_decode_str;
+use std::{env, net::SocketAddr};
 use url::{Host, Url};
+
+/// HTTP bind address for serve. Non-loopback listeners require explicit configuration.
+pub fn listen_addr() -> Result<SocketAddr, &'static str> {
+    let Some(value) = env::var_os("FEDIS_LISTEN_ADDR") else {
+        return Ok(([127, 0, 0, 1], 8080).into());
+    };
+    value
+        .to_str()
+        .and_then(|value| value.parse::<SocketAddr>().ok())
+        .filter(|addr| addr.port() != 0)
+        .ok_or("FEDIS_LISTEN_ADDR must be an IP address with a nonzero port")
+}
 
 // Only static diagnostics cross the configuration boundary, even under Debug.
 pub fn validate<'a>(

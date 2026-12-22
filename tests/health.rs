@@ -91,3 +91,14 @@ async fn only_health_is_available_without_a_database() {
     .await
     .expect("health requests and graceful shutdown timed out");
 }
+
+#[tokio::test]
+async fn reject_unconfigured_non_loopback_listener() {
+    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let pool =
+        sqlx::PgPool::connect_lazy_with(sqlx::postgres::PgConnectOptions::new_without_pgpass());
+    let error = fedis::serve(listener, pool, "one.test".into(), async {})
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+}
