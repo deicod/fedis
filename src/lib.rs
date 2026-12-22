@@ -1,7 +1,9 @@
 pub mod config;
 pub mod database;
+mod passkey;
 mod registration;
 pub mod session;
+mod team;
 mod token;
 mod verification;
 
@@ -22,6 +24,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 struct Instance {
     pool: sqlx::PgPool,
     domain: String,
+    passkeys: passkey::Service,
     registrations: registration::Limit,
     sessions: registration::Limit,
 }
@@ -75,6 +78,19 @@ pub async fn serve(
     domain: String,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
+    serve_with_mail(listener, pool, domain, LocalMail::default(), shutdown).await
+}
+
+pub use passkey::LocalMail;
+
+/// Isolated test deployment. Only the harness holding this mailbox can read it.
+pub async fn serve_with_mail(
+    listener: TcpListener,
+    pool: sqlx::PgPool,
+    domain: String,
+    mail: LocalMail,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> io::Result<()> {
     if !listener.local_addr()?.ip().is_loopback() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -88,6 +104,15 @@ pub async fn serve(
     let ready = get(readiness).head(reject).fallback(reject);
     let instance = get(discovery).head(reject).fallback(reject);
     let app = Router::new()
+        .route(
+            "/passkeys",
+            axum::routing::post(passkey::handle)
+                .layer(axum::extract::DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route(
+            "/team",
+            axum::routing::post(team::handle).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
         .route("/session", get(session::show).head(reject))
         .route(
             "/logout",
@@ -121,6 +146,7 @@ pub async fn serve(
         )
         .with_state(Instance {
             pool,
+            passkeys: passkey::Service::new(&domain, mail)?,
             domain,
             registrations: Default::default(),
             sessions: Default::default(),

@@ -70,15 +70,21 @@ def browser():
 
 browsers = [browser(), browser()]
 for line in sys.stdin:
-    index, replacement, form, origin = json.loads(line)
+    index, replacement, form, origin, *post = json.loads(line)
     jar, client = browsers[index]
     if replacement:
         next(iter(jar)).value = replacement
     headers = {"X-Forwarded-Host": HOST}
     if origin:
         headers["Origin"] = origin
+    path = "/session" if form is None else "/logout"
+    if post:
+        path, token = post
+        headers["X-CSRF-Token"] = token
+        headers["Content-Type"] = "application/json"
+        form = json.dumps(form)
     request = urllib.request.Request(
-        ORIGIN + ("/session" if form is None else "/logout"),
+        ORIGIN + path,
         None if form is None else form.encode(),
         headers,
     )

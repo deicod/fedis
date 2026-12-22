@@ -1,0 +1,299 @@
+use super::*;
+use fedis::{
+    LocalMail,
+    database::accounts::{provision, reissue},
+};
+use serde_json::Value;
+use sqlx::PgConnection;
+use webauthn_authenticator_rs::{WebauthnAuthenticator, softpasskey::SoftPasskey};
+
+impl Browsers {
+    fn token(&mut self, jar: u8) -> String {
+        let (_, body, _) = self.send(json!([jar, null, null, null]), 200);
+        form(&body)[5..].to_string()
+    }
+    fn post(&mut self, jar: u8, data: Value, status: u16) -> Value {
+        let token = self.token(jar);
+        let path = match data["action"].as_str().unwrap() {
+            "inbox" | "invite" | "accept" | "change" => "/team",
+            _ => "/passkeys",
+        };
+        let (_, body, _) = self.send(json!([jar, null, data, ORIGIN, path, token]), status);
+        if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&body).unwrap()
+        }
+    }
+
+    fn finish(&mut self, jar: u8, credential: &Value, status: u16) {
+        self.post(
+            jar,
+            json!({"action":"finish","credential":credential}),
+            status,
+        );
+    }
+}
+
+// SoftPasskey provides UV, signatures and counters but no resident storage.
+// Simulate credential discovery by remembering the handle and ID here.
+struct Device {
+    token: SoftPasskey,
+    handle: Value,
+    id: Value,
+}
+
+impl Device {
+    fn register(mut options: Value, verified: bool) -> (Self, Value) {
+        let handle = options["publicKey"]["user"]["id"].clone();
+        let selection = &mut options["publicKey"]["authenticatorSelection"];
+        assert_eq!(selection["residentKey"], "required");
+        assert_eq!(selection["userVerification"], "required");
+        selection["requireResidentKey"] = json!(false);
+        selection["residentKey"] = json!("discouraged");
+        if !verified {
+            selection["userVerification"] = json!("discouraged");
+        }
+        let mut token = SoftPasskey::new(true);
+        let credential = token
+            .do_registration(
+                ORIGIN.parse().unwrap(),
+                serde_json::from_value(options).unwrap(),
+            )
+            .unwrap();
+        let credential = json!(credential);
+        (
+            Self {
+                token,
+                handle,
+                id: credential["rawId"].clone(),
+            },
+            credential,
+        )
+    }
+    fn assertion(
+        &mut self,
+        clients: &mut Browsers,
+        jar: u8,
+        origin: &str,
+        rp: &str,
+        verified: bool,
+    ) -> Value {
+        let mut options = clients.post(jar, json!({"action":"login"}), 200);
+        let pk = &mut options["publicKey"];
+        assert_eq!(pk["rpId"], "fedis.test");
+        pk["rpId"] = json!(rp);
+        assert_eq!(pk["userVerification"], "required");
+        if !verified {
+            pk["userVerification"] = json!("discouraged");
+        }
+        pk["allowCredentials"] = json!([{"id":self.id,"type":"public-key"}]);
+        let assertion = self
+            .token
+            .do_authentication(
+                origin.parse().unwrap(),
+                serde_json::from_value(options).unwrap(),
+            )
+            .unwrap();
+        let mut credential = json!(assertion);
+        credential["response"]["userHandle"] = self.handle.clone();
+        credential
+    }
+    fn login(&mut self, clients: &mut Browsers, jar: u8) {
+        let before = clients.token(jar);
+        let assertion = self.assertion(clients, jar, ORIGIN, "fedis.test", true);
+        clients.finish(jar, &assertion, 204);
+        assert!(clients.token(jar) != before);
+        clients.finish(jar, &assertion, 403);
+        assert!(
+            clients
+                .send(json!([jar, null, null, null]), 200)
+                .1
+                .contains("Signed in")
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19, Python 3 and openssl"]
+async fn verified_passkeys() {
+    let cluster = support::Cluster::start(19);
+    let mut admin = connect(&cluster.primary()).await.unwrap();
+    sqlx::raw_sql("CREATE ROLE fedis_migrator LOGIN; CREATE ROLE fedis_runtime LOGIN; CREATE ROLE fedis_operator LOGIN; CREATE SCHEMA fedis AUTHORIZATION fedis_migrator;").execute(&mut admin).await.unwrap();
+    migrate(&cluster.primary().username("fedis_migrator"), "fedis.test")
+        .await
+        .unwrap();
+    let operator = connect(&cluster.primary().username("fedis_operator"))
+        .await
+        .unwrap();
+    let pool = PgPool::connect_with(cluster.primary().username("fedis_runtime"))
+        .await
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mail = LocalMail::default();
+    tokio::spawn(fedis::serve_with_mail(
+        listener,
+        pool,
+        "fedis.test".into(),
+        mail.clone(),
+        std::future::pending(),
+    ));
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        handle.block_on(exercise_passkeys(
+            Browsers::start(port),
+            mail,
+            operator,
+            admin,
+        ))
+    })
+    .await
+    .unwrap();
+}
+
+async fn exercise_passkeys(
+    mut clients: Browsers,
+    mail: LocalMail,
+    mut operator: PgConnection,
+    mut admin: PgConnection,
+) {
+    let email = "alex@fedis.test";
+    let alex = provision(&mut operator, email, "alex").await.unwrap();
+    let profile: String = sqlx::query_scalar(
+        "SELECT account_id::text FROM fedis.provisioning_history WHERE user_id=$1",
+    )
+    .bind(alex.user_id)
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    let request = json!({"action":"mail","email":email,"handoff":alex.handoff});
+    clients.send(
+        json!([0, null, request, ORIGIN, "/passkeys", "forged"]),
+        403,
+    );
+    clients.post(0, request.clone(), 204);
+    let proof = mail.take(email).unwrap();
+    let start =
+        json!({"action":"register","email":email,"handoff":alex.handoff,"confirmation":proof});
+    clients.post(
+        0,
+        json!({"action":"register","email":email,"confirmation":proof}),
+        403,
+    );
+    clients.post(
+        0,
+        json!({"action":"register","email":email,"handoff":alex.handoff}),
+        403,
+    );
+    clients.post(1, start.clone(), 403);
+    let (_, response) = Device::register(clients.post(0, start.clone(), 200), true);
+    clients.post(0, request.clone(), 204);
+    clients.finish(0, &response, 403);
+    clients.post(0, start, 403);
+    let new_proof = mail.take(email).unwrap();
+    let start =
+        json!({"action":"register","email":email,"handoff":alex.handoff,"confirmation":new_proof});
+    let (_, response) = Device::register(clients.post(0, start, 200), true);
+    sqlx::query("UPDATE fedis.users SET mail_until=clock_timestamp()")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    clients.finish(0, &response, 403);
+    sqlx::query("UPDATE fedis.users SET handoff_expires_at=clock_timestamp()")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    clients.post(0, request, 204);
+    assert!(mail.take(email).is_none());
+    let alex = reissue(&mut operator, alex.user_id).await.unwrap();
+    clients.post(
+        0,
+        json!({"action":"mail","email":email,"handoff":alex.handoff}),
+        204,
+    );
+    let start = json!({"action":"register","email":email,"handoff":alex.handoff,"confirmation":mail.take(email).unwrap()});
+    let (_, unverified) = Device::register(clients.post(0, start.clone(), 200), false);
+    clients.finish(0, &unverified, 403);
+    let (mut owner, response) = Device::register(clients.post(0, start.clone(), 200), true);
+    clients.finish(1, &response, 403);
+    clients.finish(0, &response, 204);
+    assert!(
+        clients
+            .send(json!([0, null, null, null]), 200)
+            .1
+            .contains("Signed out")
+    );
+    clients.post(0, start, 403);
+    assert!(reissue(&mut operator, alex.user_id).await.is_err());
+    clients.post(0, json!({"action":"inbox"}), 403);
+    for (origin, rp, verified) in [
+        ("https://other.fedis.test", "fedis.test", true),
+        (ORIGIN, "test", true),
+        (ORIGIN, "fedis.test", false),
+    ] {
+        let invalid = owner.assertion(&mut clients, 0, origin, rp, verified);
+        clients.finish(0, &invalid, 403);
+    }
+    let assertion = owner.assertion(&mut clients, 0, ORIGIN, "fedis.test", true);
+    clients.post(1, json!({"action":"login"}), 200);
+    clients.finish(1, &assertion, 403);
+    sqlx::query("UPDATE fedis.passkey_challenges SET expires_at=clock_timestamp()")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    clients.finish(0, &assertion, 403);
+    owner.login(&mut clients, 0);
+    let add = json!({"action":"register","email":email});
+    let (_, extra) = Device::register(clients.post(0, add.clone(), 200), true);
+    clients.finish(0, &extra, 204);
+    clients.post(0, add, 429);
+    let jo = provision(&mut operator, "jo@fedis.test", "jo")
+        .await
+        .unwrap();
+    clients.post(
+        1,
+        json!({"action":"mail","email":"jo@fedis.test","handoff":jo.handoff}),
+        204,
+    );
+    let start = json!({
+        "action":"register", "email":"jo@fedis.test",
+        "handoff":jo.handoff, "confirmation":mail.take("jo@fedis.test").unwrap()
+    });
+    let (mut member, response) = Device::register(clients.post(1, start, 200), true);
+    clients.finish(1, &response, 204);
+    member.login(&mut clients, 1);
+    let add_member_key = json!({"action":"register","email":"jo@fedis.test"});
+    let (_, expired) = Device::register(clients.post(1, add_member_key.clone(), 200), true);
+    sqlx::query("UPDATE fedis.browser_sessions SET authenticated_at=clock_timestamp()-interval '5 minutes' WHERE user_id=$1")
+        .bind(jo.user_id).execute(&mut admin).await.unwrap();
+    clients.finish(1, &expired, 403);
+    clients.post(1, add_member_key, 403);
+    member.login(&mut clients, 1);
+    let swapped = owner.assertion(&mut clients, 1, ORIGIN, "fedis.test", true);
+    clients.finish(1, &swapped, 403);
+    let invite = json!({"action":"invite","profile":profile,"recipient":jo.user_id.to_string(),"role":"editor"});
+    clients.post(1, invite.clone(), 403);
+    sqlx::query("UPDATE fedis.browser_sessions SET authenticated_at=clock_timestamp()-interval '5 minutes' WHERE user_id=$1").bind(alex.user_id).execute(&mut admin).await.unwrap();
+    clients.post(0, invite.clone(), 403);
+    owner.login(&mut clients, 0);
+    let issued = clients.post(0, invite, 200);
+    let inbox = clients.post(1, json!({"action":"inbox"}), 200);
+    assert_eq!(inbox[0]["id"], issued["id"]);
+    let more = clients.post(1, json!({"action":"inbox","after":issued["id"]}), 200);
+    assert_eq!(more, json!([]));
+    let accept = json!({"action":"accept","invitation":issued["id"]});
+    clients.post(0, accept.clone(), 403);
+    let joined = clients.post(1, accept.clone(), 200);
+    clients.post(1, accept, 403);
+    let change = json!({"action":"change","profile":profile,"membership":joined["membership"],"operation":"manager"});
+    clients.post(1, change.clone(), 403);
+    clients.post(0, change, 200);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.owner_proofs")
+            .fetch_one(&mut admin)
+            .await
+            .unwrap(),
+        0
+    );
+}

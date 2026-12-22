@@ -122,6 +122,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0012_browser_sessions.sql")),
             false,
         ),
+        Migration::new(
+            13,
+            "passkeys".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0013_passkeys.sql")),
+            false,
+        ),
     ]
 }
 
@@ -252,6 +259,8 @@ mod tests {
                 ("membership_permissions".into(), "fedis_migrator".into()),
                 ("oauth_applications".into(), "fedis_migrator".into()),
                 ("owner_proofs".into(), "fedis_migrator".into()),
+                ("passkey_challenges".into(), "fedis_migrator".into()),
+                ("passkeys".into(), "fedis_migrator".into()),
                 ("provisioning_history".into(), "fedis_migrator".into()),
                 ("team_invitations".into(), "fedis_migrator".into()),
                 ("users".into(), "fedis_migrator".into()),
@@ -276,7 +285,8 @@ mod tests {
                 (9, true),
                 (10, true),
                 (11, true),
-                (12, true)
+                (12, true),
+                (13, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -296,6 +306,8 @@ mod tests {
             "DELETE FROM fedis.app_tokens",
             "SELECT digest FROM fedis.browser_sessions",
             "DELETE FROM fedis.browser_sessions",
+            "SELECT passkey FROM fedis.passkeys",
+            "SELECT session_digest FROM fedis.passkey_challenges",
             "INSERT INTO fedis.instance (domain) VALUES ('runtime.test')",
         ] {
             let error = sqlx::query(statement)
