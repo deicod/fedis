@@ -163,7 +163,7 @@ pub(super) fn scopes(requested: &str) -> Option<Vec<String>> {
     for scope in requested.split(' ') {
         if !matches!(
             scope,
-            "read" | "read:accounts" | "write" | "profile" | "follow" | "push"
+            "read" | "read:accounts" | "write" | "write:follows" | "profile" | "follow" | "push"
         ) {
             return None;
         }

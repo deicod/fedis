@@ -814,7 +814,7 @@ fn metadata() -> serde_json::Value {
             "token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"],
             "code_challenge_methods_supported":["S256"],
             "prompt_values_supported":["login"],
-            "scopes_supported":["read","read:accounts","profile"]
+            "scopes_supported":["read","read:accounts","profile","write:follows","write","follow"]
         })
     );
     data
@@ -1387,4 +1387,113 @@ async fn authorization_tabs() {
     );
     let start = server.terminate();
     server.assert_drained(start, &mut admin).await;
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn local_follows() {
+    use sha2::{Digest, Sha256};
+    let _port = HTTP_PORT.lock().await;
+    let cluster = Cluster::for_binary();
+    let mut admin = provision(&cluster).await;
+    migrate(&cluster.primary().username("fedis_migrator"), "one.test")
+        .await
+        .unwrap();
+    let _server = serving(&cluster.address(5432), "one.test");
+    register(
+        "application/json",
+        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read write follow write:follows"}"#,
+        200,
+    );
+    let mut ids = vec![];
+    for name in ["alice", "bob", "carol"] {
+        let user: i64 = sqlx::query_scalar("SELECT fedis.provision_owner($1,$2,$3)")
+            .bind(format!("{name}@one.test"))
+            .bind(name)
+            .bind(Sha256::digest(name).as_slice())
+            .fetch_one(&mut admin)
+            .await
+            .unwrap();
+        ids.push(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT account_id FROM fedis.account_memberships WHERE user_id=$1",
+            )
+            .bind(user)
+            .fetch_one(&mut admin)
+            .await
+            .unwrap(),
+        );
+    }
+    let [alice, bob, carol] = ids[..] else {
+        unreachable!()
+    };
+    sqlx::query(
+        "UPDATE fedis.users SET state='active', handoff_digest=NULL, handoff_expires_at=NULL",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE fedis.accounts SET locked=true WHERE id=$1")
+        .bind(alice)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    async fn grant(admin: &mut sqlx::PgConnection, account: i64, key: u8, scope: &str) {
+        sqlx::query("INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
+            SELECT $1,$2,m.id,a.id,a.grant_generation,'https://a.test/end',ARRAY[$3::text]
+            FROM fedis.account_memberships m CROSS JOIN fedis.oauth_applications a WHERE m.account_id=$4")
+            .bind(Sha256::digest(format!("{key:064x}")).as_slice()).bind(vec![key;32]).bind(scope).bind(account).execute(admin).await.unwrap();
+    }
+    grant(&mut admin, alice, 1, "write").await;
+    grant(&mut admin, bob, 2, "write:follows").await;
+    grant(&mut admin, carol, 3, "follow").await;
+    grant(&mut admin, alice, 4, "read").await;
+    let follow = format!("/api/v1/accounts/{alice}/follow");
+    let approve = format!("/api/v1/follow_requests/{bob}/authorize");
+    let send = |path: &str, key: u8, status: u16| {
+        let response = post_with_headers(
+            path,
+            "application/json",
+            "{}",
+            &format!("Authorization: Bearer {key:064x}\r\n"),
+        );
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        serde_json::from_str::<serde_json::Value>(response.split_once("\r\n\r\n").unwrap().1)
+            .unwrap()
+    };
+    send(&follow, 0, 401);
+    send(&follow, 1, 403);
+    std::thread::scope(|s| {
+        let other = s.spawn(|| send(&follow, 2, 200));
+        let pending = send(&follow, 2, 200);
+        assert_eq!(other.join().unwrap(), pending);
+        assert_eq!(pending["id"], alice.to_string());
+        assert_eq!(pending["requested"], true);
+        assert_eq!(pending["following"], false);
+    });
+    send(&approve, 3, 404);
+    send(&approve, 4, 403);
+    let states = || sqlx::query_scalar::<_, bool>("SELECT active FROM fedis.local_follows");
+    assert_eq!(states().fetch_all(&mut admin).await.unwrap(), [false]);
+    let accepted = send(&approve, 1, 200);
+    assert_eq!(accepted["id"], bob.to_string());
+    assert_eq!(accepted["followed_by"], true);
+    assert_eq!(accepted["requested_by"], false);
+    send(&approve, 1, 404);
+    let active = send(&follow, 2, 200);
+    assert_eq!(active["following"], true);
+    assert_eq!(active["requested"], false);
+    assert_eq!(states().fetch_all(&mut admin).await.unwrap(), [true]);
+    let unlocked = format!("/api/v1/accounts/{bob}/follow");
+    let reciprocal = send(&unlocked, 1, 200);
+    assert_eq!(reciprocal["following"], true);
+    assert_eq!(reciprocal["followed_by"], true);
+    sqlx::query("INSERT INTO fedis.membership_permissions SELECT id,'manage_follows',false FROM fedis.account_memberships WHERE account_id=$1").bind(alice).execute(&mut admin).await.unwrap();
+    send(&approve, 1, 401);
+    grant(&mut admin, alice, 5, "write").await;
+    send(&approve, 5, 403);
+    send(&unlocked, 5, 403);
 }

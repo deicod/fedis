@@ -93,6 +93,16 @@ action. Missing or inactive memberships deny access. An explicit denial
 can restrict an owner, but an allow cannot give another role owner powers.
 The owner workflow for changing exceptions is still pending.
 
+For local follows, [migration 0024](../migrations/0024_local_follows.sql)
+checks the same `manage_follows` rule inside the write using
+`permission_inputs` while holding the grant and membership locks.
+`POST /api/v1/accounts/:id/follow` creates a pending row for a locked
+profile and an active row otherwise. Profiles default to unlocked.
+`POST /api/v1/follow_requests/:id/authorize` activates only a pending
+request from that ID to the acting profile. Both require a user bearer
+with `write:follows`, `write` or `follow`. Readers must require
+`local_follows.active` for follower access.
+
 For example, Jo can edit the project profile while Sam can manage follows
 without reading direct messages.
 
