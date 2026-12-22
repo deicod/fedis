@@ -47,15 +47,18 @@ pub(crate) async fn recent(
     id: i64,
     token: &[u8],
     before: Option<i64>,
-    originals: bool,
+    exclude_boosts: bool,
+    media: bool,
 ) {
+    let originals = exclude_boosts || media;
     let _ = timeout(Duration::from_secs(10), async {
         let (uri, anchor): (String, Option<String>) =
-            sqlx::query_as("SELECT * FROM fedis.claim_history($1,$2,$3,$4)")
+            sqlx::query_as("SELECT * FROM fedis.claim_history($1,$2,$3,$4,$5)")
                 .bind(id)
                 .bind(token)
                 .bind(before.unwrap_or(0))
                 .bind(originals)
+                .bind(media)
                 .fetch_optional(&mut *connection(instance).await.ok()?)
                 .await
                 .ok()??;
@@ -79,7 +82,7 @@ pub(crate) async fn recent(
             actor,
             signer,
         }
-        .load(cursor, originals)
+        .load(cursor, originals, media)
         .await
     })
     .await;
@@ -107,7 +110,7 @@ impl History<'_> {
         .ok()
     }
 
-    async fn load(&self, mut cursor: Option<i64>, originals: bool) -> Option<()> {
+    async fn load(&self, mut cursor: Option<i64>, originals: bool, media: bool) -> Option<()> {
         let doc = self.read(&self.actor).await?;
         let collection = format!("{}/outbox", self.actor.as_str().trim_end_matches('/'));
         if doc["id"] != self.actor.as_str()
@@ -158,6 +161,7 @@ impl History<'_> {
                     && note["inReplyTo"].is_null()
                     && note["id"].as_str() == event.strip_suffix("/activity")
                 {
+                    let mut conn = connection(self.instance).await.ok()?;
                     let stored = sqlx::query_scalar::<_, Option<i64>>(
                         "SELECT fedis.profile_create($1,$2,$3,$4)",
                     )
@@ -165,9 +169,21 @@ impl History<'_> {
                     .bind(self.token)
                     .bind(self.actor.as_str())
                     .bind(activity.to_string())
-                    .fetch_one(&mut *connection(self.instance).await.ok()?)
+                    .fetch_one(&mut *conn)
                     .await;
-                    found |= matches!(stored, Ok(Some(_)));
+                    if let Ok(Some(id)) = stored {
+                        // Only documents accepted by the importer are shown
+                        // to the client. A raw attachment may be discarded.
+                        found |= !media || sqlx::query_scalar::<_, bool>(
+                            "SELECT NOT blocked AND jsonb_array_length(payload::jsonb->'media_attachments')>0
+                             FROM fedis.status_lookup($1,$2)",
+                        )
+                        .bind(id)
+                        .bind(self.token)
+                        .fetch_one(&mut *conn)
+                        .await
+                        .unwrap_or(false);
+                    }
                 } else if !originals
                     && activity["type"] == "Announce"
                     && let Some(src) = note.as_str().and_then(|s| discovery::endpoint(s).ok())

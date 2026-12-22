@@ -31,7 +31,10 @@ impl Scan {
     }
 }
 
-pub struct Request(Scan);
+pub struct Request {
+    scan: Scan,
+    limit: usize,
+}
 
 #[derive(Debug)]
 pub enum PageError<E> {
@@ -65,17 +68,29 @@ impl Request {
             *slot = Some(Cursor::new(n)?);
         }
         let limit = limit.map_or(20, Cursor::get);
-        (limit <= 40).then_some(Self(Scan {
-            above: min.max(since),
-            below: max,
-            ascending: min.is_some(),
+        (limit <= 40).then_some(Self {
+            scan: Scan {
+                above: min.max(since),
+                below: max,
+                ascending: min.is_some(),
+                limit: limit as usize,
+            },
             limit: limit as usize,
-        }))
+        })
     }
 
     /// Only plain descending requests can extend a remote history.
     pub(crate) fn history(&self) -> Option<Option<Cursor>> {
-        self.0.above.is_none().then_some(self.0.below)
+        self.scan.above.is_none().then_some(self.scan.below)
+    }
+
+    // A profile backfill can cross three 20-item outbox pages. Even a
+    // one-item client page must be able to scan past those filtered rows.
+    pub(crate) fn filtered_profile(mut self, filtered: bool) -> Self {
+        if filtered {
+            self.scan.limit = self.scan.limit.max(60_usize.div_ceil(MAX_BATCHES));
+        }
+        self
     }
 
     /// Fetch unique keys in scan order, including rejected rows as (key, None).
@@ -84,12 +99,12 @@ impl Request {
         self,
         mut fetch: impl AsyncFnMut(Scan) -> Result<Vec<(Cursor, Option<T>)>, E>,
     ) -> Result<Page<T>, PageError<E>> {
-        let mut scan = self.0;
+        let mut scan = self.scan;
         let mut page = Page {
-            items: Vec::with_capacity(scan.limit),
+            items: Vec::with_capacity(self.limit),
             newest: None,
             oldest: None,
-            limit: scan.limit,
+            limit: self.limit,
         };
         for _ in 0..MAX_BATCHES {
             if matches!((scan.above,scan.below),(Some(lo),Some(hi)) if lo >= hi) {

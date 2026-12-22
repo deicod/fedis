@@ -1989,7 +1989,7 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
     }
     {
         let requests = log.requests.lock().unwrap();
-        assert_eq!(requests.len(), 5);
+        assert_eq!(requests.len(), 7);
         assert!(
             requests
                 .iter()
@@ -2177,6 +2177,41 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
     let history = timeline(&format!("max_id={anchor}&limit=2"), true).await;
     assert_eq!(history[0]["uri"], format!("{ACTOR}/statuses/{earlier}"));
     assert_eq!(history[1]["uri"], share["id"]);
+    // Even after the regular timeline visited this cursor, the media tab
+    // must pass a page of text and an unusable document to reach a photo.
+    let text: Vec<_> = (30..40).rev().map(|n| note(n, public)).collect();
+    let mut plain = page(&format!("page=true&max_id={cursor}"), json!(text));
+    plain["next"] = json!(format!("{ACTOR}/outbox?max_id=30&page=true"));
+    put(
+        &format!("/users/bob/outbox?max_id={cursor}&page=true"),
+        ap,
+        plain,
+    );
+    let mut invalid = note(29, public);
+    invalid["object"]["attachment"] = json!([{"type":"Document","url":"not a URL"}]);
+    let mut skipped = page("page=true&max_id=30", json!([invalid]));
+    skipped["next"] = json!(format!("{ACTOR}/outbox?max_id=29&page=true"));
+    put("/users/bob/outbox?max_id=30&page=true", ap, skipped);
+    let mut photo = note(28, public);
+    photo["object"]["published"] = json!("2025-12-31T12:00:00Z");
+    photo["object"]["attachment"] =
+        json!([{"type":"Document","url":"https://peer.test/picture","name":"Photo"}]);
+    let mut previous = note(27, public);
+    previous["object"]["published"] = json!("2025-12-30T12:00:00Z");
+    previous["object"]["attachment"] = photo["object"]["attachment"].clone();
+    put(
+        "/users/bob/outbox?max_id=29&page=true",
+        ap,
+        page("page=true&max_id=29", json!([photo, previous])),
+    );
+    let media = format!("max_id={anchor}&only_media=true&limit=1");
+    let photos = timeline(&media, true).await;
+    assert_eq!(photos.as_array().unwrap().len(), 1);
+    assert_eq!(photos[0]["uri"], format!("{ACTOR}/statuses/28"));
+    assert_eq!(photos[0]["media_attachments"][0]["description"], "Photo");
+    let fetched = count();
+    assert_eq!(timeline(&media, true).await, photos);
+    assert_eq!(count(), fetched);
     // Only the simulated live delivery can enqueue a change or an alert.
     assert_eq!(
         sqlx::query_scalar::<_, i64>(

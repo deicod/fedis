@@ -69,12 +69,13 @@ CREATE TABLE fedis.profile_history (
     subject bigint REFERENCES fedis.remote_actors,
     anchor bigint NOT NULL,
     originals boolean NOT NULL,
+    media boolean NOT NULL,
     expires timestamptz NOT NULL,
-    PRIMARY KEY(subject,anchor,originals)
+    PRIMARY KEY(subject,anchor,originals,media)
 );
 REVOKE ALL ON fedis.profile_history FROM PUBLIC,fedis_runtime,fedis_operator;
 
-CREATE FUNCTION fedis.claim_history(target bigint, digest bytea, before_id bigint, notes_only boolean)
+CREATE FUNCTION fedis.claim_history(target bigint, digest bytea, before_id bigint, notes_only boolean, media_only boolean)
 RETURNS TABLE(actor text, object_uri text)
 LANGUAGE plpgsql STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 SET lock_timeout='500ms' AS $$
@@ -90,16 +91,14 @@ BEGIN
         IF NOT FOUND THEN RETURN; END IF;
     END IF;
     DELETE FROM fedis.profile_history h WHERE h.subject=target AND h.expires<=now();
-    IF notes_only AND EXISTS (SELECT FROM fedis.profile_history h
-        WHERE h.subject=target AND h.anchor=before_id AND NOT h.originals)
-        THEN RETURN; END IF;
-    INSERT INTO fedis.profile_history VALUES(target,before_id,notes_only,now()+interval '2 minutes')
+    -- A page usable for one filter may contain no matches for another.
+    INSERT INTO fedis.profile_history VALUES(target,before_id,notes_only,media_only,now()+interval '2 minutes')
         ON CONFLICT DO NOTHING;
     IF FOUND THEN RETURN NEXT; END IF;
 END
 $$;
-REVOKE ALL ON FUNCTION fedis.claim_history(bigint,bytea,bigint,boolean) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION fedis.claim_history(bigint,bytea,bigint,boolean) TO fedis_runtime;
+REVOKE ALL ON FUNCTION fedis.claim_history(bigint,bytea,bigint,boolean,boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION fedis.claim_history(bigint,bytea,bigint,boolean,boolean) TO fedis_runtime;
 
 -- Public profile history has an authenticated reader instead of an inbox
 -- recipient. Preserve the Announce identity used by record_reaction and
