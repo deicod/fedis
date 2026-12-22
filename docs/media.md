@@ -162,7 +162,7 @@ compatibility remain open.
 Poll with the uploading membership's current upload permission and
 `write:media` or `write`. Ready responses use versioned paths
 `/media/{id}/{version}/full` and `/media/{id}/{version}/preview`.
-Serving those files is M7-16.
+The same paths appear in published statuses and retained revisions.
 
 ## Mastodon client contract
 
@@ -227,6 +227,21 @@ Support a single byte range for seeking and bound the work per request.
   an eligible remote actor. An instance signature alone is insufficient.
   Never redirect to a [transferable storage URL](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html).
   Suppress original remote URLs in restricted client responses.
+
+For local files, Fedis checks the live grant before opening the object and
+again before returning headers. Use a bearer token with the upload scopes
+above for drafts or `read` or `read:statuses` for posts. Remote callers
+sign the exact request with their own actor key. An anonymous client
+receives 404 for protected media even if it retrieved the status with a
+token. The server uses `private, no-store` for all responses, including
+public files, until shared cache invalidation is available.
+
+GET and HEAD support `If-Match` and `If-None-Match` with a per-rendition
+ETag. GET accepts a single byte range, including open ends and suffixes,
+and a matching strong ETag in `If-Range`. An unsupported or unsatisfiable
+range returns 416 after authorization. HEAD ignores Range. Downloads
+share the four transfer slots with uploads and stream in 64 KiB chunks
+with a 60-second producer deadline.
 
 **Security difference.** Mastodon v5.0.4 [downloads remote media](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/concerns/remotable.rb#L10-L28)
 without [selecting a signing actor](https://github.com/mastodon/mastodon/blob/v5.0.4/app/lib/request.rb#L174-L189).

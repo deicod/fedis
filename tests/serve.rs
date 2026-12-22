@@ -5174,3 +5174,185 @@ async fn post_media_revisions() {
         "edited"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn authorized_media_reads() {
+    use actpub_httpsig::{CavageSigner, RsaBits, SigningKey};
+    use fedis::media::{Storage, Store};
+    use std::{os::unix::fs::PermissionsExt, time::SystemTime};
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, server, mut db, [alice, bob, _]) = local_accounts().await;
+    drop(server);
+    let root = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let store = Store::open(root.path()).unwrap();
+    let _server = wait_for_server(configured(
+        &cluster.address(5432),
+        "one.test",
+        "serve",
+        &[
+            ("FEDIS_MEDIA_ROOT", root.path().to_str().unwrap()),
+            ("FEDIS_ACTOR_KEY", &"ab".repeat(32)),
+        ],
+    ));
+    grant(&mut db, alice, 1, "write").await;
+    grant(&mut db, bob, 2, "read:statuses").await;
+    sqlx::query(
+        "UPDATE fedis.user_tokens SET scopes=ARRAY['read','write'] WHERE scopes=ARRAY['write']",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        let id:i64=sqlx::query_scalar("INSERT INTO fedis.media(account_id,uploader,kind,state) SELECT account_id,id,'image','ready' FROM fedis.account_memberships WHERE account_id=$1 RETURNING id").bind(alice).fetch_one(&mut db).await.unwrap();
+        for (variant, bytes) in [("full", "123456789"), ("preview", "tiny")] {
+            let file = store.write(Storage::Durable, bytes.as_bytes(), 20).unwrap();
+            sqlx::query("INSERT INTO fedis.media_files(object_key,media_id,version,rendition,byte_count,content_type) VALUES($1,$2,1,$3,$4,'image/png')").bind(file.key.as_str()).bind(id).bind(variant).bind(bytes.len() as i64).execute(&mut db).await.unwrap();
+        }
+    }
+    let request = |method: &str, path: &str, auth: &str, extra: &str, status: u16, body: &str| {
+        let mut socket = TcpStream::connect(HTTP).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(
+            socket,
+            "{method} {path} HTTP/1.1\r\nHost: one.test\r\n{auth}{extra}Connection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        let (headers, got) = response.split_once("\r\n\r\n").unwrap();
+        assert!(
+            headers.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        assert_eq!(got, body);
+        assert!(headers.contains("cache-control: private, no-store"));
+        if status == 404 {
+            for name in ["etag:", "content-range:", "location:", "accept-ranges:"] {
+                assert!(!headers.contains(name));
+            }
+        }
+        headers.to_string()
+    };
+    let owner = format!("Authorization: Bearer {:064x}\r\n", 1);
+    let reader = format!("Authorization: Bearer {:064x}\r\n", 2);
+    let full = "/media/1/1/full";
+    let preview = "/media/1/1/preview";
+    let range = "Range: bytes=2-4\r\n";
+    request("GET", full, "", range, 404, "");
+    request("HEAD", preview, &reader, "", 404, "");
+    request("GET", preview, &owner, "", 200, "tiny");
+    request("GET", "/media/1/1/input", &owner, "", 404, "");
+    let publish = |visibility: &str, id: u8| {
+        let response = post_with_headers(
+            "/api/v1/statuses",
+            "application/json",
+            &format!(r#"{{"status":"one","visibility":"{visibility}","media_ids":["{id}"]}}"#),
+            &owner,
+        );
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        serde_json::from_str::<serde_json::Value>(response.split_once("\r\n\r\n").unwrap().1)
+            .unwrap()
+    };
+    publish("public", 2);
+    request("GET", "/media/2/1/full", "", "", 200, "123456789");
+    let post = publish("private", 1);
+    let headers = request("HEAD", full, &owner, "", 200, "");
+    for name in [
+        "content-length: 9",
+        "content-type: image/png",
+        "x-content-type-options: nosniff",
+        "accept-ranges: bytes",
+    ] {
+        assert!(headers.contains(name), "{headers}");
+    }
+    let tag = headers
+        .split_once("etag: ")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap();
+    let cond = format!("If-None-Match: W/{tag}\r\n");
+    request("GET", full, &owner, &cond, 304, "");
+    request("GET", full, "", &cond, 404, "");
+    request("GET", full, &reader, range, 404, "");
+    request("GET", full, &owner, "Range: bytes=-2\r\n", 206, "89");
+    request(
+        "GET",
+        full,
+        &owner,
+        "Range: bytes=7-\r\nIf-Range: \"old\"\r\n",
+        200,
+        "123456789",
+    );
+    for bad in ["9-", "1-2,4-5", "-0"] {
+        assert!(
+            request(
+                "GET",
+                full,
+                &owner,
+                &format!("Range: bytes={bad}\r\n"),
+                416,
+                ""
+            )
+            .contains("content-range: bytes */9")
+        );
+    }
+    let mut signed = vec![];
+    for (actor, name) in [
+        ("https://peer.test/users/sam", "sam"),
+        ("https://peer.test/actor", "instance"),
+    ] {
+        let key = SigningKey::generate_rsa(RsaBits::Rsa2048).unwrap();
+        let kid = format!("{actor}#key");
+        sqlx::query(
+            "SELECT fedis.cache_actor($1,$2,'peer.test',$3,$4,'https://peer.test/inbox',null)",
+        )
+        .bind(actor)
+        .bind(name)
+        .bind(&kid)
+        .bind(key.verifying_key().to_pem())
+        .execute(&mut db)
+        .await
+        .unwrap();
+        let date = httpdate::fmt_http_date(SystemTime::now());
+        let mut req = axum::http::Request::builder()
+            .uri(full)
+            .header("host", "one.test")
+            .header("date", &date)
+            .body(axum::body::Bytes::new())
+            .unwrap();
+        CavageSigner::new(&key, &kid)
+            .with_headers(vec!["host", "date", "(request-target)"])
+            .sign(&mut req)
+            .unwrap();
+        signed.push(format!(
+            "Date: {date}\r\nSignature: {}\r\n",
+            req.headers()["signature"].to_str().unwrap()
+        ));
+    }
+    sqlx::query("INSERT INTO fedis.local_follows(follower,followed,active) SELECT id,$1,true FROM fedis.accounts WHERE username='sam' OR id=$2").bind(alice).bind(bob).execute(&mut db).await.unwrap();
+    for auth in [&signed[0], &reader] {
+        assert!(
+            request("GET", full, auth, range, 206, "345").contains("content-range: bytes 2-4/9")
+        );
+    }
+    request("GET", preview, &reader, "", 200, "tiny");
+    request("GET", full, &signed[1], range, 404, "");
+    sqlx::query("DELETE FROM fedis.local_follows")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    for auth in [&signed[0], &reader] {
+        request("GET", full, auth, range, 404, "");
+    }
+    request("GET", preview, &reader, "", 404, "");
+    status_http::mutate("DELETE", post["id"].as_str().unwrap(), 1, "", &[200]);
+    request("GET", full, &owner, range, 404, "");
+    request("HEAD", preview, &owner, "", 404, "");
+    request("GET", full, &owner, &cond, 404, "");
+}

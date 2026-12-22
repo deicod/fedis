@@ -177,7 +177,7 @@ pub async fn serve_with_factors(
     let health = get(|| async { "OK" }).head(reject).fallback(reject);
     let ready = get(readiness).head(reject).fallback(reject);
     let instance = get(discovery).head(reject).fallback(reject);
-    let federation = incoming::routes(pool.clone(), domain.clone())?;
+    let (federation, _verifier) = incoming::routes(pool.clone(), domain.clone())?;
     let (stop, stopping) = tokio::sync::watch::channel(());
     use statuses::interactions::{change, saved};
     let app = Router::new().route("/api/v2/instance", instance);
@@ -192,6 +192,10 @@ pub async fn serve_with_factors(
         )
         .route("/api/v1/media", axum::routing::post(uploads::create))
         .route("/api/v2/media", axum::routing::post(uploads::create))
+        .route(
+            "/media/{id}/{version}/{variant}",
+            get(uploads::files::serve).layer(axum::Extension(_verifier)),
+        )
         .layer(axum::Extension(uploads::Service::configured()?));
     let app = app
         .route(
