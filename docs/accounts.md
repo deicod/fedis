@@ -153,6 +153,23 @@ before the owner confirms it.
   roles and overrides, and the time. Keep that history independent of active
   membership rows.
 
+### Changing a current membership
+
+[Migration 0010](../migrations/0010_membership_changes.sql) exposes
+`fedis.change_membership(proof_digest, account_id, target_membership_id, operation)`
+to the runtime at Read Committed. Only test fixtures issue the single-use
+membership-bound proofs until M3-08. Authentication must be less than five
+minutes old after locking. Changes require `manage_memberships` and any
+change involving ownership also requires `transfer_ownership`.
+
+Use `editor`, `manager` or `owner` to change roles and `remove` to end
+membership. A `transfer` promotes an active non-owner before moving the
+initiator to manager. An active owner must remain. Owners with explicit
+denials need another owner to change their role, since clearing their own
+exceptions could elevate their access. Each changed membership gets a
+private `membership_history` entry. Role changes discard outstanding proofs
+and overrides. Grant invalidation follows in M3-16.
+
 ## What a Mastodon client sees
 
 Mastodon v5.0.4 [links a user to one account](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/user.rb#L71)

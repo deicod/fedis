@@ -185,3 +185,150 @@ async fn provisioning_and_shared_profiles() {
             .unwrap()
     );
 }
+
+async fn change(
+    db: &mut PgConnection,
+    proof: u8,
+    target: i64,
+    operation: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT fedis.change_membership($1, 65536, $2, $3)")
+        .bind(vec![proof; 32])
+        .bind(target)
+        .bind(operation)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
+async fn serialized_membership_changes() {
+    let cluster = Cluster::start(19);
+    let mut admin = connect(&cluster.primary()).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE ROLE fedis_migrator LOGIN;
+         CREATE ROLE fedis_runtime LOGIN;
+         CREATE ROLE fedis_operator NOLOGIN;
+         CREATE SCHEMA fedis AUTHORIZATION fedis_migrator;",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    migrate(&cluster.primary().username("fedis_migrator"), "one.test")
+        .await
+        .unwrap();
+    let options = cluster.primary().username("fedis_runtime");
+    let mut a = connect(&options).await.unwrap();
+    let mut b = connect(&options).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO fedis.account_ids VALUES (65536,'https://one.test/users/team');
+         INSERT INTO fedis.accounts VALUES (65536,'local','team');
+         INSERT INTO fedis.users(email,state) VALUES ('a@one.test','active'),('b@one.test','active');
+         INSERT INTO fedis.account_memberships(account_id,user_id,role)
+            VALUES (65536,1,'owner'), (65536,2,'editor');
+         INSERT INTO fedis.membership_permissions VALUES (2,'read_direct',true);
+         INSERT INTO fedis.owner_proofs VALUES
+            (decode(repeat('01',32),'hex'),1,clock_timestamp()),
+            (decode(repeat('02',32),'hex'),1,clock_timestamp()-interval '5 minutes'),
+            (decode(repeat('03',32),'hex'),2,clock_timestamp());"
+    ).execute(&mut admin).await.unwrap();
+
+    assert!(
+        sqlx::query("INSERT INTO fedis.owner_proofs VALUES ($1,1,now())")
+            .bind(vec![0u8; 32])
+            .execute(&mut a)
+            .await
+            .is_err()
+    );
+    for (proof, target, op) in [
+        (0, 2, "owner"),
+        (2, 2, "owner"),
+        (3, 2, "owner"),
+        (1, 1, "remove"),
+        (1, 1, "editor"),
+    ] {
+        assert!(change(&mut a, proof, target, op).await.is_err());
+    }
+    sqlx::query("INSERT INTO fedis.membership_permissions VALUES (1,'read_direct',false)")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert!(change(&mut a, 1, 2, "transfer").await.is_err());
+    sqlx::query("DELETE FROM fedis.membership_permissions WHERE membership_id=1")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+
+    // Fail on the second half of a transfer, after the successor was promoted.
+    sqlx::query(
+        "ALTER TABLE fedis.account_memberships ADD CONSTRAINT fail CHECK(role <> 'manager')",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    assert!(change(&mut a, 1, 2, "transfer").await.is_err());
+    assert!(allows(&mut a, 2, 2, 65536, "read_direct").await.unwrap());
+    assert!(!allows(&mut a, 2, 2, 65536, "invite").await.unwrap());
+    sqlx::query("ALTER TABLE fedis.account_memberships DROP CONSTRAINT fail")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    change(&mut a, 1, 2, "transfer").await.unwrap();
+    assert!(allows(&mut a, 2, 2, 65536, "invite").await.unwrap());
+    assert!(!allows(&mut a, 1, 1, 65536, "invite").await.unwrap());
+    assert!(sqlx::query_scalar::<_,bool>(
+        "SELECT count(*)=2 AND bool_or(membership_id=2 AND old_role='editor' AND new_role='owner'
+          AND old_overrides='{\"read_direct\":true}' AND new_overrides='{}')
+          AND NOT EXISTS (SELECT FROM fedis.membership_permissions)
+          FROM fedis.membership_history"
+    ).fetch_one(&mut admin).await.unwrap());
+
+    sqlx::query("INSERT INTO fedis.owner_proofs VALUES ($1,2,now())")
+        .bind(vec![4u8; 32])
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    change(&mut a, 4, 1, "owner").await.unwrap();
+    assert!(change(&mut a, 4, 1, "remove").await.is_err());
+    sqlx::raw_sql(
+        "INSERT INTO fedis.owner_proofs VALUES
+        (decode(repeat('05',32),'hex'),1,now()),(decode(repeat('06',32),'hex'),2,now())",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let (left, right) = tokio::join!(
+        change(&mut a, 5, 1, "editor"),
+        change(&mut b, 6, 2, "editor")
+    );
+    assert_ne!(left.is_ok(), right.is_ok());
+    let (removed, owner_proof) = if left.is_ok() { (1, 6) } else { (2, 5) };
+    assert!(
+        allows(&mut a, 3 - removed, 3 - removed, 65536, "invite")
+            .await
+            .unwrap()
+    );
+    change(&mut a, owner_proof, removed, "remove")
+        .await
+        .unwrap();
+    assert!(
+        !allows(&mut a, removed, removed, 65536, "upload_media")
+            .await
+            .unwrap()
+    );
+    let replacement:i64 = sqlx::query_scalar("INSERT INTO fedis.account_memberships(account_id,user_id,role) VALUES (65536,$1,'editor') RETURNING id")
+        .bind(removed).fetch_one(&mut admin).await.unwrap();
+    assert_ne!(replacement, removed);
+    assert!(
+        !allows(&mut a, removed, removed, 65536, "upload_media")
+            .await
+            .unwrap()
+    );
+    assert!(
+        allows(&mut a, removed, replacement, 65536, "upload_media")
+            .await
+            .unwrap()
+    );
+    assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS (SELECT FROM fedis.membership_history WHERE membership_id=$1 AND new_role IS NULL AND actor_user_id<>user_id)").bind(removed).fetch_one(&mut admin).await.unwrap());
+}
