@@ -119,6 +119,16 @@ impl Device {
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19, Python 3 and openssl"]
 async fn verified_passkeys() {
+    run(false).await
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19, Python 3 and openssl"]
+async fn security_keys() {
+    run(true).await
+}
+
+async fn run(keys: bool) {
     let cluster = support::Cluster::start(19);
     let mut admin = connect(&cluster.primary()).await.unwrap();
     sqlx::raw_sql("CREATE ROLE fedis_migrator LOGIN; CREATE ROLE fedis_runtime LOGIN; CREATE ROLE fedis_operator LOGIN; CREATE SCHEMA fedis AUTHORIZATION fedis_migrator;").execute(&mut admin).await.unwrap();
@@ -150,6 +160,7 @@ async fn verified_passkeys() {
             mail,
             operator,
             admin,
+            keys,
         ))
     })
     .await
@@ -162,6 +173,7 @@ async fn exercise_passkeys(
     mail: LocalMail,
     mut operator: PgConnection,
     mut admin: PgConnection,
+    keys: bool,
 ) {
     let email = "alex@fedis.test";
     let alex = provision(&mut operator, email, "alex").await.unwrap();
@@ -249,6 +261,9 @@ async fn exercise_passkeys(
         .unwrap();
     clients.finish(0, &assertion, 403);
     owner.login(&mut clients, 0);
+    if keys {
+        return key_checks(&mut clients, email, &mut owner, &mut admin).await;
+    }
     password_checks(port, &mut clients, &mut admin, email).await;
     let add = json!({"action":"register","email":email});
     let (_, extra) = Device::register(clients.post(0, add.clone(), 200), true);
@@ -440,4 +455,83 @@ fn current_code(app: &totp_rs::TOTP) -> String {
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
+}
+
+fn touch(device: &mut Device, mut options: Value) -> Value {
+    let pk = &mut options["publicKey"];
+    assert_eq!(pk["userVerification"], "preferred");
+    pk["userVerification"] = json!("discouraged");
+    json!(
+        device
+            .token
+            .do_authentication(
+                ORIGIN.parse().unwrap(),
+                serde_json::from_value(options).unwrap()
+            )
+            .unwrap()
+    )
+}
+
+async fn key_checks(
+    clients: &mut Browsers,
+    email: &str,
+    owner: &mut Device,
+    admin: &mut PgConnection,
+) {
+    let password = "a café by the sea ";
+    let stage = json!({"action":"stage","password":password});
+    let verify = json!({"action":"verify","email":email,"password":password});
+    let enroll = json!({"action":"register_key"});
+    let login = json!({"action":"use_key"});
+    clients.post(0, enroll.clone(), 403);
+    clients.post(0, stage, 204);
+    clients.post(1, enroll.clone(), 403);
+    let mut options = clients.post(0, enroll, 200);
+    let selection = &mut options["publicKey"]["authenticatorSelection"];
+    assert_eq!(selection["userVerification"], "preferred");
+    selection["userVerification"] = json!("discouraged");
+    let mut token = SoftPasskey::new(false);
+    let reg = json!(
+        token
+            .do_registration(
+                ORIGIN.parse().unwrap(),
+                serde_json::from_value(options).unwrap()
+            )
+            .unwrap()
+    );
+    let mut device = Device {
+        token,
+        handle: owner.handle.clone(),
+        id: reg["rawId"].clone(),
+    };
+    let proof = clients.post(0, json!({"action":"finish","credential":reg}), 200);
+    clients.post(1, verify.clone(), 403);
+    clients.finish(0, &touch(&mut device, proof), 204);
+    clients.post(1, login.clone(), 403);
+    let assertion = device.assertion(clients, 1, ORIGIN, "fedis.test", false);
+    clients.finish(1, &assertion, 403);
+    clients.post(1, verify.clone(), 202);
+    let mut options = clients.post(1, login.clone(), 200);
+    assert_eq!(options["publicKey"]["allowCredentials"][0]["id"], device.id);
+    options["publicKey"]["allowCredentials"][0]["id"] = owner.id.clone();
+    clients.finish(1, &touch(owner, options), 403);
+    let expired = touch(&mut device, clients.post(1, login.clone(), 200));
+    sqlx::query(
+        "UPDATE fedis.browser_sessions SET pending_until=now() WHERE pending_user IS NOT NULL",
+    )
+    .execute(&mut *admin)
+    .await
+    .unwrap();
+    clients.finish(1, &expired, 403);
+    clients.post(1, verify.clone(), 202);
+    let stale = touch(&mut device, clients.post(1, login.clone(), 200));
+    clients.post(1, verify, 202);
+    clients.finish(1, &stale, 403);
+    let before = clients.token(1);
+    let assertion = touch(&mut device, clients.post(1, login, 200));
+    clients.finish(0, &assertion, 403);
+    clients.finish(1, &assertion, 204);
+    assert_ne!(before, clients.token(1));
+    clients.finish(1, &assertion, 403);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM fedis.browser_sessions WHERE method='password_key' AND pending_user IS NULL").fetch_one(admin).await.unwrap(),1);
 }

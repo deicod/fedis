@@ -1,4 +1,4 @@
-//! Verified, discoverable credentials. Only the server serializes ceremony
+//! Discoverable passkeys and password second factors. Only the server serializes ceremony
 //! state, and only to a short-lived PostgreSQL row tied to the session.
 use crate::{Instance, database::applications::random_value, session};
 use axum::{
@@ -100,6 +100,8 @@ enum Request {
         confirmation: Option<String>,
     },
     Login,
+    RegisterKey,
+    UseKey,
     Finish {
         credential: Value,
     },
@@ -179,6 +181,44 @@ pub(super) async fn handle(
             selection["requireResidentKey"] = json!(true);
             (options, Some(user), serialized(&state)?)
         }
+        Request::RegisterKey | Request::UseKey => {
+            let enrolling = matches!(request, Request::RegisterKey);
+            let ctx = security_context(&mut tx, &digest, enrolling).await?;
+            service.starts.admit(&ctx.handle)?;
+            let (options, state) = if enrolling {
+                if ctx.exclusions.len() >= 10 {
+                    return Err(DENIED);
+                }
+                let (options, state) = service
+                    .rp
+                    .start_securitykey_registration(
+                        ctx.handle.parse().map_err(|_| DENIED)?,
+                        &ctx.login,
+                        &ctx.login,
+                        Some(ctx.exclusions),
+                        None,
+                        None,
+                    )
+                    .map_err(|_| DENIED)?;
+                (json!(options), SecurityState::Register(state))
+            } else {
+                if ctx.materials.is_empty() {
+                    return Err(DENIED);
+                }
+                let keys = ctx
+                    .materials
+                    .iter()
+                    .map(|m| serde_json::from_str(m))
+                    .collect::<Result<Vec<SecurityKey>, _>>()
+                    .map_err(|_| DENIED)?;
+                let (options, state) = service
+                    .rp
+                    .start_securitykey_authentication(&keys)
+                    .map_err(|_| DENIED)?;
+                (json!(options), SecurityState::Login(state, ctx.materials))
+            };
+            (options, Some(ctx.person), state.encode()?)
+        }
         Request::Login => {
             service.starts.admit("")?;
             let (options, state) = service
@@ -200,6 +240,9 @@ pub(super) async fn handle(
             // any counter, factor or session changes made by verification.
             let mut attempt = tx.begin().await.map_err(|_| UNAVAILABLE)?;
             let result = match person {
+                Some(user) if state.starts_with("key:") => {
+                    finish_key(&mut attempt, &instance, &id, user, &state[4..], credential).await
+                }
                 Some(user) => {
                     register(
                         &mut attempt,
@@ -293,12 +336,7 @@ async fn login(
     state: &str,
     credential: Value,
 ) -> Result<Response, StatusCode> {
-    let response: PublicKeyCredential = serde_json::from_value(credential).map_err(|_| DENIED)?;
-    let client: Value =
-        serde_json::from_slice(&response.response.client_data_json).map_err(|_| DENIED)?;
-    if response.type_ != "public-key" || client["crossOrigin"] == true {
-        return Err(DENIED);
-    }
+    let response = assertion(credential)?;
     let (handle, credential_id) = service
         .rp
         .identify_discoverable_authentication(&response)
@@ -332,5 +370,157 @@ async fn login(
     let rotated = session::authenticate(db, id, user, session::Authentication::VerifiedPasskey)
         .await?
         .ok_or(DENIED)?;
+    Ok((DONE, [(header::SET_COOKIE, session::cookie(&rotated))]).into_response())
+}
+
+fn assertion(credential: Value) -> Result<PublicKeyCredential, StatusCode> {
+    let response: PublicKeyCredential = serde_json::from_value(credential).map_err(|_| DENIED)?;
+    let client: Value =
+        serde_json::from_slice(&response.response.client_data_json).map_err(|_| DENIED)?;
+    if response.type_ != "public-key" || client["crossOrigin"] == true {
+        return Err(DENIED);
+    }
+
+    Ok(response)
+}
+
+struct SecurityContext {
+    person: i64,
+    login: String,
+    handle: String,
+    exclusions: Vec<Vec<u8>>,
+    materials: Vec<String>,
+}
+
+async fn security_context(
+    db: &mut PgConnection,
+    digest: &[u8],
+    enrolling: bool,
+) -> Result<SecurityContext, StatusCode> {
+    let (person, login, handle, exclusions, materials) =
+        sqlx::query_as("SELECT * FROM fedis.security_context($1,$2)")
+            .bind(digest)
+            .bind(enrolling)
+            .fetch_optional(db)
+            .await
+            .map_err(|_| UNAVAILABLE)?
+            .ok_or(DENIED)?;
+    Ok(SecurityContext {
+        person,
+        login,
+        handle,
+        exclusions,
+        materials,
+    })
+}
+
+#[derive(Serialize, Deserialize)]
+enum SecurityState {
+    Register(SecurityKeyRegistration),
+    Confirm(SecurityKeyAuthentication, Box<SecurityKey>),
+    Login(SecurityKeyAuthentication, Vec<String>),
+}
+impl SecurityState {
+    fn encode(&self) -> Result<String, StatusCode> {
+        // Distinguish from the existing untagged JSON passkey ceremonies.
+        Ok(format!("key:{}", serialized(self)?))
+    }
+}
+
+async fn finish_key(
+    db: &mut PgConnection,
+    instance: &Instance,
+    id: &str,
+    user: i64,
+    state: &str,
+    credential: Value,
+) -> Result<Response, StatusCode> {
+    let service = &instance.passkeys;
+    let digest = session::digest(id);
+    let state: SecurityState = serde_json::from_str(state).map_err(|_| DENIED)?;
+    let enrolling = !matches!(state, SecurityState::Login(..));
+    let ctx = security_context(db, &digest, enrolling).await?;
+    if ctx.person != user {
+        return Err(DENIED);
+    }
+    service.assertions.admit(&ctx.handle)?;
+    let (auth, mut key, response) = match state {
+        SecurityState::Register(reg) => {
+            let response: RegisterPublicKeyCredential =
+                serde_json::from_value(credential).map_err(|_| DENIED)?;
+            let key = service
+                .rp
+                .finish_securitykey_registration(&response, &reg)
+                .map_err(|_| DENIED)?;
+            if response.type_ != "public-key" || &response.raw_id != key.cred_id() {
+                return Err(DENIED);
+            }
+            // Registration without attestation needs a signature before activation.
+            let (options, auth) = service
+                .rp
+                .start_securitykey_authentication(std::slice::from_ref(&key))
+                .map_err(|_| DENIED)?;
+            sqlx::query("SELECT fedis.start_ceremony($1,$2,$3,$4)")
+                .bind(&digest)
+                .bind(user)
+                .bind(&instance.domain)
+                .bind(SecurityState::Confirm(auth, Box::new(key)).encode()?)
+                .execute(db)
+                .await
+                .map_err(|_| UNAVAILABLE)?;
+            return Ok(([(header::CACHE_CONTROL, "no-store")], Json(options)).into_response());
+        }
+        SecurityState::Confirm(auth, key) => (auth, *key, assertion(credential)?),
+        SecurityState::Login(auth, materials) => {
+            let response = assertion(credential)?;
+            // Reject a removed or changed credential, including a newer counter.
+            let key = materials
+                .iter()
+                .filter(|m| ctx.materials.contains(m))
+                .filter_map(|m| serde_json::from_str::<SecurityKey>(m).ok())
+                .find(|key| key.cred_id() == &response.raw_id)
+                .ok_or(DENIED)?;
+            (auth, key, response)
+        }
+    };
+    let verified = service
+        .rp
+        .finish_securitykey_authentication(&response, &auth)
+        .map_err(|_| DENIED)?;
+    let changed = key.update_credential(&verified).ok_or(DENIED)?;
+    if enrolling {
+        let saved: bool = sqlx::query_scalar("SELECT fedis.store_security_key($1,$2,$3,$4)")
+            .bind(&digest)
+            .bind(user)
+            .bind(key.cred_id())
+            .bind(serialized(&key)?)
+            .fetch_one(db)
+            .await
+            .map_err(|_| DENIED)?;
+        if !saved {
+            return Err(DENIED);
+        }
+        return Ok(DONE.into_response());
+    }
+    if changed {
+        sqlx::query("SELECT fedis.update_passkey($1,$2,$3)")
+            .bind(user)
+            .bind(key.cred_id())
+            .bind(serialized(&key)?)
+            .execute(&mut *db)
+            .await
+            .map_err(|_| DENIED)?;
+    }
+    if security_context(db, &digest, false).await?.person != user {
+        return Err(DENIED);
+    }
+    let rotated = session::authenticate(
+        db,
+        id,
+        user,
+        session::Authentication::PasswordAndSecurityKey,
+    )
+    .await?
+    .ok_or(DENIED)?;
     Ok((DONE, [(header::SET_COOKIE, session::cookie(&rotated))]).into_response())
 }
