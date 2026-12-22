@@ -34,6 +34,8 @@ struct Log {
     dials: Mutex<Vec<SocketAddr>>,
     requests: Mutex<Vec<http::Request<Bytes>>>,
     stalled: Notify,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    resume: Notify,
 }
 
 struct Fixture {
@@ -156,6 +158,24 @@ async fn respond(
                 == 1 =>
         {
             return Err(io::ErrorKind::ConnectionReset.into());
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        "/picture" | "/pause" | "/icon" => {
+            if path == "/pause" {
+                log.stalled.notify_one();
+                log.resume.notified().await;
+            }
+            // The input MIME is deliberately untrusted.
+            response = response.header(header::CONTENT_TYPE, "text/html");
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(5, 3)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            png.into_inner().into()
+        }
+        "/removed" => {
+            response = response.status(410);
+            Bytes::new()
         }
         "/stall" => {
             log.stalled.notify_one();

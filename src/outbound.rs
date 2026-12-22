@@ -149,7 +149,14 @@ impl Transport {
             .await
     }
 
-    async fn send_checked<F: Future<Output = Result<(), Error>>>(
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn permits_media(&self, actor: &Url, source: &Url) -> bool {
+        self.policy
+            .try_read()
+            .is_ok_and(|policy| policy.check(actor, source, Operation::Media).is_ok())
+    }
+
+    pub(crate) async fn send_checked<F: Future<Output = Result<(), Error>>>(
         &self,
         actor: &Url,
         operation: Operation,
@@ -188,7 +195,9 @@ impl Transport {
                 if !response.status().is_redirection() {
                     return Ok(response);
                 }
-                if hop == MAX_REDIRECTS
+                // Cache access must remain tied to the exact screened media source.
+                if operation == Operation::Media
+                    || hop == MAX_REDIRECTS
                     || !matches!(request, Request::Get { .. })
                     || !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308)
                 {
@@ -232,7 +241,7 @@ impl Transport {
         }
         let name = ServerName::try_from(host.to_owned()).map_err(|_| Error::Denied)?;
         let slot = Slot::reserve(&self.active, host, port)?;
-        let outgoing = build(request, url, format).await?;
+        let outgoing = build(request, url, format, operation).await?;
 
         // Keep the reservation in blocking work, even if its caller times out.
         let resolve = self.resolve.clone();
@@ -334,6 +343,7 @@ async fn build(
     request: &Request,
     url: &Url,
     format: SignatureFormat,
+    operation: Operation,
 ) -> Result<http::Request<Full<Bytes>>, Error> {
     let (method, body) = match request {
         Request::Post { body, .. } => (Method::POST, body.clone()),
@@ -361,7 +371,14 @@ async fn build(
                 .map_err(|_| Error::InvalidRequest);
         }
         Request::SignedGet { signer } => {
-            builder = builder.header(header::ACCEPT, discovery::ACCEPT);
+            builder = builder.header(
+                header::ACCEPT,
+                if operation == Operation::Media {
+                    "*/*"
+                } else {
+                    discovery::ACCEPT
+                },
+            );
             signer
         }
         Request::Post { signer, .. } => {

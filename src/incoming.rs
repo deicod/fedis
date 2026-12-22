@@ -46,7 +46,7 @@ pub(crate) struct Service {
     domain: String,
     require_signature: bool,
     wrapping_key: Zeroizing<[u8; 32]>,
-    transport: Transport,
+    pub(crate) transport: Transport,
     capacity: Semaphore,
     refreshes: Mutex<HashMap<String, Arc<AsyncMutex<Refresh>>>>,
 }
@@ -93,7 +93,7 @@ pub(crate) fn router(
     build(pool, domain, wrapping_key, require_signature, transport).0
 }
 
-fn build(
+pub(crate) fn build(
     pool: PgPool,
     domain: String,
     wrapping_key: Zeroizing<[u8; 32]>,
@@ -132,6 +132,18 @@ async fn handle(State(service): State<Arc<Service>>, request: Request<Body>) -> 
 }
 
 impl Service {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) async fn sign_media_as(&self, actor: &str) -> Result<actors::Signer, StatusCode> {
+        let mut db = self.pool.acquire().await.map_err(|_| BUSY)?;
+        crate::database::check_session(&mut db, &self.domain)
+            .await
+            .map_err(|_| BUSY)?;
+        actors::Signer::load(&mut db, actor, &self.wrapping_key)
+            .await
+            .map_err(|_| BUSY)?
+            .ok_or(BUSY)
+    }
+
     async fn process(&self, request: Request<Body>) -> Result<Response, StatusCode> {
         let _slot = self.capacity.try_acquire().map_err(|_| BUSY)?;
         let (request, proof) = self.verify(request).await?;

@@ -3,6 +3,9 @@ use axum::http::{Method, Request};
 use sha2::{Digest, Sha256};
 use std::ops::Range;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod remote;
+
 const MISSING: Status = Status::NOT_FOUND;
 type FileInfo = (String, i64, String);
 
@@ -13,8 +16,8 @@ pub(crate) async fn serve(
     Path((id, version, variant)): Path<(String, String, String)>,
     request: Request<Body>,
 ) -> Response {
+    let remote = id.starts_with('r');
     let read = async {
-        let id = id.parse::<i64>().map_err(|_| MISSING)?;
         let version = version.parse::<i64>().map_err(|_| MISSING)?;
         if !matches!(variant.as_str(), "full" | "preview") {
             return Err(MISSING);
@@ -22,9 +25,13 @@ pub(crate) async fn serve(
         let head = request.method() == Method::HEAD;
         let headers = request.headers().clone();
         let signed = headers.contains_key("signature") || headers.contains_key("signature-input");
+        if signed && remote {
+            return Err(MISSING);
+        }
         let signer = if signed {
             Some(
                 verifier
+                    .as_ref()
                     .ok_or(MISSING)?
                     .media_signer(request)
                     .await
@@ -41,7 +48,27 @@ pub(crate) async fn serve(
                     .ok_or(MISSING)
             })
             .transpose()?;
-        let lookup = || async {
+        let admit = || service.slots.clone().try_acquire_owned().map_err(|_| BUSY);
+        // Bound both workers and waiters before approaching the remote cache.
+        let reserved = remote.then(admit).transpose()?;
+        let lookup = async |_fetch: bool| {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if let Some(source) = id.strip_prefix('r') {
+                let (post, position) = source.split_once('-').ok_or(MISSING)?;
+                return remote::Read {
+                    instance: &instance,
+                    federation: verifier.as_deref().ok_or(BUSY)?,
+                    store: service.store.as_ref().ok_or(BUSY)?,
+                    post: post.parse().map_err(|_| MISSING)?,
+                    position: position.parse().map_err(|_| MISSING)?,
+                    revision: version,
+                    small: variant == "preview",
+                    digest: digest.as_ref().map(|d| d.as_slice()),
+                }
+                .resolve(_fetch)
+                .await;
+            }
+            let id = id.parse::<i64>().map_err(|_| MISSING)?;
             sqlx::query_as::<_, FileInfo>("SELECT * FROM fedis.media_read($1,$2,$3,$4,$5)")
                 .bind(id)
                 .bind(version)
@@ -53,7 +80,7 @@ pub(crate) async fn serve(
                 .map_err(|_| BUSY)?
                 .ok_or(MISSING)
         };
-        let info = lookup().await?;
+        let info = lookup(true).await?;
         let (key, size, mime) = &info;
         if !matches!(
             mime.as_str(),
@@ -63,17 +90,24 @@ pub(crate) async fn serve(
             return Err(MISSING);
         }
         let size = *size as u64;
-        let tag = format!("\"{id}-{version}-{variant}\"");
+        let tag = if remote {
+            format!("\"{}\"", hex::encode(Sha256::digest(key.as_bytes())))
+        } else {
+            format!("\"{id}-{version}-{variant}\"")
+        };
         let (status, span) = selection(&headers, head, &tag, size);
-        let store = service.store.ok_or(BUSY)?;
-        let slot = service.slots.try_acquire_owned().map_err(|_| BUSY)?;
+        let reader = service.store.as_ref().ok_or(BUSY)?.clone();
+        let slot = match reserved {
+            Some(slot) => slot,
+            None => admit()?,
+        };
         let key = Key::parse(key).ok_or(MISSING)?;
         let offset = span.start;
-        let file = tokio::task::spawn_blocking(move || store.read(&key, offset, size - offset))
+        let file = tokio::task::spawn_blocking(move || reader.read(&key, offset, size - offset))
             .await
             .map_err(|_| BUSY)?
             .map_err(|_| MISSING)?;
-        if lookup().await? != info {
+        if lookup(false).await? != info {
             return Err(MISSING);
         }
         let mut response = Response::builder()
@@ -101,7 +135,7 @@ pub(crate) async fn serve(
         };
         response.body(body).map_err(|_| BUSY)
     };
-    let mut response = timeout(Duration::from_secs(15), read)
+    let mut response = timeout(Duration::from_secs(if remote { 35 } else { 15 }), read)
         .await
         .unwrap_or(Err(BUSY))
         .into_response();

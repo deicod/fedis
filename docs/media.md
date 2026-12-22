@@ -264,15 +264,28 @@ text and valid focal points in private `remote_documents` rows keyed
 by post and revision. Treat updates as complete replacements. Deleting
 the post clears all these rows. URL screening here only checks syntax.
 Revalidate every source through the restricted transport before use.
-Remote downloads and client file URLs await M7-17a.
+Migration 0075 exposes local URLs on visible statuses and history under
+`/media/r{post}-{position}/{revision}/{full|preview}`. The attachment
+type stays `unknown` in status JSON. The HTTP file response uses the
+verified MIME type. A preview can be unavailable, for example on audio
+without an icon. Remote file service requires x86-64 Linux, the private
+media root and federation configured with `FEDIS_ACTOR_KEY`.
 
 Save validated attachment metadata when accepting a post. Let an authorized
 request for a file trigger the download. Never accept an arbitrary URL from
 a client. Apply domain blocks and the [outbound request policy](federation.md#request-signatures-and-remote-fetches)
-to every fetch. Never forward a viewer's credentials. For protected reads,
-sign as the eligible local actor only at the verified origin. Never send
+to every fetch. Never forward a viewer's credentials. Public and unlisted
+reads use unsigned GETs. For protected reads,
+require an eligible local bearer token and sign as its actor only at
+the verified author origin. Reject cross-origin protected sources. Never send
 their identity to a third-party media host. Use the same isolated processing
 path as for uploads.
+
+Both kinds of fetch reject redirects. Apply the existing transport's
+1 MiB wire and decoded limits before sending bytes to the upload sandbox.
+The sender can refuse a signed read or remove the file. A missing or
+invalid response returns 404 and backs off for 30 seconds. Temporary errors
+return 503 with a two-second retry delay.
 
 A [Mastodon activity](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/activitypub/note_serializer.rb#L263-L306)
 can carry a separate thumbnail in `icon`. A REST `preview_url` on the sender
@@ -284,11 +297,20 @@ does not imply that this thumbnail crossed the federation boundary.
   full file on first demand. Keep both within the cache budget to avoid
   immediately downloading the same file twice.
 
-Give each source an ID scoped to the attachment version and authorization
-context. Use one pending `(fetch, source_id)` job. Recheck the cache and
-policy on claim. Bound waiters and wait time, release database connections
-while waiting and back off after failures. On timeout return a temporary
-error. Never redirect a client to the peer as a fallback. The first viewer
+A pending `remote_cache` row serves as one fetch job per attachment
+revision, source and signing actor. It uses a 45-second single-use lease.
+The claimant runs it inline. Readers share the four transfer slots, wait
+at most 35 seconds for headers and release connections between checks.
+Recheck access on claim, before each outbound request, after processing
+and before serving any cached bytes. A timeout returns 503.
+
+Reserve up to 17 MiB per pending job against a separate 128 MiB cache.
+Limit it to 1,024 entries. Claims evict expired entries and then the
+earliest expiring copies under pressure. Successful results expire after
+one day. Eviction unlinks only cache keys. M7-18 still needs to reconcile
+orphans after cancellation, uncertain commits or failed unlinks.
+
+Never redirect a client to the peer as a fallback. The first viewer
 waits for processing and the origin can observe the time of a cache miss.
 
 For example, assume 10,000 incoming files of 2 MiB each, 1,000 distinct
