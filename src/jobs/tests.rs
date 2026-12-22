@@ -792,3 +792,98 @@ async fn home_batches() -> Result<(), sqlx::Error> {
     assert_eq!(counts().fetch_one(&mut admin).await?, (195 + 252, 0));
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn live_batches() -> Result<(), sqlx::Error> {
+    let (cluster, mut admin, pool) = setup().await?;
+    let mut other = connect(&cluster.primary()).await.unwrap();
+    let mut listener = sqlx::postgres::PgListener::connect_with(&pool).await?;
+    listener.listen("fedis_live").await?;
+    sqlx::raw_sql(
+        "INSERT INTO fedis.account_ids SELECT n,'https://one.test/'||n FROM generate_series(70000,70002) n;
+         INSERT INTO fedis.accounts(id,kind,username) SELECT n,'local','user'||n FROM generate_series(70000,70002) n;"
+    ).execute(&mut admin).await?;
+    let create = |author: i64| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT fedis.insert_text_post($1,100,'test','test','',false,NULL,'direct','{70001}','{true}')",
+        ).bind(author)
+    };
+    let publish = || publish_live_batch(&pool, "one.test");
+    let checkpoint = || {
+        sqlx::query_as::<_, (i64,i64)>(
+        "SELECT last_position,(SELECT count(*) FROM fedis.live_changes WHERE batch_position IS NOT NULL)
+         FROM fedis.live_counter")
+    };
+
+    let mut aborted = other.begin().await?;
+    create(70000).fetch_one(&mut *aborted).await?;
+    assert!(!publish().await?);
+    aborted.rollback().await?;
+
+    // The lower change ID commits second. A competing publisher cannot
+    // advance the log while the first publisher holds an uncommitted batch.
+    let mut late = other.begin().await?;
+    let first = create(70000).fetch_one(&mut *late).await?;
+    let second = create(70002).fetch_one(&mut admin).await?;
+    let mut batch = pool.begin().await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT fedis.publish_live_batch()")
+            .fetch_one(&mut *batch)
+            .await?
+    );
+    assert!(!publish().await?);
+    assert_eq!(checkpoint().fetch_one(&mut admin).await?, (0, 0));
+    batch.rollback().await?;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.recv())
+            .await
+            .is_err()
+    );
+    assert!(publish().await?);
+    let wake = tokio::time::timeout(Duration::from_secs(2), listener.recv())
+        .await
+        .unwrap()?;
+    assert!(wake.payload().is_empty());
+    assert_eq!(checkpoint().fetch_one(&mut admin).await?, (1, 1));
+    late.commit().await?;
+
+    // Span two pages with one object's revisions, then erase its audience.
+    for _ in 2..=64 {
+        sqlx::query("UPDATE fedis.posts SET version=version+1 WHERE id=$1")
+            .bind(first)
+            .execute(&mut admin)
+            .await?;
+    }
+    sqlx::query(
+        "UPDATE fedis.posts SET deleted_at=now(),version=65,url=NULL,published_at=NULL,
+            received_at=NULL,source_text=NULL,content_html=NULL,spoiler_text=NULL,
+            sensitive=NULL,language=NULL,audience=NULL WHERE id=$1",
+    )
+    .bind(first)
+    .execute(&mut admin)
+    .await?;
+    sqlx::query("DELETE FROM fedis.post_recipients WHERE post_id=$1")
+        .bind(first)
+        .execute(&mut admin)
+        .await?;
+    assert!(publish().await?);
+    assert_eq!(checkpoint().fetch_one(&mut admin).await?, (2, 65));
+    assert!(publish().await?);
+    assert!(!publish().await?);
+    assert_eq!(checkpoint().fetch_one(&mut admin).await?, (3, 66));
+    let rows: Vec<(i64,i64,i64,String)> = sqlx::query_as(
+        "SELECT batch_position,post_id,version,event FROM fedis.live_changes ORDER BY batch_position,id")
+        .fetch_all(&mut admin).await?;
+    let mut expected = vec![
+        (1, second, 1, "create".into()),
+        (2, first, 1, "create".into()),
+    ];
+    expected.extend((2..=64).map(|v| (2, first, v, "edit".into())));
+    expected.push((3, first, 65, "delete".into()));
+    assert_eq!(rows, expected);
+    assert!(sqlx::query_scalar::<_,bool>(
+        "SELECT previous_audience='direct' AND previous_recipients='{70001}' FROM fedis.live_changes WHERE event='delete'")
+        .fetch_one(&mut admin).await?);
+    Ok(())
+}
