@@ -172,13 +172,40 @@ def check_question(remote, spec)
   raise unless poll.fetch('options').map { |option| option.fetch('title') } == spec.fetch(:options)
   api(CAROL, "statuses/#{remote}", expected: 404)
 end
+def check_vote(path, remote, question_uri, choice)
+  # The peer derives both edit and tally activity IDs from whole seconds.
+  sleep 1 if FEDIS_READER
+  poll = api(BOB, "statuses/#{remote}").fetch('poll')
+  result = api(BOB, "polls/#{poll.fetch('id')}/votes", :Post, { 'choices[]' => [choice] })
+  raise unless result.fetch('voted') && result.fetch('own_votes') == [choice]
+  measure('Author received vote') do
+    -> { api(ALICE, path).dig('poll', 'options', choice, 'votes_count') == 1 }
+  end
+  # Advance both three-minute waits in the disposable peer. An earlier
+  # signed GET can still be cached under the same status key after an edit.
+  if FEDIS_READER
+    Status.uncached do
+      status = Status.find(path.split('/').last)
+      Rails.cache.delete("statuses/show:#{status.cache_key}")
+      ActivityPub::DistributePollUpdateWorker.new.perform(status.id)
+    end
+  end
+  raise unless observe('Update', question_uri).last == remote
+  poll = api(BOB, "statuses/#{remote}").fetch('poll')
+  raise unless poll.fetch('votes_count') == 1 && poll.dig('options', choice, 'votes_count') == 1
+  raise unless poll.fetch('own_votes') == [choice]
+  api(CAROL, "statuses/#{remote}", expected: 404)
+end
 check_question(remote, question[:poll])
+check_vote(path, remote, question_uri, 0)
 sleep 1
 question[:poll].merge!(options: %w[red blue], multiple: true)
 api(ALICE, path, :Put, question.except(:visibility))
 raise unless observe('Update', question_uri).last == remote
 check_question(remote, question[:poll])
-puts 'Question choices, mode and access checked on Create and Update'
+raise unless api(ALICE, path).dig('poll', 'votes_count').zero?
+check_vote(path, remote, question_uri, 1)
+puts 'Question choices, mode, vote reset, private ballots and tally updates checked'
 
 # A public parent has a different database identity on each side.
 # Confirm the receiver maps the URI to its own ID, including after an edit.

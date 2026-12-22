@@ -35,6 +35,8 @@ async fn consume(
     pool: PgPool,
     domain: String,
     mut admin: sqlx::PgConnection,
+    peer: &'static str,
+    signer: Signer,
 ) -> Result<(), sqlx::Error> {
     loop {
         let Some(job) = jobs::claim(&pool, &domain, "inbox", 1).await?.pop() else {
@@ -47,15 +49,25 @@ async fn consume(
         .bind(job.work_id)
         .fetch_one(&mut admin)
         .await?;
-        // This scenario waits for both Creates before editing, so the
-        // Update has an unambiguous successor timestamp and needs no I/O.
+        // Tally Updates can lack a new edit timestamp. Reconcile against
+        // the signed origin outside the lease completion transaction.
+        if kind == "Update" {
+            assert_eq!(
+                discovery::reconcile_update(&pool, &transport(peer), &signer, job.work_id)
+                    .await
+                    .unwrap(),
+                discovery::Update::Applied
+            );
+            assert!(job.finish(&pool, &domain, async |_| Ok(None)).await?);
+            continue;
+        }
         let query = match kind.as_str() {
             "Follow" => "SELECT fedis.record_follow($1)",
             "Accept" | "Reject" => {
                 "SELECT fedis.record_quote_response($1) OR fedis.record_follow_decision($1)"
             }
+            "Create" if domain == "author.test" => "SELECT fedis.record_vote($1)",
             "Create" => "SELECT fedis.import_note($1) IS NOT NULL",
-            "Update" => "SELECT action='applied' FROM fedis.update_note($1,NULL,NULL)",
             "Like" | "Announce" | "Undo" => "SELECT fedis.record_reaction($1)",
             "Delete" => "SELECT fedis.record_quote_response($1) OR fedis.delete_note($1)",
             _ => panic!("unexpected inbox activity"),
@@ -219,10 +231,18 @@ async fn mixed_peer() -> Result<(), sqlx::Error> {
         std::future::pending::<()>().await;
     }
     std::fs::write("/tmp/worker.pid", std::process::id().to_string()).unwrap();
+    let signer = Signer::load(
+        &mut *pool.acquire().await?,
+        &format!("https://{domain}/users/{name}"),
+        &key,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let (_stop, shutdown) = watch::channel(false);
     tokio::select! {
         result = jobs::run_federation_worker(pool.clone(),domain.into(),shutdown,transport(peer),key) => result.unwrap(),
-        result = consume(pool,domain.into(),admin) => result?,
+        result = consume(pool,domain.into(),admin,peer,signer) => result?,
     }
     panic!("worker stopped")
 }

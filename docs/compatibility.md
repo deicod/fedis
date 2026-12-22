@@ -538,5 +538,19 @@ with `reader`, Fedis and Mastodon v5.0.4 exchanged a private single-choice
 Question and an Update switching to multiple choices and replacing one
 option. Bob saw the ordered options and an open poll on the same status.
 Carol received 404 before and after the edit. The pair uses its test
-inbox worker. Production dispatch, vote delivery and end-of-poll updates
-remain open. See [the ballot version issue](federation.md#polls-in-m7-08).
+inbox worker. Production dispatch and end-of-poll updates remain open.
+
+### M7-08a Ballot exchange
+
+The same `author` and `reader` pair runs exercise a vote on red and
+another on the newly introduced blue after replacement. In each direction
+Alice receives the selected count, Bob sees his selection and the refreshed
+total, and Carol still gets 404. The edit clears the old count. Fedis
+[rejects ambiguous votes](federation.md#poll-ballots-in-m7-08a) on retained
+names. That protection applies at the Fedis authority.
+
+The fixture runs Mastodon's delayed tally worker directly and evicts the
+disposable status response from the peer's three-minute cache before the
+signed read. Without expiry the peer served the previous poll after the edit
+and Fedis rejected the mismatched refresh. The pair verifies the messages
+and resulting views. Scheduling and delivery latency remain unmeasured.
