@@ -23,6 +23,7 @@ pub mod pagination;
 mod passkey;
 mod password;
 pub mod posts;
+mod push;
 mod recovery;
 mod registration;
 pub mod search;
@@ -183,7 +184,9 @@ pub async fn serve_with_factors(
     let (federation, _verifier) = incoming::routes(pool.clone(), domain.clone())?;
     let (stop, stopping) = tokio::sync::watch::channel(());
     use statuses::interactions::{change, saved};
-    let app = notifications::routes().route("/api/v2/instance", instance);
+    let app = notifications::routes()
+        .merge(push::routes())
+        .route("/api/v2/instance", instance);
     let directory = std::sync::Arc::new(search::Executor::new(pool.clone()));
     let app = app
         .route(

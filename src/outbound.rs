@@ -106,6 +106,14 @@ pub struct Transport {
 }
 
 impl Transport {
+    #[cfg(test)]
+    pub(crate) fn with_resolver(resolve: Arc<Resolver>) -> Self {
+        Self {
+            resolve,
+            ..Self::new(Default::default())
+        }
+    }
+
     pub fn new(policy: Arc<RwLock<Policy>>) -> Self {
         Self {
             active: Active::default(),
@@ -217,6 +225,43 @@ impl Transport {
         .map_err(|_| Error::Timeout)?
     }
 
+    /// Screen an endpoint without contacting the provider. Sending must
+    /// independently resolve and pin a fresh public address.
+    pub(crate) async fn screen_push(&self, url: &Url) -> Result<(), Error> {
+        if !self.permits_actor(url) || url.fragment().is_some() || url.as_str().len() > MAX_URL {
+            return Err(Error::Denied);
+        }
+        let host = url.domain().ok_or(Error::Denied)?.trim_end_matches('.');
+        let port = url.port().unwrap_or(443);
+        if port == 0 {
+            return Err(Error::Denied);
+        }
+        ServerName::try_from(host.to_owned()).map_err(|_| Error::Denied)?;
+        let slot = Slot::reserve(&self.active, host, port)?;
+        timeout(self.deadline, self.resolve_public(slot))
+            .await
+            .map_err(|_| Error::Timeout)??;
+        Ok(())
+    }
+
+    async fn resolve_public(&self, slot: Slot) -> Result<(Slot, IpAddr), Error> {
+        // Keep the reservation in blocking work, even if its caller times out.
+        let resolve = self.resolve.clone();
+        let (slot, addresses) = spawn_blocking(move || {
+            let answers = resolve(&slot.origin.0);
+            (slot, answers)
+        })
+        .await
+        .map_err(|_| Error::Resolution)?;
+        let addresses = addresses.map_err(|_| Error::Resolution)?;
+        let first = *addresses.first().ok_or(Error::Resolution)?;
+        if !addresses.into_iter().all(public) {
+            return Err(Error::Denied);
+        }
+
+        Ok((slot, first))
+    }
+
     async fn attempt<F: Future<Output = Result<(), Error>>>(
         &self,
         actor: &Url,
@@ -243,20 +288,7 @@ impl Transport {
         let slot = Slot::reserve(&self.active, host, port)?;
         let outgoing = build(request, url, format, operation).await?;
 
-        // Keep the reservation in blocking work, even if its caller times out.
-        let resolve = self.resolve.clone();
-        let (slot, addresses) = spawn_blocking(move || {
-            let answers = resolve(&slot.origin.0);
-            (slot, answers)
-        })
-        .await
-        .map_err(|_| Error::Resolution)?;
-        let addresses = addresses.map_err(|_| Error::Resolution)?;
-        let first = *addresses.first().ok_or(Error::Resolution)?;
-        if !addresses.into_iter().all(public) {
-            return Err(Error::Denied);
-        }
-
+        let (slot, first) = self.resolve_public(slot).await?;
         check()?;
         let address = SocketAddr::new(first, port);
         #[cfg(test)]
