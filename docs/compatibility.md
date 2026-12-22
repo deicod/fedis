@@ -21,7 +21,7 @@ Bob's request is pending.
 
 | Case | Action | Observed on Mastodon v5.0.4 | Fedis |
 | --- | --- | --- | --- |
-| C01 | Read [instance information](https://docs.joinmastodon.org/methods/instance/) and [OAuth metadata](https://docs.joinmastodon.org/methods/oauth/#authorization-server-metadata) | Both return JSON and `200`. The instance reports API level `12`. OAuth advertises app registration and `S256`. | Pending |
+| C01 | Read [instance information](https://docs.joinmastodon.org/methods/instance/) and [OAuth metadata](https://docs.joinmastodon.org/methods/oauth/#authorization-server-metadata) | Both return JSON and `200`. The instance reports API level `12`. OAuth advertises app registration and `S256`. | [Partial](#c01-partial-comparison). Both return 200. No verified API level. |
 | C02 | [Register an app](https://docs.joinmastodon.org/methods/apps/#create) and request a `read` token with `client_credentials` | App verification returns `200` and the same app ID without client credentials. Account verification returns `422`. | Intentional enrollment difference. [Verification](#c02-app-verification) matches statuses and credential omissions but lacks three metadata fields. |
 | C03 | [Revoke](https://docs.joinmastodon.org/methods/oauth/#revoke) the app token twice | Each revocation returns `200` and `{}`. App verification returns `401` after each attempt. | Matched after enrollment. |
 | C04 | Resolve Alice with [WebFinger](https://docs.joinmastodon.org/spec/webfinger/) and fetch the advertised actor without a signature | WebFinger returns `200` in both runs. With `AUTHORIZED_FETCH=actors` the actor request returns `401`. With `none` it returns `200`, the same actor URI and `manuallyApprovesFollowers=true`. | Pending |
@@ -32,15 +32,30 @@ Bob's request is pending.
 
 ### C01 partial comparison
 
-The HTTP/1.1 socket client in [tests/serve.rs](../tests/serve.rs) at
-`6df5e3d` queries Fedis 0.1.0 on loopback with PostgreSQL 19 and separate
-roles. Compared with the [Mastodon v5.0.4 assertions](experiments/mastodon.sh),
-both return JSON with status `200`, the configured domain, a nonempty title,
-a version string, a configuration object and a boolean registration flag.
-Fedis uses `one.test` for both domain and title in this test, reports its own
-version and closes registration. It leaves configuration and API versions
-empty. C01 remains pending because OAuth metadata returns `404` and Fedis
-has no verified Mastodon API level.
+Run `cargo test --locked --test serve -- --include-ignored` at `6ac24eb`
+with Docker and port 8080 free. The [HTTP/1.1 socket client](../tests/serve.rs)
+queries Fedis 0.1.0 on loopback with PostgreSQL 19 and separate roles.
+As in the [Mastodon v5.0.4 assertions](experiments/mastodon.sh), both
+requests return JSON with status 200. The instance supplies the configured
+domain, title, version, configuration object and registration flag.
+OAuth advertises S256 and app registration at the configured origin.
+Fedis uses `one.test` as domain and title. The client follows all five
+discovered endpoints locally, including authorization with S256.
+
+Remaining differences against the v5.0.4 serializers keep C01 partial.
+
+- [Instance](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/rest/instance_serializer.rb)
+  lacks `source_url`, `description`, `usage`, `thumbnail`, `icon`, `languages`,
+  `wrapstodon`, `contact` and `rules` in Fedis. Registration is closed and
+  `registrations.oauth` is false. Fedis omits `approval_required`,
+  `reason_required`, `message`, `min_age` and `url`. No `api_versions.mastodon`
+  is verified. Empty `configuration` omits `urls`, `vapid`, `accounts`,
+  `statuses`, `media_attachments`, `polls`, `translation`, `timelines_access`,
+  `limited_federation` and `collections`.
+- [OAuth](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/oauth_metadata_serializer.rb)
+  lacks `service_documentation` in Fedis. The [advertised subset](authentication.md#authorization-server-discovery)
+  excludes the `create` prompt and scopes without implemented resources.
+  Client credentials require operator enrollment.
 
 ### C02 app verification
 
