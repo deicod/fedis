@@ -36,13 +36,40 @@ Run `fedis serve` as `fedis_runtime` with the same domain on 127.0.0.1:8080.
   credentials. The initial parser accepts a single TCP host and database
   without query parameters or fragments.
 
+## Tagged releases
+
+The [release workflow](.github/workflows/release.yml) runs only when a new
+`vMAJOR.MINOR.PATCH` tag is pushed. Pull requests and merges to `main` do
+not build images. To cut a release, update the version in `Cargo.toml` and
+`Cargo.lock` through a PR, then tag the reviewed commit. For example, for
+version `0.1.0` on an up-to-date `main`, run the following commands.
+
+```sh
+git tag -a v0.1.0 -m "Fedis v0.1.0"
+git push origin refs/tags/v0.1.0
+```
+
+The workflow checks the tag against `fedis --version` and runs the container
+test with PostgreSQL 19 before publishing. It pushes the exact version tag
+to `ghcr.io/deicod/fedis` and creates a [GitHub release](https://github.com/deicod/fedis/releases)
+with generated notes, the tested Linux AMD64 binary and a SHA-256 checksum.
+Only the release marked latest by GitHub updates the `latest` image tag.
+Use a fresh tag for each version.
+
+The binary is built on Debian 13 (trixie) and dynamically links libcurl
+and OpenSSL. Install `libcurl4t64`, `libssl3t64` and `ca-certificates` on
+that system. Download both files for the same version, then verify and
+unpack them in the same directory.
+
+```sh
+sha256sum -c fedis-v0.1.0-linux-amd64.tar.gz.sha256
+tar -xzf fedis-v0.1.0-linux-amd64.tar.gz
+./fedis --version
+```
+
 ## Container image
 
-The [container workflow](.github/workflows/container.yml) builds and tests
-a Linux AMD64 image on pull requests to `main`. Pushes to `main` publish
-the tested image to `ghcr.io/deicod/fedis` as `latest` and `sha-<full commit>`.
-Pushing a version tag such as `v0.1.0` publishes that exact tag only.
-The image includes the migrations and runs as UID and GID 65532.
+The Linux AMD64 image includes the migrations and runs as UID and GID 65532.
 
 Build and test locally with Docker on Linux AMD64. The test starts its
 own disposable PostgreSQL 19 database.
