@@ -425,3 +425,33 @@ async fn decode(response: &mut Response<Bytes>, slot: Slot) -> Result<(), Error>
 
 #[cfg(test)]
 mod tests;
+
+/// Serialize after private recipient IDs have been captured. Strip blind
+/// addressing even inside embedded objects and arrays.
+pub fn wire_payload(mut activity: serde_json::Value) -> Result<Vec<u8>, serde_json::Error> {
+    fn strip(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                fields.remove("bto");
+                fields.remove("bcc");
+                fields.values_mut().for_each(strip);
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    strip(&mut activity);
+    serde_json::to_vec(&activity)
+}
+
+#[test]
+fn blind_addresses_stay_local() {
+    use serde_json::json;
+    let payload = wire_payload(json!({"to":"public","bto":"alice","bcc":["bob"],
+        "object":[{"bcc":"alice","bto":["bob"],"cc":["visible"]}]}))
+    .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&payload).unwrap(),
+        json!({"to":"public","object":[{"cc":["visible"]}]})
+    );
+}

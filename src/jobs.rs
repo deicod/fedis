@@ -105,16 +105,28 @@ use tokio::{sync::watch, task::JoinSet};
 
 const SLOTS: usize = 4;
 
-/// Run the synthetic no-op queue until shutdown. No feature jobs are supported yet.
+async fn expand(
+    job: &Lease,
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<Option<u16>, sqlx::Error> {
+    let more: bool = sqlx::query_scalar("SELECT fedis.expand_create($1,$2)")
+        .bind(job.id)
+        .bind(job.generation)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(more.then_some(0))
+}
+
+/// Share the bounded worker slots between expansion and the synthetic queue.
 pub async fn run_worker(
     pool: PgPool,
     domain: String,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
-    run_test_queue(pool, domain, shutdown, |_| async {}).await
+    run_queues(pool, domain, shutdown, |_| async {}).await
 }
 
-async fn run_test_queue<F: Future<Output = ()> + Send + 'static>(
+async fn run_queues<F: Future<Output = ()> + Send + 'static>(
     pool: PgPool,
     domain: String,
     mut shutdown: watch::Receiver<bool>,
@@ -137,17 +149,32 @@ async fn run_test_queue<F: Future<Output = ()> + Send + 'static>(
                 .map_err(|_| "worker task failed")?;
             continue;
         }
-        match claim(&pool, &domain, "worker_test", free).await {
+        let (kind, jobs) = match claim(&pool, &domain, "expand", free).await {
+            Ok(jobs) if jobs.is_empty() => (
+                "worker_test",
+                claim(&pool, &domain, "worker_test", free).await,
+            ),
+            result => ("expand", result),
+        };
+        match jobs {
             Ok(jobs) if !jobs.is_empty() => {
                 delay = 100;
                 for job in jobs {
                     let pool = pool.clone();
                     let domain = domain.clone();
-                    let work = handle(job.work_id);
+                    let work = (kind == "worker_test").then(|| handle(job.work_id));
                     active.spawn(async move {
-                        work.await;
+                        if let Some(work) = work {
+                            work.await;
+                        }
                         if job
-                            .finish(&pool, &domain, async |_| Ok(None))
+                            .finish(&pool, &domain, async |tx| {
+                                if kind == "expand" {
+                                    expand(&job, tx).await
+                                } else {
+                                    Ok(None)
+                                }
+                            })
                             .await
                             .is_err()
                         {
