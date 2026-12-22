@@ -8,6 +8,7 @@ mod authorize;
 pub mod config;
 pub mod database;
 pub mod domain_policy;
+mod incoming;
 mod jobs;
 pub use jobs::run_worker;
 pub mod outbound;
@@ -162,6 +163,7 @@ pub async fn serve_with_factors(
     let health = get(|| async { "OK" }).head(reject).fallback(reject);
     let ready = get(readiness).head(reject).fallback(reject);
     let instance = get(discovery).head(reject).fallback(reject);
+    let federation = incoming::routes(pool.clone(), domain.clone())?;
     let app = Router::new()
         .route(
             "/recovery",
@@ -285,7 +287,8 @@ pub async fn serve_with_factors(
             domain,
             registrations: Default::default(),
             sessions: Default::default(),
-        });
+        })
+        .merge(federation);
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),

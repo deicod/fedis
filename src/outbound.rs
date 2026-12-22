@@ -130,6 +130,12 @@ impl Transport {
         self.formats.insert(peer.origin(), format);
     }
 
+    pub(crate) fn permits_actor(&self, actor: &Url) -> bool {
+        self.policy
+            .try_read()
+            .is_ok_and(|policy| policy.check(actor, actor, Operation::Federation).is_ok())
+    }
+
     pub async fn send(
         &self,
         actor: &Url,

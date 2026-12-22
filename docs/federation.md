@@ -37,16 +37,25 @@ The internal `actors::document` lookup takes the full URI. A local
 `Person` must still resolve through WebFinger under its current handle.
 The instance `Application` uses `https://<stored-domain>/actor` without
 a login. Each actor has its own `#main-key`, inbox and collections. They
-share `https://<stored-domain>/inbox`. These identifiers do not enable
-HTTP access. Enforce request policy before exposing documents.
+share `https://<stored-domain>/inbox`. Publish the local account's lock
+setting as `manuallyApprovesFollowers`.
 
 On first lookup, store an RSA-3072 private key as PKCS#8 encrypted with
 XChaCha20-Poly1305 under a dedicated random 32-byte application secret.
 The first 24 bytes are the random nonce. Authenticate the full actor URI
 as associated data. Back up the secret separately from PostgreSQL and use
 the same secret across processes and restarts. A failed decryption must
-never replace a key. The internal caller supplies this secret until
-runtime integration.
+never replace a key. Set `FEDIS_ACTOR_KEY` to this secret encoded as 64 hex
+digits. Omitting it leaves actor and inbox routes disabled. An invalid
+key encoding or unsupported fetch mode prevents HTTP startup.
+
+With the key configured, `FEDIS_AUTHORIZED_FETCH=actors` (the default)
+requires signatures on GETs to `/users/{name}` and `/actor`. Set it to
+`none` to permit unsigned actor reads. In either mode, invalid proofs
+return 401. Require the exact stored Host and preserve the original path
+and query at the HTTPS proxy. Actor responses use `application/activity+json`
+and `Cache-Control: no-store`. Both personal and shared inboxes require
+signed POSTs. Verified POSTs return 501 until durable acceptance exists.
 
 The v5.0.4 [WebFinger fixture](https://github.com/mastodon/mastodon/blob/v5.0.4/spec/fixtures/requests/activitypub-webfinger.txt)
 contains three `self` links. The ActivityPub link is the second. Both the
@@ -67,8 +76,11 @@ Migration 0035 stores the current handle, public key and inboxes in
 `fedis.remote_actors`. Handle reassignment clears the old lookup while
 keeping the previous account and its grants bound to the original URI.
 Suspended and retired accounts cannot be revived by refreshing a document.
-The caller supplies headers for a signed actor GET. Only the isolated
-test transport has a caller until signed reads are implemented.
+The caller supplies a local signer for a signed actor GET. For incoming
+requests, fetch the key owner's full actor URI with the instance signer.
+This lookup validates the document without claiming a handle or creating
+an account. Two peers that require signatures to fetch even their instance
+keys may need prior discovery to establish trust.
 
 ## Receiving an activity
 
@@ -109,6 +121,24 @@ and can retry with RFC 9421. Prefer RFC 9421 when sending to supported peers.
 Require signed `Content-Digest` or `Digest` as appropriate for inbox POSTs.
 Reject ambiguous or invalid signatures. Never retry unsigned. Sign outgoing
 ActivityPub reads and writes with the appropriate local actor's key.
+
+Incoming verification accepts a single signature in the canonical
+serialization supported by `actpub-httpsig`. Require Cavage coverage of
+Host, Date and (request-target), or RFC 9421 coverage of @method and
+@target-uri with a signed creation time. Allow five minutes past and
+one minute future. POSTs must also cover the matching SHA-256 digest.
+Reject duplicate headers and conflicting formats. Admit 16 requests per
+process, each with a 15-second deadline, 32 KiB of headers, an 8 KiB
+request target and at most 1 MiB of POST data. GETs require empty bodies.
+
+Migration 0036 limits reuse of a discovered key to one hour. On expiry
+or signature mismatch, coordinate one signed actor lookup per actor URI
+per minute in the serving process. Keep up to 512 entries including
+failed attempts. First contacts use a temporary key and can refresh
+once on rotation. Compare the exact key ID, actor ID and owner and
+verify the request against the returned key before replacing a stored
+key. Compare and swap the previous binding to preserve concurrent
+discoveries. Suspended and retired identities remain ineligible.
 
 Use one [outbound request policy](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)
 for WebFinger, actors, keys, objects, media and deliveries. Require HTTPS,

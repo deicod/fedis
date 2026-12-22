@@ -24,11 +24,28 @@ Bob's request is pending.
 | C01 | Read [instance information](https://docs.joinmastodon.org/methods/instance/) and [OAuth metadata](https://docs.joinmastodon.org/methods/oauth/#authorization-server-metadata) | Both return JSON and `200`. The instance reports API level `12`. OAuth advertises app registration and `S256`. | [Partial](#c01-partial-comparison). Both return 200. No verified API level. |
 | C02 | [Register an app](https://docs.joinmastodon.org/methods/apps/#create) and request a `read` token with `client_credentials` | App verification returns `200` and the same app ID without client credentials. Account verification returns `422`. | Intentional enrollment difference. [Verification](#c02-app-verification) matches statuses and credential omissions but lacks three metadata fields. |
 | C03 | [Revoke](https://docs.joinmastodon.org/methods/oauth/#revoke) the app token twice | Each revocation returns `200` and `{}`. App verification returns `401` after each attempt. | Matched after enrollment. |
-| C04 | Resolve Alice with [WebFinger](https://docs.joinmastodon.org/spec/webfinger/) and fetch the advertised actor without a signature | WebFinger returns `200` in both runs. With `AUTHORIZED_FETCH=actors` the actor request returns `401`. With `none` it returns `200`, the same actor URI and `manuallyApprovesFollowers=true`. | Partial. [Local HTTP test](../tests/serve.rs) matches WebFinger `200`, `application/jrd+json`, the `acct:` subject and ActivityPub self link. Actor fetch pending. |
+| C04 | Resolve Alice with [WebFinger](https://docs.joinmastodon.org/spec/webfinger/) and fetch the advertised actor without a signature | WebFinger returns `200` in both runs. With `AUTHORIZED_FETCH=actors` the actor request returns `401`. With `none` it returns `200`, the same actor URI and `manuallyApprovesFollowers=true`. | Matched [local HTTP results](#c04-actor-fetch) for discovery and both actor fetch modes. |
 | C05 | [Publish](https://docs.joinmastodon.org/methods/statuses/#create) with `visibility=private` and repeat with the same `Idempotency-Key` | Both responses identify the same status by its decimal string ID. Before approval, Bob, Carol and anonymous readers receive `404` on direct lookup. | [Matched lookup](#c05-and-c06-local-status-lookup). Publish response is partial. |
 | C06 | Alice [approves Bob](https://docs.joinmastodon.org/methods/follow_requests/) | Bob can read the existing post. Carol still receives `404`. | [Matched](#c05-and-c06-local-status-lookup). |
 | C07 | Alice edits the post. Bob and Carol request [history](https://docs.joinmastodon.org/methods/statuses/#history). | ID and visibility stay unchanged. Bob sees the edited text and both versions oldest first. Carol receives `404` for history. | [Matched](#c07-local-text-edits) for text edits. |
 | C08 | Bob unfollows. Alice deletes the post. | Bob loses access to both post and history immediately on unfollow. After deletion Alice also receives `404` on both reads. | [Matched](#c08-local-deletion) for access and ID. |
+
+### C04 actor fetch
+
+On the Fedis `d24a091` base with M5-09, run
+`cargo test --locked --test serve actor_fetch_policy -- --ignored`
+with Docker and PostgreSQL 19. The Rust 1.100.1 HTTP/1.1 fixture read
+Alice's WebFinger self link from a running Fedis binary with a disposable
+actor wrapping key. As in the Mastodon v5.0.4 reference, discovery returned
+200 in both modes. Unsigned GET returned 401 with
+`FEDIS_AUTHORIZED_FETCH=actors` and 200 with `none`. The latter returned
+`application/activity+json`, the advertised URI and
+`manuallyApprovesFollowers=true`.
+
+The [isolated peer test](../src/outbound/tests/incoming.rs) used Hyper
+1.13.1 and synthetic Cavage and RFC 9421 requests to verify signed GETs,
+inbox proof checks and concurrent rotation. Live inbound Mastodon requests
+and durable acceptance remain open.
 
 ### C05 and C06 local status lookup
 

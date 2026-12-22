@@ -30,9 +30,14 @@ fn start(address: &str, domain: &str) -> Server {
 }
 
 fn start_role(address: &str, domain: &str, role: &str) -> Server {
+    configured(address, domain, role, &[])
+}
+
+fn configured(address: &str, domain: &str, role: &str, settings: &[(&str, &str)]) -> Server {
     Server(
         Command::new(env!("CARGO_BIN_EXE_fedis"))
             .env_clear()
+            .envs(settings.iter().copied())
             .env(
                 "DATABASE_URL",
                 format!("postgres://fedis_runtime:synthetic-secret@{address}/postgres"),
@@ -221,7 +226,10 @@ async fn exercise_outage(cluster: &Cluster, admin: &mut sqlx::PgConnection) {
 }
 
 fn serving(primary: &str, domain: &str) -> Server {
-    let mut server = start(primary, domain);
+    wait_for_server(start(primary, domain))
+}
+
+fn wait_for_server(mut server: Server) -> Server {
     let deadline = Instant::now() + LIMIT;
     while TcpStream::connect(HTTP).is_err() {
         assert!(server.0.try_wait().unwrap().is_none());
@@ -2177,4 +2185,81 @@ async fn webfinger() {
     .await
     .unwrap();
     probe(jo, 404);
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn actor_fetch_policy() {
+    let _port = HTTP_PORT.lock().await;
+    let cluster = Cluster::for_binary();
+    let mut admin = provision(&cluster).await;
+    migrate(&cluster.primary().username("fedis_migrator"), "one.test")
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "SELECT fedis.provision_owner('alice@one.test','alice',repeat('x',32)::bytea);
+        UPDATE fedis.users SET state='active',handoff_digest=NULL,handoff_expires_at=NULL;
+        UPDATE fedis.accounts SET locked=true;",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let fetch = |path: &str, headers: &str| {
+        let mut socket = TcpStream::connect(HTTP).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(
+            socket,
+            "GET {path} HTTP/1.1\r\nHost: one.test\r\n{headers}Connection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        response
+    };
+    let address = cluster.address(5432);
+    {
+        let _server = serving(&address, "one.test");
+        assert!(fetch("/users/alice", "").starts_with("HTTP/1.1 404 "));
+    }
+    for mode in ["actors", "none"] {
+        let _server = wait_for_server(configured(
+            &address,
+            "one.test",
+            "serve",
+            &[
+                ("FEDIS_ACTOR_KEY", &"ab".repeat(32)),
+                ("FEDIS_AUTHORIZED_FETCH", mode),
+            ],
+        ));
+        let jrd = probe_response("/.well-known/webfinger?resource=acct:alice@one.test", 200);
+        let doc: serde_json::Value =
+            serde_json::from_str(jrd.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let actor = &doc["links"][0]["href"];
+        let path = actor
+            .as_str()
+            .unwrap()
+            .strip_prefix("https://one.test")
+            .unwrap();
+        for inbox in ["/inbox", "/users/alice/inbox", "/actor/inbox"] {
+            assert!(post(inbox, "application/activity+json", "{}").starts_with("HTTP/1.1 401 "));
+        }
+        assert!(fetch(path, "Signature: invalid\r\n").starts_with("HTTP/1.1 401 "));
+        assert!(fetch(path, "Host: evil.test\r\n").starts_with("HTTP/1.1 401 "));
+        let response = fetch(path, "");
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("cache-control: no-store"));
+        if mode == "actors" {
+            assert!(headers.starts_with("HTTP/1.1 401 "));
+            assert!(body.is_empty());
+            assert!(fetch("/actor", "").starts_with("HTTP/1.1 401 "));
+        } else {
+            assert!(headers.starts_with("HTTP/1.1 200 "));
+            assert!(headers.contains("content-type: application/activity+json"));
+            let doc: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(doc["id"], *actor);
+            assert_eq!(doc["manuallyApprovesFollowers"], true);
+            assert_eq!(doc["publicKey"]["owner"], *actor);
+            assert!(fetch("/actor", "").contains("Application"));
+        }
+    }
 }
