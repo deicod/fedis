@@ -418,9 +418,16 @@ async fn followers_create() -> Result<(), sqlx::Error> {
         .unwrap()
     };
     wait(1).await;
+    sqlx::raw_sql(
+        "INSERT INTO fedis.media(account_id,uploader,kind,state,description,focus_x,focus_y)
+         SELECT account_id,id,'image','ready','cloud',0,1 FROM fedis.account_memberships;
+         INSERT INTO fedis.media_files(object_key,media_id,version,rendition,byte_count,content_type,width,height)
+         VALUES('d'||repeat('1',64),1,1,'full',80,'image/png',4,3),
+               ('d'||repeat('2',64),1,1,'preview',80,'image/png',4,3);"
+    ).execute(&mut admin).await?;
     let post: i64 = sqlx::query_scalar(
         "SELECT fedis.publish(repeat('b',32)::bytea,NULL,'a < b','heads up',
-            true,'en','followers','{}')",
+            true,'en','followers','{}',attachments=>'[{\"id\":1}]')",
     )
     .fetch_one(&pool)
     .await?;
@@ -447,6 +454,11 @@ async fn followers_create() -> Result<(), sqlx::Error> {
     assert_eq!(note["attributedTo"], create["actor"]);
     assert_eq!(note["content"], "<p>a &lt; b</p>");
     assert_eq!(note["contentMap"]["en"], note["content"]);
+    let image = &note["attachment"][0];
+    assert_eq!(image["type"], "Document");
+    assert_eq!(image["width"], 4);
+    assert_eq!(image["focalPoint"], json!([0, 1]));
+    assert_eq!(image["icon"]["url"], "https://local.test/media/1/1/preview");
     assert_eq!(note["summary"], "heads up");
     assert_eq!(note["sensitive"], true);
     for doc in [&create, note] {
@@ -505,6 +517,7 @@ async fn followers_create() -> Result<(), sqlx::Error> {
         assert_eq!(requests[2].uri().path(), "/inbox");
         serde_json::from_slice(requests[2].body()).unwrap()
     };
+    assert_eq!(update["object"]["attachment"], note["attachment"]);
     assert_eq!(update["type"], "Update");
     assert_eq!(update["id"], format!("https://local.test{path}/updates/2"));
     assert_eq!(update["object"]["content"], "<p>edited</p>");
@@ -700,6 +713,33 @@ async fn remote_edits() -> Result<(), sqlx::Error> {
             .collect::<Vec<_>>(),
         ["<p>first</p>", "<p>second</p>", "<p>third</p>"]
     );
+    // A media-only edit creates a new revision without exposing a source URL.
+    doc["id"] = "https://peer.test/add-media".into();
+    doc["object"]["updated"] = "2026-01-03T00:00:00Z".into();
+    doc["object"]["attachment"] = json!([
+        {"type":"Document","url":"http://peer.test/image"},
+        {"type":"Document","url":"https://user@peer.test/image"},
+        {"type":"Document","url":"https://peer.test/image","focalPoint":[2,0],
+         "icon":{"type":"Image","url":"https://peer.test/small"}}
+    ]);
+    assert_eq!(apply(store(&doc).await?).await.unwrap(), Applied);
+    use sqlx::Connection;
+    let observer = _cluster.primary();
+    let mut observer = sqlx::PgConnection::connect_with(&observer).await?;
+    let saved: String = sqlx::query_scalar(
+        "SELECT documents::text FROM fedis.remote_documents WHERE post_id=$1 AND revision=4",
+    )
+    .bind(post)
+    .fetch_one(&mut observer)
+    .await?;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&saved).unwrap(),
+        json!([{"url":"https://peer.test/image","icon":"https://peer.test/small"}])
+    );
+    doc["id"] = "https://peer.test/remove-media".into();
+    doc["object"]["updated"] = "2026-01-04T00:00:00Z".into();
+    doc["object"]["attachment"] = json!([]);
+    assert_eq!(apply(store(&doc).await?).await.unwrap(), Applied);
     delete["id"] = "https://peer.test/d2".into();
     assert!(!retire(store(&delete).await?).await?);
     delete["actor"] = ACTOR.into();
@@ -726,6 +766,7 @@ async fn remote_edits() -> Result<(), sqlx::Error> {
     assert!(
         sqlx::query_scalar::<_, bool>(
             "SELECT deleted_at IS NOT NULL AND content_html IS NULL
+        AND NOT EXISTS (SELECT FROM fedis.remote_documents)
         AND NOT EXISTS (SELECT FROM fedis.post_revisions)
         AND NOT EXISTS (SELECT FROM fedis.post_recipients)
         FROM fedis.posts WHERE id=$1"
