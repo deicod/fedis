@@ -117,19 +117,78 @@ async fn expand(
     Ok(more.then_some(0))
 }
 
-/// Share the bounded worker slots between expansion and the synthetic queue.
+/// Leave delivery jobs pending unless this process can sign them.
 pub async fn run_worker(
     pool: PgPool,
     domain: String,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
-    run_queues(pool, domain, shutdown, |_| async {}).await
+    if let Some(key) = crate::incoming::wrapping_key().map_err(|_| "invalid actor key")? {
+        run_federation_worker(
+            pool,
+            domain,
+            shutdown,
+            crate::outbound::Transport::new(Default::default()),
+            key,
+        )
+        .await
+    } else {
+        run_queues(pool, domain, shutdown, SLOTS, |_| async {}).await
+    }
+}
+
+pub(crate) async fn run_federation_worker(
+    pool: PgPool,
+    domain: String,
+    shutdown: watch::Receiver<bool>,
+    transport: crate::outbound::Transport,
+    key: zeroize::Zeroizing<[u8; 32]>,
+) -> Result<(), &'static str> {
+    // Two origins can progress independently without starving expansion.
+    let deliveries = async || {
+        let mut stop = shutdown.clone();
+        let mut delay = 100;
+        while !*stop.borrow() && stop.has_changed().is_ok() {
+            match crate::outbound::deliver_one(&pool, &domain, &transport, &key).await {
+                Ok(Some(_)) => {
+                    delay = 100;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(_) => eprintln!("delivery failed"),
+            }
+            backoff(&mut stop, &mut delay).await;
+        }
+        Ok(())
+    };
+    tokio::try_join!(
+        run_queues(
+            pool.clone(),
+            domain.clone(),
+            shutdown.clone(),
+            SLOTS - 2,
+            |_| async {}
+        ),
+        deliveries(),
+        deliveries()
+    )?;
+    Ok(())
+}
+
+async fn backoff(stop: &mut watch::Receiver<bool>, delay: &mut u64) {
+    let jitter = getrandom::u32().unwrap_or_default() as u64 % *delay;
+    tokio::select! {
+        _ = stop.changed() => (),
+        _ = tokio::time::sleep(Duration::from_millis(*delay + jitter)) => {}
+    }
+    *delay = (*delay * 2).min(1000);
 }
 
 async fn run_queues<F: Future<Output = ()> + Send + 'static>(
     pool: PgPool,
     domain: String,
     mut shutdown: watch::Receiver<bool>,
+    slots: usize,
     handle: impl Fn(i64) -> F,
 ) -> Result<(), &'static str> {
     let mut active = JoinSet::new();
@@ -140,7 +199,7 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
         }
         // Only this loop starts handlers. Keep the free slots reserved while
         // the claim commits, including if shutdown arrives during the query.
-        let free = SLOTS - active.len();
+        let free = slots - active.len();
         if free == 0 {
             active
                 .join_next()
@@ -187,12 +246,7 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
             Err(_) => eprintln!("job claim failed"),
             _ => {}
         }
-        let jitter = getrandom::u32().unwrap_or_default() as u64 % delay;
-        tokio::select! {
-            _ = shutdown.changed() => break,
-            _ = tokio::time::sleep(Duration::from_millis(delay + jitter)) => {}
-        }
-        delay = (delay * 2).min(1000);
+        backoff(&mut shutdown, &mut delay).await;
     }
     while let Some(result) = active.join_next().await {
         result.map_err(|_| "worker task failed")?;

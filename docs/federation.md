@@ -46,12 +46,13 @@ The first 24 bytes are the random nonce. Authenticate the full actor URI
 as associated data. Back up the secret separately from PostgreSQL and use
 the same secret across processes and restarts. A failed decryption must
 never replace a key. Set `FEDIS_ACTOR_KEY` to this secret encoded as 64 hex
-digits. Omitting it leaves actor and inbox routes disabled. An invalid
-key encoding or unsupported fetch mode prevents HTTP startup.
+digits. Omitting it disables actor, Note and inbox routes and leaves
+deliveries pending. An invalid key encoding prevents worker and HTTP
+startup. An unsupported fetch mode prevents HTTP startup.
 
 With the key configured, `FEDIS_AUTHORIZED_FETCH=actors` (the default)
-requires signatures on GETs to `/users/{name}` and `/actor`. Set it to
-`none` to permit unsigned actor reads. In either mode, invalid proofs
+requires signatures on actor and Note GETs. Set it to `none` to permit
+unsigned actor and public or unlisted Note reads. In either mode, invalid proofs
 return 401. Require the exact stored Host and preserve the original path
 and query at the HTTPS proxy. Actor responses use `application/activity+json`
 and `Cache-Control: no-store`. Both personal and shared inboxes require
@@ -285,7 +286,22 @@ is the object URI plus `/activity`. Explicit grants (including blind ones)
 must be resolved into post recipients before recording the event. They
 always use personal inboxes. `outbound::wire_payload` removes blind fields
 recursively before serialization. The public API still accepts only local
-recipient IDs. M5-17 will build the addressed Create and Note.
+recipient IDs.
+
+Migration 0044 freezes the Create and embedded Note at publication. Both
+use the same UTC publication time and addressing. A followers-only post
+names only the actor's `/followers` collection in `to` and leaves `cc` empty.
+Public posts put the public collection in `to` and followers in `cc`.
+Unlisted posts reverse those fields. Direct posts with silent recipients
+leave both lists empty. An edit or deletion clears the stale payload.
+Remote Update and Delete delivery remain open.
+
+`GET /users/{name}/statuses/{id}` looks up the exact permanent Note URI.
+`fedis.read_note` returns the current version using the verified signer's
+actor URI, live follows, explicit recipients, blocks and suspensions in one
+snapshot. A valid signature from another actor on a follower's server
+conveys no follower rights. Return 404 for absent or hidden Notes and
+`Cache-Control: no-store` on both successful and denied reads.
 
 The event stores a PostgreSQL snapshot and an upper follower ID to avoid
 copying every follower at publication. Each follow activation records its

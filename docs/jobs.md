@@ -80,10 +80,12 @@ the same activity URI. [ActivityPub inbox deduplication](https://www.w3.org/TR/a
 uses this ID. Fedis cannot guarantee exactly one remote side effect.
 
 Each `fedis serve` or `fedis worker` process runs up to four handlers.
-Workers claim `expand` jobs first and fall back to the synthetic
+With `FEDIS_ACTOR_KEY` configured, two slots poll for deliveries using
+one shared HTTPS transport. Without the key, deliveries remain pending.
+The remaining slots claim `expand` jobs first and fall back to the synthetic
 `worker_test` no-op queue. Each expansion commits up to 64 candidates
 with its cursor and lease completion. A full page schedules another claim
-immediately. A delivery row alone does not initiate a network request.
+immediately.
 Each claim and completion rechecks the instance binding and migration
 history on its database connection. Empty polls and claim failures back
 off from 100–199 milliseconds to 1–2 seconds with jitter. A successful
@@ -145,16 +147,16 @@ in seconds (default zero). Generic claims and completions exclude this queue.
 - Six claims exhaust one delivery, including abandoned attempts. Recovery
   after the last lease expires records exhaustion without another send.
 
-`outbound::deliver_one` claims one origin and signs the stored Create with
+`outbound::deliver_one` claims one origin and signs the stored activity with
 the local author's key. It checks [the route](../migrations/0041_delivery_target.sql)
 before signing and again before each HTTP write, including signature
 negotiation. It releases the database connection for network I/O and caps
 the transport deadline at the remaining lease less 250 ms. A 2xx records
 peer acceptance only. A stale lease cannot commit the result.
 
-The publisher must supply `outbound_creates.payload` before expansion.
-Missing or mismatched payloads and ineligible routes fail permanently.
-M5-17 will supply addressed Creates and enable polling from the worker.
+[Publication](federation.md#sending-a-post) supplies `outbound_creates.payload`
+before expansion. Missing or mismatched payloads and ineligible routes
+fail permanently. This includes pre-0044 Creates with no stored payload.
 
 Bound pending work as well as running tasks. Pause expansion for backlogged
 destinations without blocking healthy ones. If the remaining durable storage

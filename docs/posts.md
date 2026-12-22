@@ -83,8 +83,9 @@ bytes excluding commas. The first successful publication wins for one
 hour per account. Retries check permission against the stored audience.
 Keyed writes remove expired entries in bounded batches. Migration 0029
 keeps rendering and the calls to the private insert, event and enqueue
-helpers inside one authorized database function. Only home and
-notifications work is queued.
+helpers inside one authorized database function. The event also triggers
+[federation expansion](federation.md#sending-a-post) when there are
+potential recipients.
 
 ### Reading local statuses
 
