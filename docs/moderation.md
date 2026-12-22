@@ -219,6 +219,17 @@ to freeze. Reject an ambiguous account-based request with `422`. Require an
 explicit user target for a login freeze. Show the affected profiles before
 confirmation. A profile suspension leaves unrelated profiles usable.
 
+For `type=disable`, send the decimal `user_id` of a member of the target
+account. Display the returned `profiles` array of decimal account IDs.
+After confirmation repeat the request with `confirm_profiles` set to the
+same IDs in order, joined with commas (for example `12,34`). Both calls
+require `moderate_account` for every profile. Missing authority, a mismatched
+report, an already disabled login or a stale list returns `404`. The
+confirmation records the moderator and affected user, calls
+[`disable_user`](accounts.md#disabling-a-login) and returns the decision
+`id`. Revoked tokens lose push subscriptions by cascade and live writers
+exit on the next grant check. Profile `reverse` cannot reactivate a login.
+
 For a local suspension, queue an [actor update](https://github.com/mastodon/mastodon/blob/v5.0.4/app/services/suspend_account_service.rb#L44-L52).
 For remote accounts, keep origin state independent of local restrictions.
 An incoming [reinstatement](https://github.com/mastodon/mastodon/blob/v5.0.4/app/services/activitypub/process_account_service.rb#L295-L305)

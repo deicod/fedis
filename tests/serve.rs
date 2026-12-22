@@ -7220,3 +7220,117 @@ async fn account_restrictions() -> Result<(), sqlx::Error> {
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn freeze_login() -> Result<(), sqlx::Error> {
+    use fedis::live::{Channel, Router};
+    use sha2::{Digest, Sha256};
+    use status_http::{read, send};
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, _server, mut db, [alice, bob, carol]) = local_accounts().await;
+    let person: i64 =
+        sqlx::query_scalar("SELECT user_id FROM fedis.account_memberships WHERE account_id=$1")
+            .bind(alice)
+            .fetch_one(&mut db)
+            .await?;
+    grant(&mut db, alice, 1, "write").await;
+    grant(&mut db, alice, 2, "read").await;
+    grant(&mut db, bob, 3, "read").await;
+    let post = send(
+        "/api/v1/statuses",
+        1,
+        "status=published&visibility=public",
+        "publish",
+    );
+    let id = post["id"].as_str().unwrap();
+    sqlx::query("UPDATE fedis.oauth_applications SET scopes=scopes||ARRAY['admin:write','push']")
+        .execute(&mut db)
+        .await?;
+    let grant_staff = "SELECT fedis.set_staff(user_id,id,array_fill('moderate_account'::text,ARRAY[cardinality($1::text[])]),$1)
+        FROM fedis.account_memberships WHERE account_id=$2";
+    sqlx::query(grant_staff)
+        .bind(vec![bob.to_string()])
+        .bind(carol)
+        .execute(&mut db)
+        .await?;
+    grant(&mut db, carol, 4, "admin:write").await;
+    let digest = |key: u8| -> [u8; 32] { Sha256::digest(format!("{key:064x}")).into() };
+    sqlx::query("WITH member AS (INSERT INTO fedis.account_memberships(account_id,user_id,role)
+        VALUES($1,$2,'editor') RETURNING id)
+        INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
+        SELECT $3,$4,m.id,a.id,a.grant_generation,'https://a.test/end',ARRAY['read','push']
+        FROM member m CROSS JOIN fedis.oauth_applications a")
+        .bind(bob).bind(person).bind(digest(5).as_slice()).bind(vec![5u8;32]).execute(&mut db).await?;
+    sqlx::query(
+        "INSERT INTO fedis.push_subscriptions(token_digest,sealed,preferences) VALUES($1,$2,'{}')",
+    )
+    .bind(digest(5).as_slice())
+    .bind(vec![0u8; 41])
+    .execute(&mut db)
+    .await?;
+    sqlx::query("INSERT INTO fedis.browser_sessions VALUES($1,$2,'passkey',now(),now()+interval '1 hour',now()+interval '1 day')")
+        .bind(vec![7u8;32]).bind(person).execute(&mut db).await?;
+    let path = format!("/api/v1/admin/accounts/{bob}/action");
+    let reject = |body: &str, status: u16| {
+        let response = post_with_headers(
+            &path,
+            "application/x-www-form-urlencoded",
+            body,
+            &format!("Authorization: Bearer {:064x}\r\n", 4),
+        );
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+    };
+    let request = format!("type=disable&user_id={person}");
+    reject("type=disable", 422);
+    reject(&request, 404);
+    sqlx::query(grant_staff)
+        .bind(vec![alice.to_string(), bob.to_string()])
+        .bind(carol)
+        .execute(&mut db)
+        .await?;
+    grant(&mut db, carol, 4, "admin:write").await;
+    reject(&format!("{request}&confirm_profiles={bob}"), 404);
+    let preview = send(&path, 4, &request, "preview");
+    assert_eq!(
+        preview["profiles"],
+        serde_json::json!([alice.to_string(), bob.to_string()])
+    );
+    let pool = sqlx::PgPool::connect_with(cluster.primary().username("fedis_runtime")).await?;
+    let router = Router::new(pool, "one.test".into());
+    let (connection, writer) = router.connect(digest(5)).await?;
+    router.subscribe(connection, Channel::Home).await?;
+    read(id, 2, 200);
+    let decision = send(
+        &path,
+        4,
+        &format!("{request}&confirm_profiles={alice},{bob}&text=private"),
+        "freeze",
+    );
+    read(id, 2, 401);
+    read(id, 5, 401);
+    read(id, 3, 200);
+    assert!(router.subscribe(connection, Channel::Home).await.is_err());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        writer.run(async |_| panic!("unexpected delivery")),
+    )
+    .await
+    .unwrap();
+    assert!(router.connect(digest(2)).await.is_err());
+    assert!(router.connect(digest(3)).await.is_ok());
+    assert!(sqlx::query_scalar::<_,bool>("SELECT
+        (SELECT count(*) FROM fedis.account_memberships WHERE user_id=$1)=2
+        AND NOT EXISTS (SELECT FROM fedis.user_tokens JOIN fedis.account_memberships m ON m.id=membership_id WHERE m.user_id=$1)
+        AND NOT EXISTS (SELECT FROM fedis.browser_sessions WHERE user_id=$1)
+        AND NOT EXISTS (SELECT FROM fedis.push_subscriptions)
+        AND EXISTS (SELECT FROM fedis.audit_events e JOIN fedis.login_freezes f ON f.id::text=e.new_state->>'decision'
+            WHERE e.actor_user_id=(SELECT user_id FROM fedis.account_memberships WHERE account_id=$2)
+            AND e.target_user_id=$1 AND f.user_id=$1 AND f.actor_id=e.actor_user_id
+            AND f.id::text=$3 AND f.reason='private' AND e.new_state->>'type'='disable')")
+        .bind(person).bind(carol).bind(decision["id"].as_str().unwrap()).fetch_one(&mut db).await?);
+    Ok(())
+}
