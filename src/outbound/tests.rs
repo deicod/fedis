@@ -88,7 +88,7 @@ impl Fixture {
             ])
         });
         let dials = log.clone();
-        transport.route = Some(Box::new(move |address| {
+        transport.route = Some(Arc::new(move |address| {
             dials.dials.lock().unwrap().push(address);
             local
         }));
@@ -1157,5 +1157,154 @@ async fn signed_report() -> Result<(), sqlx::Error> {
     assert_eq!(doc["type"], "Flag");
     assert_eq!(doc["actor"], "https://local.test/actor");
     assert_eq!(doc["object"], serde_json::json!(["https://peer.test/bob"]));
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn domain_admin(db: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(
+        "SELECT fedis.set_staff(user_id,id,ARRAY['manage_domain','manage_domain'],ARRAY['peer.test','test'])
+            FROM fedis.account_memberships;
+         UPDATE fedis.oauth_applications SET scopes=scopes||ARRAY['admin:write:domain_blocks'];
+         INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,
+             grant_generation,callback,scopes)
+         SELECT repeat('d',32)::bytea,repeat('e',32)::bytea,m.id,a.id,a.grant_generation,
+             a.callbacks[1],ARRAY['admin:write:domain_blocks']
+         FROM fedis.account_memberships m CROSS JOIN fedis.oauth_applications a;"
+    ).execute(db).await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn change_domain(
+    pool: &sqlx::PgPool,
+    domain: &str,
+    item: Option<i64>,
+    patch: Option<&str>,
+) -> i64 {
+    let (code, id): (i32, Option<String>) = sqlx::query_as(
+        "SELECT code,payload::jsonb->>'id' FROM fedis.change_domain(repeat('d',32)::bytea,$1,$2,$3::text::jsonb,NULL)")
+        .bind(item).bind(domain).bind(patch).fetch_one(pool).await.unwrap();
+    assert_eq!(code, 200);
+    id.map(|id| id.parse().unwrap()).unwrap_or_default()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
+async fn domain_delivery_and_cleanup() -> Result<(), sqlx::Error> {
+    let _guard = TEST_SIGNER.lock().await;
+    let (_cluster, mut admin, pool) = local_database().await;
+    incoming::owner(&mut admin).await?;
+    domain_admin(&mut admin).await?;
+    let mut fixture = Fixture::start().await;
+    sqlx::raw_sql(
+        "SELECT fedis.cache_actor('https://peer.test/bob','bob','peer.test',
+        'key','pem','https://peer.test/bob/inbox',NULL);
+        SELECT * FROM fedis.submit_report(repeat('b',32)::bytea,
+        (SELECT account_id FROM fedis.remote_actors),'{}','comment','other','{}',true,NULL);
+        INSERT INTO fedis.remote_cache(source,state,expires,bytes,actor_host,file_host)
+        SELECT int4send(i),'missing',now()+interval '1 day',0,
+            'author.example',CASE WHEN i=90 THEN 'notpeer.test' ELSE 'cdn.peer.test' END
+            FROM generate_series(1,90) i;",
+    )
+    .execute(&mut admin)
+    .await?;
+    let child = change_domain(
+        &pool,
+        "peer.test",
+        None,
+        Some(r#"{"severity":"noop","reject_media":true}"#),
+    )
+    .await;
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = Mutex::new(wait);
+    let started = Arc::new(Notify::new());
+    let signal = started.clone();
+    fixture.transport.resolve = Arc::new(move |_| {
+        signal.notify_one();
+        wait.lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        Ok(vec![PUBLIC.parse().unwrap()])
+    });
+    let block = async {
+        timeout(Duration::from_secs(10), started.notified())
+            .await
+            .unwrap();
+        let parent = change_domain(&pool, "test", None, Some(r#"{"severity":"suspend"}"#)).await;
+        release.send(()).unwrap();
+        parent
+    };
+    let (sent, parent) = tokio::join!(
+        deliver_one(&pool, "local.test", &fixture.transport, &[42; 32]),
+        block
+    );
+    assert_eq!(sent?, Some(true));
+    assert!(fixture.log.requests.lock().unwrap().is_empty());
+    assert!(fixture.log.dials.lock().unwrap().is_empty());
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT outcome FROM fedis.deliveries WHERE flag")
+            .fetch_one(&mut admin)
+            .await?,
+        "permanent"
+    );
+    assert!(
+        sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT fedis.cache_origin_actor('https://peer.test/bob','bob','peer.test',
+        'key','changed','https://peer.test/bob/inbox',NULL,false)"
+        )
+        .fetch_one(&pool)
+        .await?
+        .is_none()
+    );
+    change_domain(&pool, "test", Some(parent), None).await;
+    change_domain(
+        &pool,
+        "peer.test",
+        Some(child),
+        Some(r#"{"severity":"silence"}"#),
+    )
+    .await;
+    let batch = async || {
+        let job = crate::jobs::claim(&pool, "local.test", "domain_cleanup", 1)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(
+            job.finish(&pool, "local.test", async |tx| crate::jobs::process_batch(
+                "domain_cleanup",
+                &job,
+                tx
+            )
+            .await)
+                .await
+                .unwrap()
+        );
+    };
+    // Two stale jobs cannot touch the cache. A current one must resume.
+    for expected in [90_i64, 90, 26] {
+        batch().await;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.remote_cache")
+                .fetch_one(&mut admin)
+                .await?,
+            expected
+        );
+    }
+    batch().await;
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT file_host FROM fedis.remote_cache")
+            .fetch_one(&mut admin)
+            .await?,
+        "notpeer.test"
+    );
+    assert!(
+        crate::jobs::claim(&pool, "local.test", "domain_cleanup", 1)
+            .await?
+            .is_empty()
+    );
     Ok(())
 }

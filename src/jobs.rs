@@ -118,6 +118,7 @@ pub(crate) async fn process_batch(
         "notification_decision" => "SELECT fedis.apply_notification_decision($1,$2)",
         "expand" => "SELECT fedis.expand_create($1,$2)",
         "actor_update" => "SELECT fedis.expand_actor_update($1,$2)",
+        "domain_cleanup" => "SELECT fedis.cleanup_domain($1,$2)",
         "search" => "SELECT fedis.search_batch($1,$2)",
         "home" => "SELECT fedis.prepare_home($1,$2)",
         _ => return Ok(None),
@@ -235,6 +236,7 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
     let mut queues = Vec::from([
         "expand",
         "actor_update",
+        "domain_cleanup",
         "home",
         "search",
         "worker_test",

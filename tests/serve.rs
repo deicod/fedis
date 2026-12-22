@@ -7663,3 +7663,96 @@ async fn appeal_review() -> Result<(), sqlx::Error> {
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn domain_rules() -> Result<(), sqlx::Error> {
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, [alice, bob, _]) = local_accounts().await;
+    sqlx::query("UPDATE fedis.oauth_applications SET scopes=scopes||ARRAY['admin:read:domain_blocks','admin:write:domain_blocks']").execute(&mut db).await?;
+    sqlx::query("SELECT fedis.set_staff(user_id,id,ARRAY['manage_domain','manage_domain'],
+        ARRAY['xn--bcher-kva.test','chat.xn--bcher-kva.test']) FROM fedis.account_memberships WHERE account_id=$1")
+        .bind(alice).execute(&mut db).await?;
+    grant(&mut db, alice, 1, "admin:write:domain_blocks").await;
+    grant(&mut db, alice, 2, "admin:read:domain_blocks").await;
+    grant(&mut db, bob, 3, "admin:read:domain_blocks").await;
+    grant(&mut db, bob, 4, "admin:write:domain_blocks").await;
+    let remote:i64 = sqlx::query_scalar("SELECT fedis.cache_actor('https://chat.xn--bcher-kva.test/a','a','chat.xn--bcher-kva.test','key','pem','https://chat.xn--bcher-kva.test/inbox',NULL)").fetch_one(&mut db).await?;
+    sqlx::query("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,source_text,content_html,audience)
+        VALUES(80001,$1,'https://chat.xn--bcher-kva.test/a/p','url',now(),now(),'text','html','public')").bind(remote).execute(&mut db).await?;
+    let call = |method: &str, suffix: &str, key: u8, body: &str, status: u16| {
+        let media = if body.starts_with('{') {
+            "application/json"
+        } else {
+            "application/x-www-form-urlencoded"
+        };
+        let mut socket = TcpStream::connect(HTTP).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(socket,"{method} /api/v1/admin/domain_blocks{suffix} HTTP/1.1\r\nHost: one.test\r\nAuthorization: Bearer {key:064x}\r\nContent-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("cache-control: no-store"));
+        serde_json::from_str::<serde_json::Value>(body).unwrap()
+    };
+    let parent = r#"{"domain":"BÜCHER.test.","severity":"suspend","reject_reports":true,"private_comment":"sensitive","obfuscate":true}"#;
+    call("POST", "", 2, parent, 403);
+    call("POST", "", 4, parent, 404);
+    call("POST", "", 1, "domain=127.0.0.1&severity=suspend", 422);
+    call("POST", "", 1, "domain=elsewhere.test&severity=noop", 404);
+    let child = call(
+        "POST",
+        "",
+        1,
+        "domain=chat.xn--bcher-kva.test&severity=silence&reject_media=true",
+        200,
+    );
+    let child_path = format!("/{}", child["id"].as_str().unwrap());
+    status_http::read("80001", 0, 200);
+    let rule = call("POST", "", 1, parent, 200);
+    assert_eq!(rule["domain"], "xn--bcher-kva.test");
+    assert!(rule.get("private_comment").is_none());
+    let path = format!("/{}", rule["id"].as_str().unwrap());
+    call("POST", "", 1, parent, 409);
+    call("GET", &path, 1, "", 403);
+    call("GET", &path, 3, "", 404);
+    assert_eq!(call("GET", "", 3, "", 200), serde_json::json!([]));
+    let page = call("GET", "", 2, "", 200);
+    assert_eq!(page[0]["private_comment"], "sensitive");
+    assert_eq!(page[0]["source"], "manual");
+    assert_eq!(page[1]["id"], child["id"]);
+    status_http::read("80001", 0, 404);
+    call("DELETE", &path, 4, "", 404);
+    assert_eq!(
+        call("PUT", &path, 1, "reject_reports=false", 200)["revision"],
+        2
+    );
+    status_http::read("80001", 0, 404);
+    call("DELETE", &path, 1, "", 200);
+    status_http::read("80001", 0, 200);
+    assert!(sqlx::query_scalar::<_,bool>("SELECT NOT suspended AND silenced AND media AND NOT reports FROM fedis.domain_limits('chat.xn--bcher-kva.test')").fetch_one(&mut db).await?);
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT media FROM fedis.domain_limits('notchat.xn--bcher-kva.test')"
+        )
+        .fetch_one(&mut db)
+        .await?
+    );
+    sqlx::query("UPDATE fedis.accounts SET suspended=true WHERE id=$1")
+        .bind(remote)
+        .execute(&mut db)
+        .await?;
+    call("DELETE", &child_path, 1, "", 200);
+    status_http::read("80001", 0, 404);
+    assert!(sqlx::query_scalar::<_,bool>("SELECT count(*)=5 AND bool_and(actor_user_id IS NOT NULL AND e::text NOT LIKE '%sensitive%') FROM fedis.audit_events e WHERE action='manage_domain'").fetch_one(&mut db).await?);
+    sqlx::query("REVOKE INSERT ON fedis.audit_events FROM fedis_migrator")
+        .execute(&mut db)
+        .await?;
+    call("POST", "", 1, parent, 503);
+    assert_eq!(call("GET", "", 2, "", 200), serde_json::json!([]));
+    Ok(())
+}

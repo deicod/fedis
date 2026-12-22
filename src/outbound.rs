@@ -95,7 +95,9 @@ impl Drop for Slot {
 }
 
 /// Share one instance across workers so a slow origin holds at most one slot.
+#[derive(Clone)]
 pub struct Transport {
+    database: Option<sqlx::PgPool>,
     active: Active,
     pub(crate) policy: Arc<RwLock<Policy>>,
     resolve: Arc<Resolver>,
@@ -103,7 +105,7 @@ pub struct Transport {
     tls: TlsConnector,
     deadline: Duration,
     #[cfg(test)]
-    route: Option<Box<dyn Fn(SocketAddr) -> SocketAddr + Send + Sync>>,
+    route: Option<Arc<dyn Fn(SocketAddr) -> SocketAddr + Send + Sync>>,
 }
 
 impl Transport {
@@ -118,6 +120,7 @@ impl Transport {
     pub fn new(policy: Arc<RwLock<Policy>>) -> Self {
         Self {
             active: Active::default(),
+            database: None,
             policy,
             // Absolute names avoid local search domains.
             resolve: Arc::new(|host| {
@@ -134,6 +137,45 @@ impl Transport {
             #[cfg(test)]
             route: None,
         }
+    }
+
+    /// Keep connection slots and local restrictions shared, including when
+    /// a caller provides its own transport to a database-backed operation.
+    pub(crate) fn for_instance(&self, pool: &sqlx::PgPool) -> Self {
+        Self {
+            database: Some(pool.clone()),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) async fn check(
+        &self,
+        actor: &Url,
+        url: &Url,
+        operation: Operation,
+    ) -> Result<(), Error> {
+        if let Some(pool) = &self.database {
+            let allowed: bool = sqlx::query_scalar("SELECT fedis.permit_origins($1,$2,$3)")
+                .bind(actor.as_str())
+                .bind(url.as_str())
+                .bind(match operation {
+                    Operation::Federation => "federation",
+                    Operation::Media => "media",
+                    Operation::Report => "report",
+                })
+                .fetch_one(pool)
+                .await
+                .map_err(|_| Error::Busy)?;
+            if !allowed {
+                return Err(Error::Denied);
+            }
+        }
+        self.policy
+            .try_read()
+            .map_err(|_| Error::Busy)?
+            .check(actor, url, operation)
+            .map_err(|_| Error::Denied)?;
+        Ok(())
     }
 
     /// Pin the supported format for a destination origin before sharing the transport.
@@ -202,6 +244,9 @@ impl Transport {
                         .await?;
                 }
                 if !response.status().is_redirection() {
+                    if !matches!(request, Request::Post { .. }) {
+                        self.check(actor, &url, operation).await?;
+                    }
                     return Ok(response);
                 }
                 // Cache access must remain tied to the exact screened media source.
@@ -322,14 +367,7 @@ impl Transport {
         outgoing: impl Future<Output = Result<http::Request<Full<Bytes>>, Error>>,
         authorize: impl AsyncFnOnce() -> Result<Option<i32>, Error>,
     ) -> Result<Response<Bytes>, Error> {
-        let check = || {
-            self.policy
-                .try_read()
-                .map_err(|_| Error::Busy)?
-                .check(actor, url, operation)
-                .map_err(|_| Error::Denied)
-        };
-        check()?;
+        self.check(actor, url, operation).await?;
         let host = url.domain().ok_or(Error::Denied)?.trim_end_matches('.');
         let port = url.port().unwrap_or(443);
         if port == 0 || url.as_str().len() > MAX_URL {
@@ -339,7 +377,7 @@ impl Transport {
         let slot = Slot::reserve(&self.active, host, port)?;
         let mut outgoing = outgoing.await?;
         let (slot, first) = self.resolve_public(slot).await?;
-        check()?;
+        self.check(actor, url, operation).await?;
         let address = SocketAddr::new(first, port);
         #[cfg(test)]
         let address = self.route.as_ref().map_or(address, |route| route(address));
@@ -356,10 +394,17 @@ impl Transport {
             .handshake(TokioIo::new(tls))
             .await
             .map_err(|_| Error::Http)?;
+        self.check(actor, url, operation).await?;
+        // The final database authorization checks the route and policy in
+        // one snapshot. Do not wait for another connection after it.
         if let Some(ttl) = authorize().await? {
             outgoing.headers_mut().insert("ttl", ttl.into());
         }
-        check()?;
+        self.policy
+            .try_read()
+            .map_err(|_| Error::Busy)?
+            .check(actor, url, operation)
+            .map_err(|_| Error::Denied)?;
         let exchange = async {
             let response = client
                 .send_request(outgoing)

@@ -183,6 +183,7 @@ pub(super) fn scopes(requested: &str) -> Option<Vec<String>> {
                 | "admin:read:reports"
                 | "admin:write:reports"
                 | "admin:write:accounts"
+                | "admin:read:domain_blocks"
                 | "admin:write:domain_blocks"
                 | "admin:write:appeals"
                 | "admin:read:audit"

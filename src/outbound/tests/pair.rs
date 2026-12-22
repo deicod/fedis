@@ -25,7 +25,7 @@ fn transport(peer: &'static str) -> Transport {
     } else {
         "127.0.0.3:443"
     };
-    transport.route = Some(Box::new(move |_| target.parse().unwrap()));
+    transport.route = Some(Arc::new(move |_| target.parse().unwrap()));
     transport
 }
 

@@ -356,6 +356,21 @@ pub async fn serve_with_factors(
                 .layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
         .route(
+            "/api/v1/admin/domain_blocks",
+            get(statuses::domains::collection)
+                .post(statuses::domains::collection)
+                .head(reject)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/v1/admin/domain_blocks/{id}",
+            get(statuses::domains::item)
+                .put(statuses::domains::item)
+                .delete(statuses::domains::item)
+                .head(reject)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
             "/api/v1/admin/accounts/{id}/action",
             axum::routing::post(statuses::decisions::apply)
                 .layer(axum::extract::DefaultBodyLimit::max(36 * 1024)),

@@ -1,5 +1,6 @@
 pub(super) mod appeals;
 pub(super) mod decisions;
+pub(super) mod domains;
 pub(super) mod interactions;
 pub(super) mod lists;
 pub(super) mod polls;

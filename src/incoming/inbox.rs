@@ -56,6 +56,23 @@ impl Service {
             .await
             .map_err(|_| BUSY)?;
         let mut tx = conn.begin().await.map_err(|_| BUSY)?;
+        sqlx::query("SELECT pg_advisory_xact_lock_shared(1178944585,100)")
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| BUSY)?;
+        let allowed: bool = sqlx::query_scalar("SELECT fedis.permit_origins($1,$1,$2)")
+            .bind(proof.actor.as_str())
+            .bind(if doc["type"] == "Flag" {
+                "report"
+            } else {
+                "federation"
+            })
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| BUSY)?;
+        if !allowed {
+            return Err(super::DENIED);
+        }
         let accepted: Option<bool> = sqlx::query_scalar(if doc["type"] == "Flag" {
             "SELECT fedis.accept_flag($1,$2,$3,$4)
              WHERE convert_from($4,'UTF8') IS JSON OBJECT WITH UNIQUE KEYS"

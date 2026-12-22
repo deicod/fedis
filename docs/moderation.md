@@ -323,6 +323,47 @@ its parent. Keep individual restrictions independent of both.
   by rule ID and revision. Recheck that the rule still applies before each
   batch. Removal cannot recall already delivered messages or cached copies.
 
+### Staff API and enforcement
+
+Migration 0100 adds `/api/v1/admin/domain_blocks`. Each operation requires
+a staff bearer token and the exact `manage_domain` grant for that rule's
+canonical domain. Authority over a parent does not grant access to a
+child's rule or notes. Use the corresponding parent scope or one of
+the following scopes.
+
+- With `admin:read:domain_blocks`, GET the collection for up to 100 granted
+  rules in descending ID order. Pass the last ID as `max_id` for the
+  next page. Append `/{id}` for one rule. Only these reads include comments.
+- With `admin:write:domain_blocks`, POST a domain and severity to create
+  a rule. PUT changed fields to `/{id}` or DELETE that rule. A duplicate
+  domain or stale optional `X-Domain-Revision` on PUT or DELETE returns
+  409. Unknown IDs and missing target grants return 404.
+
+For example, send
+`{"domain":"peer.example","severity":"noop","reject_media":true}`.
+Accept JSON or URL-encoded fields up to 16 KiB. Optional `reject_media`,
+`reject_reports` and `obfuscate` default to false. Limit `private_comment`
+and `public_comment` to 1,000 characters each. There is no public list
+or blocklist import. Each manual rule records its creator and creation
+time. Changes record the moderator, rule ID, domain, revision and settings
+without comments in the same transaction. Recreation gets a new ID.
+
+The account visibility view combines remote suspension with the stored
+profile restriction. Domain silence uses the same discovery and follow
+rules as individual silence. Check the actor and destination against
+PostgreSQL and the transport's additional in-memory rules on each
+attempt. A shared transaction lock orders local publication with rule
+changes. Network work holds no policy lock. A request already transmitted
+cannot be recalled.
+
+Migration 0100 retires pre-upgrade disposable cache entries whose source
+hashes have no domain metadata. New entries record both origins. A
+`domain_cleanup` job examines up to 64 keys at a time for suspension or
+media rejection. Each batch checks the current rule ID and revision and
+commits its cursor with the cache deletions. The existing orphan sweep
+collects unreferenced files. Lifting a rule cannot restore evicted data,
+but a newly permitted request may fetch it again.
+
 ## Spam controls
 
 Limit request rates and sizes before costly processing. After authentication,

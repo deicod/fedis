@@ -1337,7 +1337,7 @@ async fn remote_media_cache() -> Result<(), sqlx::Error> {
     assert!(!attachments.to_string().contains("peer.test"));
 
     let Fixture { transport, log } = Fixture::start().await;
-    let policy = transport.policy.clone();
+    domain_admin(&mut admin).await?;
     let domain = "local.test".to_owned();
     let (_, federation) = crate::incoming::build(
         pool.clone(),
@@ -1442,26 +1442,48 @@ async fn remote_media_cache() -> Result<(), sqlx::Error> {
     assert_eq!(read(public, 2, "full", false).await, 404);
     assert_eq!(log.requests.lock().unwrap().len(), 4);
     assert_eq!(read(public, 3, "full", false).await, 404);
+    let child = change_domain(
+        &pool,
+        "peer.test",
+        None,
+        Some(r#"{"severity":"silence","reject_reports":true}"#),
+    )
+    .await;
     let block = async {
         timeout(Duration::from_secs(10), log.stalled.notified())
             .await
             .unwrap();
-        policy
-            .write()
-            .unwrap()
-            .set(
-                "peer.test",
-                Some(Restrictions {
-                    reject_media: true,
-                    ..Default::default()
-                }),
-            )
-            .unwrap();
+        let parent = change_domain(
+            &pool,
+            "test",
+            None,
+            Some(r#"{"severity":"noop","reject_media":true}"#),
+        )
+        .await;
         log.resume.notify_one();
+        parent
     };
-    assert_eq!(tokio::join!(read(public, 4, "full", false), block).0, 404);
+    let (status, parent) = tokio::join!(read(public, 4, "full", false), block);
+    assert_eq!(status, 404);
     assert_eq!(read(public, 1, "full", false).await, 404);
-    policy.write().unwrap().set("peer.test", None).unwrap();
+    // Even direct stale publication with the original lease must fail.
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT fedis.finish_remote_file($1,1,4,false,NULL,ticket::text,'ready',
+        'c'||repeat('0',64),1,'image/png',NULL,0) FROM fedis.remote_cache WHERE state='pending'"
+        )
+        .bind(public)
+        .fetch_one(&mut admin)
+        .await?
+    );
+    change_domain(&pool, "test", Some(parent), None).await;
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT fedis.permit_origins($1,$1,'report')")
+            .bind(ACTOR)
+            .fetch_one(&pool)
+            .await?
+    );
+    change_domain(&pool, "peer.test", Some(child), None).await;
     assert_eq!(read(restricted, 1, "full", true).await, 200);
     let revoke = async {
         timeout(Duration::from_secs(10), log.stalled.notified())
@@ -1556,6 +1578,16 @@ async fn incoming_flags() -> Result<(), sqlx::Error> {
         .unwrap();
     assert_eq!(post(&doc).await, 401);
 
+    policy.write().unwrap().set("peer.test", None).unwrap();
+    domain_admin(&mut admin).await?;
+    let rule = change_domain(
+        &pool,
+        "test",
+        None,
+        Some(r#"{"severity":"noop","reject_reports":true}"#),
+    )
+    .await;
+    assert_eq!(post(&doc).await, 401);
     let (stop, shutdown) = tokio::sync::watch::channel(false);
     let worker = tokio::spawn(crate::jobs::run_federation_worker(
         pool.clone(),
@@ -1583,7 +1615,7 @@ async fn incoming_flags() -> Result<(), sqlx::Error> {
             .fetch_one(&mut admin)
             .await?
     );
-    policy.write().unwrap().set("peer.test", None).unwrap();
+    change_domain(&pool, "test", Some(rule), None).await;
     doc["object"] = json!([alice,ACTOR,{"id":format!("{alice}/70001")},format!("{alice}/70002"),format!("{ACTOR}/70003"),"https://unknown.test/x"]);
     doc["content"] = json!("<b>plain text</b>");
     assert_eq!(post(&doc).await, 202);

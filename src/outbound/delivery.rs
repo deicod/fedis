@@ -18,17 +18,18 @@ async fn target(
     db: &mut PgConnection,
     (job, token, item): Lease,
 ) -> Result<Option<(Target, i64)>, sqlx::Error> {
-    sqlx::query_as("SELECT * FROM fedis.delivery_target($1,$2,$3)")
-        .bind(job)
-        .bind(token)
-        .bind(item)
-        .fetch_optional(db)
-        .await
-        .map(|row| {
-            row.map(|(author, actor, inbox, id, payload, ms)| {
-                ((author, actor, inbox, id, payload), ms)
-            })
-        })
+    sqlx::query_as(
+        "SELECT * FROM fedis.delivery_target($1,$2,$3)
+        WHERE fedis.permit_origins(actor,inbox,'federation')",
+    )
+    .bind(job)
+    .bind(token)
+    .bind(item)
+    .fetch_optional(db)
+    .await
+    .map(|row| {
+        row.map(|(author, actor, inbox, id, payload, ms)| ((author, actor, inbox, id, payload), ms))
+    })
 }
 
 /// Claim and process one origin. None indicates no claim, false indicates a lost lease.
@@ -127,6 +128,7 @@ async fn send(
     let body = wire_payload(doc).map_err(|_| Error::InvalidRequest)?.into();
     // Recheck after DNS, signing and TLS, including on signature negotiation.
     transport
+        .for_instance(pool)
         .send_checked(
             &actor,
             Operation::Federation,

@@ -741,6 +741,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0099_appeals.sql")),
             false,
         ),
+        Migration::new(
+            100,
+            "domain rules".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0100_domain_rules.sql")),
+            false,
+        ),
     ]
 }
 
@@ -930,6 +937,8 @@ mod tests {
                 ("delivery_recipients".into(), "fedis_migrator".into()),
                 ("detached_media".into(), "fedis_migrator".into()),
                 ("disablement_history".into(), "fedis_migrator".into()),
+                ("domain_cleanup".into(), "fedis_migrator".into()),
+                ("domain_rules".into(), "fedis_migrator".into()),
                 ("early_follow_undos".into(), "fedis_migrator".into()),
                 ("early_reaction_undos".into(), "fedis_migrator".into()),
                 ("follow_messages".into(), "fedis_migrator".into()),
@@ -1118,7 +1127,8 @@ mod tests {
                 (96, true),
                 (97, true),
                 (98, true),
-                (99, true)
+                (99, true),
+                (100, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
