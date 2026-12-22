@@ -270,6 +270,43 @@ the first observed completion via the fresh pool, then time the remaining
 drain. Finally replay a pre-outage base using only archived WAL through the
 post-drain restore point and check the paused database.
 
+### Primary VM loss
+
+Run [`bash tests/failover/run.sh`](../tests/failover/run.sh) from the root
+with the [replacement prerequisites](#small-host-replacement-drill), Python 3,
+mkfs.ext4, zstd and kmod. Use the running kernel with built-in ext4 and
+virtio_net available as a zstd-compressed module. Allow two concurrent 2 GiB guests.
+The [controller](../tests/failover/run.py) connects each replication pair
+by a private Unix socket. No host bridge, published ports or external sinks.
+Each guest has its own kernel and 768 MiB ext4 disk. A separate read-only
+disk holds a 4 KiB synthetic object independent of the primary VM.
+
+The [guest](../tests/failover/init) verifies a working bearer and worker
+with synchronous streaming active. Commit the media digest, account disable
+and eight leased jobs together. Check denial and remote flush. Start the
+clock at SIGKILL of the whole primary VM, including API and worker. Only
+after confirmed exit send the recorded position to the standby. Require
+replay through it before promotion. Build another synchronous standby on
+a new VM, verify the digest against the surviving bytes and the controller,
+check account and queue state, expire leases and reject stale completion.
+Require a timeline 2 archive segment before starting a fresh server.
+
+Two PostgreSQL 19.0 runs lost zero acknowledged fixture writes through
+`0/030E6FD8`. Seconds since fencing, observed via serial console, were
+
+| Run | VM exited | Promoted | Safe read | Safe write | Queue empty |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.013 | 0.059 | 1.333 | 1.405 | 3.327 |
+| 2 | 0.011 | 0.085 | 1.350 | 1.421 | 3.774 |
+
+Read required readiness, HTTP 401 for the disabled user's bearer and
+HTTP 200 for instance discovery. Write required HTTP 200 on app registration
+and the stored row. A new worker drained eight jobs in another 1.922–2.353 s.
+Both met the zero-loss and 900 s targets for this guest failure. The
+hypervisor and underlying storage are shared. Physical host loss, independent
+media hardware, detection delay, production routing and representative
+database size remain untested.
+
 ## Reopening after a rollback
 
 An application error can replicate to every standby. Prefer restoring the

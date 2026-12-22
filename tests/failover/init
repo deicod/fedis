@@ -1,0 +1,161 @@
+#!/bin/bash
+set -euo pipefail
+[[ $0 == /init && -x /tools/fedis && ( $$ == 1 || $PPID == 1 ) ]]
+export PATH=/usr/lib/postgresql/19/bin:/usr/sbin:/usr/bin
+tool() {
+    /tools/ld-linux-x86-64.so.2 --library-path /tools "/tools/$1" "${@:2}"
+}
+if [[ $$ == 1 ]]; then
+    mount -t devtmpfs devtmpfs /dev
+    exec </dev/console >/dev/console 2>&1
+    mount -t proc proc /proc
+    mount -t sysfs sysfs /sys
+    tool ip link set lo up
+    for module in /net-*.ko; do tool insmod "$module"; done
+    case $MODE in
+        primary) addr=10.1.0.1 ;;
+        standby)
+            addr=10.1.0.2
+            tool ip addr add 10.2.0.1/24 dev eth1
+            tool ip link set eth1 up ;;
+        spare) addr=10.2.0.2 ;;
+    esac
+    tool ip addr add "$addr/24" dev eth0
+    tool ip link set eth0 up
+    mount /dev/vda /mnt
+    chown postgres /mnt /dev/vdb
+    chmod 1777 /tmp
+    setpriv --reuid=postgres --regid=postgres --init-groups /init || tail /tmp/server.log
+    echo b >/proc/sysrq-trigger
+fi
+
+cd /mnt
+export PGDATA=/mnt/db PGHOST=/tmp PGDATABASE=postgres FEDIS_DOMAIN=one.test
+export DATABASE_URL=postgres://fedis_runtime:fixture@127.0.0.1/postgres
+sql() {
+    psql -P pager=off -XqAt -v ON_ERROR_STOP=1 "$@"
+}
+start() {
+    pg_ctl -l /tmp/server.log -o '-k /tmp' -w start >/dev/null
+}
+sync_peer() {
+    until [[ $(sql -c "SELECT count(*) FROM pg_stat_replication WHERE sync_state='sync' AND state='streaming' AND application_name='walreceiver'") == 1 ]]; do sleep .05; done
+    [[ $(sql -c 'SHOW synchronous_commit') == on ]]
+}
+media() {
+    sha256sum /dev/vdb | cut -d' ' -f1
+}
+serve() {
+    export FEDIS_ACTOR_KEY FEDIS_MEDIA_ROOT=/tmp/media
+    mkdir -m 700 /tmp/media
+    FEDIS_ACTOR_KEY=$(printf 'b%.0s' {1..64})
+    tool fedis serve &
+    server=$!
+    until [[ $(http ready) == 200 ]]; do kill -0 "$server"; sleep .05; done
+}
+http() {
+    tool curl -s -o /dev/null -w '%{http_code}' -H 'Host: one.test' "http://127.0.0.1:8080/$1" "${@:2}"
+}
+access() {
+    http api/v1/accounts/verify_credentials -H "Authorization: Bearer $(printf 'a%.0s' {1..64})"
+}
+mkdir wal
+if [[ $MODE == primary ]]; then
+    initdb --no-locale --encoding=UTF8 --auth-local=peer --auth-host=scram-sha-256 >/dev/null
+    cat >>db/postgresql.conf <<'CONF'
+listen_addresses = '*'
+archive_mode = on
+archive_command = 'cp %p /mnt/wal/%f.tmp && mv /mnt/wal/%f.tmp /mnt/wal/%f'
+CONF
+    # Only direct guest-to-guest socket pairs, with no external interfaces.
+    echo 'host replication postgres 10.1.0.2/32 trust' >>db/pg_hba.conf
+    echo 'host replication postgres 10.2.0.2/32 trust' >>db/pg_hba.conf
+    start
+    sql <<'SQL'
+SHOW server_version;
+CREATE ROLE fedis_migrator LOGIN PASSWORD 'fixture';
+CREATE ROLE fedis_runtime LOGIN PASSWORD 'fixture';
+CREATE ROLE fedis_operator NOLOGIN;
+CREATE SCHEMA fedis AUTHORIZATION fedis_migrator;
+SQL
+    DATABASE_URL=postgres://fedis_migrator:fixture@127.0.0.1/postgres tool fedis migrate
+    sql <<'SQL'
+SET ROLE fedis_migrator;
+\i /base.sql
+INSERT INTO fedis.oauth_applications(client_id,secret_digest,name,callbacks,scopes)
+VALUES ('test',sha256('client'),'original','{https://client.test}','{read}');
+INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,
+    grant_generation,callback,scopes)
+VALUES (sha256(repeat('a',64)::bytea),sha256('used'),1,1,0,'https://client.test','{read}');
+RESET ROLE;
+ALTER ROLE fedis_migrator NOLOGIN PASSWORD NULL;
+CREATE TABLE inventory(digest text);
+ALTER SYSTEM SET synchronous_standby_names='*';
+SELECT pg_reload_conf();
+SQL
+    echo EVENT stream
+    read -r signal
+    [[ $signal == following ]]
+    sync_peer
+    serve
+    [[ $(access) == 200 ]]
+    sql -c "SELECT fedis.enqueue('worker_test',9)"
+    tool fedis worker &
+    worker=$!
+    until [[ $(sql -c 'SELECT count(*) FROM fedis.jobs') == 0 ]]; do sleep .05; done
+    digest=$(media)
+    sql <<SQL
+BEGIN;
+INSERT INTO inventory VALUES ('$digest');
+UPDATE fedis.users SET state='disabled';
+SELECT fedis.enqueue('worker_test',i) FROM generate_series(1,8) i;
+SET LOCAL ROLE fedis_runtime;
+SELECT job_id,generation FROM fedis.claim_jobs('worker_test',8);
+COMMIT;
+SQL
+    [[ $(access) == 401 ]]
+    kill -0 "$worker"
+    point=$(sql -c 'SELECT pg_current_wal_flush_lsn()')
+    until [[ $(sql -c "SELECT count(*) FROM pg_stat_replication WHERE sync_state='sync' AND flush_lsn >= '$point'") == 1 ]]; do sleep .05; done
+    echo EVENT ack "$point" "$digest"
+    sleep infinity
+fi
+
+source=10.1.0.1
+if [[ $MODE == spare ]]; then source=10.2.0.1; fi
+pg_basebackup -h "$source" -D db -R -c fast
+start
+[[ $(sql -c 'SELECT pg_is_in_recovery()') == t ]]
+echo EVENT following
+if [[ $MODE == spare ]]; then sleep infinity; fi
+
+# The controller sends the acknowledged position only after the old VM exits.
+read -r point digest
+until [[ $(sql -c "SELECT pg_is_in_recovery() AND pg_last_wal_replay_lsn() >= '$point'") == t ]]; do sleep .05; done
+[[ $(sql -c 'SELECT pg_promote()') == t ]]
+echo EVENT promoted
+read -r signal
+[[ $signal == following ]]
+sync_peer
+[[ $(sql -c 'SELECT digest FROM inventory') == "$digest" && $(media) == "$digest" ]]
+[[ $(sql -c 'SELECT state FROM fedis.users') == disabled ]]
+[[ $(sql -c "SELECT string_agg(work_id::text,',' ORDER BY work_id) FROM fedis.jobs WHERE kind='worker_test' AND lease_until IS NOT NULL") == 1,2,3,4,5,6,7,8 ]]
+read -r job token <<< "$(sql -F ' ' -c "SELECT id,generation FROM fedis.jobs WHERE work_id=1 AND kind='worker_test'")"
+[[ $(sql -c "SELECT fedis.lock_job($job,$token)") == t ]]
+sql -c 'UPDATE fedis.jobs SET lease_until=clock_timestamp()'
+[[ $(sql -c "SET ROLE fedis_runtime; SELECT fedis.finish_job($job,$token,NULL)") == f ]]
+segment=$(sql -c 'SELECT pg_walfile_name(pg_current_wal_insert_lsn())')
+[[ $segment == 00000002* ]]
+sql -c 'SELECT pg_switch_wal()'
+until [[ -s wal/$segment ]]; do sleep .05; done
+echo EVENT verified
+serve
+[[ $(access) == 401 && $(http api/v2/instance) == 200 ]]
+echo EVENT read
+[[ $(http api/v1/apps -d 'client_name=Example&redirect_uris=https%3A%2F%2Fclient.test%2Fcb&scopes=read') == 200 ]]
+[[ $(sql -c "SELECT count(*) FROM fedis.oauth_applications WHERE name='Example'") == 1 ]]
+echo EVENT write
+tool fedis worker &
+until [[ $(sql -c 'SELECT count(*) FROM fedis.jobs') == 0 ]]; do sleep .05; done
+echo EVENT drained
+sleep infinity
