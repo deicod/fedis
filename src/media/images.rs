@@ -27,8 +27,9 @@ use tokio::{
 const MIB: usize = 1 << 20;
 const INPUT: usize = super::UPLOAD_LIMIT as usize;
 const OUTPUT: usize = 17 * MIB;
-const PREVIEW: u32 = 400;
+pub(super) const PREVIEW: u32 = 400;
 const INVALID: u8 = 2;
+static VIDEO: Semaphore = Semaphore::const_new(1);
 static SLOTS: Semaphore = Semaphore::const_new(2);
 
 pub struct Png {
@@ -50,7 +51,7 @@ pub enum Failure {
 /// Pass the trusted Fedis executable and the bounded staged input.
 /// Only a complete, successful attempt returns publishable bytes.
 pub async fn normalize(executable: &Path, input: &[u8]) -> Result<Images, Failure> {
-    if input.starts_with(b"RIFF") {
+    if super::video::candidate(input) || input.starts_with(b"RIFF") {
         return Err(Failure::Invalid);
     }
     unpack(run(executable, input).await?).ok_or(Failure::Unavailable)
@@ -62,11 +63,16 @@ pub(crate) async fn wav(executable: &Path, input: &[u8]) -> Result<(Vec<u8>, i64
     Ok((output, ms))
 }
 
-async fn run(executable: &Path, input: &[u8]) -> Result<Vec<u8>, Failure> {
+pub(super) async fn run(executable: &Path, input: &[u8]) -> Result<Vec<u8>, Failure> {
     if input.is_empty() || input.len() > INPUT {
         return Err(Failure::Invalid);
     }
-    let _slot = SLOTS.try_acquire().map_err(|_| Failure::Unavailable)?;
+    let slots = if super::video::candidate(input) {
+        &VIDEO
+    } else {
+        &SLOTS
+    };
+    let _slot = slots.try_acquire().map_err(|_| Failure::Unavailable)?;
     timeout(Duration::from_secs(12), attempt(executable, input))
         .await
         .map_err(|_| Failure::Unavailable)?
@@ -133,7 +139,7 @@ fn unpack(mut bytes: Vec<u8>) -> Option<Images> {
 
 // Check the wire envelope without running a codec in the parent. Accept only
 // the encoder's RGBA8 layout and critical chunks, with no trailing payload.
-fn png(bytes: Vec<u8>) -> Option<Png> {
+pub(super) fn png(bytes: Vec<u8>) -> Option<Png> {
     let mut chunks = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
     let mut dimensions = None;
     let mut data = false;
@@ -235,7 +241,9 @@ pub fn child() -> ExitCode {
     {
         return ExitCode::FAILURE;
     }
-    let output = if bytes.starts_with(b"RIFF") {
+    let output = if super::video::candidate(&bytes) {
+        super::video::normalize(&bytes)
+    } else if bytes.starts_with(b"RIFF") {
         super::audio::normalize(&bytes)
     } else {
         process(&bytes)
@@ -291,7 +299,7 @@ fn process(bytes: &[u8]) -> Option<Vec<u8>> {
     (out.len() <= OUTPUT).then_some(out)
 }
 
-fn encode(image: &DynamicImage, out: &mut Vec<u8>) -> Option<()> {
+pub(super) fn encode(image: &DynamicImage, out: &mut Vec<u8>) -> Option<()> {
     let start = out.len();
     let rgba = image.to_rgba8();
     PngEncoder::new(&mut *out)
@@ -324,5 +332,39 @@ mod tests {
             normalize(&executable, b"input").await.err(),
             Some(Failure::Unavailable)
         );
+    }
+
+    #[tokio::test]
+    async fn independent_video_capacity_and_interruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("child");
+        let input = b"YUV4MPEG2 W2 H2 F1:1 Ip A1:1 C420jpeg\nFRAME\nabcdef";
+        let result = crate::media::video::normalize(input).unwrap();
+        fs::write(dir.path().join("child.result"), result).unwrap();
+        fs::write(
+            &executable,
+            b"#!/bin/sh\ncat >/dev/null\ncat \"$0.result\"\nkill -9 $$\n",
+        )
+        .unwrap();
+
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            crate::media::video::convert(&executable, input).await.err(),
+            Some(Failure::Unavailable)
+        );
+        let _busy = VIDEO.try_acquire().unwrap();
+        assert_eq!(
+            run(&executable, input).await.err(),
+            Some(Failure::Unavailable)
+        );
+        let mut image = Vec::new();
+        encode(&DynamicImage::new_rgba8(2, 2), &mut image).unwrap();
+        fs::write(dir.path().join("child.result"), process(&image).unwrap()).unwrap();
+        fs::write(
+            &executable,
+            b"#!/bin/sh\ncat >/dev/null\ncat \"$0.result\"\n",
+        )
+        .unwrap();
+        assert_eq!(normalize(&executable, &image).await.unwrap().full.width, 2);
     }
 }

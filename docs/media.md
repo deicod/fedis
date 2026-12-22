@@ -131,7 +131,33 @@ Without one, omit small dimensions and return a null preview URL.
 With upload storage configured, instance discovery publishes
 `configuration.media_attachments` including the shared upload byte cap,
 image pixel and axis limits, supported MIME types and the Fedis extension
-`audio_duration_limit` in seconds. Video limits are zero until M7-13a.
+`audio_duration_limit` in seconds.
+
+### Video and animation processing
+
+Migration 0070 adds a video kind to publication. Each process has one
+separate video slot. Contention retries without waiting on the image
+slots. Use the same sandbox and time limits. Cap input and normalized
+full output individually at 8 MiB, with up to 60 frames, 25 frames per
+second, 10 seconds, 8,192 pixels per axis and 262,144 pixels per frame.
+Discovery includes `video_frame_limit` and `video_duration_limit` (seconds).
+
+- For `video`, rebuild a progressive YUV4MPEG2 stream (`video/x-yuv4mpeg`)
+  from even-sized, limited-range 8-bit 4:2:0 frames. Require ordered
+  width, height, rate, progressive scan, square or unspecified aspect
+  ratio and C420jpeg or C420 tags. Drop extension tags. Use BT.601 for
+  the preview. This initial raw format supports short silent clips.
+- For `gifv`, decode and re-encode animated GIF (`image/gif`) with at
+  least two full-canvas frames, no user input and at least 40 ms per
+  frame. Loop indefinitely and measure one cycle. Drop comments and
+  application metadata.
+
+Reprocess the output and compare bytes, first frame and duration before
+returning a PNG preview and full file. The parent checks framing, output
+signature, dimensions and duration before publication. A normalized custom
+thumbnail can replace the preview. Polling includes width, height and
+duration. MP4, audio tracks, partial GIF frames and browser playback
+compatibility remain open.
 
 Poll with the uploading membership's current upload permission and
 `write:media` or `write`. Ready responses use versioned paths

@@ -392,6 +392,9 @@ pub(super) async fn poll(
         "processing" => (Status::PARTIAL_CONTENT, "unknown", None, None),
         "ready" => {
             meta["original"] = match millis {
+                Some(ms) if w.is_some() => {
+                    json!({"width":w,"height":h,"duration":ms as f64/1000.0})
+                }
                 Some(ms) => json!({"duration":ms as f64/1000.0}),
                 None => json!({"width":w,"height":h}),
             };
