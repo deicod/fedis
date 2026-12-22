@@ -235,6 +235,15 @@ to otherwise direct content in this case. Never infer recipients from a
 shared inbox URL. Reject conflicting reuse of an activity ID before
 applying any new effect.
 
+Migration 0038 provides `fedis.record_create(work_id)` for a leased inbox
+transaction. It compares PostgreSQL JSONB fingerprints of the full Create
+and of the Note with its addressing. It supports literal `to` and `cc`
+lists of up to 256 URIs each. If both layers provide addressing they must
+agree. Shared deliveries record only explicit local actors. A personal
+delivery records its live local target and can narrow the classification
+from direct to limited when the target is silent. Collection expansion
+and remote post import are separate work. The receipt alone grants no read.
+
 ## Sending a post
 
 Save the activity ID, version and audience with the post. Expand eligible

@@ -301,6 +301,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0037_inbox.sql")),
             false,
         ),
+        Migration::new(
+            38,
+            "incoming_creates".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0038_incoming_creates.sql")),
+            false,
+        ),
     ]
 }
 
@@ -428,6 +435,9 @@ mod tests {
                 ("client_enrollment_history".into(), "fedis_migrator".into()),
                 ("disablement_history".into(), "fedis_migrator".into()),
                 ("inbox".into(), "fedis_migrator".into()),
+                ("incoming_activities".into(), "fedis_migrator".into()),
+                ("incoming_notes".into(), "fedis_migrator".into()),
+                ("incoming_recipients".into(), "fedis_migrator".into()),
                 ("instance".into(), "fedis_migrator".into()),
                 ("jobs".into(), "fedis_migrator".into()),
                 ("local_blocks".into(), "fedis_migrator".into()),
@@ -497,7 +507,8 @@ mod tests {
                 (34, true),
                 (35, true),
                 (36, true),
-                (37, true)
+                (37, true),
+                (38, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -515,6 +526,9 @@ mod tests {
             "DELETE FROM fedis.account_ids",
             "DELETE FROM fedis.remote_actors",
             "DELETE FROM fedis.jobs",
+            "SELECT * FROM fedis.incoming_activities",
+            "SELECT * FROM fedis.incoming_notes",
+            "SELECT * FROM fedis.incoming_recipients",
             "SELECT * FROM fedis.inbox",
             "DELETE FROM fedis.post_events",
             "SELECT fedis.record_post_event(65536)",
