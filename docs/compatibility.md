@@ -513,6 +513,55 @@ After a dropped response the caller retried with identical activity
 bytes and a fresh signature in both formats.
 Acceptance by a running Mastodon inbox remains untested.
 
+## M8-15 notification client fixtures
+
+Fedis 0.1.0 at `671c9d2` with these tests, PostgreSQL 19, `one.test`,
+English, one direct mention. Use the [pinned client sources](notifications.md#push-privacy-and-client-compatibility).
+We supplied grants and device keys locally. Registration here tests the
+subscription request after login and key discovery. Each payload probe
+starts independently, even when registration fails.
+
+| Client | Registration against Fedis | Display, tap and actions for the generic mention |
+| --- | --- | --- |
+| Mastodon web v5.0.4 | Its [web route](https://github.com/mastodon/mastodon/blob/v5.0.4/app/javascript/mastodon/actions/push_notifications/registerer.js#L24-L34) returned 404. | The pinned worker requested detail with `Bearer undefined`. With a simulated 401 it displayed the generic title, body and icon, offered no quick actions and asked to open `/notifications` on tap. Navigation alone grants no inbox access. |
+| iOS `6891b7d` | [Standard subscription](https://github.com/mastodon/mastodon-ios/blob/6891b7dfeced1dfca5161ed918dd48210a059dc4/MastodonSDK/Sources/MastodonSDK/API/Mastodon+API+Push.swift#L157-L195) with `data.policy=followed` returned 200 and retained the policy. | The required string `access_token` is absent. The extension would return original content before replacing text, setting the badge or attaching plaintext. No decoded tap or action tested. |
+| Android `4f503d6` | [Standard mode requires API level 4](https://github.com/mastodon/mastodon-android/blob/4f503d66bb5a67cd34895325ca41b5e5c6eb03dd/mastodon/src/main/java/org/joinmastodon/android/api/PushSubscriptionManager.java#L221-L227). Fedis advertises no Mastodon level. The resulting `standard=false` request returned 422. | The model accepts this mention without a token. The receiver uses local account authorization for detail. Generic text remains in both branches. A successful lookup adds the notification to the account tap intent, enables favourite and, on Android N+, reply. Direct posts have no usable boost intent. Failed lookup leaves an account intent without the item or actions. |
+
+**Android policy mismatch.** Forcing `standard=true` in the
+[Android request layout](https://github.com/mastodon/mastodon-android/blob/4f503d66bb5a67cd34895325ca41b5e5c6eb03dd/mastodon/src/main/java/org/joinmastodon/android/api/requests/notifications/RegisterForPushNotifications.java)
+returned 200 but top-level `policy=followed` became `all`. Fedis only reads
+`data.policy`. This can broaden alerts. Treat that combination as unsupported.
+
+**Local authorization.** Over loopback HTTP, the same mention appeared
+in the v1 list and v2 groups (plain, grouped favourites and mention-only
+queries) with `read:notifications`. Its numeric push ID selected a v1
+detail with a matching string ID. Missing authorization gave 401,
+`push` alone 403 and notification read access 200. Favourite returned 403
+with either narrow grant and 200 with local `read write`. Fedis requires
+`write` and status read access for favourite and boost. Reply needs
+`write:statuses` or `write`. Reply and boost were not submitted here.
+A client must supply local authorization for these reads and writes.
+Keep the [token omission](#intentional-security-differences).
+
+**Reproduce** with Docker, loopback port 8080 free, Node 26.15.1 and
+Mastodon v5.0.4 in `.reference/mastodon`.
+
+```sh
+cargo test --locked --lib push:: -- --ignored
+cargo test --locked --test serve notification_clients -- --ignored
+node docs/experiments/notification-clients.mjs
+```
+
+The [push test](../src/push/tests.rs) compares decrypted bytes as JSON to
+the [shared fixture](experiments/notification-mention.json). Registration
+uses reduced JSON requests and a fake resolver. The [Node probe](experiments/notification-clients.mjs)
+runs the worker with simulated fetch, display and window APIs. Mobile
+results model the pinned field requirements and receiver branches only.
+No app build, emulator, OS simulator, background wakeup, lock screen,
+provider, actual navigation or device delivery was exercised. Test those
+separately on real devices with explicit approval. Other versions,
+distribution builds and event types remain untested.
+
 ## Intentional security differences
 
 Record each affected client and version. Keep these cases separate from
@@ -523,7 +572,7 @@ workflow is incompatible.
 | --- | --- | --- |
 | [Public OAuth client without S256](authentication.md#pkce-requirement) | Reject the request before issuing a code. | An older client may fail to sign in. |
 | [Restricted attachment](media.md#who-can-fetch-a-file) | Require proof of access for previews and full files. | A peer fetching anonymously may show the post without its file. |
-| [Web Push](notifications.md#push-privacy-and-client-compatibility) | Omit OAuth credentials and private content. | A client expecting a token may lose notification actions. |
+| [Web Push](notifications.md#push-privacy-and-client-compatibility) | Omit OAuth credentials and private content. | See [M8-15](#m8-15-notification-client-fixtures) for web fallback and mobile limitations. |
 | [Forwarded report](moderation.md#federated-reports) | Limit the evidence sent to each additional destination. | A remote moderator receives less context. |
 | [Overlapping domain rules](moderation.md#domain-rules) | Keep the strongest matching restrictions. | A narrower rule cannot relax a parent restriction. |
 

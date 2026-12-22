@@ -300,9 +300,9 @@ The client and operating system control what appears on a locked screen.
 | [Mastodon for iOS](https://github.com/mastodon/mastodon-ios/blob/6891b7dfeced1dfca5161ed918dd48210a059dc4/MastodonSDK/Sources/MastodonCore/Service/Notification/MastodonPushNotification.swift#L10-L26) | The decoder requires a string token. Without it, the [notification extension](https://github.com/mastodon/mastodon-ios/blob/6891b7dfeced1dfca5161ed918dd48210a059dc4/NotificationService/NotificationService.swift#L49-L64) returns the original content before setting the title, body and badge. |
 | [Mastodon for Android](https://github.com/mastodon/mastodon-android/blob/4f503d66bb5a67cd34895325ca41b5e5c6eb03dd/mastodon/src/main/java/org/joinmastodon/android/model/PushNotification.java#L10-L21) | The token field is optional. The [receiver](https://github.com/mastodon/mastodon-android/blob/4f503d66bb5a67cd34895325ca41b5e5c6eb03dd/mastodon/src/main/java/org/joinmastodon/android/PushNotificationReceiver.java#L128-L146) loads details using the local account. Verify actual delivery for each supported type. |
 
-These are source observations. Test registration, background delivery,
-locked-screen display, tapping and actions on real clients. Track any
-unsupported clients explicitly.
+See [M8-15 fixture results](compatibility.md#m8-15-notification-client-fixtures)
+for registration failures, Android policy handling and local token requirements.
+Real device delivery remains unverified.
 
 ## PostgreSQL 19 experiment
 

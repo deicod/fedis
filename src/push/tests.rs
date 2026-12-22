@@ -130,6 +130,19 @@ async fn grant_and_revision() -> Result<(), sqlx::Error> {
         )
         .unwrap()
     };
+    // M8-15. Exercise the mobile request layouts against the isolated handler.
+    let ios = json!({"subscription":device,"data":{"policy":"followed","alerts":{"mention":true}}});
+    let registered = call(1, Method::POST, ios, 200).await;
+    assert_eq!(registered["policy"], "followed");
+    assert_eq!(registered["alerts"]["mention"], true);
+    let mut android =
+        json!({"subscription":device,"policy":"followed","data":{"alerts":{"mention":true}}});
+    android["subscription"]["standard"] = json!(false);
+    call(1, Method::POST, android.clone(), 422).await;
+    android["subscription"]["standard"] = json!(true);
+    // The top-level Android policy is ignored. Track this mismatch in compatibility.md.
+    let registered = call(1, Method::POST, android, 200).await;
+    assert_eq!(registered["policy"], "all");
     let post = json!({"subscription":device});
     call(3, Method::POST, post.clone(), 403).await;
     let first = call(1, Method::POST, post.clone(), 200).await;
@@ -293,10 +306,10 @@ async fn private_alert() -> Result<(), sqlx::Error> {
         let body = ece::decrypt(&key.raw_components().unwrap(), &auth, req.body()).unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
-            json!({
-                "notification_id":1,"notification_type":"mention","preferred_locale":"en",
-                "title":"New notification","body":"Open Fedis to view it.","icon":"https://one.test/push/icon.svg"
-            })
+            serde_json::from_str::<Value>(include_str!(
+                "../../docs/experiments/notification-mention.json"
+            ))
+            .unwrap()
         );
     }
     for change in [
