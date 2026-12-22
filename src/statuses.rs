@@ -1,3 +1,4 @@
+pub(super) mod interactions;
 pub(super) mod lists;
 use crate::{
     Instance,
@@ -405,8 +406,6 @@ pub(crate) fn render(
         Audience::Direct => "direct",
     });
     if reader.is_some() {
-        // M4 has no interaction writes.
-        status["favourited"] = json!(false);
         status["reblogged"] = json!(false);
     }
     Ok(Some(status))

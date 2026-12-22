@@ -2713,10 +2713,13 @@ async fn mixed_home() {
         SELECT $1,$2,m.id,a.id,a.grant_generation,'https://a.test/end',ARRAY['read']
         FROM fedis.account_memberships m CROSS JOIN fedis.oauth_applications a WHERE m.account_id=$3 AND m.role='editor'")
         .bind(<sha2::Sha256 as sha2::Digest>::digest(format!("{:064x}",5)).as_slice()).bind(vec![5u8;32]).bind(alice).execute(&mut admin).await.unwrap();
-    assert_eq!(
-        home("", 5, 200).1,
-        serde_json::json!([expected[2], expected[3]])
+    let editor = [&public, &own].map(|id| read(id, 5, 200));
+    assert!(
+        editor
+            .iter()
+            .all(|s| s.get("bookmarked").is_none() && s.get("favourited").is_none())
     );
+    assert_eq!(home("", 5, 200).1, serde_json::json!(editor));
     assert_eq!(home("", 4, 200).1, serde_json::json!(expected));
     send(&format!("/api/v1/accounts/{bob}/unfollow"), 1, "", "stop");
     assert_eq!(home("", 4, 200).1, serde_json::json!([expected[3]]));
@@ -3643,4 +3646,109 @@ async fn reply_context() {
     mutate("DELETE", &child, 2, "", &[200]);
     assert!(read(&leaf, 0, 200)["in_reply_to_id"].is_null());
     assert_eq!(context(&leaf, 0)["ancestors"], serde_json::json!([]));
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn saved_statuses() {
+    use status_http::{mutate, read, send};
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
+    defer_home(&mut admin).await;
+    for (account, key, scope) in [
+        (alice, 1, "write"),
+        (bob, 2, "write"),
+        (carol, 3, "write"),
+        (alice, 4, "read"),
+        (bob, 5, "read:statuses"),
+    ] {
+        grant(&mut admin, account, key, scope).await;
+    }
+    sqlx::query(
+        "UPDATE fedis.user_tokens SET scopes=ARRAY['read','write'] WHERE scopes=ARRAY['write']",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let publish = |text: &str| {
+        send(
+            "/api/v1/statuses",
+            3,
+            &format!("status={text}&visibility=public"),
+            text,
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = publish("first");
+    let second = publish("second");
+    let action =
+        |id: &str, op: &str, key, code| mutate("POST", &format!("{id}/{op}"), key, "", &[code]);
+    action(&first, "favourite", 4, 403);
+    feed("/api/v1/bookmarks", 5, 403);
+    for op in ["favourite", "bookmark"] {
+        action(&second, op, 1, 200);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| action(&first, op, 1, 200));
+            }
+        });
+        let path = format!("/api/v1/{op}s");
+        let (headers, page) = feed(&format!("{path}?limit=1"), 1, 200);
+        assert_eq!(page[0]["id"], first);
+        let id = headers
+            .split_once("max_id=")
+            .unwrap()
+            .1
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap();
+        assert_ne!(id, first);
+        assert_eq!(
+            feed(&format!("{path}?max_id={id}"), 1, 200).1,
+            serde_json::json!([read(&second, 1, 200)])
+        );
+        assert_eq!(feed(&path, 2, 200).1, serde_json::json!([]));
+        assert_eq!(feed(&path, 1, 200).1.as_array().unwrap().len(), 2);
+    }
+    assert_eq!(read(&first, 1, 200)["bookmarked"], true);
+    assert_eq!(read(&first, 2, 200)["bookmarked"], false);
+    assert_eq!(read(&first, 0, 200)["favourites_count"], 1);
+    assert!(read(&first, 0, 200).get("bookmarked").is_none());
+    assert_eq!(action(&first, "favourite", 2, 200)["favourites_count"], 2);
+    for _ in 0..2 {
+        let status = action(&first, "unfavourite", 1, 200);
+        assert_eq!(status["favourites_count"], 1);
+        assert_eq!(status["favourited"], false);
+        assert_eq!(status["bookmarked"], true);
+    }
+    assert_eq!(read(&first, 2, 200)["favourited"], true);
+    assert_eq!(action(&second, "unbookmark", 1, 200)["bookmarked"], false);
+    mutate("PUT", &first, 3, "status=edited", &[200]);
+    assert_eq!(read(&first, 1, 200)["favourites_count"], 1);
+    assert_eq!(
+        read(&format!("{first}/history"), 1, 200)
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    sqlx::query("INSERT INTO fedis.membership_permissions SELECT id,'manage_interactions',false FROM fedis.account_memberships WHERE account_id=$1").bind(bob).execute(&mut admin).await.unwrap();
+    action(&first, "unfavourite", 2, 401);
+    grant(&mut admin, bob, 6, "write").await;
+    sqlx::query(
+        "UPDATE fedis.user_tokens SET scopes=ARRAY['read','write'] WHERE scopes=ARRAY['write']",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    action(&first, "unfavourite", 6, 403);
+    assert!(read(&first, 6, 200).get("favourited").is_none());
+    assert_eq!(feed("/api/v1/favourites", 6, 200).1, serde_json::json!([]));
+    send(&format!("/api/v1/accounts/{alice}/block"), 3, "", "block");
+    action(&first, "favourite", 1, 404);
+    for path in ["/api/v1/favourites", "/api/v1/bookmarks"] {
+        assert_eq!(feed(path, 1, 200).1, serde_json::json!([]));
+    }
 }

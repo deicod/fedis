@@ -30,6 +30,7 @@ fn evaluate(role: &str, action: &str, exception: Option<bool>) -> bool {
         "upload_media" | "publish_public" | "publish_unlisted" | "edit_public"
         | "edit_unlisted" => true,
         "edit_profile"
+        | "manage_interactions"
         | "manage_follows"
         | "manage_blocks"
         | "read_followers_only"

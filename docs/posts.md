@@ -98,9 +98,10 @@ Migration 0030 restricts the runtime database role and returns current
 reader facts with the post in one snapshot. Keep its visibility filter in
 sync with `posts::can_read`, which runs before HTTP serialization. The M4
 response includes ID, URI, URL, account ID and username, publication and
-edit times, HTML, warning, sensitivity, language and API visibility. Only
-authenticated readers receive `favourited` and `reblogged`, both false
-until interactions exist. Omit composition source and silent recipients.
+edit times, HTML, warning, sensitivity, language and API visibility. Current statuses
+also include `favourites_count`. Authenticated readers receive `reblogged`
+(false until boosts exist) and, with interaction permission, the account's
+`favourited` and `bookmarked` flags. Omit composition source and silent recipients.
 
 ### Editing local text and reading history
 
@@ -222,6 +223,22 @@ streaming, notifications and [search results](search.md#what-a-reader-can-find).
   boost with a new ID.
 - **Favourite.** Enforce uniqueness on `(account_id, post_id)`. Use a separate
   favourite ID for pagination. Count interactions separately from post edits.
+
+### Favourites and bookmarks in M7-02
+
+Use `POST /api/v1/statuses/{id}/{action}` with `favourite`, `unfavourite`,
+`bookmark` or `unbookmark`. A user token needs `write` and either `read` or
+`read:statuses` to return the updated status. Mutations need
+`manage_interactions` and a readable target, including on undo. Repeated
+adds keep the original relationship ID. Adding after undo gets a new ID.
+
+`GET /api/v1/favourites` and `GET /api/v1/bookmarks` require `read` and
+[page by relationship ID](identifiers.md#timeline-pagination). Members
+without interaction permission see empty lists. Each read checks the
+current audience, even for an older saved relationship. Losing access hides
+the post without removing the row. Favourite counts reflect stored
+relationships across accounts. Neither action edits the post or sends a
+federation activity. Bookmarks stay local.
 
 ### Reply context in M7-01
 
