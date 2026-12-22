@@ -9,7 +9,8 @@ Where compatibility conflicts with security, security takes priority.
 ## Build locally
 
 Use stable Rust with Cargo (2024 edition, tested with Rust 1.100.1).
-Run these commands from the repository root.
+Install OpenSSL development headers and libraries (on Linux also install
+`pkg-config`). Run these commands from the repository root.
 
 ```sh
 cargo build --locked
