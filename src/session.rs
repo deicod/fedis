@@ -1,0 +1,204 @@
+//! Browser session storage. Only the authentication layer may assert a completed login.
+use crate::Instance;
+use axum::{
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, StatusCode, header::*},
+    response::{Html, IntoResponse, Response},
+};
+use sha2::{Digest, Sha256};
+use sqlx::PgConnection;
+use std::time::Instant;
+use subtle::ConstantTimeEq;
+
+const NAME: &str = "__Host-fedis";
+const FLAGS: &str = "Path=/; Secure; HttpOnly; SameSite=Lax";
+const DENIED: StatusCode = StatusCode::FORBIDDEN;
+const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+
+pub enum Authentication {
+    VerifiedPasskey,
+    PasswordAndTotp,
+    PasswordAndSecurityKey,
+}
+
+fn generate() -> Result<String, StatusCode> {
+    let mut secret = [0; 32];
+    getrandom::fill(&mut secret).map_err(|_| UNAVAILABLE)?;
+    Ok(hex::encode(secret))
+}
+
+fn digest(id: &str) -> Vec<u8> {
+    Sha256::digest(id.as_bytes()).to_vec()
+}
+
+// Domain separation keeps the form value distinct from the database lookup key.
+fn csrf(id: &str) -> String {
+    hex::encode(Sha256::digest(format!("csrf:{id}")))
+}
+
+pub fn cookie(id: &str) -> String {
+    format!("{NAME}={id}; {FLAGS}")
+}
+
+/// Call inside the transaction consuming the verified challenge. Send the
+/// replacement cookie only after commit. None means the old session is invalid.
+pub async fn authenticate(
+    connection: &mut PgConnection,
+    previous: &str,
+    user: i64,
+    method: Authentication,
+) -> Result<Option<String>, StatusCode> {
+    let next = generate()?;
+    let rotated = sqlx::query_scalar::<_, bool>("SELECT fresh FROM fedis.use_session($1,$2,$3,$4)")
+        .bind(digest(previous))
+        .bind(digest(&next))
+        .bind(user)
+        .bind(match method {
+            Authentication::VerifiedPasskey => "passkey",
+            Authentication::PasswordAndTotp => "password_totp",
+            Authentication::PasswordAndSecurityKey => "password_key",
+        })
+        .fetch_optional(connection)
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    Ok(rotated.map(|_| next))
+}
+
+/// Check in the same transaction as the protected operation to hold the
+/// session and active user locks. Anonymous sessions have no user or freshness.
+pub async fn current(
+    connection: &mut PgConnection,
+    id: &str,
+) -> Result<(Option<i64>, bool), StatusCode> {
+    sqlx::query_as("SELECT owner_id, fresh FROM fedis.use_session($1)")
+        .bind(digest(id))
+        .fetch_optional(connection)
+        .await
+        .map_err(|_| UNAVAILABLE)?
+        .ok_or(DENIED)
+}
+
+fn single(headers: &HeaderMap, key: HeaderName) -> Result<&str, StatusCode> {
+    let mut values = headers.get_all(key).iter();
+    let value = values.next().ok_or(DENIED)?;
+    if values.next().is_some() {
+        return Err(DENIED);
+    }
+    value.to_str().map_err(|_| DENIED)
+}
+
+fn session_id(headers: &HeaderMap, domain: &str) -> Result<Option<String>, StatusCode> {
+    if single(headers, HOST)? != domain {
+        return Err(DENIED);
+    }
+    let mut found = None;
+    for line in headers.get_all(COOKIE) {
+        for pair in line.to_str().map_err(|_| DENIED)?.split(';') {
+            if let Some((NAME, value)) = pair.trim().split_once('=') {
+                if found.is_some()
+                    || value.len() != 64
+                    || !value.bytes().all(|c| c.is_ascii_hexdigit())
+                {
+                    return Err(DENIED);
+                }
+                found = Some(value.to_owned());
+            }
+        }
+    }
+    Ok(found)
+}
+
+pub(super) async fn show(
+    State(instance): State<Instance>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    if headers.contains_key("sec-fetch-site")
+        && !matches!(
+            single(&headers, HeaderName::from_static("sec-fetch-site"))?,
+            "same-origin" | "none"
+        )
+    {
+        return Err(DENIED);
+    }
+    let previous = session_id(&headers, &instance.domain)?;
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response_headers.insert(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'; form-action 'self'"),
+    );
+    let (id, label) = if let Some(id) = previous {
+        let mut connection = instance.pool.acquire().await.map_err(|_| UNAVAILABLE)?;
+        match current(&mut connection, &id).await {
+            Ok((Some(_), _)) => (id, "Signed in"),
+            Ok((None, _)) => (id, "Signed out"),
+            Err(DENIED) => return Ok(clear(DENIED)),
+            Err(error) => return Err(error),
+        }
+    } else {
+        if !instance.sessions.admit(Instant::now()) {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        let id = generate()?;
+        sqlx::query("SELECT fedis.start_session($1)")
+            .bind(digest(&id))
+            .execute(&instance.pool)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        response_headers.insert(SET_COOKIE, cookie(&id).parse().unwrap());
+        (id, "Signed out")
+    };
+    Ok((response_headers, Html(format!(
+        r#"<p>{label}</p><form method="post" action="/logout"><input type="hidden" name="csrf" value="{}"><button>End session</button></form>"#, csrf(&id)
+    ))).into_response())
+}
+
+fn clear(status: StatusCode) -> Response {
+    (
+        status,
+        [
+            (SET_COOKIE, format!("{NAME}=; {FLAGS}; Max-Age=0")),
+            (CACHE_CONTROL, "no-store".to_string()),
+        ],
+    )
+        .into_response()
+}
+
+fn protected(headers: &HeaderMap, domain: &str, token: &str) -> Result<String, StatusCode> {
+    let id = session_id(headers, domain)?.ok_or(DENIED)?;
+    if single(headers, ORIGIN)? != format!("https://{domain}")
+        || !bool::from(csrf(&id).as_bytes().ct_eq(token.as_bytes()))
+    {
+        return Err(DENIED);
+    }
+    Ok(id)
+}
+
+pub(super) async fn logout(
+    State(instance): State<Instance>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, StatusCode> {
+    if single(&headers, CONTENT_TYPE)? != "application/x-www-form-urlencoded" {
+        return Err(DENIED);
+    }
+    let mut fields = url::form_urlencoded::parse(&body);
+    let Some((name, token)) = fields.next() else {
+        return Err(DENIED);
+    };
+    if name != "csrf" || fields.next().is_some() {
+        return Err(DENIED);
+    }
+    let id = protected(&headers, &instance.domain, &token)?;
+    let ended: bool = sqlx::query_scalar("SELECT fedis.logout($1)")
+        .bind(digest(&id))
+        .fetch_one(&instance.pool)
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    Ok(clear(if ended {
+        StatusCode::NO_CONTENT
+    } else {
+        DENIED
+    }))
+}

@@ -1,6 +1,7 @@
 pub mod config;
 pub mod database;
 mod registration;
+pub mod session;
 mod token;
 mod verification;
 
@@ -22,6 +23,7 @@ struct Instance {
     pool: sqlx::PgPool,
     domain: String,
     registrations: registration::Limit,
+    sessions: registration::Limit,
 }
 
 impl Instance {
@@ -86,6 +88,11 @@ pub async fn serve(
     let ready = get(readiness).head(reject).fallback(reject);
     let instance = get(discovery).head(reject).fallback(reject);
     let app = Router::new()
+        .route("/session", get(session::show).head(reject))
+        .route(
+            "/logout",
+            axum::routing::post(session::logout).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
         .route("/health", health)
         .route("/ready", ready)
         .route("/api/v2/instance", instance)
@@ -116,6 +123,7 @@ pub async fn serve(
             pool,
             domain,
             registrations: Default::default(),
+            sessions: Default::default(),
         });
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)

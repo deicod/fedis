@@ -19,7 +19,7 @@ use url::Url;
 pub(super) struct Limit(Arc<Mutex<VecDeque<Instant>>>);
 
 impl Limit {
-    fn admit(&self, now: Instant) -> bool {
+    pub(super) fn admit(&self, now: Instant) -> bool {
         let mut recent = self.0.lock().unwrap();
         while recent
             .front()
