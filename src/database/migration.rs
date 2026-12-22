@@ -115,6 +115,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0011_team_invitations.sql")),
             false,
         ),
+        Migration::new(
+            12,
+            "browser sessions".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0012_browser_sessions.sql")),
+            false,
+        ),
     ]
 }
 
@@ -238,6 +245,7 @@ mod tests {
                 ("account_memberships".into(), "fedis_migrator".into()),
                 ("accounts".into(), "fedis_migrator".into()),
                 ("app_tokens".into(), "fedis_migrator".into()),
+                ("browser_sessions".into(), "fedis_migrator".into()),
                 ("client_enrollment_history".into(), "fedis_migrator".into()),
                 ("instance".into(), "fedis_migrator".into()),
                 ("membership_history".into(), "fedis_migrator".into()),
@@ -267,7 +275,8 @@ mod tests {
                 (8, true),
                 (9, true),
                 (10, true),
-                (11, true)
+                (11, true),
+                (12, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -285,6 +294,8 @@ mod tests {
             "DELETE FROM fedis.account_ids",
             "SELECT token_digest FROM fedis.app_tokens",
             "DELETE FROM fedis.app_tokens",
+            "SELECT digest FROM fedis.browser_sessions",
+            "DELETE FROM fedis.browser_sessions",
             "INSERT INTO fedis.instance (domain) VALUES ('runtime.test')",
         ] {
             let error = sqlx::query(statement)

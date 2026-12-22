@@ -128,6 +128,26 @@ for changes to factors or team access. Signing out of
 one browser ends that session. Offer separate controls for connected apps
 and for revoking all access.
 
+### M3-07 session interface
+
+`GET /session` starts an anonymous session or checks an existing cookie and
+renders the `POST /logout` form. New sessions share a limit of ten per minute
+per process, separate from app registration. PostgreSQL stores only the
+identifier digest. Logout requires the configured HTTPS origin and a form
+token derived separately from the opaque cookie. Disabling a user removes
+their sessions. Expired rows are rejected on use and swept in small batches
+on creation.
+
+After verifying a complete login, call `session::authenticate` in the
+transaction consuming the challenge. Send the rotated cookie after commit.
+Use `session::current` within the protected transaction to check the user
+and freshness. No browser endpoint accepts an authentication assertion yet.
+
+Run `cargo test --locked --test session -- --ignored` with local Docker,
+PostgreSQL 19 image, Python 3 and OpenSSL. Two independent test cookie jars
+trust a disposable certificate for `https://fedis.test`. The test maps that
+origin's port 443 to a private ephemeral loopback TLS listener.
+
 ## Mastodon 5 client contract
 
 The backend needs a small browser flow for login, profile selection and
