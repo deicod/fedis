@@ -849,7 +849,7 @@ fn metadata() -> serde_json::Value {
             "token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"],
             "code_challenge_methods_supported":["S256"],
             "prompt_values_supported":["login"],
-            "scopes_supported":["read","read:accounts","profile","write:follows","write:blocks","write","follow"]
+            "scopes_supported":["read","read:accounts","profile","write:statuses","write:follows","write:blocks","write","follow"]
         })
     );
     data
@@ -1424,11 +1424,8 @@ async fn authorization_tabs() {
     server.assert_drained(start, &mut admin).await;
 }
 
-#[tokio::test]
-#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
-async fn local_follows() {
+async fn local_accounts() -> (Cluster, Server, sqlx::PgConnection, [i64; 3]) {
     use sha2::{Digest, Sha256};
-    let _port = HTTP_PORT.lock().await;
     let cluster = Cluster::for_binary();
     let mut admin = provision(&cluster).await;
     migrate(&cluster.primary().username("fedis_migrator"), "one.test")
@@ -1437,7 +1434,7 @@ async fn local_follows() {
     let _server = serving(&cluster.address(5432), "one.test");
     register(
         "application/json",
-        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read write follow write:follows write:blocks"}"#,
+        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read write follow write:follows write:blocks write:statuses"}"#,
         200,
     );
     let mut ids = vec![];
@@ -1473,12 +1470,106 @@ async fn local_follows() {
         .execute(&mut admin)
         .await
         .unwrap();
-    async fn grant(admin: &mut sqlx::PgConnection, account: i64, key: u8, scope: &str) {
-        sqlx::query("INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
+    (cluster, _server, admin, [alice, bob, carol])
+}
+async fn grant(admin: &mut sqlx::PgConnection, account: i64, key: u8, scope: &str) {
+    use sha2::{Digest, Sha256};
+    sqlx::query("INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
             SELECT $1,$2,m.id,a.id,a.grant_generation,'https://a.test/end',ARRAY[$3::text]
             FROM fedis.account_memberships m CROSS JOIN fedis.oauth_applications a WHERE m.account_id=$4")
             .bind(Sha256::digest(format!("{key:064x}")).as_slice()).bind(vec![key;32]).bind(scope).bind(account).execute(admin).await.unwrap();
-    }
+}
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn publish_status() {
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, _]) = local_accounts().await;
+    grant(&mut admin, alice, 1, "write:statuses").await;
+    grant(&mut admin, bob, 2, "write").await;
+    grant(&mut admin, alice, 3, "read").await;
+    let send = |token: u8, key: &str, body: &str, status: u16| {
+        let response = post_with_headers(
+            "/api/v1/statuses",
+            if body.starts_with('{') {
+                "application/json"
+            } else {
+                "application/x-www-form-urlencoded"
+            },
+            body,
+            &format!("Authorization: Bearer {token:064x}\r\nIdempotency-Key: {key}\r\n"),
+        );
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        serde_json::from_str::<serde_json::Value>(response.split_once("\r\n\r\n").unwrap().1)
+            .unwrap()
+    };
+    let body = "status=first+version&visibility=private";
+    send(0, "repeat", body, 401);
+    send(3, "repeat", body, 403);
+    send(1, "repeat", "status=x&visibility=limited", 422);
+    send(1, "repeat", "status=x&visibility=public&media_ids[]=1", 422);
+    let publish = || send(1, "repeat", body, 200);
+    let first = std::thread::scope(|s| {
+        let others = (0..3).map(|_| s.spawn(publish)).collect::<Vec<_>>();
+        let first = publish();
+        for other in others {
+            assert_eq!(other.join().unwrap(), first);
+        }
+        first
+    });
+    first["id"].as_str().unwrap().parse::<i64>().unwrap();
+    let counts = || {
+        sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM fedis.posts),(SELECT count(*) FROM fedis.post_events),(SELECT count(*) FROM fedis.jobs),(SELECT count(*) FROM fedis.post_recipients)",
+        )
+    };
+    assert_eq!(counts().fetch_one(&mut admin).await.unwrap(), (1, 1, 2, 0));
+    assert_ne!(send(2, "repeat", body, 200)["id"], first["id"]);
+    sqlx::query("UPDATE fedis.publish_keys SET expires_at=now()")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_ne!(publish()["id"], first["id"]);
+    let direct = format!(r#"{{"status":"<x>","visibility":"direct","recipient_ids":["{bob}"]}}"#);
+    sqlx::query(
+        "ALTER TABLE fedis.jobs ADD CONSTRAINT fail CHECK (kind <> 'notifications') NOT VALID",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    send(1, "rollback", &direct, 503);
+    assert_eq!(counts().fetch_one(&mut admin).await.unwrap(), (3, 3, 6, 0));
+    sqlx::query("ALTER TABLE fedis.jobs DROP CONSTRAINT fail")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    send(1, "rollback", &direct, 200);
+    assert_eq!(counts().fetch_one(&mut admin).await.unwrap(), (4, 4, 8, 1));
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT content_html FROM fedis.posts WHERE audience='direct'"
+        )
+        .fetch_one(&mut admin)
+        .await
+        .unwrap(),
+        "<p>&lt;x&gt;</p>"
+    );
+    // A replacement token with narrower permissions cannot replay a
+    // restricted result by substituting a public payload.
+    sqlx::query("INSERT INTO fedis.membership_permissions SELECT id,'read_direct',false FROM fedis.account_memberships WHERE account_id=$1")
+        .bind(alice).execute(&mut admin).await.unwrap();
+    grant(&mut admin, alice, 4, "write").await;
+    send(4, "rollback", "status=x&visibility=public", 403);
+    send(4, "public", "status=x&visibility=public", 200);
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn local_follows() {
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
     grant(&mut admin, alice, 1, "write").await;
     grant(&mut admin, bob, 2, "write:follows").await;
     grant(&mut admin, carol, 3, "follow").await;

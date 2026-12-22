@@ -1,0 +1,176 @@
+use crate::{
+    Instance,
+    posts::{self, Audience, Publication},
+    verification,
+};
+use axum::{
+    Json,
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::time::Duration;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    status: String,
+    visibility: String,
+    #[serde(default)]
+    spoiler_text: String,
+    #[serde(default)]
+    sensitive: bool,
+    language: Option<String>,
+    #[serde(default)]
+    recipient_ids: Vec<String>,
+}
+
+fn parse(media: &str, body: &[u8]) -> Option<Publication> {
+    let input: Input = if media.eq_ignore_ascii_case("application/json") {
+        if body.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
+            return None;
+        }
+        serde_json::from_slice(body).ok()?
+    } else if media.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+        let mut fields = json!({});
+        let mut ids = vec![];
+        for (k, v) in url::form_urlencoded::parse(body) {
+            if v.contains('\u{fffd}') || fields.get(k.as_ref()).is_some() {
+                return None;
+            }
+            match k.as_ref() {
+                "recipient_ids[]" => ids.push(v.into_owned()),
+                "sensitive" => fields["sensitive"] = Value::Bool(v.parse().ok()?),
+                "status" | "visibility" | "language" | "spoiler_text" => {
+                    fields[k.as_ref()] = Value::String(v.into_owned())
+                }
+                _ => return None,
+            }
+        }
+        fields["recipient_ids"] = json!(ids);
+        serde_json::from_value(fields).ok()?
+    } else {
+        return None;
+    };
+    if input.status.trim().is_empty()
+        || input.status.contains('\0')
+        || input.spoiler_text.contains('\0')
+        || input.recipient_ids.len() > 64
+    {
+        return None;
+    }
+    if let Some(tag) = &input.language {
+        let mut parts = tag.split('-');
+        let primary = parts.next()?;
+        if !(2..=8).contains(&primary.len())
+            || !primary.bytes().all(|c| c.is_ascii_alphabetic())
+            || parts.any(|part| {
+                !(1..=8).contains(&part.len()) || !part.bytes().all(|c| c.is_ascii_alphanumeric())
+            })
+        {
+            return None;
+        }
+    }
+    let mut recipients = vec![];
+    for raw in input.recipient_ids {
+        let id = raw.parse::<i64>().ok()?;
+        if id <= 0 || raw != id.to_string() || recipients.contains(&id) {
+            return None;
+        }
+        recipients.push(id);
+    }
+    let audience = match input.visibility.as_str() {
+        "public" if recipients.is_empty() => Audience::Public,
+        "unlisted" if recipients.is_empty() => Audience::Unlisted,
+        "private" => Audience::Followers,
+        "direct" if !recipients.is_empty() => Audience::Direct,
+        _ => return None,
+    };
+    Some(Publication {
+        source: input.status,
+        warning: input.spoiler_text,
+        sensitive: input.sensitive,
+        language: input.language,
+        audience,
+        recipients,
+    })
+}
+
+pub(super) async fn create(
+    State(instance): State<Instance>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Response> {
+    let profile =
+        verification::profile(&instance, headers.clone(), &["write", "write:statuses"]).await?;
+    let cache = [(header::CACHE_CONTROL, "no-store")];
+    let error = |status: StatusCode| {
+        (
+            status,
+            cache.clone(),
+            Json(json!({"error":status.canonical_reason()})),
+        )
+            .into_response()
+    };
+    let invalid = || error(StatusCode::UNPROCESSABLE_ENTITY);
+    let mut keys = headers.get_all("idempotency-key").iter();
+    let key = keys
+        .next()
+        .map(|v| v.to_str())
+        .transpose()
+        .map_err(|_| invalid())?;
+    if keys.next().is_some()
+        || key.is_some_and(|s| s.trim().is_empty() || s.len() > 255 || s.contains(','))
+    {
+        return Err(invalid());
+    }
+    let media = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .ok_or_else(invalid)?;
+    let post = parse(media.trim(), &body).ok_or_else(invalid)?;
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        posts::publish(&instance, profile.digest, key, post),
+    )
+    .await
+    {
+        Ok(Ok(id)) => Ok((cache, Json(json!({"id":id.to_string()}))).into_response()),
+        Ok(Err(sqlx::Error::Database(e))) => Err(error(match e.code().as_deref() {
+            Some("42501") => StatusCode::FORBIDDEN,
+            Some("22023") => StatusCode::UNPROCESSABLE_ENTITY,
+            _ => StatusCode::SERVICE_UNAVAILABLE,
+        })),
+        _ => Err(error(StatusCode::SERVICE_UNAVAILABLE)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_explicit_plain_text() {
+        for body in [
+            r#"{"status":"x"}"#,
+            r#"{"status":" ","visibility":"public"}"#,
+            r#"{"status":"x","visibility":"direct"}"#,
+            r#"{"status":"x","visibility":"public","visibility":"private"}"#,
+            r#"{"status":"x","visibility":"unlisted","poll":{}}"#,
+            r#"{"status":"x","visibility":"private","recipient_ids":["1","1"]}"#,
+        ] {
+            assert!(parse("application/json", body.as_bytes()).is_none());
+        }
+        let post = parse("application/x-www-form-urlencoded",
+            b"status=+x+&visibility=direct&recipient_ids[]=12&language=en-US&sensitive=true&spoiler_text=warn").unwrap();
+        assert_eq!(post.source, " x ");
+        assert_eq!(post.recipients, [12]);
+        assert_eq!(post.language.as_deref(), Some("en-US"));
+        assert!(post.sensitive);
+        assert_eq!(post.warning, "warn");
+    }
+}

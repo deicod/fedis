@@ -63,6 +63,29 @@ mapping local `private` to `followers`. Store explicit recipients separately
 with a unique account per post. The example has none. Do not infer recipients
 from text or expose `limited` as a local visibility input.
 
+### Publishing in M4
+
+`POST /api/v1/statuses` accepts JSON or URL-encoded forms up to 16 KiB.
+Supply `status` and `visibility`, optionally `spoiler_text`, `sensitive`
+(true or false) and `language`. The response contains the decimal string
+`id`. Unknown fields and unsupported audiences return 422.
+
+For private and direct posts the Fedis extension `recipient_ids` accepts up
+to 64 distinct local account IDs as decimal strings (repeat `recipient_ids[]`
+in forms). They are silent recipients. Direct requires at least one.
+Self, blocked and suspended recipients are rejected. Public and unlisted
+use the corresponding publish permissions. Until a separate private
+publish permission exists, private requires manager or owner and
+`read_followers_only`. Direct requires both `send_direct` and `read_direct`.
+
+The optional single `Idempotency-Key` accepts up to 255 printable ASCII
+bytes excluding commas. The first successful publication wins for one
+hour per account. Retries check permission against the stored audience.
+Keyed writes remove expired entries in bounded batches. Migration 0029
+keeps rendering and the calls to the private insert, event and enqueue
+helpers inside one authorized database function. Only home and
+notifications work is queued.
+
 ### Version and deletion records
 
 Lock the live row and recheck authority on each mutation. In one transaction

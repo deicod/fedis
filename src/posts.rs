@@ -1,5 +1,4 @@
-// M4-09 will call this from the authorized publish transaction.
-#[allow(dead_code)]
+#[cfg(test)]
 mod store;
 
 /// Stored audience of a live post. Deletion markers have no audience.
@@ -41,6 +40,46 @@ pub fn can_read(author_id: i64, audience: Audience, reader: Option<Reader>) -> b
         Audience::Followers => reader.read_followers_only && (addressed || reader.active_follow),
         Audience::Direct | Audience::Limited => reader.read_direct && addressed,
     }
+}
+
+pub(crate) struct Publication {
+    pub source: String,
+    pub warning: String,
+    pub sensitive: bool,
+    pub language: Option<String>,
+    pub audience: Audience,
+    pub recipients: Vec<i64>,
+}
+
+pub(crate) async fn publish(
+    instance: &crate::Instance,
+    digest: [u8; 32],
+    key: Option<&str>,
+    post: Publication,
+) -> Result<i64, sqlx::Error> {
+    let mut tx = instance.pool.begin().await?;
+    crate::database::check_session(&mut tx, &instance.domain)
+        .await
+        .map_err(|e| sqlx::Error::Protocol(e.into()))?;
+    let id = sqlx::query_scalar("SELECT fedis.publish($1,$2,$3,$4,$5,$6,$7,$8)")
+        .bind(digest.as_slice())
+        .bind(key)
+        .bind(post.source)
+        .bind(post.warning)
+        .bind(post.sensitive)
+        .bind(post.language)
+        .bind(match post.audience {
+            Audience::Public => "public",
+            Audience::Unlisted => "unlisted",
+            Audience::Followers => "followers",
+            Audience::Direct => "direct",
+            Audience::Limited => return Err(sqlx::Error::Protocol("invalid audience".into())),
+        })
+        .bind(post.recipients)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(id)
 }
 
 #[cfg(test)]
