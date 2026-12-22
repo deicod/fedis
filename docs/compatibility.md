@@ -278,6 +278,19 @@ client coverage before making a broader compatibility claim.
 
 ### Two-server scenario
 
+Run `bash docs/experiments/mastodon-pair.sh` with Docker and OpenSSL.
+The [pair check](experiments/mastodon-pair.sh) creates locked Alice on
+`author.test` and Bob and Carol on `reader.test`. Each Mastodon v5.0.4
+instance has its own database, Redis, Puma and Sidekiq. Both use a shared
+loopback-only Docker namespace. Only the test containers trust the temporary
+HTTPS certificates. Mastodon allows the two proxy addresses in this fixture.
+The check verifies test mail, loopback isolation, delivery queues and mutual
+account resolution. It stops before the follow and post exchange.
+
+Exit or Ctrl-C removes the containers and volumes. After a hard interruption,
+set `label` to the complete `fedis.pair=...` value printed at startup and run
+`docker ps -aq --filter "label=${label:?}" | xargs -r docker rm -fv`.
+
 1. Establish a baseline with two isolated Mastodon instances. Then put
    Fedis on the author's side and repeat with Fedis on the reader's side.
    Keep Bob and Carol on the same receiving server.
