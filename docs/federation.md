@@ -119,10 +119,17 @@ and exact body (including addressing) in private `fedis.inbox` rows.
 actors and enqueues one `inbox` job per delivery. Return 503 on storage
 failure or when 4,096 envelopes are pending. Migration 0095 routes
 [Flags](moderation.md#federated-reports) to the federation worker's
-`incoming_flag` queue. General `inbox` jobs remain pending.
-On completion the consumer must remove the raw envelope in the same
-transaction as the job. Authorship, replay handling and recipient
-authorization remain separate from admission.
+`incoming_flag` queue. [Migration 0102](../migrations/0102_incoming_notes.sql)
+routes new and pending Creates with an embedded Note and string `content`
+to `incoming_note`. This lets the ordinary worker claim them by due time
+even behind a backlog of other activities. Votes without content,
+Questions and other general `inbox` jobs stay available for their handlers.
+
+Inside `Lease::finish`, `fedis.apply_incoming_note` calls `fedis.import_note`
+and removes the raw envelope, including on a terminal rejection. A lost
+lease or SQL error rolls back both effects and leaves the job for retry.
+Authorship, replay handling and recipient authorization remain separate
+from admission.
 
 Accept the two ActivityStreams media types and literal compact field
 names only. Ignore contexts without resolving URLs or expanding aliases.
@@ -270,7 +277,7 @@ signed GET of the exact object and matching Note JSON apart from
 Origin read errors leave the current post intact. An accepted text change
 archives the prior version under the existing 64-version limit. Imports
 without a recoverable original Create receipt need a verified Create replay
-to establish addressing. Production inbox dispatch remains open.
+to establish addressing. Production Update dispatch remains open.
 
 For text Notes up to 64 KiB of HTML, Fedis strips tags for readability
 and escapes remaining angle brackets inside a fixed paragraph. Character

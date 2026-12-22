@@ -116,6 +116,7 @@ pub(crate) async fn process_batch(
         "notifications" | "mention" | "quote" | "remote_alert" | "favourite" | "follow"
         | "follow_request" => "SELECT fedis.notification_batch($1,$2)",
         "notification_decision" => "SELECT fedis.apply_notification_decision($1,$2)",
+        "incoming_note" => "SELECT fedis.apply_incoming_note($1,$2)",
         "expand" => "SELECT fedis.expand_create($1,$2)",
         "actor_update" => "SELECT fedis.expand_actor_update($1,$2)",
         "domain_cleanup" => "SELECT fedis.cleanup_domain($1,$2)",
@@ -235,6 +236,7 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
     let push = crate::push::delivery::Sender::configured()?.map(std::sync::Arc::new);
     let mut queues = Vec::from([
         "expand",
+        "incoming_note",
         "actor_update",
         "domain_cleanup",
         "home",

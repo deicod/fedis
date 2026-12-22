@@ -103,11 +103,30 @@ measure('Approval') do
   end
 end
 
+# The ordinary worker removes the raw envelope on completion. Track only
+# receipt IDs and activity digests in this disposable database so a replay
+# has to complete a second job before the probe proceeds.
+if FEDIS_READER
+  DB.exec(<<~SQL)
+    CREATE TABLE public.pair_receipts (id bigint PRIMARY KEY, digest bytea NOT NULL);
+    CREATE FUNCTION public.track_receipt() RETURNS trigger LANGUAGE plpgsql
+    SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+    BEGIN
+      INSERT INTO public.pair_receipts VALUES
+        (NEW.id, sha256(convert_to(convert_from(NEW.body,'UTF8')::jsonb->>'id','UTF8')));
+      RETURN NULL;
+    END
+    $$;
+    CREATE TRIGGER track_receipt AFTER INSERT ON fedis.inbox
+      FOR EACH ROW EXECUTE FUNCTION public.track_receipt();
+  SQL
+end
+
 def completed(activity)
   if FEDIS_READER
     scalar(<<~SQL, activity).to_i
-      SELECT count(*) FROM fedis.inbox i WHERE convert_from(body,'UTF8')::jsonb->>'id'=$1
-      AND NOT EXISTS (SELECT FROM fedis.jobs WHERE kind='inbox' AND work_id=i.id)
+      SELECT count(*) FROM public.pair_receipts r WHERE digest=sha256(convert_to($1,'UTF8'))
+      AND NOT EXISTS (SELECT FROM fedis.jobs WHERE kind IN ('inbox','incoming_note') AND work_id=r.id)
     SQL
   else
     File.readlines('/tmp/completed', chomp: true).count(Digest::SHA256.hexdigest(activity))
@@ -155,7 +174,7 @@ if ORDINARY
     state = DB.exec_params(<<~SQL, [uri]).values.sole
       SELECT j.run_at <= now(), j.generation, j.lease_until IS NULL,
              EXISTS (SELECT FROM fedis.posts WHERE object_uri=$1)
-      FROM fedis.inbox i LEFT JOIN fedis.jobs j ON j.kind='inbox' AND j.work_id=i.id
+      FROM fedis.inbox i LEFT JOIN fedis.jobs j ON j.kind IN ('inbox','incoming_note') AND j.work_id=i.id
       WHERE convert_from(i.body,'UTF8')::jsonb->>'type'='Create'
         AND convert_from(i.body,'UTF8')::jsonb#>>'{object,id}'=$1
     SQL
