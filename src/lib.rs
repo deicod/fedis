@@ -16,6 +16,7 @@ pub mod media;
 #[cfg(unix)]
 mod uploads;
 pub use jobs::run_worker;
+use search::directory;
 pub mod outbound;
 pub mod pagination;
 mod passkey;
@@ -182,6 +183,16 @@ pub async fn serve_with_factors(
     let (stop, stopping) = tokio::sync::watch::channel(());
     use statuses::interactions::{change, saved};
     let app = Router::new().route("/api/v2/instance", instance);
+    let directory = std::sync::Arc::new(search::Executor::new(pool.clone()));
+    let app = app
+        .route(
+            "/api/v1/accounts/lookup",
+            directory::route(directory.clone(), true).head(reject),
+        )
+        .route(
+            "/api/v1/accounts/search",
+            directory::route(directory, false).head(reject),
+        );
     #[cfg(unix)]
     let app = app
         .route(

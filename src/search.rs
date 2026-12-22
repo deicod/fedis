@@ -297,5 +297,7 @@ impl Executor {
     }
 }
 
+pub(crate) mod directory;
+
 #[cfg(test)]
 mod tests;
