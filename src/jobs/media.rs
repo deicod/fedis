@@ -197,7 +197,7 @@ pub(super) async fn run(
 #[derive(Default)]
 pub(super) struct Cleanup {
     next: Option<std::time::Instant>,
-    cursor: Option<rustix::fs::Dir>,
+    cursor: Option<crate::media::Cursor>,
 }
 
 impl Cleanup {

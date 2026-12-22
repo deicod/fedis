@@ -41,6 +41,12 @@ pub(super) struct Service {
 }
 
 pub(crate) fn configured_store() -> io::Result<Option<Arc<Store>>> {
+    if let Some(path) = std::env::var_os("FEDIS_MEDIA_S3_CONFIG") {
+        if std::env::var_os("FEDIS_MEDIA_ROOT").is_some() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        return Store::s3(path.as_ref()).map(Arc::new).map(Some);
+    }
     std::env::var_os("FEDIS_MEDIA_ROOT")
         .map(|path| Store::open(path.as_ref()).map(Arc::new))
         .transpose()

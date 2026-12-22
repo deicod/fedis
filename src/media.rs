@@ -57,7 +57,17 @@ impl Key {
     }
 }
 
-pub struct Store(File);
+mod s3;
+pub struct Store(Backend);
+enum Backend {
+    Local(File),
+    Bucket(s3::Bucket),
+}
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) enum Cursor {
+    Local(fs::Dir),
+    Bucket(String),
+}
 
 impl Store {
     pub fn open(root: &Path) -> io::Result<Self> {
@@ -70,18 +80,22 @@ impl Store {
         if meta.mode() & 0o077 != 0 || meta.uid() != rustix::process::geteuid().as_raw() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        Ok(Self(dir))
+        Ok(Self(Backend::Local(dir)))
     }
 
     /// The caller reserves a byte budget before transfer. Return only after
-    /// syncing both the contents and the directory entry.
+    /// syncing the local file and directory or receiving PUT success.
     pub fn write(&self, storage: Storage, input: impl Read, budget: u64) -> io::Result<Object> {
         self.create(Key::new(storage)?, input, budget)
     }
 
     fn create(&self, key: Key, mut input: impl Read, budget: u64) -> io::Result<Object> {
+        let dir = match &self.0 {
+            Backend::Local(dir) => dir,
+            Backend::Bucket(bucket) => return bucket.create(key, input, budget),
+        };
         let mut file = File::from(fs::openat(
-            &self.0,
+            dir,
             key.as_str(),
             OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
@@ -107,7 +121,7 @@ impl Store {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             file.sync_all()?;
-            self.0.sync_all()?;
+            dir.sync_all()?;
             Ok(bytes)
         })();
         match result {
@@ -121,8 +135,12 @@ impl Store {
     }
 
     pub fn read(&self, key: &Key, offset: u64, length: u64) -> io::Result<io::Take<File>> {
+        let dir = match &self.0 {
+            Backend::Local(dir) => dir,
+            Backend::Bucket(bucket) => return bucket.read(key, offset, length),
+        };
         let mut file = File::from(fs::openat(
-            &self.0,
+            dir,
             key.as_str(),
             OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
             Mode::empty(),
@@ -136,8 +154,12 @@ impl Store {
     }
 
     pub fn delete(&self, key: &Key) -> io::Result<()> {
-        match fs::unlinkat(&self.0, key.as_str(), AtFlags::empty()) {
-            Ok(()) | Err(rustix::io::Errno::NOENT) => self.0.sync_all(),
+        let dir = match &self.0 {
+            Backend::Local(dir) => dir,
+            Backend::Bucket(bucket) => return bucket.delete(key),
+        };
+        match fs::unlinkat(dir, key.as_str(), AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => dir.sync_all(),
             Err(e) => Err(e.into()),
         }
     }
@@ -145,13 +167,17 @@ impl Store {
     /// Reconcile logical bytes, including orphaned attempts. A scan during
     /// transfers is approximate and cannot reserve quota.
     pub fn usage(&self) -> io::Result<Usage> {
+        let dir = match &self.0 {
+            Backend::Local(dir) => dir,
+            Backend::Bucket(bucket) => return bucket.usage(),
+        };
         let mut usage = Usage::default();
-        for entry in fs::Dir::read_from(&self.0)? {
+        for entry in fs::Dir::read_from(dir)? {
             let entry = entry?;
             let Some(key) = entry.file_name().to_str().ok().and_then(Key::parse) else {
                 continue;
             };
-            let stat = match fs::statat(&self.0, key.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            let stat = match fs::statat(dir, key.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
                 Err(rustix::io::Errno::NOENT) => continue,
                 other => other?,
             };
@@ -184,10 +210,18 @@ mod tests {
         assert!(Store::open(root).is_err());
         std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
         let store = Store::open(root)?;
-        let original = store.write(Storage::Staging, &b"private"[..], 7)?;
-        assert_eq!(original.bytes, 7);
+        let (original, retry) = contract(&store, &Store::open(root)?)?;
         let path = root.join(original.key.as_str());
         assert_eq!(path.metadata()?.mode() & 0o777, 0o600);
+        store.delete(&original.key)?;
+        symlink(root.join(retry.key.as_str()), path)?;
+        assert!(store.read(&original.key, 0, 1).is_err());
+        Ok(())
+    }
+
+    fn contract(store: &Store, reader: &Store) -> io::Result<(Object, Object)> {
+        let original = store.write(Storage::Staging, &b"private"[..], 7)?;
+        assert_eq!(original.bytes, 7);
         let collision = Key::parse(original.key.as_str()).unwrap();
         assert_eq!(
             store
@@ -200,11 +234,19 @@ mod tests {
         let retry = store.write(Storage::Staging, &b"retry"[..], 7)?;
         assert_ne!(original.key.as_str(), retry.key.as_str());
         let mut bytes = vec![];
-        store.read(&original.key, 1, 3)?.read_to_end(&mut bytes)?;
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| reader.read(&original.key, 1, 3)?.read_to_end(&mut bytes))
+                .join()
+                .unwrap()
+        })?;
         assert_eq!(bytes, b"riv");
         assert!(store.read(&original.key, 1, u64::MAX).is_err());
-        store.write(Storage::Durable, &b"full"[..], 4)?;
-        store.write(Storage::Cache, &b"remote"[..], 6)?;
+        let full = store.write(Storage::Durable, &b"f\0ll"[..], 4)?;
+        let mut data = [0; 4];
+        reader.read(&full.key, 0, 4)?.read_exact(&mut data)?;
+        assert_eq!(&data, b"f\0ll");
+        let remote = store.write(Storage::Cache, &b"remote"[..], 6)?;
         assert_eq!(
             store.usage()?,
             Usage {
@@ -213,27 +255,73 @@ mod tests {
                 cache: 6
             }
         );
-        store.delete(&original.key)?;
-        store.delete(&original.key)?;
-        assert_eq!(store.usage()?.staging, 5);
+        assert!(reader.read(&original.key, 7, 0).is_ok());
+        assert!(reader.read(&original.key, 7, 1).is_err());
+        assert!(reader.read(&original.key, 6, 2).is_err());
+        reader.delete(&full.key)?;
+        reader.delete(&full.key)?;
+        assert!(store.read(&full.key, 0, 1).is_err());
+        reader.delete(&remote.key)?;
+        assert_eq!(store.usage()?.durable, 0);
         assert!(Key::parse("../raw").is_none());
-        symlink(root.join(retry.key.as_str()), path)?;
-        assert!(store.read(&original.key, 0, 1).is_err());
+        Ok((original, retry))
+    }
+
+    #[test]
+    #[ignore = "requires disposable empty MinIO bucket"]
+    fn shared_bucket() -> io::Result<()> {
+        let endpoint = std::env::var("FEDIS_TEST_ENDPOINT").unwrap();
+        let mut config = tempfile::NamedTempFile::new()?;
+        serde_json::to_writer(
+            &mut config,
+            &serde_json::json!({
+                "endpoint":endpoint,"bucket":"fedis-test","region":"us-east-1",
+                "access_key":std::env::var("MINIO_ROOT_USER").unwrap(),
+                "secret_key":std::env::var("MINIO_ROOT_PASSWORD").unwrap()
+            }),
+        )?;
+        let writer = Store::s3(config.path())?;
+        let reader = Store::s3(config.path())?;
+        failures(&writer)?;
+        let (original, retry) = contract(&writer, &reader)?;
+        let mut anon = curl::easy::Easy::new();
+        anon.url(&format!("{endpoint}/fedis-test/{}", original.key.as_str()))?;
+        anon.proxy("")?;
+        anon.write_function(|data| Ok(data.len()))?;
+        anon.perform()?;
+        assert_eq!(anon.response_code()?, 403);
+        for _ in 0..63 {
+            writer.write(Storage::Cache, &b"x"[..], 1)?;
+        }
+        assert_eq!(reader.usage()?.cache, 63);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let (cursor, keys) = reader.scan(None)?;
+            assert!(keys.is_empty() && cursor.is_some());
+            assert!(reader.scan(cursor)?.0.is_none());
+        }
+        reader.delete(&original.key)?;
+        reader.delete(&retry.key)?;
         Ok(())
     }
 
     #[test]
     fn partial_writes_rolled_back() -> io::Result<()> {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        failures(&Store::open(dir.path())?)?;
+        assert_eq!(dir.path().read_dir()?.count(), 0);
+        Ok(())
+    }
+
+    fn failures(store: &Store) -> io::Result<()> {
         struct Broken;
         impl Read for Broken {
             fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
                 Err(io::Error::other("transfer interrupted"))
             }
         }
-        let dir = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()?;
-        let store = Store::open(dir.path())?;
         let prefix = &b"prefix"[..];
         let error = store
             .write(Storage::Durable, prefix.chain(prefix), 6)
@@ -246,7 +334,7 @@ mod tests {
                 .is_err()
         );
         assert!(store.write(Storage::Cache, io::empty(), 7).is_err());
-        assert_eq!(dir.path().read_dir()?.count(), 0);
+        assert_eq!(store.usage()?, Usage::default());
         Ok(())
     }
 }
@@ -280,13 +368,15 @@ pub(crate) fn limits() -> serde_json::Value {
 impl Store {
     /// Keep a cursor between batches. Wait well beyond transfer and lease
     /// deadlines before checking an object against the database.
-    pub(crate) fn scan(
-        &self,
-        cursor: Option<fs::Dir>,
-    ) -> io::Result<(Option<fs::Dir>, Vec<String>)> {
-        let mut dir = match cursor {
-            Some(dir) => dir,
-            None => fs::Dir::read_from(&self.0)?,
+    pub(crate) fn scan(&self, cursor: Option<Cursor>) -> io::Result<(Option<Cursor>, Vec<String>)> {
+        let (root, mut dir) = match (&self.0, cursor) {
+            (Backend::Bucket(bucket), None) => return bucket.scan(None),
+            (Backend::Bucket(bucket), Some(Cursor::Bucket(token))) => {
+                return bucket.scan(Some(token));
+            }
+            (Backend::Local(dir), None) => (dir, fs::Dir::read_from(dir)?),
+            (Backend::Local(dir), Some(Cursor::Local(cursor))) => (dir, cursor),
+            _ => return Err(io::ErrorKind::InvalidInput.into()),
         };
         let mut keys = Vec::new();
         let cutoff = std::time::SystemTime::now()
@@ -301,7 +391,7 @@ impl Store {
             let Some(key) = entry?.file_name().to_str().ok().and_then(Key::parse) else {
                 continue;
             };
-            let stat = match fs::statat(&self.0, key.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            let stat = match fs::statat(root, key.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
                 Err(rustix::io::Errno::NOENT) => continue,
                 other => other?,
             };
@@ -311,6 +401,6 @@ impl Store {
                 keys.push(key.0);
             }
         }
-        Ok((Some(dir), keys))
+        Ok((Some(Cursor::Local(dir)), keys))
     }
 }
