@@ -32,7 +32,7 @@ initiator without exposing the team roster.
 
 Use an [identity key](identifiers.md) for each membership. Allow only one
 current membership per user and account. The following sketch uses the
-proposed initial roles.
+M3 roles.
 
 ```sql
 CREATE TABLE account_memberships (
@@ -51,12 +51,15 @@ the instance actor have none. A locally managed bot can have members.
 Enforce these rules in the membership operation. The foreign keys alone
 cannot enforce account kind or the presence of an owner.
 
-## Proposed role defaults
+## Role defaults
+
+**M3 decision.** Use this closed list. Additional actions require a
+separate decision. These defaults define permissions as features arrive.
 
 | Role | Default permissions |
 | --- | --- |
 | Editor | Upload media and publish or edit public and unlisted posts |
-| Manager | Editor actions plus profile changes, follows, blocks, private correspondence and routine account management |
+| Manager | Editor actions plus profile changes, follows, blocks, reading followers-only posts and reading or sending private correspondence |
 | Owner | Manager actions plus invitations, membership changes, ownership transfer and account deletion |
 
 ## Individual permissions
@@ -106,7 +109,13 @@ before the owner confirms it.
 
 - Create the account and its first owner in one transaction. Invitations
   confer no access until the intended user accepts. Recheck the invitation
-  and the inviter's authority on acceptance.
+  and the inviter's authority on acceptance. In M3 a freshly authenticated
+  owner invites an existing active user as editor or manager through an
+  in-session inbox. Bind the invitation to the issuing membership, recipient,
+  profile and role. Expire after 24 hours. Require the authenticated recipient
+  and recheck both active logins and current ownership before single-use
+  acceptance. Cancel outstanding invitations on loss of inviting authority.
+  Promotion to owner requires a separate freshly authenticated owner action.
 - Serialize membership changes for one account at a time. At PostgreSQL
   [Read Committed](https://www.postgresql.org/docs/19/transaction-iso.html),
   [lock the account row](https://www.postgresql.org/docs/19/explicit-locking.html)
