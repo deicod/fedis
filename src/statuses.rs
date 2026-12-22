@@ -374,12 +374,65 @@ fn render(
     Ok(Some(status))
 }
 
+pub(super) async fn tag(
+    State(instance): State<Instance>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    if name.contains('\0') || name.len() > 1024 {
+        return Err(error(StatusCode::BAD_REQUEST));
+    }
+    feed(instance, headers, query, None, Some(name)).await
+}
+
+pub(super) fn tag_follow(adding: bool) -> axum::routing::MethodRouter<Instance> {
+    axum::routing::post(
+        move |State(instance): State<Instance>,
+              axum::extract::Path(name): axum::extract::Path<String>,
+              headers: HeaderMap| async move {
+            if name.contains('\0') || name.len() > 1024 {
+                return Err(error(StatusCode::BAD_REQUEST));
+            }
+            let profile =
+                verification::profile(&instance, headers, &["write", "write:follows", "follow"])
+                    .await?;
+            let update = async {
+                let mut conn = instance.pool.acquire().await.map_err(|_| ())?;
+                crate::database::check_session(&mut conn, &instance.domain)
+                    .await
+                    .map_err(|_| ())?;
+                sqlx::query_scalar::<_, Option<String>>("SELECT fedis.change_tag_follow($1,$2,$3)")
+                    .bind(profile.digest.as_slice())
+                    .bind(name)
+                    .bind(adding)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(|_| ())
+            };
+            let name = match tokio::time::timeout(Duration::from_secs(3), update).await {
+                Ok(Ok(None)) => return Err(error(StatusCode::FORBIDDEN)),
+                Ok(Ok(Some(name))) if name.is_empty() => {
+                    return Err(error(StatusCode::UNPROCESSABLE_ENTITY));
+                }
+                Ok(Ok(Some(name))) => name,
+                _ => return Err(error(StatusCode::SERVICE_UNAVAILABLE)),
+            };
+            Ok((
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({"name":name,"following":adding})),
+            )
+                .into_response())
+        },
+    )
+}
+
 pub(super) async fn public(
     State(instance): State<Instance>,
     axum::extract::RawQuery(query): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    feed(instance, headers, query, None).await
+    feed(instance, headers, query, None, None).await
 }
 
 pub(super) async fn account(
@@ -389,7 +442,7 @@ pub(super) async fn account(
     headers: HeaderMap,
 ) -> Result<Response, Response> {
     let target = status_id(&raw).ok_or_else(|| error(StatusCode::NOT_FOUND))?;
-    feed(instance, headers, query, Some(target)).await
+    feed(instance, headers, query, Some(target), None).await
 }
 
 fn origin_filter(query: &str) -> Option<Option<&'static str>> {
@@ -422,6 +475,7 @@ async fn feed(
     headers: HeaderMap,
     query: Option<String>,
     target: Option<i64>,
+    hashtag: Option<String>,
 ) -> Result<Response, Response> {
     use crate::pagination::{Cursor, Request};
     let digest = if headers.contains_key(header::AUTHORIZATION) {
@@ -438,6 +492,7 @@ async fn feed(
     let request = Request::parse(query).ok_or_else(invalid)?;
     let origin = origin_filter(query).ok_or_else(invalid)?;
     let kind = origin.map(str::to_owned);
+    let tag = hashtag.clone();
     let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
     let load = async {
         let mut conn = instance.pool.acquire().await.map_err(|_| unavailable())?;
@@ -457,7 +512,7 @@ async fn feed(
         }
         request
             .page(async move |scan| {
-                let rows = sqlx::query("SELECT * FROM fedis.feed_page($1,$2,$3,$4,$5,$6,$7)")
+                let rows = sqlx::query("SELECT * FROM fedis.feed_page($1,$2,$3,$4,$5,$6,$7,$8)")
                     .bind(digest.as_ref().map(|d| d.as_slice()))
                     .bind(scan.above.map_or(0, Cursor::get))
                     .bind(scan.below.map(Cursor::get))
@@ -465,6 +520,7 @@ async fn feed(
                     .bind(scan.limit as i32)
                     .bind(target)
                     .bind(kind.as_deref())
+                    .bind(tag.as_deref())
                     .fetch_all(&mut *conn)
                     .await?;
                 render_batch(&rows, digest.is_some())
@@ -481,6 +537,14 @@ async fn feed(
     );
     let mut endpoint = url::Url::parse(&format!("https://{}/api/v1/{path}", instance.domain))
         .map_err(|_| unavailable())?;
+    if let Some(name) = hashtag {
+        endpoint
+            .path_segments_mut()
+            .map_err(|_| unavailable())?
+            .pop()
+            .push("tag")
+            .push(&name);
+    }
     if let Some(origin) = origin {
         endpoint.query_pairs_mut().append_pair(origin, "true");
     }

@@ -3024,3 +3024,73 @@ async fn exclusive_list() {
     send(&format!("/api/v1/accounts/{carol}/follow"), 1, "", "again");
     assert_eq!(feed(&path, 4, 200).1, json!([]));
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn hashtag_feeds() {
+    use status_http::{mutate, send};
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, _]) = local_accounts().await;
+    defer_home(&mut admin).await;
+    grant(&mut admin, alice, 1, "write").await;
+    grant(&mut admin, bob, 2, "write").await;
+    grant(&mut admin, alice, 3, "read").await;
+    let tag = "/api/v1/timelines/tag/CAFE%CC%81";
+    let empty = serde_json::json!([]);
+    let post = send(
+        "/api/v1/statuses",
+        2,
+        "status=%23Caf%C3%A9+%23CAF%C3%89+%23Rust&visibility=public",
+        "open",
+    );
+    let id = post["id"].as_str().unwrap();
+    send(
+        "/api/v1/statuses",
+        2,
+        "status=%23caf%C3%A9&visibility=private",
+        "hidden",
+    );
+    send(
+        "/api/v1/statuses",
+        2,
+        "status=%23caf%C3%A9&visibility=unlisted",
+        "quiet",
+    );
+    let (headers, page) = feed(&format!("{tag}?limit=1&local=true"), 0, 200);
+    assert_eq!(page[0]["id"], id);
+    assert!(headers.contains(&format!("{tag}?")));
+    assert_eq!(feed(tag, 0, 200).1.as_array().unwrap().len(), 1);
+    assert_eq!(home("", 3, 200).1, empty);
+    assert_eq!(
+        send("/api/v1/tags/caf%C3%A9/follow", 1, "", "tag")["following"],
+        true
+    );
+    send("/api/v1/tags/RUST/follow", 1, "", "second");
+    let page = home("", 3, 200).1;
+    assert_eq!(page.as_array().unwrap().len(), 1);
+    assert_eq!(page[0]["id"], id);
+    send(&format!("/api/v1/accounts/{bob}/follow"), 1, "", "author");
+    assert_eq!(home("", 3, 200).1.as_array().unwrap().len(), 3);
+    assert_eq!(feed(tag, 3, 200).1.as_array().unwrap().len(), 1);
+    send(&format!("/api/v1/accounts/{bob}/unfollow"), 1, "", "stop");
+    mutate("PUT", id, 2, "status=%23New", &[200]);
+    assert_eq!(home("", 3, 200).1, empty);
+    assert_eq!(feed(tag, 0, 200).1, empty);
+    let new = "/api/v1/timelines/tag/new";
+    assert_eq!(feed(new, 0, 200).1[0]["id"], id);
+    send("/api/v1/tags/new/follow", 1, "", "new");
+    assert_eq!(home("", 3, 200).1[0]["id"], id);
+    send("/api/v1/tags/new/unfollow", 1, "", "remove");
+    assert_eq!(home("", 3, 200).1, empty);
+    mutate("DELETE", id, 2, "", &[200]);
+    assert_eq!(feed(new, 0, 200).1, empty);
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM fedis.post_tags WHERE post_id=$1)"
+        )
+        .bind(id.parse::<i64>().unwrap())
+        .fetch_one(&mut admin)
+        .await
+        .unwrap()
+    );
+}

@@ -204,6 +204,12 @@ pub async fn serve_with_factors(
         .route("/ready", ready)
         .route("/api/v2/instance", instance)
         .route(
+            "/api/v1/timelines/tag/{tag}",
+            get(statuses::tag).head(reject),
+        )
+        .route("/api/v1/tags/{tag}/follow", statuses::tag_follow(true))
+        .route("/api/v1/tags/{tag}/unfollow", statuses::tag_follow(false))
+        .route(
             "/api/v1/timelines/public",
             get(statuses::public).head(reject),
         )
