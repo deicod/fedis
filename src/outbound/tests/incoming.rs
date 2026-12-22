@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const ACTOR: &str = "https://peer.test/users/bob";
 const KID: &str = "https://peer.test/users/bob#key";
 const FETCH: &str = "/users/alice?q=%2F";
-const BODY: &[u8] = br#"{"type":"Follow"}"#;
+const BODY: &[u8] = br#"{"@context":"https://contexts.test/evil","type":"Follow","id":"https://peer.test/f/1","actor":"https://peer.test/users/bob","object":"https://local.test/users/alice","to":["https://local.test/users/alice"]}"#;
 
 fn signed(
     key: &SigningKey,
@@ -17,6 +17,17 @@ fn signed(
     path: &str,
     modern: bool,
     time: SystemTime,
+) -> http::Request<Bytes> {
+    signed_body(key, kid, path, modern, time, BODY)
+}
+
+fn signed_body(
+    key: &SigningKey,
+    kid: &str,
+    path: &str,
+    modern: bool,
+    time: SystemTime,
+    body: &[u8],
 ) -> http::Request<Bytes> {
     let post = path.ends_with("inbox");
     let mut builder = http::Request::builder()
@@ -31,15 +42,15 @@ fn signed(
             .header("content-type", "application/activity+json");
         if modern {
             components.push(Component::Header("content-digest".into()));
-            builder = builder.header("content-digest", content_digest_header(BODY));
+            builder = builder.header("content-digest", content_digest_header(body));
         } else {
             names.push("digest");
-            builder = builder.header("digest", sha256_digest_header(BODY));
+            builder = builder.header("digest", sha256_digest_header(body));
         }
     }
     let mut request = builder
         .body(if post {
-            Bytes::from_static(BODY)
+            Bytes::copy_from_slice(body)
         } else {
             Bytes::new()
         })
@@ -160,9 +171,81 @@ async fn incoming_proofs_and_rotation() {
     );
     for modern in [false, true] {
         assert_eq!(check(signed(&old, KID, FETCH, modern, now)).await, 200);
-        assert_eq!(check(signed(&old, KID, "/inbox", modern, now)).await, 501);
+        assert_eq!(check(signed(&old, KID, "/inbox", modern, now)).await, 202);
     }
     assert!(log.requests.lock().unwrap().is_empty());
+    for path in ["/actor/inbox", "/users/alice/inbox"] {
+        assert_eq!(check(signed(&old, KID, path, true, now)).await, 202);
+    }
+    assert_eq!(
+        check(signed(&old, KID, "/users/nobody/inbox", false, now)).await,
+        404
+    );
+    for body in [
+        String::from_utf8_lossy(BODY).replace("Follow", "Unknown"),
+        String::from_utf8_lossy(BODY).replace("Follow\"", "Follow\",\"type\":\"Follow\""),
+    ] {
+        assert_eq!(
+            check(signed_body(
+                &old,
+                KID,
+                "/inbox",
+                false,
+                now,
+                body.as_bytes()
+            ))
+            .await,
+            400
+        );
+    }
+    // Fail at commit after both writes have run.
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail_job() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'failure'; END $$;
+        CREATE CONSTRAINT TRIGGER fail_job AFTER INSERT ON fedis.jobs DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW EXECUTE FUNCTION fail_job()",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(check(signed(&old, KID, "/inbox", false, now)).await, 503);
+    sqlx::query("DROP TRIGGER fail_job ON fedis.jobs")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    type Envelope = (String, String, String, Vec<u8>, Option<String>);
+    let rows: Vec<Envelope> = sqlx::query_as(
+        "SELECT sender,key_id,target,body,kind FROM fedis.inbox i LEFT JOIN fedis.jobs j ON i.id=j.work_id ORDER BY i.id")
+        .fetch_all(&mut admin).await.unwrap();
+    assert_eq!(rows.len(), 4);
+    for (row, path) in
+        rows.into_iter()
+            .zip(["/inbox", "/inbox", "/actor/inbox", "/users/alice/inbox"])
+    {
+        assert_eq!(
+            row,
+            (
+                ACTOR.into(),
+                KID.into(),
+                format!("https://local.test{path}"),
+                BODY.to_vec(),
+                Some("inbox".into())
+            )
+        );
+    }
+    assert!(log.dials.lock().unwrap().is_empty());
+    sqlx::query(
+        "INSERT INTO fedis.inbox(sender,key_id,target,body)
+                 SELECT 'test','test','test','{}' FROM generate_series(5,4096)",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(check(signed(&old, KID, "/inbox", false, now)).await, 503);
+    sqlx::query("DELETE FROM fedis.inbox WHERE sender='test'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
     let publish = |path: &str, owner: &str| {
         let id = format!("https://peer.test{path}");
         let document = json!({
@@ -228,7 +311,7 @@ async fn incoming_proofs_and_rotation() {
             now
         ))
         .await,
-        501
+        202
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.accounts")

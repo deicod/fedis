@@ -61,7 +61,7 @@ struct Key {
     public_key_pem: String,
 }
 
-fn activity(media: &mime::Mime) -> bool {
+pub(crate) fn activity(media: &mime::Mime) -> bool {
     media.essence_str() == "application/activity+json"
         || (media.essence_str() == "application/ld+json"
             && media

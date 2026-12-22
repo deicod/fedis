@@ -55,7 +55,7 @@ requires signatures on GETs to `/users/{name}` and `/actor`. Set it to
 return 401. Require the exact stored Host and preserve the original path
 and query at the HTTPS proxy. Actor responses use `application/activity+json`
 and `Cache-Control: no-store`. Both personal and shared inboxes require
-signed POSTs. Verified POSTs return 501 until durable acceptance exists.
+signed POSTs. A 202 acknowledges only [durable receipt](#receiving-an-activity).
 
 The v5.0.4 [WebFinger fixture](https://github.com/mastodon/mastodon/blob/v5.0.4/spec/fixtures/requests/activitypub-webfinger.txt)
 contains three `self` links. The ActivityPub link is the second. Both the
@@ -111,6 +111,23 @@ the activity and whether that actor owns the note.
    changes, recipient effects, [live events](streaming.md) and job completion
    together. Sanitize [remote HTML](posts.md#what-goes-in-a-post) before
    exposing it. Unknown activity types must have no domain side effects.
+
+Migration 0037 stores the HTTP sender, key ID, full signed destination
+and exact body (including addressing) in private `fedis.inbox` rows.
+`fedis.accept_inbox` checks personal destinations against current local
+actors and enqueues one `inbox` job per delivery. Return 503 on storage
+failure or when 4,096 envelopes are pending. No worker consumes them yet.
+On completion the consumer must remove the raw envelope in the same
+transaction as the job. Authorship, replay handling and recipient
+authorization remain separate from admission.
+
+Accept the two ActivityStreams media types and literal compact field
+names only. Ignore contexts without resolving URLs or expanding aliases.
+Require a supported activity type, string ID and actor, and a string or
+embedded object. Reject duplicate keys, nesting reaching 128 containers
+and bodies with over 8,192 opening braces, opening brackets and commas
+combined, including inside strings. These limits apply before any
+interpretation of activity semantics.
 
 ### Request signatures and remote fetches
 

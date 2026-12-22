@@ -1,5 +1,6 @@
 //! Authenticate the HTTP sender only. Authorship and recipient authorization
 //! require separate checks before any activity can be applied.
+mod inbox;
 mod proof;
 
 use crate::{
@@ -158,8 +159,7 @@ impl Service {
         if let Some(proof) = proof {
             self.authenticate(&request, &proof).await?;
             if post {
-                // M5-10 will accept the verified sender URI and exact body here.
-                return Err(StatusCode::NOT_IMPLEMENTED);
+                return self.accept(&request, &proof).await;
             }
         }
         let uri = format!("https://{}{}", self.domain, request.uri().path());
