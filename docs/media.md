@@ -27,6 +27,15 @@ count per rendition. Generate keys on the server. Never reuse a key, even
 on retry. Keep temporary space, durable local files and remote cache usage
 separately accounted for. Reserve capacity for local uploads.
 
+On Unix, give `media::Store` a dedicated service-owned directory (0700)
+outside every web root. Use a bounded blocking worker. Each write creates
+an exclusive private file under a random key prefixed by `s` (staging),
+`d` (durable) or `c` (cache). Only record the returned key after the file
+and directory sync. A scan counts logical bytes including orphaned attempts.
+Concurrent changes make this an estimate for reconciliation. Reserve quota
+separately before transfer. Removing a membership clears the draft uploader
+without deleting files or transferring access to a later membership.
+
 ## From upload to post
 
 1. Require a user token with `write:media` or `write` and an active
