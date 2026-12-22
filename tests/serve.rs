@@ -6221,6 +6221,11 @@ async fn individual_notifications() -> Result<(), sqlx::Error> {
     let list = feed(path, 1, 200).1;
     assert_eq!(list[0]["status"]["id"], "80001");
     let hidden = list[0]["id"].as_str().unwrap();
+    let grouped = "/api/v2/notifications";
+    let restricted = feed(grouped, 5, 200).1;
+    assert_eq!(restricted["statuses"].as_array().unwrap().len(), 1);
+    assert_eq!(restricted["statuses"][0]["id"], "80000");
+    feed(&format!("{grouped}/ungrouped-{hidden}"), 5, 404);
     let visible = list[1]["id"].as_str().unwrap();
     let (links, page) = feed(
         &format!("{path}?types[]=mention&limit=1&supported_types[]=follow"),
@@ -6281,5 +6286,142 @@ async fn individual_notifications() -> Result<(), sqlx::Error> {
         feed(&format!("{path}?include_filtered=true"), 5, 200).1[0]["filtered"],
         true
     );
+    sqlx::query("INSERT INTO fedis.notifications(recipient_id,sender_id,kind,source_event_id,post_id)
+        VALUES($1,$2,'favourite',99,80000),($1,$3,'favourite',100,80000),($1,$2,'reblog',80002,80000)")
+        .bind(alice).bind(bob).bind(carol).execute(&mut db).await?;
+    let page = feed(grouped, 5, 200).1;
+    assert_eq!(page["statuses"].as_array().unwrap().len(), 1);
+    let favourite = &page["notification_groups"][1];
+    assert_eq!(favourite["notifications_count"], 2);
+    let lookup = format!("{grouped}/{}", favourite["group_key"].as_str().unwrap());
+    send(&format!("{lookup}/dismiss"), 5, "", "dismiss");
+    feed(&lookup, 5, 404);
+    assert_eq!(
+        feed(&lookup, 1, 200).1["notification_groups"][0]["notifications_count"],
+        2
+    );
+    sqlx::query(
+        "INSERT INTO fedis.notifications(recipient_id,sender_id,kind,source_event_id,post_id)
+        VALUES($1,$2,'favourite',101,80000)",
+    )
+    .bind(alice)
+    .bind(bob)
+    .execute(&mut db)
+    .await?;
+    assert_eq!(
+        feed(&lookup, 5, 200).1["notification_groups"][0]["notifications_count"],
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn grouped_notifications() -> Result<(), sqlx::Error> {
+    use serde_json::json;
+    use status_http::send;
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, _server, mut db, [alice, bob, carol]) = local_accounts().await;
+    grant(&mut db, alice, 1, "read:notifications").await;
+    grant(&mut db, alice, 2, "write:notifications").await;
+    grant(&mut db, alice, 3, "write:statuses").await;
+    let path = "/api/v2/notifications";
+    let count = "/api/v2/notifications/unread_count";
+    feed(path, 0, 401);
+    feed(path, 2, 403);
+    feed(&format!("{path}?expand_accounts=no"), 1, 400);
+    let insert = |src: i64, event: i64, hour: i32, filtered: bool| {
+        sqlx::query_scalar::<_,i64>(
+        "INSERT INTO fedis.notifications(recipient_id,sender_id,kind,source_event_id,created_at,filtered)
+         VALUES($1,$2,'follow',$3,'2025-01-01 00:59Z'::timestamptz+$4*interval '1 hour',$5) RETURNING id")
+         .bind(alice).bind(src).bind(event).bind(hour).bind(filtered)
+    };
+    let first = insert(bob, 1, 0, false).fetch_one(&mut db).await?;
+    let second = insert(carol, 2, 11, false).fetch_one(&mut db).await?;
+    let (links, _) = feed(&format!("{path}?min_id=0"), 1, 200);
+    assert!(links.contains(&format!("min_id={second}>")), "{links}");
+    assert!(links.contains(&format!("max_id={first}>")), "{links}");
+    let (links, _) = feed(path, 1, 200);
+    assert!(links.contains(&format!("max_id={first}>")), "{links}");
+    let (links, full) = feed(&format!("{path}?min_id=0&limit=1"), 1, 200);
+    assert!(links.contains(&format!("min_id={first}>")), "{links}");
+    assert_eq!(full["notification_groups"][0]["notifications_count"], 1);
+    insert(bob, 3, 12, false).fetch_one(&mut db).await?;
+    insert(carol, 4, 12, true).fetch_one(&mut db).await?;
+    let (_, page) = feed(
+        &format!(
+            "{path}?expand_accounts=partial_avatars&max_id={}",
+            second + 1
+        ),
+        1,
+        200,
+    );
+    let group = &page["notification_groups"][0];
+    assert_eq!(group["notifications_count"], 2);
+    assert_eq!(group["page_min_id"], first.to_string());
+    assert_eq!(group["page_max_id"], second.to_string());
+    assert_eq!(
+        group["sample_account_ids"],
+        json!([carol.to_string(), bob.to_string()])
+    );
+    assert_eq!(page["accounts"][0]["id"], carol.to_string());
+    assert_eq!(page["partial_accounts"][0]["id"], bob.to_string());
+    assert!(page["partial_accounts"][0].get("username").is_none());
+    let key = group["group_key"].as_str().unwrap();
+    let lookup = format!("{path}/{key}");
+    assert_eq!(
+        feed(&lookup, 1, 200).1["notification_groups"][0]["notifications_count"],
+        2
+    );
+    let (links, accounts) = feed(&format!("{lookup}/accounts?limit=1"), 1, 200);
+    assert!(links.contains(&format!("{key}/accounts?limit=1&max_id={second}")));
+    assert_eq!(accounts[0]["id"], carol.to_string());
+    assert_eq!(
+        feed(&format!("{lookup}/accounts?max_id={second}"), 1, 200).1[0]["id"],
+        bob.to_string()
+    );
+    let (links, page) = feed(
+        &format!("{path}?limit=1&expand_accounts=partial_avatars"),
+        1,
+        200,
+    );
+    assert!(links.contains("expand_accounts=partial_avatars"));
+    assert_eq!(
+        page["notification_groups"][0]["sample_account_ids"],
+        json!([bob.to_string()])
+    );
+    assert_eq!(page["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(feed(count, 1, 200).1["count"], 2);
+    assert_eq!(
+        feed(&format!("{count}?grouped_types[]=reblog"), 1, 200).1["count"],
+        3
+    );
+    assert_eq!(
+        feed(&format!("{count}?include_filtered=true"), 1, 200).1["count"],
+        3
+    );
+    send(&format!("{lookup}/dismiss"), 2, "", "dismiss");
+    feed(&lookup, 1, 404);
+    assert_eq!(feed(count, 1, 200).1["count"], 1);
+    send(
+        "/api/v1/markers",
+        3,
+        &format!("notifications[last_read_id]={}", second + 2),
+        "mark",
+    );
+    assert_eq!(feed(count, 1, 200).1["count"], 0);
+    insert(carol, 5, 13, false).fetch_one(&mut db).await?;
+    assert_eq!(feed(count, 1, 200).1["count"], 1);
+    send(&format!("{path}/clear"), 2, "", "clear");
+    let mut other = connect(&cluster.primary()).await.unwrap();
+    let add = |src: i64| {
+        sqlx::query("SELECT fedis.add_alert($1,$2,'follow',$2::bigint+100,NULL)")
+            .bind(alice)
+            .bind(src)
+    };
+    tokio::try_join!(add(bob).execute(&mut db), add(carol).execute(&mut other))?;
+    let page = feed(path, 1, 200).1;
+    assert_eq!(page["notification_groups"].as_array().unwrap().len(), 1);
+    assert_eq!(page["notification_groups"][0]["notifications_count"], 2);
     Ok(())
 }

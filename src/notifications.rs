@@ -19,6 +19,12 @@ pub(super) fn routes() -> Router<Instance> {
         .route("/api/v1/notifications/{id}/dismiss", post(dismiss))
         .route("/api/v1/notifications/clear", post(clear))
         .route("/api/v1/markers", get(marker).post(mark))
+        .route("/api/v2/notifications", get(groups))
+        .route("/api/v2/notifications/unread_count", get(group_count))
+        .route("/api/v2/notifications/{key}", get(group_show))
+        .route("/api/v2/notifications/{key}/accounts", get(group_accounts))
+        .route("/api/v2/notifications/{key}/dismiss", post(group_dismiss))
+        .route("/api/v2/notifications/clear", post(clear))
         .layer(DefaultBodyLimit::max(8192))
 }
 
@@ -43,7 +49,8 @@ fn options(raw: &str, count: bool) -> Result<Value, Status> {
             "limit" => opts[name] = json!(decimal(&value)?.clamp(1, if count { 1000 } else { 40 })),
             "account_id" | "max_id" | "min_id" | "since_id" => opts[name] = json!(decimal(&value)?),
             "include_filtered" => opts[name] = json!(matches!(value.as_ref(), "true" | "1")),
-            "types" | "exclude_types" => {
+            "expand_accounts" => opts[name] = json!(value),
+            "types" | "exclude_types" | "grouped_types" => {
                 if opts[name].is_null() {
                     opts[name] = json!([])
                 }
@@ -109,7 +116,7 @@ async fn execute(
     let mut tx = conn.begin().await.map_err(|_| BUSY)?;
     // Keep token verification, membership permissions and serialization on one
     // snapshot. Writes instead take the recipient lock before reading state.
-    if matches!(op, "marker" | "list" | "count" | "show") {
+    if !matches!(op, "mark" | "clear" | "dismiss" | "group_dismiss") {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
             .await
@@ -119,14 +126,18 @@ async fn execute(
         .execute(&mut *tx)
         .await
         .map_err(|_| BUSY)?;
-    let (code, payload): (i32, Option<String>) =
-        sqlx::query_as("SELECT * FROM fedis.individual_notifications($1,$2,$3::text::jsonb)")
-            .bind(key.as_slice())
-            .bind(op)
-            .bind(opts.to_string())
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|_| BUSY)?;
+    let query = if op.starts_with("group") {
+        "SELECT * FROM fedis.grouped_notifications($1,$2,$3::text::jsonb)"
+    } else {
+        "SELECT * FROM fedis.individual_notifications($1,$2,$3::text::jsonb)"
+    };
+    let (code, payload): (i32, Option<String>) = sqlx::query_as(query)
+        .bind(key.as_slice())
+        .bind(op)
+        .bind(opts.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| BUSY)?;
     tx.commit().await.map_err(|_| BUSY)?;
     let cache = [(header::CACHE_CONTROL, "no-store")];
     if code == 409 {
@@ -140,12 +151,34 @@ async fn execute(
     if code != 200 {
         return Err(Status::from_u16(code as u16).unwrap_or(BUSY));
     }
-    let value: Value = serde_json::from_str(&payload.ok_or(BUSY)?).map_err(|_| BUSY)?;
+    let mut value: Value = serde_json::from_str(&payload.ok_or(BUSY)?).map_err(|_| BUSY)?;
     let mut links = HeaderMap::new();
-    if let Some(rows) = value.as_array()
-        && let (Some(first), Some(last)) = (rows.first(), rows.last())
-    {
-        let link = |cursor: &str, row: &Value, rel: &str| {
+    let (path, first, last) = match op {
+        "groups" => (
+            "v2/notifications".to_owned(),
+            value["first"].as_str(),
+            value["last"].as_str(),
+        ),
+        "group_accounts" => (
+            format!(
+                "v2/notifications/{}/accounts",
+                opts["key"].as_str().ok_or(BUSY)?
+            ),
+            value["first"].as_str(),
+            value["last"].as_str(),
+        ),
+        "list" => {
+            let rows = value.as_array().ok_or(BUSY)?;
+            (
+                "v1/notifications".to_owned(),
+                rows.first().and_then(|row| row["id"].as_str()),
+                rows.last().and_then(|row| row["id"].as_str()),
+            )
+        }
+        _ => (String::new(), None, None),
+    };
+    if let (Some(first), Some(last)) = (first, last) {
+        let link = |cursor: &str, id: &str, rel: &str| {
             let mut query = url::form_urlencoded::Serializer::new(String::new());
             for (key, value) in url::form_urlencoded::parse(raw.as_bytes()) {
                 if matches!(
@@ -155,14 +188,16 @@ async fn execute(
                         | "types"
                         | "exclude_types"
                         | "include_filtered"
+                        | "grouped_types"
+                        | "expand_accounts"
                         | "supported_types"
                 ) {
                     query.append_pair(&key, &value);
                 }
             }
-            query.append_pair(cursor, row["id"].as_str().unwrap_or_default());
+            query.append_pair(cursor, id);
             format!(
-                "<https://{}/api/v1/notifications?{}>; rel=\"{rel}\"",
+                "<https://{}/api/{path}?{}>; rel=\"{rel}\"",
                 instance.domain,
                 query.finish()
             )
@@ -178,15 +213,24 @@ async fn execute(
             .map_err(|_| BUSY)?,
         );
     }
+    if matches!(op, "groups" | "group_show" | "group_accounts") {
+        value = value["body"].take();
+    }
     Ok((cache, links, Json(value)).into_response())
 }
 
 async fn page(instance: Instance, headers: HeaderMap, raw: Option<String>, op: &str) -> Response {
     let raw = raw.unwrap_or_default();
-    let opts = match options(&raw, op == "count") {
+    let opts = match options(&raw, matches!(op, "count" | "group_count")) {
         Ok(v) => v,
         Err(s) => return error(s),
     };
+    if op == "groups"
+        && let Some(mode) = opts["expand_accounts"].as_str()
+        && !matches!(mode, "full" | "partial_avatars")
+    {
+        return error(BAD);
+    }
     execute(&instance, &headers, op, opts, &raw)
         .await
         .unwrap_or_else(error)
@@ -228,4 +272,44 @@ async fn show(State(i): State<Instance>, h: HeaderMap, Path(id): Path<String>) -
 }
 async fn dismiss(State(i): State<Instance>, h: HeaderMap, Path(id): Path<String>) -> Response {
     item(i, h, id, "dismiss").await
+}
+
+async fn groups(State(i): State<Instance>, h: HeaderMap, RawQuery(q): RawQuery) -> Response {
+    page(i, h, q, "groups").await
+}
+async fn group_count(State(i): State<Instance>, h: HeaderMap, RawQuery(q): RawQuery) -> Response {
+    page(i, h, q, "group_count").await
+}
+async fn group(i: Instance, h: HeaderMap, key: String, q: Option<String>, op: &str) -> Response {
+    if key.len() > 96
+        || !key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.'))
+    {
+        return error(Status::NOT_FOUND);
+    }
+    let raw = q.unwrap_or_default();
+    let Ok(mut opts) = options(&raw, false) else {
+        return error(BAD);
+    };
+    opts["key"] = json!(key);
+    execute(&i, &h, op, opts, &raw).await.unwrap_or_else(error)
+}
+async fn group_show(State(i): State<Instance>, h: HeaderMap, Path(key): Path<String>) -> Response {
+    group(i, h, key, None, "group_show").await
+}
+async fn group_dismiss(
+    State(i): State<Instance>,
+    h: HeaderMap,
+    Path(key): Path<String>,
+) -> Response {
+    group(i, h, key, None, "group_dismiss").await
+}
+async fn group_accounts(
+    State(i): State<Instance>,
+    h: HeaderMap,
+    Path(key): Path<String>,
+    RawQuery(q): RawQuery,
+) -> Response {
+    group(i, h, key, q, "group_accounts").await
 }
