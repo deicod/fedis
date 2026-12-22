@@ -71,6 +71,10 @@ fn rejected(address: &str, domain: &str, expected: &str) {
 }
 
 fn probe(path: &str, status: u16) {
+    probe_response(path, status);
+}
+
+fn probe_response(path: &str, status: u16) -> String {
     let start = Instant::now();
     let mut socket = TcpStream::connect(HTTP).unwrap();
     socket.set_read_timeout(Some(LIMIT)).unwrap();
@@ -119,6 +123,7 @@ fn probe(path: &str, status: u16) {
     if path == "/health" {
         assert!(response.ends_with("\r\n\r\nOK"));
     }
+    response
 }
 
 async fn exercise_outage(cluster: &Cluster, admin: &mut sqlx::PgConnection) {
@@ -2103,4 +2108,73 @@ async fn status_visibility() {
         .await
         .unwrap();
     read(&public, 0, 404);
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn webfinger() {
+    let _port = HTTP_PORT.lock().await;
+    let cluster = Cluster::for_binary();
+    let mut admin = provision(&cluster).await;
+    migrate(&cluster.primary().username("fedis_migrator"), "one.test")
+        .await
+        .unwrap();
+    let _server = serving(&cluster.address(5432), "one.test");
+    sqlx::query("SELECT fedis.provision_owner('private@one.test','alice',$1)")
+        .bind(&[1u8; 32][..])
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let alice = "/.well-known/webfinger?resource=acct%3Aalice%40one.test";
+    let missing = probe_response("/.well-known/webfinger?resource=acct:unknown@one.test", 404);
+    assert!(missing.ends_with("\r\n\r\n"));
+    probe(alice, 404);
+    sqlx::query(
+        "UPDATE fedis.users SET state='active',handoff_digest=NULL,handoff_expires_at=NULL",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let check = |path, subject: &str| {
+        let response = probe_response(path, 200);
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(
+            headers
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("content-type: application/jrd+json"))
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+            serde_json::json!({
+                "subject": subject,
+                "links":[{"rel":"self","type":"application/activity+json","href":"https://one.test/users/alice"}]
+            })
+        );
+    };
+    check(alice, "acct:alice@one.test");
+    probe(
+        "/.well-known/webfinger?resource=acct:alice@hostile.test",
+        404,
+    );
+    probe("/.well-known/webfinger", 400);
+    probe(&format!("{alice}&resource=acct:alice@one.test"), 400);
+    sqlx::query("UPDATE fedis.accounts SET username='jo'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    probe(alice, 404);
+    let jo = "/.well-known/webfinger?resource=acct:jo@one.test";
+    check(jo, "acct:jo@one.test");
+    sqlx::query("UPDATE fedis.accounts SET suspended=true")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    probe(jo, 404);
+    sqlx::raw_sql(
+        "UPDATE fedis.accounts SET suspended=false; UPDATE fedis.users SET state='disabled'",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    probe(jo, 404);
 }

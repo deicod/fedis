@@ -24,6 +24,15 @@ and visibility. PostgreSQL holds accepted work and delivery progress.
    out of shared caches. A signed fetch by an instance actor grants no
    follower or direct-message access on behalf of its users.
 
+For local discovery, `GET /.well-known/webfinger` accepts a single
+`resource=acct:<handle>@<stored-domain>` using the [canonical handle](accounts.md#provisioning-synthetic-profiles).
+The handle must uniquely identify an unsuspended local account with at
+least one active member. Serve only the subject and an
+`application/activity+json` self link from the reserved actor URI.
+Unknown, inactive and nonlocal handles return an empty 404 without
+contacting a peer. Renaming a handle changes the subject but preserves
+the actor URI.
+
 The v5.0.4 [WebFinger fixture](https://github.com/mastodon/mastodon/blob/v5.0.4/spec/fixtures/requests/activitypub-webfinger.txt)
 contains three `self` links. The ActivityPub link is the second. Both the
 single-type and [multiple-type actor fixtures](https://github.com/mastodon/mastodon/blob/v5.0.4/spec/services/resolve_account_service_spec.rb#L165-L194)

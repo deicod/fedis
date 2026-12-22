@@ -21,6 +21,7 @@ mod team;
 mod token;
 mod totp;
 mod verification;
+mod webfinger;
 
 use axum::{
     Json, Router,
@@ -210,6 +211,7 @@ pub async fn serve_with_factors(
             "/api/v1/statuses/{id}/history",
             get(statuses::history).head(reject),
         )
+        .route("/.well-known/webfinger", get(webfinger::lookup))
         .route(
             "/.well-known/oauth-authorization-server",
             get(oauth_metadata).head(reject).fallback(reject),
