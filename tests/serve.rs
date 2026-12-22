@@ -849,7 +849,7 @@ fn metadata() -> serde_json::Value {
             "token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"],
             "code_challenge_methods_supported":["S256"],
             "prompt_values_supported":["login"],
-            "scopes_supported":["read","read:accounts","profile","write:statuses","write:follows","write:blocks","write","follow"]
+            "scopes_supported":["read","read:accounts","read:statuses","profile","write:statuses","write:follows","write:blocks","write","follow"]
         })
     );
     data
@@ -1434,7 +1434,7 @@ async fn local_accounts() -> (Cluster, Server, sqlx::PgConnection, [i64; 3]) {
     let _server = serving(&cluster.address(5432), "one.test");
     register(
         "application/json",
-        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read write follow write:follows write:blocks write:statuses"}"#,
+        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read read:statuses write follow write:follows write:blocks write:statuses"}"#,
         200,
     );
     let mut ids = vec![];
@@ -1685,4 +1685,110 @@ async fn local_follows() {
     sqlx::query("INSERT INTO fedis.membership_permissions SELECT id,'manage_blocks',false FROM fedis.account_memberships WHERE account_id=$1").bind(alice).execute(&mut admin).await.unwrap();
     grant(&mut admin, alice, 7, "write:blocks").await;
     send(&block, 7, 403);
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn status_visibility() {
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
+    grant(&mut admin, alice, 1, "write").await;
+    grant(&mut admin, bob, 2, "write").await;
+    grant(&mut admin, alice, 3, "read").await;
+    grant(&mut admin, bob, 4, "read:statuses").await;
+    grant(&mut admin, carol, 5, "read").await;
+    let send = |path: &str, key: u8, body: &str, retry: &str| {
+        let response = post_with_headers(
+            path,
+            "application/x-www-form-urlencoded",
+            body,
+            &format!("Authorization: Bearer {key:064x}\r\nIdempotency-Key: {retry}\r\n"),
+        );
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        serde_json::from_str::<serde_json::Value>(response.split_once("\r\n\r\n").unwrap().1)
+            .unwrap()
+    };
+    let publish = |visibility: &str, key: &str| {
+        send(
+            "/api/v1/statuses",
+            1,
+            &format!("status=first+version&visibility={visibility}"),
+            key,
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let read = |id: &str, key: u8, status: u16| {
+        let mut socket = TcpStream::connect(HTTP).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        let auth = if key == 0 {
+            String::new()
+        } else {
+            format!("Authorization: Bearer {key:064x}\r\n")
+        };
+        write!(socket,"GET /api/v1/statuses/{id} HTTP/1.1\r\nHost: one.test\r\n{auth}Connection: close\r\n\r\n").unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("cache-control: no-store"));
+        if status == 404 {
+            assert_eq!(body, r#"{"error":"Not Found"}"#)
+        }
+        serde_json::from_str::<serde_json::Value>(body).unwrap()
+    };
+    send(&format!("/api/v1/accounts/{alice}/follow"), 2, "", "follow");
+    let id = publish("private", "repeat");
+    assert_eq!(id, publish("private", "repeat"));
+    for key in [0, 4, 5] {
+        read(&id, key, 404);
+    }
+    read(&id, 3, 200);
+    read(&id, 1, 403);
+    read(&id, 9, 401);
+    send(
+        &format!("/api/v1/follow_requests/{bob}/authorize"),
+        1,
+        "",
+        "approve",
+    );
+    let status = read(&id, 4, 200);
+    assert_eq!(status["id"], id);
+    assert_eq!(status["account"]["id"], alice.to_string());
+    assert_eq!(status["visibility"], "private");
+    assert_eq!(status["content"], "<p>first version</p>");
+    assert_eq!(status["favourited"], false);
+    read(&id, 5, 404);
+    let direct = publish(
+        &format!("direct&recipient_ids[]={bob}&recipient_ids[]={carol}"),
+        "dm",
+    );
+    let dm = read(&direct, 4, 200);
+    assert_eq!(dm["visibility"], "direct");
+    assert!(!dm.to_string().contains(&carol.to_string()));
+    assert!(dm.get("recipient_ids").is_none());
+    read(&direct, 0, 404);
+    let public = publish("public", "open");
+    assert!(read(&public, 0, 200).get("favourited").is_none());
+    read(&public, 9, 401);
+    read(&publish("unlisted", "quiet"), 0, 200);
+    sqlx::query("INSERT INTO fedis.membership_permissions SELECT id,'read_followers_only',false FROM fedis.account_memberships WHERE account_id=$1")
+        .bind(bob).execute(&mut admin).await.unwrap();
+    read(&id, 4, 401);
+    grant(&mut admin, bob, 6, "read").await;
+    read(&id, 6, 404);
+    read(&direct, 6, 200);
+    send(&format!("/api/v1/accounts/{bob}/block"), 1, "", "block");
+    read(&direct, 6, 404);
+    read(&public, 6, 404);
+    sqlx::query("UPDATE fedis.accounts SET suspended=true WHERE id=$1")
+        .bind(alice)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    read(&public, 0, 404);
 }

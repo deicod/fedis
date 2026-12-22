@@ -109,7 +109,7 @@ async fn oauth_metadata(State(instance): State<Instance>) -> Discovery {
         "code_challenge_methods_supported": ["S256"],
         "prompt_values_supported": ["login"],
         // Only advertise scopes backed by protected resources.
-        "scopes_supported": ["read", "read:accounts", "profile", "write:statuses", "write:follows","write:blocks", "write", "follow"]
+        "scopes_supported": ["read", "read:accounts","read:statuses", "profile", "write:statuses", "write:follows","write:blocks", "write", "follow"]
     })))
 }
 
@@ -196,6 +196,7 @@ pub async fn serve_with_factors(
         .route("/health", health)
         .route("/ready", ready)
         .route("/api/v2/instance", instance)
+        .route("/api/v1/statuses/{id}", get(statuses::show).head(reject))
         .route(
             "/.well-known/oauth-authorization-server",
             get(oauth_metadata).head(reject).fallback(reject),

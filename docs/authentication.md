@@ -359,7 +359,8 @@ Advertise code responses via query, S256, the `login` prompt and both
 token grants with Basic and form authentication. Advertise `read`,
 `read:accounts` and `profile` for identity and `write:follows`, `write` and
 `follow` for local follow commands. Blocking accepts `write:blocks`, `write` or `follow`.
-Publishing accepts `write:statuses` or `write`. Clients can
+Publishing accepts `write:statuses` or `write`. Authenticated status lookup
+accepts `read:statuses` or `read`. Clients can
 register applications, but account signup remains closed, including
 through OAuth (`registrations.oauth` is false).
 
@@ -435,7 +436,7 @@ a reverse-domain scheme such as `org.example.app:/callback`, or the OOB
 value above. Fragments and user information are rejected. The optional
 `website` accepts HTTP or HTTPS.
 
-The space-separated scope list accepts `read` (the default), `read:accounts`,
+The space-separated scope list accepts `read` (the default), `read:accounts`, `read:statuses`,
 `write`, `write:statuses`, `write:follows`, `write:blocks`, `follow`, `push` and `profile`. Registration records requested
 scopes without granting access. The server admits ten validated attempts
 per rolling minute across the process, including failed database attempts.

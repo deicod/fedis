@@ -149,6 +149,99 @@ pub(super) async fn create(
     }
 }
 
+pub(super) async fn show(
+    State(instance): State<Instance>,
+    axum::extract::Path(raw): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let digest = if headers.contains_key(header::AUTHORIZATION) {
+        Some(
+            verification::profile(&instance, headers, &["read", "read:statuses"])
+                .await?
+                .digest,
+        )
+    } else {
+        None
+    };
+    let cache = [(header::CACHE_CONTROL, "no-store")];
+    let error = |status: StatusCode| {
+        (
+            status,
+            cache.clone(),
+            Json(json!({"error":status.canonical_reason()})),
+        )
+            .into_response()
+    };
+    let missing = || error(StatusCode::NOT_FOUND);
+    let id = raw
+        .parse::<i64>()
+        .ok()
+        .filter(|n| *n > 0 && n.to_string() == raw)
+        .ok_or_else(missing)?;
+    match tokio::time::timeout(Duration::from_secs(3), lookup(&instance, id, digest)).await {
+        Ok(Ok(Some(status))) => Ok((cache, Json(status)).into_response()),
+        Ok(Ok(None)) => Err(missing()),
+        _ => Err(error(StatusCode::SERVICE_UNAVAILABLE)),
+    }
+}
+
+async fn lookup(
+    instance: &Instance,
+    id: i64,
+    digest: Option<[u8; 32]>,
+) -> Result<Option<Value>, sqlx::Error> {
+    let mut conn = instance.pool.acquire().await?;
+    crate::database::check_session(&mut conn, &instance.domain)
+        .await
+        .map_err(|e| sqlx::Error::Protocol(e.into()))?;
+    use sqlx::Row;
+    let Some(row) = sqlx::query("SELECT * FROM fedis.status_lookup($1,$2)")
+        .bind(id)
+        .bind(digest.as_ref().map(|d| d.as_slice()))
+        .fetch_optional(&mut *conn)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let author = row.try_get("author")?;
+    let audience = match row.try_get::<&str, _>("audience_name")? {
+        "public" => Audience::Public,
+        "unlisted" => Audience::Unlisted,
+        "followers" => Audience::Followers,
+        "direct" => Audience::Direct,
+        "limited" => Audience::Limited,
+        _ => return Ok(None),
+    };
+    let reader = match row.try_get("viewer")? {
+        Some(account_id) => Some(posts::Reader {
+            account_id,
+            explicit_recipient: row.try_get("addressed")?,
+            active_follow: row.try_get("following")?,
+            blocked_either_way: row.try_get("blocked")?,
+            read_followers_only: row.try_get("followers_access")?,
+            read_direct: row.try_get("direct_access")?,
+        }),
+        None => None,
+    };
+    if digest.is_some() != reader.is_some() || !posts::can_read(author, audience, reader) {
+        return Ok(None);
+    }
+    let mut status: Value = serde_json::from_str(row.try_get("payload")?)
+        .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+    status["visibility"] = json!(match audience {
+        Audience::Public => "public",
+        Audience::Unlisted => "unlisted",
+        Audience::Followers | Audience::Limited => "private",
+        Audience::Direct => "direct",
+    });
+    if reader.is_some() {
+        // M4 has no interaction writes.
+        status["favourited"] = json!(false);
+        status["reblogged"] = json!(false);
+    }
+    Ok(Some(status))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
