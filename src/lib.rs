@@ -6,6 +6,7 @@ mod support;
 mod authorize;
 pub mod config;
 pub mod database;
+pub mod domain_policy;
 mod jobs;
 pub use jobs::run_worker;
 mod passkey;
