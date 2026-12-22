@@ -44,6 +44,7 @@ tempfile = "3.27.0"
 webauthn-authenticator-rs = { version = "0.6.3", features = ["softpasskey"] }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+gif = { version = "0.14", default-features = false, features = ["std"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 libc = { version = "0.2.192", default-features = false }
 seccompiler = { version = "0.5.0", default-features = false }

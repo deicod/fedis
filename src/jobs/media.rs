@@ -2,6 +2,7 @@ use super::Lease;
 use crate::media::{
     Key, Object, Storage, Store, UPLOAD_LIMIT,
     images::{Failure, Png, normalize, wav},
+    video,
 };
 use sqlx::PgPool;
 use std::{io::Read, sync::Arc};
@@ -48,27 +49,43 @@ async fn read(store: Arc<Store>, source: String, size: i64) -> Result<Vec<u8>, F
 enum Full {
     Image(Png),
     Audio(Vec<u8>, i64),
+    Video(video::VideoBytes, i64),
 }
 
-async fn process(store: Arc<Store>, draft: &Input) -> Result<Vec<File>, Failure> {
+async fn process(
+    store: Arc<Store>,
+    draft: &Input,
+) -> Result<(Vec<File>, Option<&'static str>), Failure> {
     let input = read(store.clone(), draft.1.clone(), draft.2).await?;
     let executable = std::env::current_exe().map_err(|_| Failure::Unavailable)?;
-    let (full, preview) = if input.starts_with(b"RIFF") {
+    let mut kind = None;
+    let (full, mut preview) = if video::candidate(&input) {
+        let clip = video::convert(&executable, &input).await?;
+        kind = Some(clip.kind);
+        (Full::Video(clip.full, clip.millis), Some(clip.preview))
+    } else if input.starts_with(b"RIFF") {
         let (bytes, ms) = wav(&executable, &input).await?;
-        let preview = if let (Some(key), Some(size)) = (&draft.3, draft.4) {
-            let thumb = read(store.clone(), key.clone(), size).await?;
-            Some(normalize(&executable, &thumb).await?.preview)
-        } else {
-            None
-        };
-        (Full::Audio(bytes, ms), preview)
+        (Full::Audio(bytes, ms), None)
     } else {
         let images = normalize(&executable, &input).await?;
         (Full::Image(images.full), Some(images.preview))
     };
+    if !matches!(full, Full::Image(_))
+        && let (Some(key), Some(size)) = (&draft.3, draft.4)
+    {
+        let thumb = read(store.clone(), key.clone(), size).await?;
+        preview = Some(normalize(&executable, &thumb).await?.preview);
+    }
     tokio::task::spawn_blocking(move || {
         let full = match full {
             Full::Image(png) => save(&store, png).ok()?,
+            Full::Video(clip, ms) => File {
+                object: store
+                    .write(Storage::Durable, clip.bytes.as_slice(), UPLOAD_LIMIT)
+                    .ok()?,
+                dimensions: Some((clip.width as i32, clip.height as i32)),
+                millis: Some(ms),
+            },
             Full::Audio(bytes, ms) => File {
                 object: store
                     .write(Storage::Durable, bytes.as_slice(), UPLOAD_LIMIT)
@@ -78,7 +95,7 @@ async fn process(store: Arc<Store>, draft: &Input) -> Result<Vec<File>, Failure>
             },
         };
         match preview.map(|png| save(&store, png)).transpose() {
-            Ok(preview) => Some(std::iter::once(full).chain(preview).collect()),
+            Ok(preview) => Some((std::iter::once(full).chain(preview).collect(), kind)),
             Err(_) => {
                 let _ = store.delete(&full.object.key);
                 None
@@ -110,9 +127,13 @@ pub(super) async fn run(
             .fetch_optional(&mut *conn)
             .await?
     };
+    let mut video_kind = None;
     let files = if let Some(draft) = &input {
         match process(store.clone(), draft).await {
-            Ok(files) => Some(files),
+            Ok((files, kind)) => {
+                video_kind = kind;
+                Some(files)
+            }
             Err(Failure::Invalid) => None,
             Err(Failure::Unavailable) => {
                 job.finish(pool, domain, async |_| Ok(Some(30))).await?;
@@ -126,7 +147,7 @@ pub(super) async fn run(
     let committed = job
         .finish(pool, domain, async |tx| {
             let mut query = sqlx::query_scalar(
-                "SELECT fedis.publish_media($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
+                "SELECT fedis.publish_media($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
             )
             .bind(job.id)
             .bind(job.generation)
@@ -143,6 +164,7 @@ pub(super) async fn run(
             outcome = query
                 .bind(input.as_ref().and_then(|i| i.3.as_deref()))
                 .bind(files.as_ref().and_then(|f| f[0].millis))
+                .bind(video_kind)
                 .fetch_one(&mut **tx)
                 .await?;
             Ok((outcome == "changed").then_some(1))

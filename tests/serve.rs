@@ -125,10 +125,10 @@ fn probe_instance_response(path: &str, status: u16, uploads: bool) -> String {
             _ => panic!("unexpected instance status"),
         };
         if uploads {
-            expected["configuration"]["media_attachments"] = serde_json::json!({"supported_mime_types":["image/jpeg","image/png","audio/wav"],
+            expected["configuration"]["media_attachments"] = serde_json::json!({"supported_mime_types":["image/jpeg","image/png","audio/wav","video/x-yuv4mpeg","image/gif"],
                 "image_size_limit":8388608,"image_matrix_limit":4194304,"image_max_dimension":8192,
                 "audio_size_limit":8388608,"audio_duration_limit":60,
-                "video_size_limit":0,"video_frame_rate_limit":0,"video_matrix_limit":0});
+                "video_size_limit":8388608,"video_frame_rate_limit":25,"video_matrix_limit":262144,"video_duration_limit":10,"video_frame_limit":60});
         }
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(body).unwrap(),
@@ -4669,7 +4669,8 @@ async fn publish_media() {
         .write_image(&[3; 6], 2, 1, image::ExtendedColorType::Rgb8)
         .unwrap();
     let mut drafts = Vec::new();
-    for data in [png.as_slice(), b"invalid", png.as_slice()] {
+    let video = b"YUV4MPEG2 W2 H2 F2:1 Ip A1:1 C420jpeg XGPS_here\nFRAME\nabcdefFRAME\nghijkl";
+    for data in [png.as_slice(), b"invalid", video] {
         let file = store.write(Storage::Staging, data, 1024).unwrap();
         let id:i64=sqlx::query_scalar("INSERT INTO fedis.media(account_id,uploader) SELECT account_id,id FROM fedis.account_memberships WHERE account_id=$1 RETURNING id").bind(alice).fetch_one(&mut admin).await.unwrap();
         sqlx::query("INSERT INTO fedis.media_files(object_key,media_id,version,rendition,byte_count,content_type) VALUES($1,$2,1,'input',$3,'application/octet-stream')").bind(file.key.as_str()).bind(id).bind(file.bytes as i64).execute(&mut admin).await.unwrap();
@@ -4791,7 +4792,22 @@ async fn publish_media() {
         bytes.resize(bytes.len() + frames as usize * 2, 0);
         bytes
     }
-    for (audio, thumbnail, status) in [
+    let mut gif = gif::Encoder::new(Vec::new(), 2, 1, &[0, 0, 0, 255, 255, 255]).unwrap();
+    for index in [0, 1] {
+        gif.write_frame(&gif::Frame {
+            width: 2,
+            height: 1,
+            delay: 50,
+            buffer: vec![index; 2].into(),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    for (input, thumbnail, status) in [
+        (video.to_vec(), None, 200),
+        (video.to_vec(), Some(png.as_slice()), 200),
+        (video.to_vec(), Some(b"broken".as_slice()), 422),
+        (gif.into_inner().unwrap(), None, 200),
         (wave(480000), Some(png.as_slice()), 200),
         (wave(8000), None, 200),
         (wave(480001), None, 422),
@@ -4801,7 +4817,7 @@ async fn publish_media() {
         let id:i64=sqlx::query_scalar("INSERT INTO fedis.media(account_id,uploader) SELECT account_id,id FROM fedis.account_memberships WHERE account_id=$1 RETURNING id").bind(alice).fetch_one(&mut admin).await.unwrap();
         let mut keys = Vec::new();
         for (role, data) in [
-            ("input", Some(audio.as_slice())),
+            ("input", Some(input.as_slice())),
             ("thumbnail_input", thumbnail),
         ] {
             if let Some(data) = data {
@@ -4831,6 +4847,38 @@ async fn publish_media() {
         }
         let body: serde_json::Value =
             serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        if !input.starts_with(b"RIFF") {
+            let animated = input.starts_with(b"GIF");
+            assert_eq!(body["type"], if animated { "gifv" } else { "video" });
+            assert_eq!(
+                body["meta"]["original"],
+                serde_json::json!({"width":2,"height":if animated{1}else{2},"duration":1.0})
+            );
+            assert_eq!(files.len(), 2);
+            assert_eq!(
+                files[0].1,
+                if animated {
+                    "image/gif"
+                } else {
+                    "video/x-yuv4mpeg"
+                }
+            );
+            let normalized = std::fs::read(root.path().join(&files[0].0)).unwrap();
+            assert!(!normalized.windows(8).any(|s| s == b"GPS_here"));
+            assert_eq!(files[1].1, "image/png");
+            let preview =
+                image::load_from_memory(&std::fs::read(root.path().join(&files[1].0)).unwrap())
+                    .unwrap();
+            assert_eq!(
+                preview.height(),
+                if animated || thumbnail.is_some() {
+                    1
+                } else {
+                    2
+                }
+            );
+            continue;
+        }
         assert_eq!(body["type"], "audio");
         assert_eq!(
             body["meta"]["original"]["duration"],
@@ -4840,7 +4888,7 @@ async fn publish_media() {
         assert_eq!(files.len(), 1 + usize::from(thumbnail.is_some()));
         assert_eq!(files[0].1, "audio/wav");
         let normalized = std::fs::read(root.path().join(&files[0].0)).unwrap();
-        assert_eq!(normalized.len(), audio.len() - 16);
+        assert_eq!(normalized.len(), input.len() - 16);
         assert!(!normalized.windows(8).any(|s| s == b"GPS_here"));
         if thumbnail.is_some() {
             assert_eq!(files[1].1, "image/png");
