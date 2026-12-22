@@ -4579,6 +4579,16 @@ async fn bounded_uploads() {
     );
     grant(&mut admin, alice, 1, "write:media").await;
     grant(&mut admin, alice, 3, "write").await;
+    // Hold media claims until the quota and staging assertions have completed.
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.defer_media() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN NEW.run_at := now()+interval '1 day'; RETURN NEW; END $$;
+        CREATE TRIGGER defer_media BEFORE INSERT ON fedis.jobs FOR EACH ROW
+        WHEN (NEW.kind='media') EXECUTE FUNCTION public.defer_media()",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
     let response = send(1, &body, 202);
     let json: serde_json::Value =
         serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
@@ -4625,4 +4635,138 @@ async fn bounded_uploads() {
         .await
         .unwrap();
     send(3, &body, 202);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn publish_media() {
+    use fedis::media::{Storage, Store};
+    use image::ImageEncoder;
+    use std::os::unix::fs::PermissionsExt;
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, server, mut admin, [alice, bob, _]) = local_accounts().await;
+    drop(server);
+    let root = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let store = Store::open(root.path()).unwrap();
+    grant(&mut admin, alice, 1, "write:media").await;
+    grant(&mut admin, bob, 2, "write").await;
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(&[3; 6], 2, 1, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    let mut drafts = Vec::new();
+    for data in [png.as_slice(), b"invalid", png.as_slice()] {
+        let file = store.write(Storage::Staging, data, 1024).unwrap();
+        let id:i64=sqlx::query_scalar("INSERT INTO fedis.media(account_id,uploader) SELECT account_id,id FROM fedis.account_memberships WHERE account_id=$1 RETURNING id").bind(alice).fetch_one(&mut admin).await.unwrap();
+        sqlx::query("INSERT INTO fedis.media_files(object_key,media_id,version,rendition,byte_count,content_type) VALUES($1,$2,1,'input',$3,'application/octet-stream')").bind(file.key.as_str()).bind(id).bind(file.bytes as i64).execute(&mut admin).await.unwrap();
+        sqlx::query("SELECT fedis.enqueue('media',$1)")
+            .bind(id)
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        drafts.push((id, file));
+    }
+    let (id, source) = &drafts[0];
+    let job:i64=sqlx::query_scalar("UPDATE fedis.jobs SET generation=1,lease_until=now()+interval '1 minute' WHERE kind='media' AND work_id=$1 RETURNING id").bind(id).fetch_one(&mut admin).await.unwrap();
+    let stale = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT fedis.publish_image($1,1,1,$2,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)",
+        )
+        .bind(job)
+        .bind(source.key.as_str())
+    };
+    sqlx::query("UPDATE fedis.media SET version=2 WHERE id=$1")
+        .bind(id)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(stale().fetch_one(&mut admin).await.unwrap(), "changed");
+    sqlx::query("UPDATE fedis.jobs SET lease_until=now()-interval '1 second' WHERE id=$1")
+        .bind(job)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(
+        stale()
+            .fetch_one(&mut admin)
+            .await
+            .unwrap_err()
+            .as_database_error()
+            .unwrap()
+            .code()
+            .as_deref(),
+        Some("42501")
+    );
+    sqlx::query("UPDATE fedis.media_files SET version=2 WHERE media_id=$1")
+        .bind(id)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    // Simulate transient staging unavailability.
+    let path = root.path().join(source.key.as_str());
+    let missing = root.path().join("offline");
+    std::fs::rename(&path, &missing).unwrap();
+    // Hold a deletion open across the worker's read and durable writes.
+    let mut deletion = connect(&cluster.primary()).await.unwrap();
+    sqlx::query("BEGIN").execute(&mut deletion).await.unwrap();
+    sqlx::query("UPDATE fedis.media SET state='retired' WHERE id=$1")
+        .bind(drafts[2].0)
+        .execute(&mut deletion)
+        .await
+        .unwrap();
+    let _server = wait_for_server(configured(
+        &cluster.address(5432),
+        "one.test",
+        "serve",
+        &[("FEDIS_MEDIA_ROOT", root.path().to_str().unwrap())],
+    ));
+    let poll = |draft: i64, key: u8, status: u16| {
+        let mut socket = TcpStream::connect(HTTP).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(socket,"GET /api/v1/media/{draft} HTTP/1.1\r\nHost: one.test\r\nAuthorization: Bearer {key:064x}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        assert!(response.contains("no-store"));
+        response
+    };
+    let deadline = Instant::now() + LIMIT;
+    while store.usage().unwrap().durable == 0 {
+        assert!(Instant::now() < deadline);
+        sleep(Duration::from_millis(5));
+    }
+    sqlx::query("COMMIT").execute(&mut deletion).await.unwrap();
+    while !sqlx::query_scalar::<_,bool>("SELECT count(*)=1 AND bool_and(generation=2 AND lease_until IS NULL AND run_at>now()) FROM fedis.jobs WHERE kind='media'").fetch_one(&mut admin).await.unwrap(){
+        assert!(Instant::now()<deadline);sleep(Duration::from_millis(10));
+    }
+    poll(*id, 1, 206);
+    poll(*id, 2, 404);
+    poll(drafts[1].0, 1, 422);
+    poll(drafts[2].0, 1, 404);
+    std::fs::rename(missing, path).unwrap();
+    sqlx::query("UPDATE fedis.jobs SET run_at=now() WHERE kind='media'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    while sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM fedis.jobs WHERE kind='media')")
+        .fetch_one(&mut admin)
+        .await
+        .unwrap()
+    {
+        assert!(Instant::now() < deadline);
+        sleep(Duration::from_millis(10));
+    }
+    assert!(stale().fetch_one(&mut admin).await.is_err());
+    let response = poll(*id, 1, 200);
+    assert!(response.contains(&format!("https://one.test/media/{id}/2/full")));
+    assert!(!response.contains(source.key.as_str()));
+    poll(*id, 2, 404);
+    assert!(sqlx::query_scalar::<_,bool>("SELECT count(*)=2 AND bool_and(media_id=$1 AND version=2 AND content_type='image/png' AND width=2 AND height=1) FROM fedis.media_files WHERE rendition IN ('full','preview')").bind(id).fetch_one(&mut admin).await.unwrap());
 }
