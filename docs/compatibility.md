@@ -28,7 +28,7 @@ Bob's request is pending.
 | C05 | [Publish](https://docs.joinmastodon.org/methods/statuses/#create) with `visibility=private` and repeat with the same `Idempotency-Key` | Both responses identify the same status by its decimal string ID. Before approval, Bob, Carol and anonymous readers receive `404` on direct lookup. | [Matched lookup](#c05-and-c06-local-status-lookup). Publish response is partial. |
 | C06 | Alice [approves Bob](https://docs.joinmastodon.org/methods/follow_requests/) | Bob can read the existing post. Carol still receives `404`. | [Matched](#c05-and-c06-local-status-lookup). |
 | C07 | Alice edits the post. Bob and Carol request [history](https://docs.joinmastodon.org/methods/statuses/#history). | ID and visibility stay unchanged. Bob sees the edited text and both versions oldest first. Carol receives `404` for history. | [Matched](#c07-local-text-edits) for text edits. |
-| C08 | Bob unfollows. Alice deletes the post. | Bob loses access to both post and history immediately on unfollow. After deletion Alice also receives `404` on both reads. | Pending |
+| C08 | Bob unfollows. Alice deletes the post. | Bob loses access to both post and history immediately on unfollow. After deletion Alice also receives `404` on both reads. | [Matched](#c08-local-deletion) for access and ID. |
 
 ### C05 and C06 local status lookup
 
@@ -54,6 +54,17 @@ and both versions oldest first. Carol received 404 for history. Fedis
 also preserved the URI, URL and publication time and denied Carol's PUT.
 The [edit and history responses](posts.md#editing-local-text-and-reading-history)
 are partial. A fresh paired run remains for M4-13.
+
+### C08 local deletion
+
+Run `cargo test --locked --test serve status_visibility -- --ignored`
+at `53ff86e` with Docker and port 8080 free. Using synthetic accounts on
+Fedis 0.1.0 and PostgreSQL 19, the [HTTP test](../tests/serve.rs) observed
+404 for Bob's status and history requests immediately after unfollow.
+Alice still read both, received the original ID on DELETE and then got
+404 for both reads. This matches the [Mastodon v5.0.4 assertions](experiments/mastodon.sh).
+The [deletion response](posts.md#deleting-local-text) contains only the ID.
+M4-13 covers the fresh paired run.
 
 ### C01 partial comparison
 

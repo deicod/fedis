@@ -1766,7 +1766,7 @@ async fn status_visibility() {
     let history = format!("{id}/history");
     assert_eq!(read(&history, 4, 200).as_array().unwrap().len(), 1);
     grant(&mut admin, carol, 10, "write:statuses").await;
-    let put = |id: &str, key: u8, body: &str, expected: u16| {
+    let mutate = |method: &str, id: &str, key: u8, body: &str, expected: &[u16]| {
         let mut socket = TcpStream::connect(HTTP).unwrap();
         socket.set_read_timeout(Some(LIMIT)).unwrap();
         let media = if body.starts_with('{') {
@@ -1774,17 +1774,21 @@ async fn status_visibility() {
         } else {
             "application/x-www-form-urlencoded"
         };
-        write!(socket,"PUT /api/v1/statuses/{id} HTTP/1.1\r\nHost: one.test\r\nAuthorization: Bearer {key:064x}\r\nContent-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        write!(socket,"{method} /api/v1/statuses/{id} HTTP/1.1\r\nHost: one.test\r\nAuthorization: Bearer {key:064x}\r\nContent-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
         assert!(
-            response.starts_with(&format!("HTTP/1.1 {expected} ")),
+            expected
+                .iter()
+                .any(|code| response.starts_with(&format!("HTTP/1.1 {code} "))),
             "{response}"
         );
         let (headers, body) = response.split_once("\r\n\r\n").unwrap();
         assert!(headers.contains("cache-control: no-store"));
         serde_json::from_str::<serde_json::Value>(body).unwrap()
     };
+    let put = |id: &str, key, body: &str, expected| mutate("PUT", id, key, body, &[expected]);
+    let delete = |id: &str, key, expected| mutate("DELETE", id, key, "", &[expected]);
     let edit = |key, body: &str, expected| put(&id, key, body, expected);
     edit(10, "status=forged", 404);
     edit(3, "status=read", 403);
@@ -1827,6 +1831,92 @@ async fn status_visibility() {
     }
     edit(1, "status=overflow", 422);
     assert_eq!(read(&history, 4, 200).as_array().unwrap().len(), 64);
+    delete(&id, 2, 404);
+    delete(&id, 3, 403);
+    // Fail the second enqueue after cleanup and verify the whole mutation rolls back.
+    sqlx::query("ALTER TABLE fedis.jobs ADD CONSTRAINT fail_removal CHECK (kind <> 'notifications') NOT VALID")
+        .execute(&mut admin).await.unwrap();
+    delete(&id, 1, 503);
+    sqlx::query("ALTER TABLE fedis.jobs DROP CONSTRAINT fail_removal")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(read(&history, 4, 200).as_array().unwrap().len(), 64);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM fedis.jobs WHERE kind IN ('home','notifications')"
+        )
+        .fetch_one(&mut admin)
+        .await
+        .unwrap(),
+        128
+    );
+    let stale: (i64, i64) =
+        sqlx::query_as("SELECT job_id,generation FROM fedis.claim_jobs('home',1)")
+            .fetch_one(&mut admin)
+            .await
+            .unwrap();
+    send(
+        &format!("/api/v1/accounts/{alice}/unfollow"),
+        2,
+        "",
+        "unfollow",
+    );
+    read(&id, 4, 404);
+    read(&history, 4, 404);
+    read(&id, 3, 200);
+    read(&history, 3, 200);
+    assert_eq!(delete(&id, 1, 200), serde_json::json!({"id":id}));
+    read(&id, 3, 404);
+    read(&history, 3, 404);
+    delete(&id, 1, 404);
+    edit(1, "status=late", 404);
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT fedis.finish_job($1,$2,0)")
+            .bind(stale.0)
+            .bind(stale.1)
+            .fetch_one(&mut admin)
+            .await
+            .unwrap()
+    );
+    let retry = post_with_headers(
+        "/api/v1/statuses",
+        "application/x-www-form-urlencoded",
+        "status=first+version&visibility=private",
+        &format!(
+            "Authorization: Bearer {:064x}\r\nIdempotency-Key: repeat\r\n",
+            1
+        ),
+    );
+    assert!(retry.starts_with("HTTP/1.1 403 "));
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT author_id=$2 AND object_uri=$3 AND version=65 AND deleted_at IS NOT NULL
+            AND NOT EXISTS (SELECT FROM fedis.post_revisions WHERE post_id=$1)
+            AND (SELECT count(*) FROM fedis.post_events WHERE post_id=$1)=65
+            AND (SELECT array_agg(e.version ORDER BY e.version)
+                FROM fedis.jobs j JOIN fedis.post_events e ON j.work_id=e.id
+                WHERE e.post_id=$1 AND j.kind IN ('home','notifications'))=ARRAY[65,65]::bigint[]
+         FROM fedis.posts WHERE id=$1"
+        )
+        .bind(post_id)
+        .bind(alice)
+        .bind(status["uri"].as_str().unwrap())
+        .fetch_one(&mut admin)
+        .await
+        .unwrap()
+    );
+
+    send(&format!("/api/v1/accounts/{alice}/follow"), 2, "", "again");
+    send(
+        &format!("/api/v1/follow_requests/{bob}/authorize?request_id=2"),
+        1,
+        "",
+        "accept",
+    );
+    let id = publish("private", "permissions");
+    let history = format!("{id}/history");
+    read(&id, 4, 200);
     let direct = publish(
         &format!("direct&recipient_ids[]={bob}&recipient_ids[]={carol}"),
         "dm",
@@ -1836,6 +1926,22 @@ async fn status_visibility() {
     assert!(!dm.to_string().contains(&carol.to_string()));
     assert!(dm.get("recipient_ids").is_none());
     read(&direct, 0, 404);
+    let raced = publish(&format!("direct&recipient_ids[]={bob}"), "race");
+    std::thread::scope(|scope| {
+        scope.spawn(|| mutate("PUT", &raced, 1, "status=racing", &[200, 404]));
+        delete(&raced, 1, 200);
+    });
+    read(&raced, 3, 404);
+    read(&format!("{raced}/history"), 3, 404);
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM fedis.post_recipients WHERE post_id=$1)"
+        )
+        .bind(raced.parse::<i64>().unwrap())
+        .fetch_one(&mut admin)
+        .await
+        .unwrap()
+    );
     let public = publish("public", "open");
     assert!(read(&public, 0, 200).get("favourited").is_none());
     read(&public, 9, 401);
@@ -1871,6 +1977,7 @@ async fn status_visibility() {
     sqlx::query("INSERT INTO fedis.membership_permissions SELECT id,'edit_public',false FROM fedis.account_memberships WHERE account_id=$1")
         .bind(alice).execute(&mut admin).await.unwrap();
     grant(&mut admin, alice, 11, "write:statuses").await;
+    delete(&public, 11, 403);
     put(&public, 11, "status=forbidden", 403);
     assert_eq!(
         read(&format!("{public}/history"), 0, 200)

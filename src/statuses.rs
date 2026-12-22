@@ -196,22 +196,44 @@ pub(super) async fn edit(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
+    mutate(instance, raw, headers, Some(body)).await
+}
+
+pub(super) async fn delete(
+    State(instance): State<Instance>,
+    axum::extract::Path(raw): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    mutate(instance, raw, headers, None).await
+}
+
+async fn mutate(
+    instance: Instance,
+    raw: String,
+    headers: HeaderMap,
+    edit: Option<Bytes>,
+) -> Result<Response, Response> {
     let profile =
         verification::profile(&instance, headers.clone(), &["write", "write:statuses"]).await?;
     let id = status_id(&raw).ok_or_else(|| error(StatusCode::NOT_FOUND))?;
-    let source =
-        edit_text(&headers, &body).ok_or_else(|| error(StatusCode::UNPROCESSABLE_ENTITY))?;
+    let query = if let Some(body) = edit {
+        let source =
+            edit_text(&headers, &body).ok_or_else(|| error(StatusCode::UNPROCESSABLE_ENTITY))?;
+        sqlx::query_scalar::<_, Option<String>>("SELECT fedis.edit_status($1,$2,$3)")
+            .bind(id)
+            .bind(profile.digest.as_slice())
+            .bind(source)
+    } else {
+        sqlx::query_scalar::<_, Option<String>>("SELECT fedis.delete_status($1,$2)")
+            .bind(id)
+            .bind(profile.digest.as_slice())
+    };
     let update = async {
         let mut conn = instance.pool.acquire().await?;
         crate::database::check_session(&mut conn, &instance.domain)
             .await
             .map_err(|e| sqlx::Error::Protocol(e.into()))?;
-        sqlx::query_scalar::<_, Option<String>>("SELECT fedis.edit_status($1,$2,$3)")
-            .bind(id)
-            .bind(profile.digest.as_slice())
-            .bind(source)
-            .fetch_one(&mut *conn)
-            .await
+        query.fetch_one(&mut *conn).await
     };
     match tokio::time::timeout(Duration::from_secs(3), update).await {
         Ok(Ok(Some(payload))) => Ok((
