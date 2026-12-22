@@ -713,6 +713,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0095_incoming_flags.sql")),
             false,
         ),
+        Migration::new(
+            96,
+            "restrictions".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0096_restrictions.sql")),
+            false,
+        ),
     ]
 }
 
@@ -880,6 +887,7 @@ mod tests {
             tables,
             [
                 ("_sqlx_migrations".into(), "fedis_migrator".into()),
+                ("account_decisions".into(), "fedis_migrator".into()),
                 ("account_ids".into(), "fedis_migrator".into()),
                 ("account_memberships".into(), "fedis_migrator".into()),
                 ("accounts".into(), "fedis_migrator".into()),
@@ -1080,7 +1088,8 @@ mod tests {
                 (92, true),
                 (93, true),
                 (94, true),
-                (95, true)
+                (95, true),
+                (96, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")

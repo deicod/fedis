@@ -1,0 +1,91 @@
+use super::*;
+use axum::extract::Path;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Action {
+    r#type: String,
+    report_id: Option<String>,
+    decision_id: Option<String>,
+    #[serde(default)]
+    text: String,
+}
+
+fn parse(headers: &HeaderMap, body: &[u8]) -> Option<Action> {
+    let media = headers
+        .get(header::CONTENT_TYPE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .next()?
+        .trim();
+    if media.eq_ignore_ascii_case("application/json") {
+        return (body.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'{'))
+            .then(|| serde_json::from_slice(body).ok())?;
+    }
+    if !media.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+        return None;
+    }
+    let mut fields = json!({});
+    for (key, value) in url::form_urlencoded::parse(body) {
+        if fields.get(key.as_ref()).is_some() || value.contains('\u{fffd}') {
+            return None;
+        }
+        fields[key.as_ref()] = Value::String(value.into_owned());
+    }
+    serde_json::from_value(fields).ok()
+}
+
+pub(crate) async fn apply(
+    State(instance): State<Instance>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Response> {
+    let input = parse(&headers, &body);
+    let profile =
+        verification::profile(&instance, headers, &["admin:write", "admin:write:accounts"]).await?;
+    let missing = || error(StatusCode::NOT_FOUND);
+    let invalid = || error(StatusCode::UNPROCESSABLE_ENTITY);
+    let subject = status_id(&id).ok_or_else(missing)?;
+    let input = input.ok_or_else(invalid)?;
+    let parse_id = |s: &str| status_id(s).ok_or_else(invalid);
+    let report = input.report_id.as_deref().map(parse_id).transpose()?;
+    let reversal = input.decision_id.as_deref().map(parse_id).transpose()?;
+    match input.r#type.as_str() {
+        "none" | "silence" | "sensitive"
+            if reversal.is_none()
+                && !input.text.contains('\0')
+                && input.text.chars().count() <= 1000 => {}
+        "reverse" if reversal.is_some() && report.is_none() && input.text.is_empty() => (),
+        _ => return Err(invalid()),
+    }
+    let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
+    let operation = async {
+        let mut tx = instance.pool.begin().await.map_err(|_| unavailable())?;
+        crate::database::check_session(&mut tx, &instance.domain)
+            .await
+            .map_err(|_| unavailable())?;
+        let decision =
+            sqlx::query_scalar::<_, Option<i64>>("SELECT fedis.account_action($1,$2,$3,$4,$5,$6)")
+                .bind(profile.digest.as_slice())
+                .bind(subject)
+                .bind(input.r#type)
+                .bind(report)
+                .bind(input.text)
+                .bind(reversal)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| unavailable())?
+                .ok_or_else(missing)?;
+        tx.commit().await.map_err(|_| unavailable())?;
+        Ok((
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"id":decision.to_string()})),
+        )
+            .into_response())
+    };
+    tokio::time::timeout(Duration::from_secs(3), operation)
+        .await
+        .map_err(|_| unavailable())?
+}
