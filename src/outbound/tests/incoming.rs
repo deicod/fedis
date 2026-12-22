@@ -358,17 +358,7 @@ async fn followers_create() -> Result<(), sqlx::Error> {
     use std::process::{Command, Stdio};
     let _guard = TEST_SIGNER.lock().await;
     let (_cluster, mut admin, pool) = local_database().await;
-    sqlx::raw_sql(
-        "SELECT fedis.provision_owner('alice@local.test','alice',repeat('x',32)::bytea);
-         UPDATE fedis.users SET state='active',handoff_digest=NULL,handoff_expires_at=NULL;
-         UPDATE fedis.accounts SET locked=true;
-         INSERT INTO fedis.oauth_applications(client_id,secret_digest,name,callbacks,scopes)
-         VALUES('app',repeat('a',32)::bytea,'app',ARRAY['https://a.test/end'],ARRAY['write']);
-         INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,
-             grant_generation,callback,scopes)
-         SELECT repeat('b',32)::bytea,repeat('c',32)::bytea,m.id,a.id,a.grant_generation,
-             a.callbacks[1],a.scopes FROM fedis.account_memberships m CROSS JOIN fedis.oauth_applications a;"
-    ).execute(&mut admin).await?;
+    owner(&mut admin).await?;
     let carol = "https://peer.test/users/carol#key";
     let server = "https://peer.test/actor#key";
     let mut keys = Vec::new();
@@ -435,8 +425,6 @@ async fn followers_create() -> Result<(), sqlx::Error> {
     .fetch_one(&pool)
     .await?;
     wait(2).await;
-    stop.send(true).unwrap();
-    worker.await.unwrap().unwrap();
     let path = format!("/users/alice/statuses/{post}");
     let body = {
         let requests = log.requests.lock().unwrap();
@@ -471,7 +459,7 @@ async fn followers_create() -> Result<(), sqlx::Error> {
         assert!(doc.get("bcc").is_none());
     }
     let app = crate::incoming::router(
-        pool,
+        pool.clone(),
         "local.test".into(),
         [1; 32].into(),
         false,
@@ -498,6 +486,42 @@ async fn followers_create() -> Result<(), sqlx::Error> {
     ] {
         assert_eq!(send(address, request).await, 404);
     }
+    sqlx::query(
+        "INSERT INTO fedis.local_follows(follower,followed,active)
+        SELECT $1,id,true FROM fedis.accounts WHERE kind='local'",
+    )
+    .bind(keys[1].0)
+    .execute(&mut admin)
+    .await?;
+    sqlx::query("SELECT fedis.edit_status($1,repeat('b',32)::bytea,'edited')")
+        .bind(post)
+        .execute(&pool)
+        .await?;
+    wait(3).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let update: serde_json::Value = {
+        let requests = log.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[2].headers().contains_key("signature"));
+        assert_eq!(requests[2].uri().path(), "/inbox");
+        serde_json::from_slice(requests[2].body()).unwrap()
+    };
+    assert_eq!(update["type"], "Update");
+    assert_eq!(update["id"], format!("https://local.test{path}/updates/2"));
+    assert_eq!(update["object"]["content"], "<p>edited</p>");
+    for key in ["id", "attributedTo", "to", "cc", "published"] {
+        assert_eq!(update["object"][key], note[key]);
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM fedis.delivery_recipients WHERE recipient=$1"
+        )
+        .bind(keys[1].0)
+        .fetch_one(&mut admin)
+        .await?,
+        0
+    );
     sqlx::query("INSERT INTO fedis.local_blocks SELECT followed,follower FROM fedis.local_follows")
         .execute(&mut admin)
         .await?;
@@ -514,9 +538,11 @@ async fn followers_create() -> Result<(), sqlx::Error> {
         .execute(&mut admin)
         .await?;
     assert!(
-        sqlx::query_scalar::<_, bool>("SELECT payload IS NULL FROM fedis.outbound_creates")
-            .fetch_one(&mut admin)
-            .await?
+        sqlx::query_scalar::<_, bool>(
+            "SELECT bool_and(payload IS NULL) FROM fedis.outbound_creates"
+        )
+        .fetch_one(&mut admin)
+        .await?
     );
 
     drop(_guard);
@@ -531,5 +557,114 @@ async fn followers_create() -> Result<(), sqlx::Error> {
     }
     drop(input);
     assert!(peer.wait().unwrap().success());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn remote_edits() -> Result<(), sqlx::Error> {
+    use discovery::{Update::*, reconcile_update};
+    let _guard = TEST_SIGNER.lock().await;
+    let (_cluster, mut admin, pool) = local_database().await;
+    let fixture = Fixture::start().await;
+    let signer = Signer::fixture();
+    sqlx::query("SELECT fedis.cache_actor($1,'bob','peer.test','key','pem',$1 || '/inbox',NULL)")
+        .bind(ACTOR)
+        .execute(&pool)
+        .await?;
+    owner(&mut admin).await?;
+    sqlx::query(
+        "INSERT INTO fedis.local_follows(follower, followed, active)
+        SELECT a.id,b.id,true FROM fedis.accounts a CROSS JOIN fedis.accounts b
+        WHERE a.kind='local' AND b.kind='remote'",
+    )
+    .execute(&mut admin)
+    .await?;
+    let mut store = async |doc: &serde_json::Value| {
+        sqlx::query_scalar::<_, i64>(
+            "INSERT INTO fedis.inbox(sender,key_id,target,body)
+         VALUES($1,'key','https://local.test/inbox',$2) RETURNING id",
+        )
+        .bind(ACTOR)
+        .bind(doc.to_string().into_bytes())
+        .fetch_one(&mut admin)
+        .await
+    };
+    let apply = |id| reconcile_update(&pool, &fixture.transport, &signer, id);
+    let mut doc = json!({"type":"Create","actor":ACTOR,"id":"https://peer.test/create",
+        "object":{"type":"Note","attributedTo":ACTOR,"id":"https://peer.test/n",
+        "published":"2026-01-01T00:00:00Z","content":"first","to":[format!("{ACTOR}/followers")]}});
+    let create = store(&doc).await?;
+    doc["type"] = "Update".into();
+    doc["id"] = "https://peer.test/edit".into();
+    doc["object"]["updated"] = "2026-01-02T00:00:00Z".into();
+    doc["object"]["content"] = "second".into();
+    let edit = store(&doc).await?;
+    assert_eq!(apply(edit).await.unwrap(), Retry);
+    let post: i64 = sqlx::query_scalar("SELECT fedis.import_note($1)")
+        .bind(create)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(apply(edit).await.unwrap(), Applied);
+    assert_eq!(apply(edit).await.unwrap(), Ignored);
+    doc["id"] = "https://peer.test/other".into();
+    doc["object"]["content"] = "third".into();
+    for (field, value) in [
+        ("updated", json!("2026-01-01T12:00:00Z")),
+        ("attributedTo", json!("https://peer.test/other")),
+        (
+            "to",
+            json!(["https://www.w3.org/ns/activitystreams#Public"]),
+        ),
+    ] {
+        let mut bad = doc.clone();
+        bad["object"][field] = value;
+        assert_eq!(apply(store(&bad).await?).await.unwrap(), Ignored);
+    }
+    assert!(fixture.log.requests.lock().unwrap().is_empty());
+    let tie = store(&doc).await?;
+    let origin = |note| {
+        fixture
+            .log
+            .documents
+            .lock()
+            .unwrap()
+            .insert("/n".into(), ("application/activity+json", note))
+    };
+    origin(json!({"content":"different"}));
+    assert_eq!(apply(tie).await.unwrap(), Ignored);
+    origin(doc["object"].clone());
+    assert_eq!(apply(tie).await.unwrap(), Applied);
+    assert_eq!(apply(edit).await.unwrap(), Ignored);
+    assert_eq!(apply(tie).await.unwrap(), Ignored);
+    assert_eq!(fixture.log.requests.lock().unwrap().len(), 2);
+    let history: String =
+        sqlx::query_scalar("SELECT payload FROM fedis.status_history($1,repeat('b',32)::bytea)")
+            .bind(post)
+            .fetch_one(&pool)
+            .await?;
+    let versions: Vec<serde_json::Value> = serde_json::from_str(&history).unwrap();
+    assert_eq!(
+        versions
+            .iter()
+            .map(|v| v["content"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["<p>first</p>", "<p>second</p>", "<p>third</p>"]
+    );
+    Ok(())
+}
+
+async fn owner(admin: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(
+        "SELECT fedis.provision_owner('alice@local.test','alice',repeat('x',32)::bytea);
+         UPDATE fedis.users SET state='active',handoff_digest=NULL,handoff_expires_at=NULL;
+         UPDATE fedis.accounts SET locked=true;
+         INSERT INTO fedis.oauth_applications(client_id,secret_digest,name,callbacks,scopes)
+         VALUES('app',repeat('a',32)::bytea,'app',ARRAY['https://a.test/end'],ARRAY['read','write']);
+         INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,
+             grant_generation,callback,scopes)
+         SELECT repeat('b',32)::bytea,repeat('c',32)::bytea,m.id,a.id,a.grant_generation,
+             a.callbacks[1],a.scopes FROM fedis.account_memberships m CROSS JOIN fedis.oauth_applications a;"
+    ).execute(admin).await?;
     Ok(())
 }

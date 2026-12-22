@@ -95,7 +95,7 @@ async fn send(
         || doc["actor"].as_str() != Some(author)
         || !matches!(
             doc["type"].as_str(),
-            Some("Create" | "Follow" | "Undo" | "Accept" | "Reject")
+            Some("Create" | "Update" | "Follow" | "Undo" | "Accept" | "Reject")
         )
     {
         return Err(Error::InvalidRequest);

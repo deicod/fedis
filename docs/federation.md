@@ -253,6 +253,19 @@ personal delivery of that collection does not add a permanent grant.
 Direct and limited imports use verified recipient effects. A replay may
 add a new recipient but cannot replace content or restore a deleted row.
 
+For verified text Updates, `outbound::discovery::reconcile_update` takes
+an inbox work ID and a local signer for origin reads. Migration 0046
+serializes changes on the imported Note and checks the stored author and
+normalized Create addressing. It never writes recipient grants. Older
+timestamps and previously applied activity IDs cannot replace the text.
+A missing Create returns `Retry`. A missing or tied timestamp requires a
+signed GET of the exact object and matching Note JSON apart from
+`@context`. A generation check protects the gap during that read.
+Origin read errors leave the current post intact. An accepted text change
+archives the prior version under the existing 64-version limit. Imports
+without a recoverable original Create receipt need a verified Create replay
+to establish addressing. Production inbox dispatch remains open.
+
 For text Notes up to 64 KiB of HTML, Fedis strips tags for readability
 and escapes remaining angle brackets inside a fixed paragraph. Character
 references stay in text. This discards links and formatting and can retain
@@ -311,7 +324,10 @@ names only the actor's `/followers` collection in `to` and leaves `cc` empty.
 Public posts put the public collection in `to` and followers in `cc`.
 Unlisted posts reverse those fields. Direct posts with silent recipients
 leave both lists empty. An edit or deletion clears the stale payload.
-Remote Update and Delete delivery remain open.
+Migration 0046 freezes a local Update at each subsequent edit with a
+distinct `/updates/{version}` activity URI. It inherits the previous event's
+explicit grants, publication snapshot and upper follower ID. A new follower
+cannot join delivery through an edit. Delete delivery remains open.
 
 `GET /users/{name}/statuses/{id}` looks up the exact permanent Note URI.
 `fedis.read_note` returns the current version using the verified signer's
