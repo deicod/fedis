@@ -251,4 +251,19 @@ mod tests {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod audio;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod images;
+
+const AUDIO_SECONDS: u64 = 60;
+const MAX_AXIS: u32 = 8192;
+const PIXELS: u32 = 4_194_304;
+
+pub(crate) fn limits() -> serde_json::Value {
+    serde_json::json!({
+        "supported_mime_types":["image/jpeg","image/png","audio/wav"],
+        "image_size_limit":UPLOAD_LIMIT,"image_matrix_limit":PIXELS,"image_max_dimension":MAX_AXIS,
+        "audio_size_limit":UPLOAD_LIMIT,"audio_duration_limit":AUDIO_SECONDS,
+        "video_size_limit":0,"video_frame_rate_limit":0,"video_matrix_limit":0
+    })
+}

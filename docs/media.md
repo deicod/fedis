@@ -112,8 +112,26 @@ reschedules the job. Storage and processor availability failures retry
 after 30 seconds. Invalid images and normalized files exceeding the local
 quota fail permanently. A committed result releases staged inputs. Cleanup
 after crashes or uncertain commits awaits reconciliation in M7-18.
-Still images use generated previews. Custom audio and video thumbnails
-remain future work.
+Still images use generated previews.
+
+### Audio processing
+
+Migration 0069 replaces `publish_image` with `publish_media`. Upgrade
+workers and HTTP servers together. Publication also rechecks the thumbnail
+key. The same sandbox accepts RIFF/WAVE PCM with a 16-byte format chunk,
+16-bit mono or stereo samples and a rate of 8,000–48,000 Hz. Limit audio
+to 60 seconds by frame count and 8 MiB including the header. Check block
+alignment and byte rate. Write a new WAV with just format and sample data.
+The parent validates the fixed header and rounds duration up to milliseconds.
+Poll responses report `meta.original.duration` in seconds.
+
+For audio, process an optional JPEG or PNG in a fresh image child and
+retain only its normalized preview. A bad thumbnail fails the entire draft.
+Without one, omit small dimensions and return a null preview URL.
+With upload storage configured, instance discovery publishes
+`configuration.media_attachments` including the shared upload byte cap,
+image pixel and axis limits, supported MIME types and the Fedis extension
+`audio_duration_limit` in seconds. Video limits are zero until M7-13a.
 
 Poll with the uploading membership's current upload permission and
 `write:media` or `write`. Ready responses use versioned paths

@@ -93,14 +93,20 @@ async fn discovery_ready(instance: &Instance) -> Result<(), (StatusCode, Json<Va
     }
 }
 
-async fn discovery(State(instance): State<Instance>) -> Discovery {
+async fn discovery(
+    State(instance): State<Instance>,
+    #[cfg(unix)] axum::Extension(service): axum::Extension<uploads::Service>,
+) -> Discovery {
     discovery_ready(&instance).await?;
+    let configuration = json!({"urls":{"streaming":format!("wss://{}",instance.domain)}});
+    #[cfg(unix)]
+    let configuration = service.configuration(configuration);
     Ok(Json(json!({
         "domain": instance.domain,
         "title": instance.domain,
         "version": VERSION,
         "registrations": {"enabled": false, "oauth": false},
-        "configuration": {"urls": {"streaming": format!("wss://{}", instance.domain)}},
+        "configuration":configuration,
         "api_versions": {}
     })))
 }
@@ -174,7 +180,7 @@ pub async fn serve_with_factors(
     let federation = incoming::routes(pool.clone(), domain.clone())?;
     let (stop, stopping) = tokio::sync::watch::channel(());
     use statuses::interactions::{change, saved};
-    let app = Router::new();
+    let app = Router::new().route("/api/v2/instance", instance);
     #[cfg(unix)]
     let app = app
         .route("/api/v1/media/{id}", get(uploads::poll).head(reject))
@@ -252,7 +258,6 @@ pub async fn serve_with_factors(
         )
         .route("/health", health)
         .route("/ready", ready)
-        .route("/api/v2/instance", instance)
         .route(
             "/api/v1/timelines/tag/{tag}",
             get(statuses::tag).head(reject),

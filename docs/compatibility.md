@@ -130,9 +130,11 @@ Remaining differences against the v5.0.4 serializers keep C01 partial.
   `wrapstodon`, `contact` and `rules` in Fedis. Registration is closed and
   `registrations.oauth` is false. Fedis omits `approval_required`,
   `reason_required`, `message`, `min_age` and `url`. No `api_versions.mastodon`
-  is verified. Only [`configuration.urls.streaming`](streaming.md#server-sent-events-in-m6-12)
-  is present under `configuration`. Fedis omits other URLs, `vapid`, `accounts`,
-  `statuses`, `media_attachments`, `polls`, `translation`, `timelines_access`,
+  is verified. [`configuration.urls.streaming`](streaming.md#server-sent-events-in-m6-12)
+  is present. Configured upload storage also enables
+  [`configuration.media_attachments`](media.md#audio-processing).
+  Fedis omits other URLs, `vapid`, `accounts`,
+  `statuses`, `polls`, `translation`, `timelines_access`,
   `limited_federation` and `collections`.
 - [OAuth](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/oauth_metadata_serializer.rb)
   lacks `service_documentation` in Fedis. The [advertised subset](authentication.md#authorization-server-discovery)
