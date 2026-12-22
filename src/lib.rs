@@ -3,6 +3,7 @@ pub mod config;
 pub mod database;
 mod passkey;
 mod password;
+pub mod posts;
 mod recovery;
 mod registration;
 pub mod session;
