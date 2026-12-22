@@ -17,6 +17,7 @@ pub mod media;
 mod uploads;
 pub use jobs::run_worker;
 use search::directory;
+mod notifications;
 pub mod outbound;
 pub mod pagination;
 mod passkey;
@@ -34,7 +35,7 @@ mod verification;
 mod webfinger;
 
 use axum::{
-    Json, Router,
+    Json,
     extract::State,
     http::{StatusCode, header},
     routing::get,
@@ -130,7 +131,7 @@ async fn oauth_metadata(State(instance): State<Instance>) -> Discovery {
         "code_challenge_methods_supported": ["S256"],
         "prompt_values_supported": ["login"],
         // Only advertise scopes backed by protected resources.
-        "scopes_supported": ["read", "read:accounts","read:statuses","read:search","profile", "write:statuses", "write:follows","write:blocks","write:media", "write", "follow"]
+        "scopes_supported": ["read", "read:accounts","read:statuses","read:search","read:notifications","write:notifications","profile", "write:statuses", "write:follows","write:blocks","write:media", "write", "follow"]
     })))
 }
 
@@ -182,7 +183,7 @@ pub async fn serve_with_factors(
     let (federation, _verifier) = incoming::routes(pool.clone(), domain.clone())?;
     let (stop, stopping) = tokio::sync::watch::channel(());
     use statuses::interactions::{change, saved};
-    let app = Router::new().route("/api/v2/instance", instance);
+    let app = notifications::routes().route("/api/v2/instance", instance);
     let directory = std::sync::Arc::new(search::Executor::new(pool.clone()));
     let app = app
         .route(

@@ -894,7 +894,7 @@ fn metadata() -> serde_json::Value {
             "token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"],
             "code_challenge_methods_supported":["S256"],
             "prompt_values_supported":["login"],
-            "scopes_supported":["read","read:accounts","read:statuses","read:search","profile","write:statuses","write:follows","write:blocks","write:media","write","follow"]
+            "scopes_supported":["read","read:accounts","read:statuses","read:search","read:notifications","write:notifications","profile","write:statuses","write:follows","write:blocks","write:media","write","follow"]
         })
     );
     data
@@ -1479,7 +1479,7 @@ async fn local_accounts() -> (Cluster, Server, sqlx::PgConnection, [i64; 3]) {
     let _server = serving(&cluster.address(5432), "one.test");
     register(
         "application/json",
-        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read read:accounts read:statuses read:search write follow write:follows write:blocks write:media write:statuses"}"#,
+        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read read:accounts read:statuses read:search read:notifications write:notifications write follow write:follows write:blocks write:media write:statuses"}"#,
         200,
     );
     let mut ids = vec![];
@@ -6169,6 +6169,117 @@ async fn notification_requests() -> Result<(), sqlx::Error> {
         .fetch_one(&mut db)
         .await?,
         (66, 0, 80066)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn individual_notifications() -> Result<(), sqlx::Error> {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use status_http::send;
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, [alice, bob, carol]) = local_accounts().await;
+    grant(&mut db, alice, 1, "read:notifications").await;
+    grant(&mut db, alice, 2, "write:notifications").await;
+    grant(&mut db, alice, 3, "read:statuses").await;
+    grant(&mut db, alice, 4, "write:statuses").await;
+    sqlx::query("WITH member AS (
+        INSERT INTO fedis.account_memberships(account_id,user_id,role)
+        SELECT $1,user_id,'editor' FROM fedis.account_memberships WHERE account_id=$2 RETURNING id)
+        INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
+        SELECT $3,$4,m.id,a.id,a.grant_generation,'https://a.test/end',ARRAY['read','write']
+        FROM member m CROSS JOIN fedis.oauth_applications a")
+        .bind(alice).bind(bob).bind(Sha256::digest(format!("{:064x}",5)).as_slice()).bind(vec![5u8;32]).execute(&mut db).await?;
+    sqlx::query("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
+            audience,source_text,content_html)
+            SELECT i,$1,'post'||i,'url',now(),now(),CASE WHEN i=80001 THEN 'direct' ELSE 'public' END,'word','word'
+            FROM generate_series(80000,80002) i").bind(carol).execute(&mut db).await?;
+    sqlx::query(
+        "INSERT INTO fedis.post_recipients(post_id,account_id,mentioned) VALUES(80001,$1,false)",
+    )
+    .bind(alice)
+    .execute(&mut db)
+    .await?;
+    let alert = |id: i64| {
+        sqlx::query("SELECT fedis.add_alert($1,$2,'mention',$3,$3)")
+            .bind(alice)
+            .bind(carol)
+            .bind(id)
+    };
+    sqlx::query("UPDATE fedis.accounts SET notification_policy=notification_policy - 'for_private_mentions' WHERE id=$1").bind(alice).execute(&mut db).await?;
+    alert(80000).execute(&mut db).await?;
+    alert(80001).execute(&mut db).await?;
+    let path = "/api/v1/notifications";
+    let count = "/api/v1/notifications/unread_count";
+    let marker = "/api/v1/markers?timeline[]=notifications";
+    feed(path, 0, 401);
+    feed(path, 2, 403);
+    feed(path, 3, 403);
+    feed(marker, 1, 403);
+    let list = feed(path, 1, 200).1;
+    assert_eq!(list[0]["status"]["id"], "80001");
+    let hidden = list[0]["id"].as_str().unwrap();
+    let visible = list[1]["id"].as_str().unwrap();
+    let (links, page) = feed(
+        &format!("{path}?types[]=mention&limit=1&supported_types[]=follow"),
+        5,
+        200,
+    );
+    assert_eq!(page.as_array().unwrap().len(), 1);
+    assert_eq!(page[0]["id"], visible);
+    assert!(
+        links.contains(&format!("min_id={visible}"))
+            && links.contains(&format!("max_id={visible}"))
+    );
+    assert!(!links.contains(&format!("_id={hidden}")));
+    feed(&format!("{path}/{hidden}"), 5, 404);
+    assert_eq!(feed(count, 5, 200).1["count"], 1);
+    assert_eq!(feed(count, 1, 200).1["count"], 2);
+    assert_eq!(
+        feed(&format!("{path}?exclude_types[]=mention"), 1, 200).1,
+        json!([])
+    );
+    assert_eq!(
+        feed(&format!("{path}?account_id={bob}"), 1, 200).1,
+        json!([])
+    );
+    let mark = send(
+        "/api/v1/markers",
+        4,
+        &format!("notifications[last_read_id]={visible}"),
+        "mark",
+    );
+    assert_eq!(feed(marker, 3, 200).1, mark);
+    assert_eq!(feed(count, 1, 200).1["count"], 1);
+    let conflict = post_with_headers(
+        "/api/v1/markers",
+        "application/json",
+        r#"{"notifications":{"last_read_id":"0","version":0}}"#,
+        &format!("Authorization: Bearer {:064x}\r\n", 4),
+    );
+    assert!(conflict.starts_with("HTTP/1.1 409 "), "{conflict}");
+    sqlx::query("DELETE FROM fedis.post_recipients WHERE post_id=80001")
+        .execute(&mut db)
+        .await?;
+    assert_eq!(feed(count, 1, 200).1["count"], 0);
+    feed(&format!("{path}/{hidden}"), 1, 404);
+    send(&format!("{path}/clear"), 5, "", "clear");
+    assert_eq!(feed(path, 5, 200).1, json!([]));
+    assert_eq!(feed(marker, 3, 200).1, mark);
+    assert_eq!(feed(&format!("{path}/{visible}"), 1, 200).1, list[1]);
+    send(&format!("{path}/{visible}/dismiss"), 2, "", "dismiss");
+    assert_eq!(feed(path, 1, 200).1, json!([]));
+    alert(80002).execute(&mut db).await?;
+    assert_eq!(feed(count, 5, 200).1["count"], 1);
+    sqlx::query("UPDATE fedis.notifications SET filtered=true WHERE post_id=80002")
+        .execute(&mut db)
+        .await?;
+    assert_eq!(feed(count, 5, 200).1["count"], 0);
+    assert_eq!(
+        feed(&format!("{path}?include_filtered=true"), 5, 200).1[0]["filtered"],
+        true
     );
     Ok(())
 }

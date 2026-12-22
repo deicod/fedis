@@ -98,8 +98,7 @@ pending request and its filtered rows. Keep later arrivals outside that batch.
 Migration 0083 exposes SQL functions to the runtime. Pass a user token
 digest with `read` for `notification_requests` or `write` for
 `set_notification_policy` and `decide_notification_request`. Narrow
-notification scopes are checked too, pending their registration with the
-client API. Managers and owners have `manage_notifications` by default.
+notification scopes are registered as of M8-09. Managers and owners have `manage_notifications` by default.
 A decision requires access to every pending item from that sender.
 
 Patch the six `for_*` fields with action strings or supply `filter_*`
@@ -154,6 +153,25 @@ Dismiss a single alert or the visible members of a group at a snapshot.
 Clear through the current inbox ID under the same lock as insertion. Store
 these changes per membership. This adapts the [account-wide clear operation](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/api/v2/notifications_controller.rb#L54-L62)
 to shared accounts. Later arrivals remain visible.
+
+### Individual API in M8-09
+
+Migration 0084 and `src/notifications.rs` serve `GET /api/v1/notifications`,
+`/:id` and `/unread_count`. The current membership's exclusions and target
+access apply before the page limit (40) and unread limit. Links use only
+returned IDs. The seven supported event types from M8-07 are all baseline
+in v5.0.4, so `supported_types` survives pagination without generating a
+fallback. New types require explicit eligibility and serialization rules.
+Filtered rows are opt-in for lists and counts and available by ID.
+
+`POST /api/v1/notifications/:id/dismiss` and `/clear` affect only the
+calling member. They take the recipient lock, as do marker writes.
+`GET /api/v1/markers?timeline[]=notifications` uses `read:statuses` or
+`read`. POST accepts JSON or form data with `notifications[last_read_id]`
+under `write:statuses` or `write`. This client position is independent
+of dismissal and clearing. Concurrent writes and stale optional
+`notifications[version]` values return 409. Only the notifications
+timeline is implemented here.
 
 ## Web Push
 
