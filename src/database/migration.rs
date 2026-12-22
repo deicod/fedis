@@ -385,6 +385,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0049_home_page.sql")),
             false,
         ),
+        Migration::new(
+            50,
+            "home_switch".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0050_home_switch.sql")),
+            false,
+        ),
     ]
 }
 
@@ -517,6 +524,7 @@ mod tests {
                 ("disablement_history".into(), "fedis_migrator".into()),
                 ("early_follow_undos".into(), "fedis_migrator".into()),
                 ("follow_messages".into(), "fedis_migrator".into()),
+                ("home_authors".into(), "fedis_migrator".into()),
                 ("home_entries".into(), "fedis_migrator".into()),
                 ("home_progress".into(), "fedis_migrator".into()),
                 ("inbox".into(), "fedis_migrator".into()),
@@ -607,7 +615,8 @@ mod tests {
                 (46, true),
                 (47, true),
                 (48, true),
-                (49, true)
+                (49, true),
+                (50, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -643,6 +652,8 @@ mod tests {
             "SELECT * FROM fedis.outbound_creates",
             "DELETE FROM fedis.remote_actors",
             "DELETE FROM fedis.jobs",
+            "DELETE FROM fedis.home_authors",
+            "SELECT fedis.write_home(1,1)",
             "DELETE FROM fedis.home_progress",
             "SELECT * FROM fedis.home_entries",
             "SELECT * FROM fedis.incoming_activities",

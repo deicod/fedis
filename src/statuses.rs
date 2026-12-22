@@ -389,7 +389,12 @@ pub(super) async fn home(
         crate::database::check_session(&mut conn, &instance.domain)
             .await
             .map_err(|_| ())?;
-        request
+        let partial: bool = sqlx::query_scalar("SELECT fedis.rebuild_home($1)")
+            .bind(profile.digest.as_slice())
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|_| ())?;
+        let page = request
             .page(async move |scan| {
                 let rows = sqlx::query("SELECT * FROM fedis.home_page($1,$2,$3,$4,$5)")
                     .bind(profile.digest.as_slice())
@@ -413,9 +418,10 @@ pub(super) async fn home(
                     .collect()
             })
             .await
-            .map_err(|_| ())
+            .map_err(|_| ())?;
+        Ok::<_, ()>((page, partial))
     };
-    let page = tokio::time::timeout(Duration::from_secs(3), load)
+    let (page, partial) = tokio::time::timeout(Duration::from_secs(3), load)
         .await
         .map_err(|_| unavailable())?
         .map_err(|_| unavailable())?;
@@ -426,6 +432,9 @@ pub(super) async fn home(
     .map_err(|_| unavailable())?;
     let link = page.link(&endpoint);
     let mut response = ([(header::CACHE_CONTROL, "no-store")], Json(page.items)).into_response();
+    if partial {
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+    }
     if let Some(link) = link {
         response
             .headers_mut()
