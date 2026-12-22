@@ -2592,10 +2592,24 @@ async fn remote_note() -> Result<(), sqlx::Error> {
 
     let original = doc.clone();
     let post = deliver(&doc, "").await?.unwrap();
+    let files: String =
+        sqlx::query_scalar("SELECT documents::text FROM fedis.remote_documents WHERE post_id=$1")
+            .bind(post)
+            .fetch_one(&mut db)
+            .await?;
+    let files: Value = serde_json::from_str(&files).unwrap();
+    assert_eq!(files[0]["name"], "blue sky");
+    assert_eq!(files[0]["url"], doc["object"]["attachment"][0]["url"]);
+    assert_eq!(files[0]["mediaType"], "image/png");
     assert_eq!(deliver(&doc, "/users/bob").await?, Some(post));
     let id = post.to_string();
     let status = read(&id, 4, 200);
     assert_eq!(status["visibility"], "private");
+    assert!(
+        !status
+            .to_string()
+            .contains(files[0]["url"].as_str().unwrap())
+    );
     assert_eq!(status["uri"], doc["object"]["id"]);
     assert!(!status["uri"].as_str().unwrap().ends_with(&id));
     assert_eq!(status["content"], "<p>a &lt; b</p>");

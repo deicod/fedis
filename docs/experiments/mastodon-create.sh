@@ -54,6 +54,9 @@ if File.exist?('/tmp/publish')
   FollowRequest.create!(account: bob, target_account: alice, uri: 'https://one.test/f/1').authorize!
   raise unless bob.following?(alice)
   post = Status.create!(account: alice, text: 'a < b', visibility: :private)
+  MediaAttachment.create!(account: alice, status: post, description: 'blue sky',
+                          file_file_name: 'sky.png', file_content_type: 'image/png', file_file_size: 80)
+  post.reload
   puts ActiveModelSerializers::SerializableResource.new(post, serializer: ActivityPub::CreateNoteSerializer,
                                                        adapter: ActivityPub::Adapter).to_json
   exit
@@ -70,6 +73,8 @@ raise unless bob.reload.following?(alice)
 2.times { worker.perform(alice.id, create) }
 post = Status.where(uri: JSON.parse(create).dig('object', 'id')).sole
 raise unless post.private_visibility? && post.account == alice && post.text == '<p>a &lt; b</p>'
+file = post.media_attachments.sole
+raise unless file.remote_url == 'https://local.test/media/1/1/full' && file.description == 'cloud'
 # Process exactly the distribution and feed jobs enqueued for the imported Note.
 [DistributionWorker, FeedInsertWorker].each do |klass|
   Sidekiq::Queue.new(klass.get_sidekiq_options['queue']).each do |job|

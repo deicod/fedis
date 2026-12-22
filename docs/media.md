@@ -252,6 +252,20 @@ compatibility.
 
 ## Remote cache
 
+Migration 0074 emits ordered Documents on local Notes, including an
+`icon` for an available preview. The isolated Mastodon v5.0.4 reader
+retained the full URL and description on a followers-only post. In
+the reverse direction Fedis retained the URL, MIME hint and description
+from Mastodon's Create. These checks cover metadata only.
+
+For accepted remote Notes, inspect the first four attachment entries.
+Keep Document HTTPS paths, optional Image icon URLs, MIME hints, alt
+text and valid focal points in private `remote_documents` rows keyed
+by post and revision. Treat updates as complete replacements. Deleting
+the post clears all these rows. URL screening here only checks syntax.
+Revalidate every source through the restricted transport before use.
+Remote downloads and client file URLs await M7-17a.
+
 Save validated attachment metadata when accepting a post. Let an authorized
 request for a file trigger the download. Never accept an arbitrary URL from
 a client. Apply domain blocks and the [outbound request policy](federation.md#request-signatures-and-remote-fetches)
