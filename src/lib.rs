@@ -19,6 +19,7 @@ mod uploads;
 pub use jobs::run_worker;
 use search::directory;
 mod notifications;
+pub mod observe;
 pub mod outbound;
 pub mod pagination;
 mod passkey;

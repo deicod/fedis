@@ -541,6 +541,11 @@ async fn origin_scheduling() -> Result<(), sqlx::Error> {
     let second = reserve(&pool).await?.unwrap();
     assert_ne!(second.2, slow.2);
     assert!(finish_send(&pool, second, "connection", 3600).await?);
+    let stats = crate::observe::snapshot(&mut admin).await;
+    assert_eq!(stats["peers_cooling"], 1);
+    assert_eq!(stats["archive_failed"], false);
+    assert!(!stats.to_string().contains("slow.test"));
+    crate::database::check(&pool, "one.test").await.unwrap();
     sqlx::query(
         "INSERT INTO fedis.deliveries(event,inbox)
         SELECT event,'https://slow.test/new' FROM fedis.outbound_creates",
