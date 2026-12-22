@@ -2,7 +2,7 @@
 #[allow(dead_code)]
 mod support;
 
-use fedis::database::{accounts::provision, connect, migrate};
+use fedis::database::{accounts::provision, connect, migrate, permissions::allows};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use support::Cluster;
@@ -120,4 +120,68 @@ async fn provisioning_and_shared_profiles() {
         assert_eq!(data["username"], name);
         assert_eq!(data["role"], role);
     }
+
+    // Give the same editor two profiles with different exceptions.
+    let sam = provision(&mut op, "sam@one.test", "other").await.unwrap();
+    let (other, second): (i64, i64) = sqlx::query_as(
+        "INSERT INTO fedis.account_memberships(account_id,user_id,role)
+         SELECT account_id,$1,'editor' FROM fedis.account_memberships WHERE user_id=$2
+         RETURNING account_id,id",
+    )
+    .bind(alex.user_id)
+    .bind(sam.user_id)
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    let (project, first): (i64, i64) = sqlx::query_as(
+        "SELECT account_id,id FROM fedis.account_memberships WHERE user_id=$1 AND role='editor' AND id<>$2"
+    ).bind(alex.user_id).bind(second).fetch_one(&mut admin).await.unwrap();
+    let insert = "INSERT INTO fedis.membership_permissions VALUES ($1,$2,true)";
+    for action in ["edit_profile", "manage_memberships"] {
+        assert!(
+            sqlx::query(insert)
+                .bind(first)
+                .bind(action)
+                .execute(&mut runtime)
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        sqlx::query(insert)
+            .bind(first)
+            .bind("unknown")
+            .execute(&mut admin)
+            .await
+            .is_err()
+    );
+    sqlx::query(insert)
+        .bind(first)
+        .bind("edit_profile")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    for (user, membership, account, expected) in [
+        (alex.user_id, first, project, true),
+        (alex.user_id, second, other, false),
+        (alex.user_id, first, other, false),
+        (jo.user_id, first, project, false),
+    ] {
+        assert_eq!(
+            allows(&mut runtime, user, membership, account, "edit_profile")
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+    sqlx::query("DELETE FROM fedis.membership_permissions WHERE membership_id=$1")
+        .bind(first)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert!(
+        !allows(&mut runtime, alex.user_id, first, project, "edit_profile")
+            .await
+            .unwrap()
+    );
 }

@@ -84,14 +84,14 @@ additional rights. Each action can inherit the role default, be explicitly
 allowed or be explicitly denied. Store one row per exception. Deleting a row
 restores inheritance.
 
-```sql
-CREATE TABLE membership_permissions (
-    membership_id bigint NOT NULL REFERENCES account_memberships(id) ON DELETE CASCADE,
-    permission text NOT NULL,
-    allowed boolean NOT NULL,
-    PRIMARY KEY (membership_id, permission)
-);
-```
+[Migration 0009](../migrations/0009_membership_permissions.sql) stores
+exceptions by membership and action. The service can only read the inputs
+through `fedis.permission_inputs`. Call
+[`database::permissions::allows`](../src/database/permissions.rs) with the
+authenticated user and membership IDs, the target account ID and the
+action. Missing or inactive memberships deny access. An explicit denial
+can restrict an owner, but an allow cannot give another role owner powers.
+The owner workflow for changing exceptions is still pending.
 
 For example, Jo can edit the project profile while Sam can manage follows
 without reading direct messages.
