@@ -53,9 +53,12 @@ async fn validation_and_storage() {
     let response = service.response(&[1; 32], 1, &sealed, "{}").unwrap();
     assert_eq!(response["endpoint"], device["endpoint"]);
     assert!(response.get("keys").is_none());
-    assert_eq!(preferences(&json!({"data":{"policy":"bad"}})), Err(BAD));
     assert_eq!(
-        preferences(&json!({"data":{"alerts":{"mention":"false"}}})),
+        preferences(&json!({"data":{"policy":"bad"}}), "POST"),
+        Err(BAD)
+    );
+    assert_eq!(
+        preferences(&json!({"data":{"alerts":{"mention":"false"}}}), "POST"),
         Err(BAD)
     );
 }
@@ -140,9 +143,54 @@ async fn grant_and_revision() -> Result<(), sqlx::Error> {
     android["subscription"]["standard"] = json!(false);
     call(1, Method::POST, android.clone(), 422).await;
     android["subscription"]["standard"] = json!(true);
-    // The top-level Android policy is ignored. Track this mismatch in compatibility.md.
-    let registered = call(1, Method::POST, android, 200).await;
-    assert_eq!(registered["policy"], "all");
+    let registered = call(1, Method::POST, android.clone(), 200).await;
+    assert_eq!(registered["policy"], "followed");
+    android["data"]["policy"] = json!("all");
+    call(1, Method::POST, android.clone(), 422).await;
+    assert_eq!(registered, call(1, Method::GET, json!({}), 200).await);
+
+    android.as_object_mut().unwrap().remove("subscription");
+    call(1, Method::PUT, android.clone(), 422).await;
+    call(
+        1,
+        Method::PUT,
+        json!({"data":{"alerts":{"mention":true}}}),
+        422,
+    )
+    .await;
+    assert_eq!(registered, call(1, Method::GET, json!({}), 200).await);
+    android["data"].as_object_mut().unwrap().remove("policy");
+    android["policy"] = json!("none");
+    assert_eq!(
+        call(1, Method::PUT, android.clone(), 200).await["policy"],
+        "none"
+    );
+    android["policy"] = json!("followed");
+    call(1, Method::PUT, android, 200).await;
+    assert_eq!(registered, call(1, Method::GET, json!({}), 200).await);
+
+    // Keep the same sender and recipient. Only the follow changes eligibility.
+    sqlx::raw_sql("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,source_text,content_html,audience)
+        SELECT 65536,id,'https://one.test/secret','https://one.test/secret',now(),now(),'private text','attachment','direct'
+        FROM fedis.accounts WHERE username='bob';
+        INSERT INTO fedis.post_recipients(post_id,account_id,mentioned) SELECT 65536,id,true FROM fedis.accounts WHERE username='alice';")
+        .execute(&mut db).await?;
+    for expected in [0_i64, 1] {
+        if expected == 1 {
+            sqlx::query("INSERT INTO fedis.local_follows(follower,followed,active)
+                SELECT r.account_id,p.author_id,true FROM fedis.posts p JOIN fedis.post_recipients r ON r.post_id=p.id")
+                .execute(&mut db).await?;
+        }
+        sqlx::query("INSERT INTO fedis.notifications(recipient_id,kind,source_event_id,sender_id,post_id)
+            SELECT r.account_id,'mention',r.mention_event+$1,p.author_id,p.id FROM fedis.posts p JOIN fedis.post_recipients r ON r.post_id=p.id")
+            .bind(expected).execute(&mut db).await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.push_attempts")
+                .fetch_one(&mut db)
+                .await?,
+            expected
+        );
+    }
     let post = json!({"subscription":device});
     call(3, Method::POST, post.clone(), 403).await;
     let first = call(1, Method::POST, post.clone(), 200).await;
@@ -156,6 +204,7 @@ async fn grant_and_revision() -> Result<(), sqlx::Error> {
         200,
     )
     .await;
+    assert_eq!(updated["policy"], "follower");
     assert_eq!(updated["id"], second["id"]);
     assert_eq!(updated["alerts"]["mention"], true);
     assert_eq!(updated, call(1, Method::GET, json!({}), 200).await);
@@ -197,12 +246,45 @@ async fn grant_and_revision() -> Result<(), sqlx::Error> {
 }
 
 #[test]
+fn ambiguous_json_policy() {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    for raw in [
+        r#"{"policy":"none","policy":"all"}"#,
+        r#"{"data":{"policy":"none","policy":"all"}}"#,
+        r#"{"data":{"policy":"none"},"data":{}}"#,
+        r#"{"policy":null}"#,
+    ] {
+        assert_eq!(
+            input(&headers, raw.as_bytes()).and_then(|v| preferences(&v, "POST")),
+            Err(BAD)
+        );
+    }
+}
+
+#[test]
 fn nested_form() {
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
         "application/x-www-form-urlencoded".parse().unwrap(),
     );
+    for raw in [
+        "policy=none&policy=all",
+        "data[policy]=none&data[policy]=all",
+        "policy=all&data[policy]=none",
+        "policy=none&data[policy]=all",
+        "policy=bad",
+    ] {
+        assert_eq!(
+            input(&headers, raw.as_bytes()).and_then(|v| preferences(&v, "POST")),
+            Err(BAD)
+        );
+    }
+    for raw in ["policy=followed", "policy=followed&data[policy]=followed"] {
+        let v = input(&headers, raw.as_bytes()).unwrap();
+        assert_eq!(preferences(&v, "PUT").unwrap()["policy"], "followed");
+    }
     let body = input(
         &headers,
         b"subscription[standard]=1&data[alerts][mention]=false&data[policy]=followed",
@@ -210,7 +292,7 @@ fn nested_form() {
     .unwrap();
     assert_eq!(body["subscription"]["standard"], true);
     assert_eq!(
-        preferences(&body).unwrap(),
+        preferences(&body, "POST").unwrap(),
         json!({"alerts":{"mention":false},"policy":"followed"})
     );
 }

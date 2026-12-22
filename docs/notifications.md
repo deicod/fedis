@@ -211,6 +211,12 @@ available. Registration screens DNS without sending to the provider.
 The subscription ID is its revision. Preference updates replace the
 settings without changing that revision.
 
+M9-22 accepts `policy` at the top level or under `data` (`data[policy]`
+in forms). If both appear they must agree. Conflicts, repeated policy
+keys and invalid values return 422 before storage. A replacement `POST`
+defaults to `all` when neither field is present. A `PUT` requires an
+explicit policy so an alerts-only update cannot reset a restriction.
+
 For M8-13, configure the worker with the same keys and
 `FEDIS_VAPID_PRIVATE_KEY`, the matching base64url-encoded P-256 secret
 scalar. Without the private key it leaves push jobs pending. Only new,

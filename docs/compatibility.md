@@ -529,8 +529,15 @@ starts independently, even when registration fails.
 
 **Android policy mismatch.** Forcing `standard=true` in the
 [Android request layout](https://github.com/mastodon/mastodon-android/blob/4f503d66bb5a67cd34895325ca41b5e5c6eb03dd/mastodon/src/main/java/org/joinmastodon/android/api/requests/notifications/RegisterForPushNotifications.java)
-returned 200 but top-level `policy=followed` became `all`. Fedis only reads
-`data.policy`. This can broaden alerts. Treat that combination as unsupported.
+returned 200 but top-level `policy=followed` became `all` in M8-15.
+
+**M9-22 retest.** On PostgreSQL 19 with the same reduced Android fixture,
+`standard=false` still returned 422. With `standard=true`, registration
+and update retained `followed` on GET. A conflicting `data.policy=all`
+returned 422 on both requests and left the subscription unchanged.
+A direct mention queued zero push attempts before the recipient followed
+the sender and one after. Existing subscriptions stored as `all` need an
+explicit update if a restriction was intended. Device behavior remains open.
 
 **Local authorization.** Over loopback HTTP, the same mention appeared
 in the v1 list and v2 groups (plain, grouped favourites and mention-only

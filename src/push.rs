@@ -99,7 +99,25 @@ fn input(headers: &HeaderMap, body: &[u8]) -> Result<Value, Status> {
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.split(';').next())
     {
-        Some("application/json") => serde_json::from_slice(body).map_err(|_| Status::BAD_REQUEST),
+        Some("application/json") => {
+            // Value keeps only the last duplicate key. Check both policy paths
+            // before a repeated policy or data object can hide a restriction.
+            #[derive(Deserialize)]
+            struct PolicyFields {
+                #[serde(rename = "policy")]
+                _policy: Option<serde::de::IgnoredAny>,
+                #[serde(rename = "data")]
+                _data: Option<NestedPolicy>,
+            }
+            #[derive(Deserialize)]
+            struct NestedPolicy {
+                #[serde(rename = "policy")]
+                _policy: Option<serde::de::IgnoredAny>,
+            }
+            let value = serde_json::from_slice(body).map_err(|_| Status::BAD_REQUEST)?;
+            serde_json::from_slice::<PolicyFields>(body).map_err(|_| BAD)?;
+            Ok(value)
+        }
         Some("application/x-www-form-urlencoded") => {
             let mut value = json!({});
             for (name, v) in url::form_urlencoded::parse(body) {
@@ -112,7 +130,17 @@ fn input(headers: &HeaderMap, body: &[u8]) -> Result<Value, Status> {
                     "subscription[keys][p256dh]" => {
                         value["subscription"]["keys"]["p256dh"] = json!(v)
                     }
-                    "data[policy]" => value["data"]["policy"] = json!(v),
+                    "policy" | "data[policy]" => {
+                        let target = if name == "policy" {
+                            &mut value
+                        } else {
+                            &mut value["data"]
+                        };
+                        if target.get("policy").is_some() {
+                            return Err(BAD);
+                        }
+                        target["policy"] = json!(v);
+                    }
                     name => {
                         if let Some(alert) = name
                             .strip_prefix("data[alerts][")
@@ -135,7 +163,7 @@ fn boolean(v: &str) -> Result<bool, Status> {
         _ => Err(BAD),
     }
 }
-fn preferences(value: &Value) -> Result<Value, Status> {
+fn preferences(value: &Value, op: &str) -> Result<Value, Status> {
     if !value.is_object() {
         return Err(BAD);
     }
@@ -144,9 +172,11 @@ fn preferences(value: &Value) -> Result<Value, Status> {
     if !data.is_object() {
         return Err(BAD);
     }
-    let policy = match data.get("policy") {
-        None => "all",
-        Some(v) => v.as_str().ok_or(BAD)?,
+    let policy = match (value.get("policy"), data.get("policy")) {
+        (Some(a), Some(b)) if a != b => return Err(BAD),
+        (Some(v), _) | (_, Some(v)) => v.as_str().ok_or(BAD)?,
+        (None, None) if op == "POST" => "all",
+        (None, None) => return Err(BAD),
     };
     let alerts = data
         .get("alerts")
@@ -270,7 +300,7 @@ async fn handle(
     let mut prefs = None;
     if matches!(op, "POST" | "PUT") {
         let mut value = input(&headers, &body).map_err(error)?;
-        prefs = Some(preferences(&value).map_err(error)?.to_string());
+        prefs = Some(preferences(&value, op).map_err(error)?.to_string());
         if op == "POST" {
             device = Some(
                 service
