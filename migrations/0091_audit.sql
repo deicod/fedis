@@ -42,6 +42,13 @@ SET lock_timeout = '1s' AS $$
 DECLARE
     prior jsonb;
 BEGIN
+    -- Match change_membership: lock the account before the person and
+    -- profile. replace_staff validates the membership under these locks.
+    IF member IS NOT NULL THEN
+        PERFORM 1 FROM fedis.accounts a JOIN fedis.account_memberships m ON m.account_id = a.id
+            WHERE m.id = member AND m.user_id = person FOR SHARE OF a;
+        IF NOT FOUND THEN RAISE EXCEPTION 'invalid appointment'; END IF;
+    END IF;
     PERFORM 1 FROM fedis.users WHERE id = person FOR UPDATE;
     -- Membership removal locks the profile, not necessarily its user.
     -- Take a fresh snapshot after any wait for its cascade to commit.

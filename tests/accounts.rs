@@ -770,8 +770,43 @@ async fn staff_audit_is_atomic_and_private() {
         .execute(&mut admin)
         .await
         .unwrap();
+    // A replacement waiting for the account must not block removal
+    // by holding the profile lock. Roll back so both orders can run.
+    let mut owner = admin.begin().await.unwrap();
+    sqlx::query("SELECT id FROM fedis.accounts WHERE id=65536 FOR UPDATE")
+        .execute(&mut *owner)
+        .await
+        .unwrap();
+    const REPLACE: &str = "SELECT fedis.set_staff(1,1,ARRAY['warn'],ARRAY['65537'])";
+    let mut pending = Box::pin(sqlx::query(REPLACE).execute(&mut op));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut pending)
+            .await
+            .is_err()
+    );
+    const DROP_MEMBER: &str = "SELECT fedis.change_membership(sha256('owner'),65536,1,'remove')";
+    sqlx::query(DROP_MEMBER).execute(&mut *owner).await.unwrap();
+    owner.rollback().await.unwrap();
+    pending.await.unwrap();
+
+    let mut replacement = op.begin().await.unwrap();
+    sqlx::query(REPLACE)
+        .execute(&mut *replacement)
+        .await
+        .unwrap();
+    let mut first_removal = runtime.begin().await.unwrap();
+    let mut pending = Box::pin(sqlx::query(DROP_MEMBER).execute(&mut *first_removal));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut pending)
+            .await
+            .is_err()
+    );
+    replacement.commit().await.unwrap();
+    pending.await.unwrap();
+    first_removal.rollback().await.unwrap();
+
     let mut removal = runtime.begin().await.unwrap();
-    sqlx::query("SELECT fedis.change_membership(sha256('owner'),65536,1,'remove')")
+    sqlx::query(DROP_MEMBER)
         .execute(&mut *removal)
         .await
         .unwrap();
