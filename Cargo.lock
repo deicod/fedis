@@ -291,6 +291,7 @@ dependencies = [
  "getrandom",
  "hex",
  "percent-encoding",
+ "serde",
  "serde_json",
  "sha2",
  "sqlx",

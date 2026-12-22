@@ -39,6 +39,7 @@ pub async fn preflight(connection: &mut PgConnection) -> Result<(), &'static str
     Ok(())
 }
 
+pub mod account_ids;
 pub mod applications;
 mod migration;
 
