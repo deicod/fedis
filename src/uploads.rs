@@ -53,12 +53,11 @@ impl Service {
         config
     }
 
-    pub fn configured() -> io::Result<Self> {
-        let store = configured_store()?;
-        Ok(Self {
+    pub fn new(store: Option<Arc<Store>>) -> Self {
+        Self {
             store,
             slots: Arc::new(Semaphore::new(4)),
-        })
+        }
     }
 }
 

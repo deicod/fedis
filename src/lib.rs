@@ -196,7 +196,9 @@ pub async fn serve_with_factors(
             "/media/{id}/{version}/{variant}",
             get(uploads::files::serve).layer(axum::Extension(_verifier)),
         )
-        .layer(axum::Extension(uploads::Service::configured()?));
+        .layer(axum::Extension(uploads::Service::new(
+            uploads::configured_store()?,
+        )));
     let app = app
         .route(
             "/api/v1/polls/{id}",

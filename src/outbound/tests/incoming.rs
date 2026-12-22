@@ -1263,3 +1263,225 @@ async fn outgoing_ballots() -> Result<(), sqlx::Error> {
     );
     Ok(())
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19 and cargo build --locked"]
+async fn remote_media_cache() -> Result<(), sqlx::Error> {
+    use crate::{
+        Instance, LocalMail,
+        media::{Storage, Store},
+        uploads,
+    };
+    use axum::{Extension, Router, routing::get};
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = TEST_SIGNER.lock().await;
+    let (_cluster, mut admin, pool) = local_database().await;
+    owner(&mut admin).await?;
+    sqlx::query("SELECT fedis.cache_actor($1,'bob','peer.test','key','pem',$1 || '/inbox',NULL)")
+        .bind(ACTOR)
+        .execute(&pool)
+        .await?;
+    sqlx::raw_sql(
+        "INSERT INTO fedis.local_follows(follower, followed, active)
+        SELECT a.id,b.id,true FROM fedis.accounts a CROSS JOIN fedis.accounts b
+        WHERE a.kind='local' AND b.kind='remote';
+        UPDATE fedis.user_tokens SET token_digest=sha256(repeat('b',64)::bytea);",
+    )
+    .execute(&mut admin)
+    .await?;
+    let mut import = async |name: &str, audience: &str, docs: serde_json::Value| {
+        let doc = json!({"type":"Create","actor":ACTOR,"id":format!("https://peer.test/create/{name}"),
+            "object":{"type":"Note","attributedTo":ACTOR,"id":format!("https://peer.test/notes/{name}"),
+            "published":"2026-01-01T00:00:00Z","content":"hello","to":[audience],"attachment":docs}});
+        let work: i64 = sqlx::query_scalar(
+            "INSERT INTO fedis.inbox(sender,key_id,target,body)
+            VALUES($1,'key','https://local.test/inbox',$2) RETURNING id",
+        )
+        .bind(ACTOR)
+        .bind(doc.to_string().into_bytes())
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+        sqlx::query_scalar::<_, i64>("SELECT fedis.import_note($1)")
+            .bind(work)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let restricted = import("private",&format!("{ACTOR}/followers"),json!([
+        {"type":"Document","url":"https://peer.test/picture","name":"caption","mediaType":"video/mp4"},
+        {"type":"Document","url":"https://next.test/picture"},
+        {"type":"Document","url":"https://peer.test/pause"}
+    ])).await;
+    let public = import("public","https://www.w3.org/ns/activitystreams#Public",json!([
+        {"type":"Document","url":"https://peer.test/picture","icon":{"type":"Image","url":"https://next.test/icon"}},
+        {"type":"Document","url":"https://peer.test/removed"},
+        {"type":"Document","url":"https://peer.test/final"},
+        {"type":"Document","url":"https://peer.test/pause"}
+    ])).await;
+    let payload: String = sqlx::query_scalar(
+        "SELECT payload FROM fedis.status_lookup($1,sha256(repeat('b',64)::bytea))",
+    )
+    .bind(restricted)
+    .fetch_one(&pool)
+    .await?;
+    let status: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    let attachments = &status["media_attachments"];
+    assert_eq!(
+        attachments[0]["url"],
+        format!("https://local.test/media/r{restricted}-1/1/full")
+    );
+    assert_eq!(attachments[0]["description"], "caption");
+    assert_eq!(attachments[0]["type"], "unknown");
+    assert!(!attachments.to_string().contains("peer.test"));
+
+    let Fixture { transport, log } = Fixture::start().await;
+    let policy = transport.policy.clone();
+    let domain = "local.test".to_owned();
+    let (_, federation) = crate::incoming::build(
+        pool.clone(),
+        domain.clone(),
+        [1; 32].into(),
+        true,
+        transport,
+    );
+    let temp = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let store = Arc::new(Store::open(temp.path()).unwrap());
+    let original = store.write(Storage::Durable, &b"local"[..], 5).unwrap();
+    let app = Router::new()
+        .route(
+            "/media/{id}/{version}/{variant}",
+            get(uploads::files::serve),
+        )
+        .layer(Extension(federation))
+        .layer(Extension(uploads::Service::new(Some(store.clone()))))
+        .with_state(Instance {
+            shutdown: tokio::sync::watch::channel(()).1,
+            live: Default::default(),
+            pool: pool.clone(),
+            passwords: Default::default(),
+            recovery: crate::recovery::Service::new(LocalMail::default()),
+            totp: crate::totp::Service::new(None),
+            passkeys: crate::passkey::Service::new(&domain, LocalMail::default()).unwrap(),
+            domain,
+            registrations: Default::default(),
+            sessions: Default::default(),
+        });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let read = async |id: i64, n: i32, variant: &str, auth: bool| {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (mut client, connection) = http1::handshake(TokioIo::new(stream)).await.unwrap();
+        tokio::spawn(connection);
+        let mut builder = http::Request::builder()
+            .uri(format!("/media/r{id}-{n}/1/{variant}"))
+            .header("host", "local.test");
+        if auth {
+            builder = builder.header("authorization", format!("Bearer {}", "b".repeat(64)));
+        }
+        let response = client
+            .send_request(builder.body(Full::new(Bytes::new())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["cache-control"], "private, no-store");
+        let code = response.status().as_u16();
+        if code == 200 {
+            assert_eq!(response.headers()["content-type"], "image/png");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert!(body.starts_with(b"\x89PNG"));
+        }
+        code
+    };
+    assert_eq!(read(restricted, 1, "full", false).await, 404);
+    assert_eq!(read(restricted, 2, "full", true).await, 404);
+    assert!(log.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        tokio::join!(
+            read(restricted, 1, "full", true),
+            read(restricted, 1, "preview", true)
+        ),
+        (200, 200)
+    );
+    assert_eq!(read(restricted, 1, "full", false).await, 404);
+    {
+        let requests = log.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].headers()["signature"]
+                .to_str()
+                .unwrap()
+                .contains("/users/alice#main-key")
+        );
+        assert!(!requests[0].headers().contains_key("authorization"));
+    }
+    let old: String = sqlx::query_scalar("SELECT full_key FROM fedis.remote_cache")
+        .fetch_one(&mut admin)
+        .await?;
+    assert!(temp.path().join(&old).exists());
+    // Simulate seven large, newer entries without allocating real files.
+    sqlx::query("INSERT INTO fedis.remote_cache(source,state,expires,bytes,full_key,full_type)
+        SELECT sha256(i::text::bytea),'ready',now()+interval '2 days',17825792,'c'||lpad(i::text,64,'0'),'image/png'
+        FROM generate_series(1,7) i").execute(&mut admin).await?;
+    assert_eq!(read(public, 1, "preview", true).await, 200);
+    assert!(!temp.path().join(old).exists());
+    assert!(store.read(&original.key, 0, 5).is_ok());
+    {
+        let requests = log.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].uri(), "/icon");
+        assert!(!requests[1].headers().contains_key("signature"));
+        assert!(!requests[1].headers().contains_key("authorization"));
+    }
+    assert_eq!(read(public, 1, "full", false).await, 200);
+    assert_eq!(read(public, 2, "full", false).await, 404);
+    assert_eq!(read(public, 2, "full", false).await, 404);
+    assert_eq!(log.requests.lock().unwrap().len(), 4);
+    assert_eq!(read(public, 3, "full", false).await, 404);
+    let block = async {
+        timeout(Duration::from_secs(10), log.stalled.notified())
+            .await
+            .unwrap();
+        policy
+            .write()
+            .unwrap()
+            .set(
+                "peer.test",
+                Some(Restrictions {
+                    reject_media: true,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        log.resume.notify_one();
+    };
+    assert_eq!(tokio::join!(read(public, 4, "full", false), block).0, 404);
+    assert_eq!(read(public, 1, "full", false).await, 404);
+    policy.write().unwrap().set("peer.test", None).unwrap();
+    assert_eq!(read(restricted, 1, "full", true).await, 200);
+    let revoke = async {
+        timeout(Duration::from_secs(10), log.stalled.notified())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE fedis.local_follows SET active=false")
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        log.resume.notify_one();
+    };
+    assert_eq!(
+        tokio::join!(read(restricted, 3, "full", true), revoke).0,
+        404
+    );
+    assert_eq!(read(restricted, 1, "preview", true).await, 404);
+    sqlx::query("DELETE FROM fedis.remote_documents WHERE post_id=$1")
+        .bind(public)
+        .execute(&mut admin)
+        .await?;
+    assert_eq!(read(public, 1, "full", false).await, 404);
+    Ok(())
+}

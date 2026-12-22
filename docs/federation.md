@@ -171,8 +171,8 @@ Share one `outbound::Transport` across workers. It admits 16 requests,
 one per HTTPS origin, and returns `Busy` instead of queuing. A 10-second
 deadline covers resolution through body decoding, including up to three
 redirects for unsigned reads. Blocking DNS or decoding keeps its slot
-until it finishes even if the caller times out. Signed reads and all
-POSTs reject redirects. Load an `actors::Signer` for the authorized local
+until it finishes even if the caller times out. Signed reads, [media
+fetches](media.md#remote-cache) and all POSTs reject redirects. Load an `actors::Signer` for the authorized local
 actor using the same wrapping secret as its document. Pass that signer to
 `discovery::resolve` or to `Request::Post` with the original activity bytes.
 Before sharing the transport, call `Transport::set_signature_format` for
