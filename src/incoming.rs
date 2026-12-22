@@ -48,6 +48,7 @@ pub(crate) struct Service {
     wrapping_key: Zeroizing<[u8; 32]>,
     pub(crate) transport: Transport,
     capacity: Semaphore,
+    inbox_origins: Mutex<HashMap<String, Arc<Semaphore>>>,
     refreshes: Mutex<HashMap<String, Arc<AsyncMutex<Refresh>>>>,
 }
 
@@ -108,6 +109,7 @@ pub(crate) fn build(
         wrapping_key,
         transport,
         capacity: Semaphore::new(16),
+        inbox_origins: Default::default(),
         refreshes: Default::default(),
     });
     let actor = get(handle).head(|| async { StatusCode::METHOD_NOT_ALLOWED });
@@ -150,6 +152,20 @@ impl Service {
         if let Some(proof) = &proof
             && request.method() == Method::POST
         {
+            // Keep at most four authenticated requests per host in admission.
+            // Every live entry owns at least one of the sixteen service slots.
+            let permits = {
+                let mut origins = self.inbox_origins.lock().map_err(|_| BUSY)?;
+                origins.retain(|_, slots| Arc::strong_count(slots) > 1);
+                let host = proof.actor.host_str().ok_or(DENIED)?.trim_end_matches('.');
+                origins
+                    .entry(host.to_owned())
+                    .or_insert_with(|| Arc::new(Semaphore::new(4)))
+                    .clone()
+            };
+            let Ok(_origin) = permits.try_acquire_owned() else {
+                return Ok(crate::abuse::limited(1));
+            };
             return self.accept(&request, proof).await;
         }
         let uri = format!("https://{}{}", self.domain, request.uri().path());

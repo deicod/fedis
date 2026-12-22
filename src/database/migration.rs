@@ -748,6 +748,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0100_domain_rules.sql")),
             false,
         ),
+        Migration::new(
+            101,
+            "abuse limits".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0101_abuse.sql")),
+            false,
+        ),
     ]
 }
 
@@ -915,6 +922,7 @@ mod tests {
             tables,
             [
                 ("_sqlx_migrations".into(), "fedis_migrator".into()),
+                ("abuse_counts".into(), "fedis_migrator".into()),
                 ("account_decisions".into(), "fedis_migrator".into()),
                 ("account_ids".into(), "fedis_migrator".into()),
                 ("account_memberships".into(), "fedis_migrator".into()),
@@ -1128,7 +1136,8 @@ mod tests {
                 (97, true),
                 (98, true),
                 (99, true),
-                (100, true)
+                (100, true),
+                (101, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")

@@ -228,6 +228,9 @@ pub(super) async fn create(
         .and_then(|v| v.split(';').next())
         .ok_or_else(invalid)?;
     let post = parse(media.trim(), &body).ok_or_else(invalid)?;
+    crate::abuse::Attempt::post(&post.source, post.recipients.len())
+        .local(&instance, &profile.digest)
+        .await?;
     match tokio::time::timeout(
         Duration::from_secs(3),
         posts::publish(&instance, profile.digest, key, post),
@@ -361,6 +364,9 @@ async fn mutate(
     let query = if let Some(body) = edit {
         let edit =
             edit_text(&headers, &body).ok_or_else(|| error(StatusCode::UNPROCESSABLE_ENTITY))?;
+        crate::abuse::Attempt::post(&edit.status, 0)
+            .local(&instance, &profile.digest)
+            .await?;
         let files = attachments(edit.media_ids, edit.media_attributes, edit.poll.is_some())
             .ok_or_else(|| error(StatusCode::UNPROCESSABLE_ENTITY))?;
         sqlx::query_scalar::<_, Option<String>>(
@@ -589,6 +595,11 @@ pub(super) fn tag_follow(adding: bool) -> axum::routing::MethodRouter<Instance> 
             let profile =
                 verification::profile(&instance, headers, &["write", "write:follows", "follow"])
                     .await?;
+            if adding {
+                crate::abuse::Attempt::new("follow")
+                    .local(&instance, &profile.digest)
+                    .await?;
+            }
             let update = async {
                 let mut conn = instance.pool.acquire().await.map_err(|_| ())?;
                 crate::database::check_session(&mut conn, &instance.domain)

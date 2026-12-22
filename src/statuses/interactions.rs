@@ -25,6 +25,11 @@ pub(crate) fn change(kind: &'static str, adding: bool) -> MethodRouter<Instance>
             {
                 return Err(forbidden());
             }
+            if adding && kind == "reblog" {
+                crate::abuse::Attempt::new("post")
+                    .local(&instance, &profile.digest)
+                    .await?;
+            }
             let missing = || error(StatusCode::NOT_FOUND);
             let id = status_id(&raw).ok_or_else(missing)?;
             let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);

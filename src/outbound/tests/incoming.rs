@@ -1565,6 +1565,31 @@ async fn incoming_flags() -> Result<(), sqlx::Error> {
     assert_eq!(post(&doc).await, 400);
     doc["actor"] = json!(ACTOR);
     assert_eq!(post(&doc).await, 202);
+    sqlx::query("UPDATE fedis.abuse_counts SET hits=80 WHERE reason='origin_report'")
+        .execute(&mut admin)
+        .await?;
+    assert_eq!(post(&doc).await, 429);
+    sqlx::query("UPDATE fedis.abuse_counts SET expires_at=now() WHERE reason='origin_report'")
+        .execute(&mut admin)
+        .await?;
+    // The first envelope is still pending. Fill this host's remaining
+    // slots without creating jobs and verify another host can enqueue.
+    sqlx::query(
+        "INSERT INTO fedis.inbox(sender,key_id,target,body)
+        SELECT 'https://peer.test/other','test','test','x' FROM generate_series(1,511)",
+    )
+    .execute(&mut admin)
+    .await?;
+    assert_eq!(post(&doc).await, 429);
+    sqlx::query(
+        "INSERT INTO fedis.inbox(sender,key_id,target,body)
+        VALUES('https://quiet.test/a','test','test','x')",
+    )
+    .execute(&mut admin)
+    .await?;
+    sqlx::query("DELETE FROM fedis.inbox WHERE key_id='test'")
+        .execute(&mut admin)
+        .await?;
     policy
         .write()
         .unwrap()

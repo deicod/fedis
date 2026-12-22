@@ -195,6 +195,11 @@ async fn change_relationship(
         "write:follows"
     };
     let actor = profile(&instance, headers, &["write", scope, "follow"]).await?;
+    if op == "follow" {
+        crate::abuse::Attempt::new("follow")
+            .local(&instance, &actor.digest)
+            .await?;
+    }
     let peer = id.parse::<i64>().map_err(|_| missing())?;
     let mut expected = None;
     for (name, value) in

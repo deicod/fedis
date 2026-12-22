@@ -6930,6 +6930,7 @@ async fn review_report() -> Result<(), sqlx::Error> {
     get("/evidence/999999", 4, 404);
     let case = get("", 4, 200);
     assert_eq!(case["comment"], "reason");
+    assert_eq!(case["priority_signals"], serde_json::json!([]));
     for key in ["reporter", "membership_id", "assigned_to", "evidence"] {
         assert!(case.get(key).is_none());
     }
@@ -7754,5 +7755,123 @@ async fn domain_rules() -> Result<(), sqlx::Error> {
         .await?;
     call("POST", "", 1, parent, 503);
     assert_eq!(call("GET", "", 2, "", 200), serde_json::json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn shared_abuse_limits() -> Result<(), sqlx::Error> {
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, first, mut db, [alice, bob, carol]) = local_accounts().await;
+    grant(&mut db, alice, 1, "write").await;
+    grant(&mut db, bob, 2, "write").await;
+    grant(&mut db, bob, 3, "write").await;
+    grant(&mut db, carol, 4, "write").await;
+    let send = |path: &str, key: u8, body: &str, code: u16| {
+        let response = post_with_headers(
+            path,
+            "application/x-www-form-urlencoded",
+            body,
+            &format!("Authorization: Bearer {key:064x}\r\n"),
+        );
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {code} ")),
+            "{response}"
+        );
+        if code == 429 {
+            let retry = response
+                .lines()
+                .find_map(|line| line.strip_prefix("retry-after: "))
+                .unwrap()
+                .parse::<i32>()
+                .unwrap();
+            assert!((1..=60).contains(&retry));
+            assert!(response.contains("cache-control: no-store"));
+        }
+    };
+    let report = |key, code| send("/api/v1/reports", key, &format!("account_id={alice}"), code);
+    for _ in 0..10 {
+        report(2, 200);
+    }
+    drop(first);
+    let _second = serving(&cluster.address(5432), "one.test");
+    for _ in 0..10 {
+        report(3, 200);
+    }
+    report(2, 429);
+    report(4, 200);
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT suspended FROM fedis.accounts WHERE id=$1")
+            .bind(alice)
+            .fetch_one(&mut db)
+            .await?
+    );
+    let post = |text: &str, code| {
+        send(
+            "/api/v1/statuses",
+            1,
+            &format!("status={text}&visibility=public"),
+            code,
+        )
+    };
+    for _ in 0..8 {
+        post("same", 200);
+    }
+    post("same", 429);
+    post("different", 200);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM fedis.review_priority WHERE reason='duplicate'"
+        )
+        .fetch_one(&mut db)
+        .await?,
+        21
+    );
+    sqlx::query("UPDATE fedis.abuse_counts SET expires_at=now()")
+        .execute(&mut db)
+        .await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.review_priority")
+            .fetch_one(&mut db)
+            .await?,
+        0
+    );
+    post("same", 200);
+    report(2, 200);
+
+    post(&"@a+".repeat(64), 200);
+    post(&"@b+".repeat(64), 200);
+    post("@c", 429);
+    post("plain", 200);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.review_priority")
+            .fetch_one(&mut db)
+            .await?,
+        0
+    );
+    // Race two independent PostgreSQL backends for the last follow.
+    let mut other = connect(&cluster.primary()).await.unwrap();
+    let follow = "SELECT fedis.admit(NULL,'https://busy.test/a','busy.test','follow',0,NULL)";
+    sqlx::query(follow).execute(&mut db).await?;
+    sqlx::query("UPDATE fedis.abuse_counts SET hits=39 WHERE reason='actor_follow'")
+        .execute(&mut db)
+        .await?;
+    let (a, b) = tokio::try_join!(
+        sqlx::query_scalar::<_, i32>(follow).fetch_one(&mut db),
+        sqlx::query_scalar::<_, i32>(follow).fetch_one(&mut other)
+    )?;
+    assert_ne!(a == 0, b == 0);
+    let mut remote = async |host: &str, n: i32| {
+        sqlx::query_scalar::<_, i32>("SELECT fedis.admit(NULL,$1,$2,'report',0,NULL)")
+            .bind(format!("https://{host}/users/{n}"))
+            .bind(host)
+            .fetch_one(&mut db)
+            .await
+    };
+    for n in 0..80 {
+        assert_eq!(remote("busy.test", n).await?, 0);
+    }
+    assert!(remote("busy.test", 80).await? > 0);
+    assert_eq!(remote("quiet.test", 1).await?, 0);
     Ok(())
 }
