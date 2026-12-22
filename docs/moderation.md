@@ -25,6 +25,25 @@ target authority [on every request](https://cheatsheetseries.owasp.org/cheatshee
 For changes, lock the grant and recheck it in the transaction. Revoke staff
 sessions and tokens on loss of authority. Record the human operator privately.
 
+The operator calls `fedis.set_staff(user_id, membership_id, actions, targets)`
+to replace one appointment with up to 1,024 exact action and target pairs.
+Use the canonical decimal ID of the affected account, or the canonical
+domain for `manage_domain`. There are no wildcard grants. A null membership
+withdraws the appointment. Replacement clears admin codes and tokens on
+the old and new memberships. The staff session is the combination of a
+live appointment and a browser login verified after appointment within
+the last five minutes. Withdrawal ends this authority immediately while
+ordinary browser access continues. Admin OAuth consent requires the same
+fresh verification.
+
+Inside each protected transaction, derive the action and target from
+the operation and locked resource. Call
+`fedis.authorize_staff(token_digest, session_digest, action, target)`
+with exactly one credential. Deny a null result. Keep the transaction
+open through the protected operation and use the returned user ID for
+private attribution. Admin scopes remain outside discovery until the
+corresponding HTTP resources exist.
+
 ## From report to decision
 
 1. Accept [`POST /api/v1/reports`](https://docs.joinmastodon.org/methods/reports/)

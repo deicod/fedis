@@ -177,6 +177,14 @@ pub(super) fn scopes(requested: &str) -> Option<Vec<String>> {
                 | "profile"
                 | "follow"
                 | "push"
+                | "admin:read"
+                | "admin:write"
+                | "admin:read:reports"
+                | "admin:write:reports"
+                | "admin:write:accounts"
+                | "admin:write:domain_blocks"
+                | "admin:write:appeals"
+                | "admin:read:audit"
         ) {
             return None;
         }

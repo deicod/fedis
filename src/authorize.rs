@@ -278,6 +278,18 @@ async fn consent(
             "<p>Sign in again in this browser, then reload this page to continue.</p>".into(),
         ));
     }
+    // Roll back the provisional code unless this login can act as staff.
+    if approve == Some(true) && scopes.iter().any(|scope| scope.starts_with("admin:")) {
+        let verified: bool = sqlx::query_scalar("SELECT fedis.staff_session($1,$2)")
+            .bind(session::digest(&id))
+            .bind(member)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        if !verified {
+            return Err(DENIED);
+        }
+    }
     let response = if approve.is_some() {
         finish(&callback, state.as_deref(), code.as_deref())?
     } else {
