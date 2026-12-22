@@ -174,6 +174,15 @@ references cannot trigger arbitrary fetches or unlock private material.
 Treat the comment as untrusted text. Never relay an inbound report, expose
 the case to the sender or impose a restriction solely because of a `Flag`.
 
+Migration 0095 records the verified sender URI separately from local
+memberships. Direct Flags need a same-origin ID. Admission and the
+federation worker both check report policy. A Flag may name multiple
+active local accounts. A known remote target needs a referenced reply
+to a live local post. Match at most 21 references by exact URI, including
+embedded IDs. Pin only live public or unlisted posts by each named target.
+Ignore collections and restricted posts. Keep the first 1,000 characters
+of string content as text. A replay cannot amend an existing case.
+
 ## Restrictions and appeals
 
 For [`POST /api/v1/admin/accounts/:id/action`](https://docs.joinmastodon.org/methods/admin/accounts/)

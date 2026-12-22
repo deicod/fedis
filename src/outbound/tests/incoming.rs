@@ -1485,3 +1485,132 @@ async fn remote_media_cache() -> Result<(), sqlx::Error> {
     assert_eq!(read(public, 1, "full", false).await, 404);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
+async fn incoming_flags() -> Result<(), sqlx::Error> {
+    let _guard = TEST_SIGNER.lock().await;
+    let (_cluster, mut admin, pool) = local_database().await;
+    owner(&mut admin).await?;
+    let key = SigningKey::generate_rsa(RsaBits::Rsa2048).unwrap();
+    sqlx::query(
+        "SELECT fedis.cache_actor($1,'bob','peer.test',$2,$3,'https://peer.test/inbox',null)",
+    )
+    .bind(ACTOR)
+    .bind(KID)
+    .bind(key.verifying_key().to_pem())
+    .execute(&pool)
+    .await?;
+    sqlx::raw_sql("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,source_text,content_html,audience,reply_to_uri)
+        SELECT n,a.id,i.actor_uri||'/'||n,'url',now(),now(),'text','html',
+            CASE WHEN n=70002 THEN 'direct' ELSE 'public' END,
+            CASE WHEN n=70004 THEN 'https://local.test/users/alice/70001' END
+        FROM fedis.accounts a JOIN fedis.account_ids i USING(id)
+        CROSS JOIN generate_series(70001,70004) n
+        WHERE (a.username='alice' AND n<=70002) OR (a.username='bob' AND n>70002)")
+        .execute(&mut admin).await?;
+    let Fixture { transport, log } = Fixture::start().await;
+    let policy = transport.policy.clone();
+    let app = crate::incoming::router(
+        pool.clone(),
+        "local.test".into(),
+        [1; 32].into(),
+        true,
+        transport,
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let post = async |doc: &serde_json::Value| {
+        send(
+            address,
+            signed_body(
+                &key,
+                KID,
+                "/inbox",
+                true,
+                SystemTime::now(),
+                doc.to_string().as_bytes(),
+            ),
+        )
+        .await
+    };
+    let alice = "https://local.test/users/alice";
+    let mut doc = json!({"type":"Flag","actor":ACTOR,"id":"https://other.test/f","object":alice});
+    assert_eq!(post(&doc).await, 400);
+    doc["id"] = json!("https://peer.test/flag/1");
+    doc["actor"] = json!(alice);
+    assert_eq!(post(&doc).await, 400);
+    doc["actor"] = json!(ACTOR);
+    assert_eq!(post(&doc).await, 202);
+    policy
+        .write()
+        .unwrap()
+        .set(
+            "peer.test",
+            Some(Restrictions {
+                reject_reports: true,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    assert_eq!(post(&doc).await, 401);
+
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(crate::jobs::run_federation_worker(
+        pool.clone(),
+        "local.test".into(),
+        shutdown,
+        Transport::new(policy.clone()),
+        [1; 32].into(),
+    ));
+    let drain = async |db: &mut sqlx::PgConnection| {
+        timeout(Duration::from_secs(10), async {
+            while sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM fedis.inbox)")
+                .fetch_one(&mut *db)
+                .await
+                .unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    drain(&mut admin).await;
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM fedis.reports)")
+            .fetch_one(&mut admin)
+            .await?
+    );
+    policy.write().unwrap().set("peer.test", None).unwrap();
+    doc["object"] = json!([alice,ACTOR,{"id":format!("{alice}/70001")},format!("{alice}/70002"),format!("{ACTOR}/70003"),"https://unknown.test/x"]);
+    doc["content"] = json!("<b>plain text</b>");
+    assert_eq!(post(&doc).await, 202);
+    assert_eq!(post(&doc).await, 202);
+    drain(&mut admin).await;
+    doc["object"] = json!([alice, format!("{ACTOR}/70004")]);
+    doc["content"] = json!("changed");
+    assert_eq!(post(&doc).await, 202);
+    doc["id"] = json!("https://peer.test/flag/2");
+    doc["object"] = json!([ACTOR, format!("{ACTOR}/70004"), format!("{alice}/70001")]);
+    assert_eq!(post(&doc).await, 202);
+    doc["id"] = json!("https://peer.test/flag/3");
+    doc["object"] = json!("https://unknown.test/x");
+    assert_eq!(post(&doc).await, 202);
+    drain(&mut admin).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let cases:Vec<(String,String,Option<i64>)>=sqlx::query_as("SELECT username,comment,post_id FROM fedis.reports r JOIN fedis.accounts a ON a.id=r.target LEFT JOIN fedis.report_posts e ON e.report_id=r.id ORDER BY username")
+        .fetch_all(&mut admin).await?;
+    assert_eq!(
+        cases,
+        [
+            ("alice".into(), "<b>plain text</b>".into(), Some(70001)),
+            ("bob".into(), "changed".into(), Some(70004))
+        ]
+    );
+    assert!(!sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM fedis.accounts WHERE suspended) OR EXISTS(SELECT FROM fedis.deliveries) OR EXISTS(SELECT FROM fedis.jobs WHERE kind='incoming_flag')").fetch_one(&mut admin).await?);
+    assert!(log.dials.lock().unwrap().is_empty());
+    Ok(())
+}

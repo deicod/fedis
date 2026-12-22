@@ -136,6 +136,7 @@ async fn bounded_restart_and_drain() -> Result<(), sqlx::Error> {
             "one.test".into(),
             shutdown,
             SLOTS,
+            None,
             move |id| {
                 let gate = gate.clone();
                 let started = started.clone();

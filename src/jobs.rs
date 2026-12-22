@@ -144,7 +144,7 @@ pub async fn run_worker(
         )
         .await
     } else {
-        run_queues(pool, domain, shutdown, SLOTS, |_| async {}).await
+        run_queues(pool, domain, shutdown, SLOTS, None, |_| async {}).await
     }
 }
 
@@ -178,6 +178,7 @@ pub(crate) async fn run_federation_worker(
             domain.clone(),
             shutdown.clone(),
             SLOTS - 2,
+            Some(transport.policy.clone()),
             |_| async {}
         ),
         deliveries(),
@@ -226,6 +227,7 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
     domain: String,
     mut shutdown: watch::Receiver<bool>,
     slots: usize,
+    policy: Option<std::sync::Arc<std::sync::RwLock<crate::domain_policy::Policy>>>,
     handle: impl Fn(i64) -> F,
 ) -> Result<(), &'static str> {
     let push = crate::push::delivery::Sender::configured()?.map(std::sync::Arc::new);
@@ -253,6 +255,9 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
     let mut cleanup = media::Cleanup::default();
     if push.is_some() {
         queues.push("push");
+    }
+    if policy.is_some() {
+        queues.push("incoming_flag");
     }
     let mut active = JoinSet::new();
     let mut delay = 100u64;
@@ -306,6 +311,7 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
                     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                     let store = media_store.clone();
                     let sender = push.clone();
+                    let policy = policy.clone();
                     active.spawn(async move {
                         if kind == "push"
                             && let Some(sender) = sender
@@ -333,6 +339,12 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
                         }
                         if job
                             .finish(&pool, &domain, async |tx| {
+                                if kind == "incoming_flag"
+                                    && let Some(policy) = policy
+                                {
+                                    apply_flag(&job, tx, &policy).await?;
+                                    return Ok(None);
+                                }
                                 process_batch(kind, &job, tx).await
                             })
                             .await
@@ -356,5 +368,31 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
     while let Some(result) = active.join_next().await {
         result.map_err(|_| "worker task failed")?;
     }
+    Ok(())
+}
+
+async fn apply_flag(
+    job: &Lease,
+    tx: &mut Transaction<'_, Postgres>,
+    policy: &std::sync::RwLock<crate::domain_policy::Policy>,
+) -> Result<(), sqlx::Error> {
+    let sender: String = sqlx::query_scalar("SELECT fedis.flag_sender($1,$2)")
+        .bind(job.id)
+        .bind(job.generation)
+        .fetch_one(&mut **tx)
+        .await?;
+    let actor =
+        url::Url::parse(&sender).map_err(|_| sqlx::Error::Protocol("invalid sender".into()))?;
+    let allowed = policy
+        .try_read()
+        .map_err(|_| sqlx::Error::Protocol("policy unavailable".into()))?
+        .check(&actor, &actor, crate::domain_policy::Operation::Report)
+        .is_ok();
+    sqlx::query("SELECT fedis.apply_flag($1,$2,$3)")
+        .bind(job.id)
+        .bind(job.generation)
+        .bind(allowed)
+        .execute(&mut **tx)
+        .await?;
     Ok(())
 }

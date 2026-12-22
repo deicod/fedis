@@ -24,8 +24,31 @@ impl Service {
             return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         }
         let body = request.body();
-        if !supported(body) {
+        let Some(doc) = activity(body) else {
             return Err(StatusCode::BAD_REQUEST);
+        };
+        if doc["type"] == "Flag" {
+            let id = doc["id"].as_str().ok_or(StatusCode::BAD_REQUEST)?;
+            if doc["actor"] != proof.actor.as_str()
+                || !url::Url::parse(id).is_ok_and(|uri| {
+                    uri.as_str() == id
+                        && uri.origin() == proof.actor.origin()
+                        && uri.username().is_empty()
+                        && uri.password().is_none()
+                })
+            {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            self.transport
+                .policy
+                .try_read()
+                .map_err(|_| BUSY)?
+                .check(
+                    &proof.actor,
+                    &proof.actor,
+                    crate::domain_policy::Operation::Report,
+                )
+                .map_err(|_| super::DENIED)?;
         }
         let target = format!("https://{}{}", self.domain, request.uri());
         let mut conn = self.pool.acquire().await.map_err(|_| BUSY)?;
@@ -33,10 +56,13 @@ impl Service {
             .await
             .map_err(|_| BUSY)?;
         let mut tx = conn.begin().await.map_err(|_| BUSY)?;
-        let accepted: Option<bool> = sqlx::query_scalar(
+        let accepted: Option<bool> = sqlx::query_scalar(if doc["type"] == "Flag" {
+            "SELECT fedis.accept_flag($1,$2,$3,$4)
+             WHERE convert_from($4,'UTF8') IS JSON OBJECT WITH UNIQUE KEYS"
+        } else {
             "SELECT fedis.accept_inbox($1,$2,$3,$4)
-             WHERE convert_from($4,'UTF8') IS JSON OBJECT WITH UNIQUE KEYS",
-        )
+             WHERE convert_from($4,'UTF8') IS JSON OBJECT WITH UNIQUE KEYS"
+        })
         .bind(proof.actor.as_str())
         .bind(&proof.key_id)
         .bind(target)
@@ -57,7 +83,7 @@ impl Service {
 
 // Read only literal ActivityStreams fields. Never expand aliases, load
 // contexts or dereference any of the supplied identifiers.
-fn supported(body: &[u8]) -> bool {
+fn activity(body: &[u8]) -> Option<Value> {
     // Limit allocation before building a tree. Count separators even inside
     // strings as a conservative upper bound on collection sizes.
     if body
@@ -66,34 +92,35 @@ fn supported(body: &[u8]) -> bool {
         .count()
         > 8192
     {
-        return false;
+        return None;
     }
     let Ok(Value::Object(doc)) = serde_json::from_slice(body) else {
-        return false;
+        return None;
     };
     let identifier = |value: &Value| {
         value
             .as_str()
             .is_some_and(|s| !s.is_empty() && s.len() <= 2048)
     };
-    matches!(
-        doc.get("type").and_then(Value::as_str),
+    let valid = match doc.get("type").and_then(Value::as_str) {
+        Some("Flag") => {
+            let reference = |v: &Value| identifier(v) || v.get("id").is_some_and(identifier);
+            doc.get("object").is_some_and(|o| {
+                reference(o)
+                    || o.as_array()
+                        .is_some_and(|a| (1..=21).contains(&a.len()) && a.iter().all(reference))
+            })
+        }
         Some(
-            "Follow"
-                | "Accept"
-                | "Reject"
-                | "Create"
-                | "Update"
-                | "Delete"
-                | "Like"
-                | "Announce"
-                | "Undo"
-        )
-    ) && doc.get("id").is_some_and(identifier)
-        && doc.get("actor").is_some_and(identifier)
-        && doc
+            "Follow" | "Accept" | "Reject" | "Create" | "Update" | "Delete" | "Like" | "Announce"
+            | "Undo",
+        ) => doc
             .get("object")
-            .is_some_and(|o| identifier(o) || o.is_object())
+            .is_some_and(|o| identifier(o) || o.is_object()),
+        _ => false,
+    };
+    (valid && doc.get("id").is_some_and(identifier) && doc.get("actor").is_some_and(identifier))
+        .then_some(Value::Object(doc))
 }
 
 #[cfg(test)]
@@ -101,9 +128,15 @@ mod tests {
     use super::*;
     #[test]
     fn bounded_activities() {
+        let supported = |bytes: &[u8]| activity(bytes).is_some();
         let doc =
             |object: &str| format!(r#"{{"type":"Create","actor":"a","id":"i","object":{object}}}"#);
         assert!(supported(doc("{}").as_bytes()));
+        let flag =
+            |n| doc(&serde_json::json!(vec!["uri"; n]).to_string()).replace("Create", "Flag");
+        assert!(supported(flag(21).as_bytes()));
+        assert!(!supported(flag(22).as_bytes()));
+        assert!(!supported(flag(0).as_bytes()));
         assert!(!supported(doc("null").as_bytes()));
         assert!(!supported(
             doc(&format!("{{\"to\":[{}0]}}", "0,".repeat(8192))).as_bytes()
