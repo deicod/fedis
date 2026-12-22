@@ -1,0 +1,115 @@
+use super::*;
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Report {
+    account_id: String,
+    status_ids: Vec<String>,
+    collection_ids: Vec<String>,
+    rule_ids: Vec<String>,
+    category: Option<String>,
+    comment: String,
+    forward: bool,
+    forward_to_domains: Vec<String>,
+}
+
+fn parse_report(media: &str, body: &[u8]) -> Option<Report> {
+    if media.eq_ignore_ascii_case("application/json") {
+        return (body.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'{'))
+            .then(|| serde_json::from_slice(body).ok())?;
+    }
+    if !media.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+        return None;
+    }
+    let mut fields = json!({});
+    for (key, value) in url::form_urlencoded::parse(body) {
+        if value.contains('\u{fffd}') || fields.get(key.as_ref()).is_some() {
+            return None;
+        }
+        let value = value.into_owned();
+        match key.as_ref() {
+            "status_ids[]" | "collection_ids[]" | "rule_ids[]" | "forward_to_domains[]" => {
+                let name = key.strip_suffix("[]")?;
+                if fields[name].is_null() {
+                    fields[name] = json!([]);
+                }
+                fields[name].as_array_mut()?.push(Value::String(value));
+            }
+            "forward" => fields["forward"] = Value::Bool(value.parse().ok()?),
+            "account_id" | "comment" | "category" => fields[key.as_ref()] = Value::String(value),
+            _ => return None,
+        }
+    }
+    serde_json::from_value(fields).ok()
+}
+
+fn ids(values: &[String]) -> Option<Vec<i64>> {
+    if values.len() > 20 {
+        return None;
+    }
+    values.iter().map(|s| status_id(s)).collect()
+}
+
+pub(crate) async fn create(
+    State(instance): State<Instance>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Response> {
+    let media = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .unwrap_or_default()
+        .trim();
+    let input = parse_report(media, &body);
+    let profile = verification::profile(&instance, headers, &["write", "write:reports"]).await?;
+    let invalid = || error(StatusCode::UNPROCESSABLE_ENTITY);
+    let input = input.ok_or_else(invalid)?;
+    let target = status_id(&input.account_id).ok_or_else(invalid)?;
+    let statuses = ids(&input.status_ids).ok_or_else(invalid)?;
+    let rules = ids(&input.rule_ids).ok_or_else(invalid)?;
+    // No forwarding or collection resources yet. Never silently omit evidence.
+    if input.forward
+        || !input.forward_to_domains.is_empty()
+        || input.comment.contains('\0')
+        || input.comment.chars().count() > 1000
+    {
+        return Err(invalid());
+    }
+    if !input.collection_ids.is_empty() {
+        return Err(error(StatusCode::NOT_FOUND));
+    }
+    let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
+    let submit = async {
+        let mut tx = instance.pool.begin().await.map_err(|_| unavailable())?;
+        crate::database::check_session(&mut tx, &instance.domain)
+            .await
+            .map_err(|_| unavailable())?;
+        let (code, payload): (i32, Option<String>) =
+            sqlx::query_as("SELECT * FROM fedis.submit_report($1,$2,$3,$4,$5,$6)")
+                .bind(profile.digest.as_slice())
+                .bind(target)
+                .bind(statuses)
+                .bind(input.comment)
+                .bind(input.category.as_deref().unwrap_or("other"))
+                .bind(rules)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| unavailable())?;
+        match code {
+            200 => {
+                let report: Value = serde_json::from_str(&payload.ok_or_else(unavailable)?)
+                    .map_err(|_| unavailable())?;
+                tx.commit().await.map_err(|_| unavailable())?;
+                Ok(([(header::CACHE_CONTROL, "no-store")], Json(report)).into_response())
+            }
+            403 => Err(error(StatusCode::FORBIDDEN)),
+            404 => Err(error(StatusCode::NOT_FOUND)),
+            422 => Err(invalid()),
+            _ => Err(unavailable()),
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), submit)
+        .await
+        .map_err(|_| unavailable())?
+}

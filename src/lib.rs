@@ -132,7 +132,7 @@ async fn oauth_metadata(State(instance): State<Instance>) -> Discovery {
         "code_challenge_methods_supported": ["S256"],
         "prompt_values_supported": ["login"],
         // Only advertise scopes backed by protected resources.
-        "scopes_supported": ["read", "read:accounts","read:statuses","read:search","read:notifications","write:notifications","profile", "write:statuses", "write:follows","write:blocks","write:media", "write", "follow"]
+        "scopes_supported": ["read", "read:accounts","read:statuses","read:search","read:notifications","write:notifications","profile", "write:statuses", "write:follows","write:blocks","write:media","write:reports", "write", "follow"]
     })))
 }
 
@@ -344,6 +344,11 @@ pub async fn serve_with_factors(
         .route(
             "/.well-known/oauth-authorization-server",
             get(oauth_metadata).head(reject).fallback(reject),
+        )
+        .route(
+            "/api/v1/reports",
+            axum::routing::post(statuses::reports::create)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
             "/api/v1/statuses",

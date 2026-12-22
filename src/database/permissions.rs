@@ -31,6 +31,7 @@ fn evaluate(role: &str, action: &str, exception: Option<bool>) -> bool {
         | "edit_unlisted" => true,
         "edit_profile"
         | "manage_interactions"
+        | "submit_reports"
         | "manage_notifications"
         | "manage_follows"
         | "manage_blocks"

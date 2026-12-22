@@ -78,6 +78,26 @@ corresponding HTTP resources exist.
    the revision on each change. A reviewer may resolve a case without a
    sanction. Replaying a completed command must never repeat its effects.
 
+### Local submission
+
+Migration 0092 and `src/statuses/reports.rs` accept JSON and URL-encoded
+forms up to 16 KiB, with up to 20 distinct status IDs and 20 distinct
+rule IDs. Use decimal strings for IDs. Managers and owners can submit by
+default. The `submit_reports` override applies per membership. Report scope
+allows the visibility check without returning post content. A missing,
+blocked or suspended target, unavailable collection, or any unavailable
+or mismatched post fails the whole submission with 404. Fedis has no
+reportable collections yet. Forwarding requests return 422 until supported.
+
+Maintenance populates `fedis.report_rules` with current IDs, revisions and
+descriptions. Submission snapshots matching rules, the selected posts
+and their local media versions. For boosts this includes the accessible
+original. Only the submitted IDs appear in the response. Deleting a post leaves the case copy and
+durable renditions protected from retirement. Remote documents retain
+metadata only. Submission never fetches or pins disposable cache files.
+There is no case reader or expiry job yet. Future release of one case's
+`report_media` rows must leave every other case's pins intact.
+
 The [v5 admin API](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/api/v1/admin/reports_controller.rb#L37-L68)
 does not require a revision. For clients without one, read the current
 revision at request start and condition the write on it and a valid state

@@ -1,6 +1,7 @@
 pub(super) mod interactions;
 pub(super) mod lists;
 pub(super) mod polls;
+pub(super) mod reports;
 use crate::{
     Instance,
     posts::{self, Audience, Publication},
