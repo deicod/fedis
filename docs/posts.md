@@ -252,6 +252,24 @@ pages it filters out quoting posts and their boosts across pagination.
 Decisions take effect on subsequent reads. They do not generate edit
 events or federate quote metadata.
 
+### Remote quote requests in M7-06
+
+For a public post, `quoted_status_id` can also name an imported public
+Note. Publication queues a signed QuoteRequest to the author's personal
+inbox with the commentary as an inline Note. The request URI is the
+commentary URI plus `/quote-request`. Each post has one immutable target
+and one request. A delivery failure leaves the quote pending.
+
+Only a direct, verified inbox response from the target author can decide
+it. `fedis.record_quote_response(work)` matches the embedded request ID,
+local actor, target and instrument URI. Accept requires a same-origin
+authorization URI in `result`. Reject ends the request. A signed Delete
+must identify that QuoteAuthorization, its author and both post URIs.
+If Delete arrives first, remember the proof for this post so a delayed
+Accept cannot embed the withdrawn quote. All views use the same local
+read checks above. Deleting the commentary queues a Tombstone to the
+request destination even when the target author never followed the writer.
+
 ### Boosts in M7-03
 
 Use an empty `POST /api/v1/statuses/{id}/reblog` or `/unreblog` with

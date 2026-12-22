@@ -469,6 +469,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0061_reactions.sql")),
             false,
         ),
+        Migration::new(
+            62,
+            "quote_exchange".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0062_quote_exchange.sql")),
+            false,
+        ),
     ]
 }
 
@@ -647,6 +654,7 @@ mod tests {
                 ("team_invitations".into(), "fedis_migrator".into()),
                 ("user_tokens".into(), "fedis_migrator".into()),
                 ("users".into(), "fedis_migrator".into()),
+                ("withdrawn_proofs".into(), "fedis_migrator".into()),
             ]
         );
         let history: Vec<(i64, bool)> =
@@ -717,7 +725,8 @@ mod tests {
                 (58, true),
                 (59, true),
                 (60, true),
-                (61, true)
+                (61, true),
+                (62, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -742,6 +751,8 @@ mod tests {
             "SELECT * FROM fedis.live_target(1,1,1)",
             "DELETE FROM fedis.early_follow_undos",
             "DELETE FROM fedis.early_reaction_undos",
+            "DELETE FROM fedis.withdrawn_proofs",
+            "SELECT * FROM fedis.reaction_target(1,2,3)",
             "DELETE FROM fedis.announce_routes",
             "SELECT * FROM fedis.ready_deliveries",
             "SELECT * FROM fedis.like_messages",
