@@ -7,7 +7,15 @@ use axum::{
 
 pub(crate) fn change(kind: &'static str, adding: bool) -> MethodRouter<Instance> {
     post(
-        move |State(instance): State<Instance>, Path(raw): Path<String>, headers: HeaderMap| async move {
+        move |State(instance): State<Instance>,
+              Path(raw): Path<String>,
+              RawQuery(query): RawQuery,
+              headers: HeaderMap,
+              body: Bytes| async move {
+            // Never silently widen a requested audience.
+            if kind == "reblog" && (!body.is_empty() || query.is_some_and(|q| !q.is_empty())) {
+                return Err(error(StatusCode::UNPROCESSABLE_ENTITY));
+            }
             let profile = verification::profile(&instance, headers, &["write"]).await?;
             let forbidden = || error(StatusCode::FORBIDDEN);
             if !profile
@@ -26,21 +34,38 @@ pub(crate) fn change(kind: &'static str, adding: bool) -> MethodRouter<Instance>
                     .await
                     .map_err(|_| unavailable())?;
                 let digest = profile.digest.as_slice();
-                match sqlx::query_scalar::<_, Option<bool>>(
-                    "SELECT fedis.change_interaction($1,$2,$3,$4)",
-                )
-                .bind(digest)
-                .bind(id)
-                .bind(kind)
-                .bind(adding)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|_| unavailable())?
-                {
-                    None => return Err(forbidden()),
-                    Some(false) => return Err(missing()),
-                    Some(true) => {}
-                }
+                let id = if kind == "reblog" {
+                    match sqlx::query_scalar::<_, Option<i64>>(
+                        "SELECT fedis.change_boost($1,$2,$3)",
+                    )
+                    .bind(digest)
+                    .bind(id)
+                    .bind(adding)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|_| unavailable())?
+                    {
+                        None => return Err(forbidden()),
+                        Some(0) => return Err(missing()),
+                        Some(result) => result,
+                    }
+                } else {
+                    match sqlx::query_scalar::<_, Option<bool>>(
+                        "SELECT fedis.change_interaction($1,$2,$3,$4)",
+                    )
+                    .bind(digest)
+                    .bind(id)
+                    .bind(kind)
+                    .bind(adding)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|_| unavailable())?
+                    {
+                        None => return Err(forbidden()),
+                        Some(false) => return Err(missing()),
+                        Some(true) => id,
+                    }
+                };
                 let row = sqlx::query("SELECT * FROM fedis.status_lookup($1,$2)")
                     .bind(id)
                     .bind(digest)

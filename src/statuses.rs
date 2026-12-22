@@ -405,9 +405,6 @@ pub(crate) fn render(
         Audience::Followers | Audience::Limited => "private",
         Audience::Direct => "direct",
     });
-    if reader.is_some() {
-        status["reblogged"] = json!(false);
-    }
     Ok(Some(status))
 }
 
@@ -507,6 +504,50 @@ fn origin_filter(query: &str) -> Option<Option<&'static str>> {
     }
 }
 
+#[derive(Default)]
+struct BoostFilter {
+    exclude: bool,
+    seen: std::collections::HashSet<String>,
+}
+
+impl BoostFilter {
+    fn parse(query: &str) -> Option<Self> {
+        let mut exclude = None;
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            if key == "exclude_reblogs" {
+                if exclude.is_some() {
+                    return None;
+                }
+                exclude = Some(match value.as_ref() {
+                    "true" | "1" => true,
+                    "false" | "0" => false,
+                    _ => return None,
+                });
+            }
+        }
+        Some(Self {
+            exclude: exclude.unwrap_or_default(),
+            ..Self::default()
+        })
+    }
+
+    fn batch(
+        &mut self,
+        rows: &[sqlx::postgres::PgRow],
+        authenticated: bool,
+    ) -> Result<Vec<(crate::pagination::Cursor, Option<Value>)>, sqlx::Error> {
+        let mut items = render_batch(rows, authenticated)?;
+        for (_, item) in &mut items {
+            if let Some(id) = item.as_ref().and_then(|v| v["reblog"]["id"].as_str())
+                && (self.exclude || !self.seen.insert(id.to_owned()))
+            {
+                *item = None;
+            }
+        }
+        Ok(items)
+    }
+}
+
 async fn feed(
     instance: Instance,
     headers: HeaderMap,
@@ -528,6 +569,8 @@ async fn feed(
     let invalid = || error(StatusCode::BAD_REQUEST);
     let request = Request::parse(query).ok_or_else(invalid)?;
     let origin = origin_filter(query).ok_or_else(invalid)?;
+    let mut boosts = BoostFilter::parse(query).ok_or_else(invalid)?;
+    let exclude_boosts = boosts.exclude;
     let kind = origin.map(str::to_owned);
     let tag = hashtag.clone();
     let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
@@ -560,7 +603,7 @@ async fn feed(
                     .bind(tag.as_deref())
                     .fetch_all(&mut *conn)
                     .await?;
-                render_batch(&rows, digest.is_some())
+                boosts.batch(&rows, digest.is_some())
             })
             .await
             .map_err(|_| unavailable())
@@ -584,6 +627,11 @@ async fn feed(
     }
     if let Some(origin) = origin {
         endpoint.query_pairs_mut().append_pair(origin, "true");
+    }
+    if exclude_boosts {
+        endpoint
+            .query_pairs_mut()
+            .append_pair("exclude_reblogs", "true");
     }
     page_response(page, endpoint, false)
 }
@@ -613,6 +661,9 @@ pub(super) async fn personal(
             });
         }
     }
+    let mut boosts = BoostFilter::parse(query.as_deref().unwrap_or_default())
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST))?;
+    let exclude_boosts = boosts.exclude;
     let skip = exclude.unwrap_or(false);
     let request = Request::parse(query.as_deref().unwrap_or_default())
         .ok_or_else(|| error(StatusCode::BAD_REQUEST))?;
@@ -658,7 +709,7 @@ pub(super) async fn personal(
                     query = query.bind(skip);
                 }
                 let rows = query.fetch_all(&mut *conn).await?;
-                render_batch(&rows, true)
+                boosts.batch(&rows, true)
             })
             .await
             .map_err(|_| unavailable())?;
@@ -677,6 +728,11 @@ pub(super) async fn personal(
         endpoint
             .query_pairs_mut()
             .append_pair("exclude_replies", "true");
+    }
+    if exclude_boosts {
+        endpoint
+            .query_pairs_mut()
+            .append_pair("exclude_reblogs", "true");
     }
     page_response(page, endpoint, partial)
 }
