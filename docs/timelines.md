@@ -203,6 +203,27 @@ off lists. Membership in any exclusive list removes that author's posts
 from both prepared and pulled home candidates before pagination. It leaves
 other lists, profile reads and public discovery unchanged.
 
+### Hashtag feeds in M6-07
+
+Use `GET /api/v1/timelines/tag/{name}` without the leading hash. The
+public timeline's origin filters, pagination and access checks apply.
+Even a signed-in follower sees only public matches here.
+
+Migration 0053 backfills `post_tags` and refreshes it in the transaction
+that creates, edits or deletes a post. Extract from local source text or
+the sanitized remote Note body. Apply Unicode NFKC, case folding and NFC
+to both text and queries. A tag has 1–100 alphanumeric characters or
+underscores and includes a letter. Repeated forms share one row. This
+text subset does not parse ActivityPub tag metadata or decode HTML entities.
+Full-text search is separate.
+
+POST to `/api/v1/tags/{name}/follow` or `/api/v1/tags/{name}/unfollow`
+with `write`, `write:follows` or `follow` and the account's `manage_follows`
+permission. Both operations return the normalized name and following flag.
+Home reads current public matches for the account's tags, skips exclusive
+authors and unions IDs with all other sources before limiting the page.
+Following a tag grants no additional access to a post.
+
 ## PostgreSQL 19 experiment
 
 Run the [SQL script](experiments/timelines.sql) in a disposable, empty
