@@ -2,6 +2,7 @@ pub mod config;
 pub mod database;
 mod passkey;
 mod password;
+mod recovery;
 mod registration;
 pub mod session;
 mod team;
@@ -28,6 +29,7 @@ struct Instance {
     domain: String,
     passkeys: passkey::Service,
     passwords: password::Service,
+    recovery: recovery::Service,
     totp: totp::Service,
     registrations: registration::Limit,
     sessions: registration::Limit,
@@ -122,6 +124,10 @@ pub async fn serve_with_factors(
     let instance = get(discovery).head(reject).fallback(reject);
     let app = Router::new()
         .route(
+            "/recovery",
+            axum::routing::post(recovery::handle).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
             "/totp",
             axum::routing::post(totp::handle).layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
@@ -172,6 +178,7 @@ pub async fn serve_with_factors(
         .with_state(Instance {
             pool,
             passwords: Default::default(),
+            recovery: recovery::Service::new(mail.clone()),
             totp: totp::Service::new(key),
             passkeys: passkey::Service::new(&domain, mail)?,
             domain,
