@@ -184,6 +184,13 @@ pub async fn serve_with_factors(
             "/api/v1/accounts/verify_credentials",
             get(verification::account).head(reject).fallback(reject),
         )
+        .route(
+            "/oauth/userinfo",
+            get(verification::userinfo)
+                .post(verification::userinfo)
+                .head(reject)
+                .fallback(reject),
+        )
         .with_state(Instance {
             pool,
             passwords: Default::default(),

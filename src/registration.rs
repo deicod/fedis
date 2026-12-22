@@ -161,7 +161,10 @@ fn validate(input: &Value) -> Option<Application<'_>> {
 pub(super) fn scopes(requested: &str) -> Option<Vec<String>> {
     let mut scopes = vec![];
     for scope in requested.split(' ') {
-        if !matches!(scope, "read" | "write" | "profile" | "follow" | "push") {
+        if !matches!(
+            scope,
+            "read" | "read:accounts" | "write" | "profile" | "follow" | "push"
+        ) {
             return None;
         }
         if !scopes.iter().any(|s| s == scope) {
