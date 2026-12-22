@@ -231,6 +231,8 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
     if media_store.is_some() {
         queues.push("media");
     }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let mut cleanup = media::Cleanup::default();
     let mut active = JoinSet::new();
     let mut delay = 100u64;
     while !*shutdown.borrow() && shutdown.has_changed().is_ok() {
@@ -247,6 +249,13 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
                 .unwrap()
                 .map_err(|_| "worker task failed")?;
             continue;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(store) = &media_store
+            && cleanup.due()
+            && cleanup.run(&pool, &domain, store.clone()).await.is_err()
+        {
+            eprintln!("media cleanup failed");
         }
         // Spend at most one free slot on a short, lease-free live batch
         // before rotating through the leased queues.

@@ -83,7 +83,7 @@ bytes and queues `media` work keyed by draft ID. Failed transfers cancel
 the reservation before deleting staged files. If the commit outcome is
 unknown, keep any files whose reservation cannot be cancelled. Abandoned
 reservations expire after two minutes and are reclaimed on the next
-reservation. Orphan file reconciliation remains part of M7-18.
+reservation. The worker reconciles abandoned files as described below.
 
 ### Still image processing
 
@@ -110,8 +110,8 @@ After writing both PNGs, migration 0068 checks the leased job, live draft,
 version and source key in the completion transaction. A changed input
 reschedules the job. Storage and processor availability failures retry
 after 30 seconds. Invalid images and normalized files exceeding the local
-quota fail permanently. A committed result releases staged inputs. Cleanup
-after crashes or uncertain commits awaits reconciliation in M7-18.
+quota fail permanently. A committed result releases staged inputs. The worker also reconciles
+files after crashes or uncertain commits.
 Still images use generated previews.
 
 ### Audio processing
@@ -188,7 +188,7 @@ validates a replacement before the preview changes. Concurrent thumbnail
 changes can return 409. Metadata edits preserve the file version.
 Publication sets `media.post_id` while holding the media lock. Attached
 files leave draft reads and edits and reject DELETE. Retirement retains
-file references for M7-18 cleanup.
+file references until the worker collects them.
 
 Serialize [MediaAttachment](https://docs.joinmastodon.org/entities/MediaAttachment/)
 with a string ID and the [v5.0.4 fields](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/rest/media_attachment_serializer.rb#L8-L50).
@@ -307,8 +307,8 @@ and before serving any cached bytes. A timeout returns 503.
 Reserve up to 17 MiB per pending job against a separate 128 MiB cache.
 Limit it to 1,024 entries. Claims evict expired entries and then the
 earliest expiring copies under pressure. Successful results expire after
-one day. Eviction unlinks only cache keys. M7-18 still needs to reconcile
-orphans after cancellation, uncertain commits or failed unlinks.
+one day. Eviction unlinks only cache keys. The worker reconciles orphans
+after cancellation, uncertain commits or failed unlinks.
 
 Never redirect a client to the peer as a fallback. The first viewer
 waits for processing and the origin can observe the time of a cache miss.
@@ -341,6 +341,39 @@ hit rate, bytes downloaded, processing time and first-view latency on both
 - Evict remote copies in batches by age and total bytes. Retain the source
   record while its post exists. A miss can fail if the sender has removed
   the file. Cache pressure must never delete a durable local upload.
+
+### Filesystem cleanup
+
+Use a dedicated root for each database. Only run workers against the
+matching primary and storage. Stop all writers and workers during a restore.
+Migration 0076 makes retired rows the cleanup queue. Deleting a post also
+clears its attachment history and retires its media in the same transaction.
+Removing an attachment in an edit preserves all earlier revision references.
+
+Each configured x86-64 Linux worker checks every ten seconds when a slot is
+free. It expires up to 32 drafts, removes up to 32 unused file references
+and releases up to 64 detached durable keys. Pending media jobs, including
+scheduled retries, protect the draft and its inputs. Expiry waits for them.
+An explicit DELETE still revokes access immediately. Replaced durable previews
+enter `detached_media` under the same media lock.
+
+Before a backup, set `media.backup_hold` on the selected rows as the
+maintenance owner. Serialize backup runs. Acquire holds before taking the
+database snapshot, check that the required keys are still present and keep
+the pins until independent copies have been verified. For a full instance
+snapshot quiesce writes while pinning and capturing the recovery point.
+Use `media.evidence_hold` independently for retained evidence. Both flags
+protect normalized files, including detached previews, without granting
+read access. Inventory held keys in both `media_files` and `detached_media`.
+Raw inputs and remote cache files are transient. A hold arriving after
+cleanup commits cannot recover a released key.
+
+After commit, unlinking an already absent key succeeds. To recover interrupted
+deletions and abandoned writes, each pass also examines up to 64 directory
+entries. Only reconcile regular objects older than 24 hours. Recheck all
+references and defer local orphan removal while any upload reservation
+or media lease exists, and cache orphan removal during pending fetches.
+Under sustained activity orphan recovery may need a quiet interval.
 
 ## PostgreSQL 19 experiment
 

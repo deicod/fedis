@@ -5370,3 +5370,124 @@ async fn authorized_media_reads() {
     request("HEAD", preview, &owner, "", 404, "");
     request("GET", full, &owner, &cond, 404, "");
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn retire_media() {
+    use fedis::media::{Storage, Store};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, server, mut admin, [alice, _, _]) = local_accounts().await;
+    drop(server);
+    grant(&mut admin, alice, 1, "write").await;
+    let root = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let store = Store::open(root.path()).unwrap();
+    let write = |storage, n: u8| {
+        let file = store.write(storage, &[n; 10][..], 10).unwrap();
+        let path = root.path().join(file.key.as_str());
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        path
+    };
+    sqlx::query(
+        "INSERT INTO fedis.media(account_id,uploader,kind,state,created_at)
+        SELECT account_id,id,'image','ready',now()-interval '25 hours'
+        FROM fedis.account_memberships CROSS JOIN generate_series(1,5)
+        WHERE account_id=$1",
+    )
+    .bind(alice)
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    for n in 1..=5 {
+        let path = write(Storage::Durable, n);
+        sqlx::query("INSERT INTO fedis.media_files(object_key,media_id,version,rendition,byte_count,content_type)
+            VALUES($1,$2,1,'full',10,'image/png')")
+            .bind(path.file_name().unwrap().to_str().unwrap()).bind(n as i64)
+            .execute(&mut admin).await.unwrap();
+    }
+    sqlx::raw_sql(
+        "UPDATE fedis.media SET backup_hold=true WHERE id=4;
+        SELECT fedis.enqueue('media',3);
+        UPDATE fedis.jobs SET generation=1,lease_until=now()+interval '1 minute' WHERE kind='media';",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let mut racing = connect(&cluster.primary()).await.unwrap();
+    sqlx::raw_sql(
+        r#"BEGIN;
+        SELECT fedis.publish(token_digest,NULL,'body','',false,NULL,'public','{}',
+            attachments=>'[{"id":"1"}]') FROM fedis.user_tokens;
+        UPDATE fedis.media SET evidence_hold=true WHERE id=2;
+        SELECT fedis.finish_job(id,generation,3600) FROM fedis.jobs WHERE kind='media';
+        UPDATE fedis.media SET version=2 WHERE id=5;"#,
+    )
+    .execute(&mut racing)
+    .await
+    .unwrap();
+    let sweep = || sqlx::query_scalar::<_, String>("SELECT fedis.retire_media()");
+    assert!(sweep().fetch_all(&mut admin).await.unwrap().is_empty());
+    assert!(
+        sqlx::query_scalar::<_, String>("SELECT fedis.media_orphans(ARRAY['d'||repeat('0',64)])")
+            .fetch_all(&mut admin)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    sqlx::query("COMMIT").execute(&mut racing).await.unwrap();
+    // Removing the attachment keeps revision one. The retry remains queued.
+    sqlx::query("SELECT fedis.edit_status((SELECT post_id FROM fedis.media WHERE id=1),token_digest,'edit',NULL,'[]') FROM fedis.user_tokens")
+        .execute(&mut admin).await.unwrap();
+    let stale = write(Storage::Staging, 6);
+    let lost = write(Storage::Durable, 7);
+    let cache = write(Storage::Cache, 8);
+    let fresh = store.write(Storage::Durable, &b"x"[..], 1).unwrap();
+    let worker = configured(
+        &cluster.address(5432),
+        "one.test",
+        "worker",
+        &[("FEDIS_MEDIA_ROOT", root.path().to_str().unwrap())],
+    );
+    let deadline = Instant::now() + LIMIT;
+    while store.usage().unwrap().durable != 41 || stale.exists() || lost.exists() || cache.exists()
+    {
+        assert!(Instant::now() < deadline);
+        sleep(Duration::from_millis(20));
+    }
+    drop(worker);
+    assert!(root.path().join(fresh.key.as_str()).exists());
+    assert!(sweep().fetch_all(&mut admin).await.unwrap().is_empty());
+    use sqlx::Connection;
+    let mut restored = sqlx::PgConnection::connect_with(&cluster.standby())
+        .await
+        .unwrap();
+    let rows: Vec<(i64,String,i64,String)> = sqlx::query_as(
+        "SELECT id,object_key,byte_count,state FROM fedis.media JOIN fedis.media_files ON id=media_id ORDER BY id")
+        .fetch_all(&mut restored).await.unwrap();
+    assert_eq!(rows.len(), 4);
+    for (id, key, len, state) in rows {
+        assert_eq!(
+            state,
+            if matches!(id, 2 | 4) {
+                "retired"
+            } else {
+                "ready"
+            }
+        );
+        assert_eq!(
+            fs::read(root.path().join(key)).unwrap(),
+            vec![id as u8; len as usize]
+        );
+    }
+    sqlx::raw_sql("SELECT fedis.delete_status((SELECT post_id FROM fedis.media WHERE id=1),token_digest) FROM fedis.user_tokens;
+        UPDATE fedis.media SET evidence_hold=false, backup_hold=false;").execute(&mut admin).await.unwrap();
+    assert_eq!(sweep().fetch_all(&mut admin).await.unwrap().len(), 3);
+    assert!(sweep().fetch_all(&mut admin).await.unwrap().is_empty());
+}

@@ -193,3 +193,60 @@ pub(super) async fn run(
     .await;
     Ok(())
 }
+
+#[derive(Default)]
+pub(super) struct Cleanup {
+    next: Option<std::time::Instant>,
+    cursor: Option<rustix::fs::Dir>,
+}
+
+impl Cleanup {
+    pub(super) fn due(&self) -> bool {
+        self.next.is_none_or(|t| std::time::Instant::now() >= t)
+    }
+
+    pub(super) async fn run(
+        &mut self,
+        pool: &PgPool,
+        domain: &str,
+        store: Arc<Store>,
+    ) -> Result<(), sqlx::Error> {
+        self.next = Some(std::time::Instant::now() + std::time::Duration::from_secs(10));
+        let cursor = self.cursor.take();
+        let reader = store.clone();
+        let (cursor, candidates) = tokio::task::spawn_blocking(move || reader.scan(cursor))
+            .await
+            .map_err(std::io::Error::other)??;
+        self.cursor = cursor;
+        let mut conn = pool.acquire().await?;
+        crate::database::check_session(&mut conn, domain)
+            .await
+            .map_err(|e| sqlx::Error::Protocol(e.into()))?;
+        let mut keys: Vec<String> = sqlx::query_scalar("SELECT fedis.media_orphans($1)")
+            .bind(candidates)
+            .fetch_all(&mut *conn)
+            .await?;
+        // Wait for autocommit before unlink. An interrupted or failed
+        // unlink will be picked up again by a subsequent directory pass.
+        keys.extend(
+            sqlx::query_scalar::<_, String>("SELECT fedis.retire_media()")
+                .fetch_all(&mut *conn)
+                .await?,
+        );
+        drop(conn);
+        tokio::task::spawn_blocking(move || {
+            let mut result = Ok(());
+            for value in keys {
+                if let Some(key) = Key::parse(&value)
+                    && let Err(error) = store.delete(&key)
+                {
+                    result = Err(error);
+                }
+            }
+            result
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        Ok(())
+    }
+}
