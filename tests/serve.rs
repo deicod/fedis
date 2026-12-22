@@ -2491,3 +2491,119 @@ async fn incoming_follows() {
     assert!(!receive(&mut db, &follow(6), LOCAL).await);
     assert_eq!(active().fetch_optional(&mut db).await.unwrap(), None);
 }
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19, Redis and Mastodon v5.0.4, and free port 8080"]
+async fn remote_note() -> Result<(), sqlx::Error> {
+    use serde_json::Value;
+    use status_http::read;
+    let output = Command::new("bash")
+        .args(["docs/experiments/mastodon-create.sh", "publish"])
+        .stderr(Stdio::inherit())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let mut doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let actor = doc["actor"].as_str().unwrap().to_owned();
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, _server, mut db, [_, bob, carol]) = local_accounts().await;
+    let pool = sqlx::PgPool::connect_with(cluster.primary().username("fedis_runtime")).await?;
+    grant(&mut db, bob, 4, "read").await;
+    grant(&mut db, carol, 5, "read").await;
+    let alice: i64 = sqlx::query_scalar(
+        "SELECT fedis.cache_actor($1,'alice','peer.test','key','pem',$1 || '/inbox',NULL)",
+    )
+    .bind(&actor)
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query("INSERT INTO fedis.local_follows(follower, followed, active) VALUES($1,$2,true)")
+        .bind(bob)
+        .bind(alice)
+        .execute(&mut db)
+        .await?;
+    // Start at the authenticated inbox boundary, as in the follow tests.
+    let mut inbox = connect(&cluster.primary()).await.unwrap();
+    let mut deliver = async |doc: &Value, path: &str| {
+        let work: i64 = sqlx::query_scalar(
+            "INSERT INTO fedis.inbox(sender,key_id,target,body)
+             VALUES($1,'key',$2,$3) RETURNING id",
+        )
+        .bind(&actor)
+        .bind(format!("https://one.test{path}/inbox"))
+        .bind(doc.to_string().into_bytes())
+        .fetch_one(&mut inbox)
+        .await?;
+        sqlx::query_scalar::<_, Option<i64>>("SELECT fedis.import_note($1)")
+            .bind(work)
+            .fetch_one(&pool)
+            .await
+    };
+
+    let original = doc.clone();
+    let post = deliver(&doc, "").await?.unwrap();
+    assert_eq!(deliver(&doc, "/users/bob").await?, Some(post));
+    let id = post.to_string();
+    let status = read(&id, 4, 200);
+    assert_eq!(status["visibility"], "private");
+    assert_eq!(status["uri"], doc["object"]["id"]);
+    assert!(!status["uri"].as_str().unwrap().ends_with(&id));
+    assert_eq!(status["content"], "<p>a &lt; b</p>");
+    let history = format!("{id}/history");
+    let versions = read(&history, 4, 200);
+    assert_eq!(versions.as_array().unwrap().len(), 1);
+    assert_eq!(versions[0]["content"], status["content"]);
+    read(&id, 5, 404);
+    read(&history, 5, 404);
+
+    doc["object"]["content"] = "<p><a href='javascript:x'>@carol</a><img onerror=x><</p>".into();
+    assert_eq!(deliver(&doc, "").await?, None);
+    doc["id"] = format!("{actor}/create/2").into();
+    doc["object"]["id"] = format!("{actor}/notes/2#n").into();
+    doc["object"]["to"] = "https://one.test/users/bob".into();
+    assert_eq!(deliver(&doc, "").await?, None);
+    doc["to"] = doc["object"]["to"].clone();
+    let direct = deliver(&doc, "").await?.unwrap().to_string();
+    let status = read(&direct, 4, 200);
+    assert_eq!(status["visibility"], "direct");
+    assert_eq!(status["content"], "<p>@carol&lt;</p>");
+    read(&direct, 5, 404);
+    read(&format!("{direct}/history"), 5, 404);
+
+    let mut invalid = doc.clone();
+    invalid["object"]["attributedTo"] = "https://peer.test/users/other".into();
+    assert_eq!(deliver(&invalid, "").await?, None);
+    invalid["object"]["attributedTo"] = actor.clone().into();
+    invalid["id"] = format!("{actor}/create/3").into();
+    invalid["object"]["id"] = "https://one.test/notes/3".into();
+    assert_eq!(deliver(&invalid, "").await?, None);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.posts WHERE source_text IS NULL")
+            .fetch_one(&mut db)
+            .await?,
+        2
+    );
+    sqlx::query("DELETE FROM fedis.local_follows")
+        .execute(&mut db)
+        .await?;
+    read(&id, 4, 404);
+    read(&history, 4, 404);
+    sqlx::query(
+        "UPDATE fedis.posts SET deleted_at=now(),version=2,url=NULL,published_at=NULL,
+                 received_at=NULL,content_html=NULL,spoiler_text=NULL,sensitive=NULL,audience=NULL
+                 WHERE id=$1",
+    )
+    .bind(post)
+    .execute(&mut db)
+    .await?;
+    assert_eq!(deliver(&original, "/users/carol").await?, None);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM fedis.incoming_recipients WHERE recipient=$1"
+        )
+        .bind(carol)
+        .fetch_one(&mut db)
+        .await?,
+        0
+    );
+    Ok(())
+}

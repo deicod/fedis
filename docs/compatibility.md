@@ -363,6 +363,20 @@ follow also returned 404. This fixture starts with a stored Follow and
 replays captured bodies after the reader's HTTP authentication boundary.
 Live two-server HTTP exchange remains open.
 
+#### M5-18 Reference publication to Fedis
+
+On the Fedis `e207ddc` base with M5-18, run
+`cargo test --locked --test serve remote_note -- --ignored` with the
+same images as M5-17 and port 8080 free. The [isolated publisher](experiments/mastodon-create.sh)
+approved Bob's request to locked Alice and serialized her private post
+with Mastodon v5.0.4's CreateNoteSerializer. The [Fedis test](../tests/serve.rs)
+seeded the accepted follow and replayed the body at the authenticated
+inbox boundary, once shared and once personal. Both returned one local
+ID. Bob saw the private post and a single history entry over HTTP.
+Carol received 404 for both, as did Bob after unfollowing. In a separate
+direct Note, an HTML mention of Carol granted her no access. This tests
+import and REST reads. Live signed exchange remains open.
+
 ### Outgoing HTTP signatures
 
 On the Fedis `cfb9cd7` base with M5-08a, run
