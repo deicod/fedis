@@ -31,7 +31,8 @@ Keep public signup closed. App registration creates no user. Use the
 [team role defaults](accounts.md#role-defaults) only after authentication.
 The [passkey and team endpoints](#m3-08-passkeys) implement part of this table.
 Password [staging and verification](#m3-09-passwords) support
-[authenticator apps](#m3-10-authenticator-apps). Recovery and grant workflows remain planned.
+[authenticator apps](#m3-10-authenticator-apps) and
+[security keys](#m3-10a-security-keys). Recovery and grant workflows remain planned.
 
 | Transition | Required proof | Result and invalidation |
 | --- | --- | --- |
@@ -198,8 +199,8 @@ Hardware authenticators and production mail have not been tested.
 Use protected JSON `POST /password` with the session cookie, origin and CSRF
 header used for passkeys. The `stage` action takes `password` and returns
 204 only after checking fresh passkey authentication before and after the
-hash. It writes only `staged_password`. Only authenticator app confirmation
-promotes it so far. Future removal of the last second factor must clear
+hash. It writes only `staged_password`. Authenticator app or security key
+confirmation promotes it. Future removal of the last second factor must clear
 the active hash.
 
 From a signed-out session, `verify` takes `email` and `password`. Incorrect,
@@ -242,6 +243,29 @@ Use the same protected JSON requests as for passwords.
 
 The endpoint allows 30 requests per peer IP and eight per identified user
 per fixed minute on each server. Synchronize clocks before testing.
+
+### M3-10a security keys
+
+Use protected JSON `POST /passkeys` with the same origin, CSRF header,
+cookie, rate limits and single-use challenges as [passkeys](#m3-08-passkeys).
+
+1. Stage a password after fresh passkey authentication. In the same session
+   send `{"action":"register_key"}`. Use the options for WebAuthn creation.
+2. Send `finish` with the registration credential. The response contains
+   assertion options. Obtain a signature from the new key and send `finish`
+   again with that assertion. Only this second step activates the staged
+   password and adds the key. It preserves any active TOTP seed and other
+   keys. Restaging cancels pending key enrollment.
+3. After password verification returns 202, send `{"action":"use_key"}`.
+   Obtain an assertion with one of the returned credentials and send
+   `finish`. Success returns 204 and rotates the cookie. Verifying the
+   password again invalidates any outstanding assertion challenge.
+
+Security keys share the ten-credential cap and unique ID namespace with
+passkeys. WebAuthn requests preferred user verification for these keys.
+A touch can suffice after password verification. Even a verified assertion
+from a credential registered this way cannot sign in by itself. Tests use
+a software authenticator. Physical keys remain untested.
 
 ## Mastodon 5 client contract
 
