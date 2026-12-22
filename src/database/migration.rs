@@ -278,6 +278,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0034_actor_keys.sql")),
             false,
         ),
+        Migration::new(
+            35,
+            "remote actors".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0035_remote_actors.sql")),
+            false,
+        ),
     ]
 }
 
@@ -423,6 +430,7 @@ mod tests {
                 ("provisioning_history".into(), "fedis_migrator".into()),
                 ("publish_keys".into(), "fedis_migrator".into()),
                 ("recovery_interactions".into(), "fedis_migrator".into()),
+                ("remote_actors".into(), "fedis_migrator".into()),
                 ("team_invitations".into(), "fedis_migrator".into()),
                 ("user_tokens".into(), "fedis_migrator".into()),
                 ("users".into(), "fedis_migrator".into()),
@@ -469,7 +477,8 @@ mod tests {
                 (31, true),
                 (32, true),
                 (33, true),
-                (34, true)
+                (34, true),
+                (35, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -485,6 +494,7 @@ mod tests {
             "DELETE FROM fedis._sqlx_migrations",
             "SELECT * FROM fedis.reserve_account_id('https://one.test/a', 1)",
             "DELETE FROM fedis.account_ids",
+            "DELETE FROM fedis.remote_actors",
             "DELETE FROM fedis.jobs",
             "DELETE FROM fedis.post_events",
             "SELECT fedis.record_post_event(65536)",

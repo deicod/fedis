@@ -28,6 +28,7 @@ fn get() -> Request {
 
 #[derive(Default)]
 struct Log {
+    documents: Mutex<std::collections::HashMap<String, (&'static str, serde_json::Value)>>,
     dials: Mutex<Vec<SocketAddr>>,
     requests: Mutex<Vec<http::Request<Bytes>>>,
     stalled: Notify,
@@ -108,12 +109,19 @@ async fn respond(
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     let (parts, body) = request.into_parts();
     let path = parts.uri.path().to_owned();
+    let target = parts.uri.to_string();
     let body = body.collect().await.unwrap().to_bytes();
     log.requests
         .lock()
         .unwrap()
         .push(http::Request::from_parts(parts, body));
     let mut response = Response::builder();
+    if let Some((media, body)) = log.documents.lock().unwrap().get(&target) {
+        return Ok(response
+            .header(header::CONTENT_TYPE, *media)
+            .body(Full::new(body.to_string().into()))
+            .unwrap());
+    }
     let body = match path.as_str() {
         "/redirect" | "/private" | "/downgrade" | "/loop" | "/relative" => {
             let location = match path.as_str() {
@@ -445,4 +453,152 @@ async fn cancelled_lookup_holds_capacity_until_blocking_work_finishes() {
     .await
     .unwrap();
     assert!(fixture.log.dials.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
+async fn remote_identity() {
+    use crate::{
+        database::{connect, migrate},
+        support::Cluster,
+    };
+    use discovery::{Error::Invalid, resolve};
+    use serde_json::json;
+    let cluster = Cluster::start(19);
+    let mut admin = connect(&cluster.primary()).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE ROLE fedis_migrator LOGIN;
+        CREATE ROLE fedis_runtime LOGIN;
+        CREATE ROLE fedis_operator NOLOGIN;
+        CREATE SCHEMA fedis AUTHORIZATION fedis_migrator;",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    migrate(&cluster.primary().username("fedis_migrator"), "local.test")
+        .await
+        .unwrap();
+    let pool = sqlx::PgPool::connect_with(cluster.primary().username("fedis_runtime"))
+        .await
+        .unwrap();
+    let fixture = Fixture::start().await;
+    let transport = &fixture.transport;
+    let put = |target: &str, media, doc| {
+        fixture
+            .log
+            .documents
+            .lock()
+            .unwrap()
+            .insert(target.to_owned(), (media, doc));
+    };
+    let sign = |_: &Url, accept: &str| {
+        let mut h = HeaderMap::new();
+        h.insert(header::ACCEPT, accept.parse().unwrap());
+        h.insert("signature", HeaderValue::from_static("test-only"));
+        Ok(h)
+    };
+    let lookup = || resolve(&pool, transport, "alias@next.test", sign);
+    let alias = "/.well-known/webfinger?resource=acct%3Aalias%40next.test";
+    let canonical = "/.well-known/webfinger?resource=acct%3Ajo%40peer.test";
+    let record = |id: &str| {
+        json!({"subject":"acct:jo@peer.test","links":[
+            {"rel":"self","type":"text/html","href":"https://peer.test/profile"},
+            {"rel":"self","type":"application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\"","href":id},
+            {"rel":"self","type":"application/json","href":"https://peer.test/wrong"}
+        ]})
+    };
+    let pem = String::from_utf8(
+        openssl::rsa::Rsa::generate(2048)
+            .unwrap()
+            .public_key_to_pem()
+            .unwrap(),
+    )
+    .unwrap();
+    let actor = |id: &str| {
+        json!({"id":id,"type":["Person","Other"],"preferredUsername":"Jo",
+      "inbox":"https://peer.test/inbox/jo","endpoints":{"sharedInbox":"https://peer.test/inbox"},
+      "publicKey":{"id":format!("{id}#key"),"owner":id,"publicKeyPem":pem}})
+    };
+    let first = "https://peer.test/users/jo";
+    let second = "https://peer.test/actor?id=92";
+    let jrd = "application/jrd+json";
+    let ap = "application/activity+json";
+    assert_eq!(
+        resolve(&pool, transport, "jo@local.test", sign).await,
+        Err(Invalid)
+    );
+    assert!(fixture.log.requests.lock().unwrap().is_empty());
+    put(alias, jrd, record(first));
+    put(canonical, jrd, record(second));
+    assert_eq!(lookup().await, Err(Invalid));
+    put(canonical, jrd, record(first));
+    assert_eq!(
+        resolve(
+            &pool,
+            transport,
+            "jo@peer.test",
+            |_, _| Ok(HeaderMap::new())
+        )
+        .await,
+        Err(discovery::Error::Signing)
+    );
+    for field in [
+        "/inbox",
+        "/publicKey/owner",
+        "/publicKey/id",
+        "/publicKey/publicKeyPem",
+        "/preferredUsername",
+        "/id",
+        "/endpoints/sharedInbox",
+    ] {
+        let mut doc = actor(first);
+        *doc.pointer_mut(field).unwrap() = json!("https://next.test/evil");
+        put("/users/jo", ap, doc);
+        assert_eq!(lookup().await, Err(Invalid), "{field}");
+    }
+    let mut missing = actor(first);
+    missing.as_object_mut().unwrap().remove("inbox");
+    put("/users/jo", ap, missing);
+    assert_eq!(lookup().await, Err(Invalid));
+    put("/users/jo", ap, actor(first));
+    let old = lookup().await.unwrap();
+    assert_eq!(lookup().await.unwrap(), old);
+    sqlx::query(
+        "INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
+                     source_text,content_html,audience)
+                 VALUES(65536,$1,'https://peer.test/post','https://peer.test/post',
+                        now(),now(),'private','private','direct')",
+    )
+    .bind(old)
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO fedis.post_recipients VALUES (65536,$1,true)")
+        .bind(old)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    put(alias, jrd, record(second));
+    put(canonical, jrd, record(second));
+    let mut new_doc = actor(second);
+    new_doc["type"] = json!("Person");
+    put("/actor?id=92", ap, new_doc);
+    let new = lookup().await.unwrap();
+    assert_ne!(old, new);
+    let rows: Vec<(i64, Option<String>, String, bool)> = sqlx::query_as(
+        "SELECT a.account_id,a.handle,i.actor_uri,g.account_id IS NOT NULL
+         FROM fedis.remote_actors a JOIN fedis.account_ids i ON i.id=a.account_id
+         LEFT JOIN fedis.post_recipients g ON g.account_id=a.account_id ORDER BY a.handle NULLS FIRST",
+    )
+    .fetch_all(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (old, None, first.into(), true),
+            (new, Some("jo@peer.test".into()), second.into(), false)
+        ]
+    );
 }

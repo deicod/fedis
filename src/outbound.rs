@@ -1,5 +1,7 @@
 //! Shared HTTPS transport for federation. One new, pinned connection per hop.
 
+pub mod discovery;
+
 use crate::domain_policy::{Operation, Policy};
 use axum::{
     body::Bytes,

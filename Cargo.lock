@@ -920,6 +920,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "mime",
  "openssl",
  "passwords",
  "percent-encoding",

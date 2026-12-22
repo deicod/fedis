@@ -1,0 +1,266 @@
+//! Remote account discovery. No route or runtime signer is installed.
+use super::{Operation, Request, Transport};
+use axum::http::{HeaderMap, HeaderValue, header};
+use openssl::pkey::PKey;
+use serde::{Deserialize, de::DeserializeOwned};
+use url::Url;
+
+const PROFILE: &str = "https://www.w3.org/ns/activitystreams";
+const ACCEPT: &str = "application/activity+json, application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\"";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Invalid,
+    Transport(super::Error),
+    Database,
+    Signing,
+}
+
+#[derive(Deserialize)]
+struct Record {
+    subject: String,
+    links: Vec<Link>,
+}
+
+#[derive(Deserialize)]
+struct Link {
+    rel: String,
+    #[serde(rename = "type")]
+    media: Option<String>,
+    href: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Actor {
+    id: String,
+    r#type: Types,
+    preferred_username: String,
+    public_key: Key,
+    inbox: String,
+    endpoints: Option<Endpoints>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Types {
+    One(String),
+    Many(Vec<String>),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Endpoints {
+    shared_inbox: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Key {
+    id: String,
+    owner: String,
+    public_key_pem: String,
+}
+
+fn activity(media: &mime::Mime) -> bool {
+    media.essence_str() == "application/activity+json"
+        || (media.essence_str() == "application/ld+json"
+            && media
+                .get_param("profile")
+                .is_some_and(|p| p.as_str() == PROFILE))
+}
+
+fn account<'a>(address: &'a str, local: &str) -> Result<(&'a str, &'a str), Error> {
+    let (name, host) = address.split_once('@').ok_or(Error::Invalid)?;
+    if !(1..=64).contains(&name.len())
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        || !crate::config::canonical_host(host)
+        || host == local
+    {
+        return Err(Error::Invalid);
+    }
+    Ok((name, host))
+}
+
+fn endpoint(raw: &str) -> Result<Url, Error> {
+    let u = Url::parse(raw).map_err(|_| Error::Invalid)?;
+    if raw.len() > 2048
+        || u.as_str() != raw
+        || u.fragment().is_some()
+        || u.port() == Some(0)
+        || u.scheme() != "https"
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || !u.domain().is_some_and(crate::config::canonical_host)
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(u)
+}
+
+async fn read<T: DeserializeOwned>(
+    transport: &Transport,
+    url: &Url,
+    request: Request,
+) -> Result<T, Error> {
+    let finger = matches!(request, Request::Get { .. });
+    let response = transport
+        .send(url, Operation::Federation, url, request)
+        .await
+        .map_err(Error::Transport)?;
+    let mut values = response.headers().get_all(header::CONTENT_TYPE).iter();
+    let media = values
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<mime::Mime>().ok())
+        .ok_or(Error::Invalid)?;
+    let supported = if finger {
+        matches!(
+            media.essence_str(),
+            "application/jrd+json" | "application/json"
+        )
+    } else {
+        activity(&media)
+    };
+    if response.status() != 200 || values.next().is_some() || !supported {
+        return Err(Error::Invalid);
+    }
+    serde_json::from_slice(response.body()).map_err(|_| Error::Invalid)
+}
+
+async fn finger(
+    transport: &Transport,
+    address: &str,
+    local: &str,
+) -> Result<(String, String), Error> {
+    let (_, host) = account(address, local)?;
+    let mut url =
+        Url::parse(&format!("https://{host}/.well-known/webfinger")).map_err(|_| Error::Invalid)?;
+    url.query_pairs_mut()
+        .append_pair("resource", &format!("acct:{address}"));
+    let record: Record = read(
+        transport,
+        &url,
+        Request::Get {
+            accept: HeaderValue::from_static("application/jrd+json, application/json"),
+        },
+    )
+    .await?;
+    let canonical = record.subject.strip_prefix("acct:").ok_or(Error::Invalid)?;
+    let mut links = record.links.into_iter().filter(|l| {
+        l.rel == "self"
+            && l.media
+                .as_ref()
+                .and_then(|s| s.parse().ok())
+                .as_ref()
+                .is_some_and(activity)
+    });
+    let href = links.next().and_then(|l| l.href).ok_or(Error::Invalid)?;
+    if links.any(|l| l.href.as_ref() != Some(&href)) {
+        return Err(Error::Invalid);
+    }
+    Ok((canonical.to_owned(), href))
+}
+
+impl Actor {
+    fn validate(&self, url: &Url, name: &str, transport: &Transport) -> Result<String, Error> {
+        let types = match &self.r#type {
+            Types::One(t) => std::slice::from_ref(t),
+            Types::Many(ts) => ts,
+        };
+        let key = &self.public_key;
+        if !types.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "Person" | "Service" | "Group" | "Organization" | "Application"
+            )
+        }) || self.id != url.as_str()
+            || !self.preferred_username.eq_ignore_ascii_case(name)
+            || key.owner != self.id
+            || key.id.len() > 2304
+            || !key
+                .id
+                .strip_prefix(&self.id)
+                .and_then(|s| s.strip_prefix('#'))
+                .is_some_and(|s| !s.is_empty())
+            || Url::parse(&key.id)
+                .ok()
+                .is_none_or(|u| u.as_str() != key.id)
+            || key.public_key_pem.len() > 4096
+        {
+            return Err(Error::Invalid);
+        }
+        let public =
+            PKey::public_key_from_pem(key.public_key_pem.as_bytes()).map_err(|_| Error::Invalid)?;
+        if public.rsa().is_err() || !(2048..=8192).contains(&public.bits()) {
+            return Err(Error::Invalid);
+        }
+        let policy = transport
+            .policy
+            .try_read()
+            .map_err(|_| Error::Transport(super::Error::Busy))?;
+        for raw in [Some(self.inbox.as_str()), self.shared()]
+            .into_iter()
+            .flatten()
+        {
+            let dest = endpoint(raw)?;
+            if dest.origin() != url.origin()
+                || policy.check(url, &dest, Operation::Federation).is_err()
+            {
+                return Err(Error::Invalid);
+            }
+        }
+        // Cache only the parsed public key, discarding any extra PEM blocks.
+        String::from_utf8(public.public_key_to_pem().map_err(|_| Error::Invalid)?)
+            .map_err(|_| Error::Invalid)
+    }
+
+    fn shared(&self) -> Option<&str> {
+        self.endpoints.as_ref()?.shared_inbox.as_deref()
+    }
+}
+
+/// Resolve name@host and return its stable account ID. The caller must sign
+/// the exact actor GET including the supplied Accept value. No unsigned fallback.
+pub async fn resolve(
+    pool: &sqlx::PgPool,
+    transport: &Transport,
+    address: &str,
+    sign: impl FnOnce(&Url, &str) -> Result<HeaderMap, Error>,
+) -> Result<i64, Error> {
+    let local: String = sqlx::query_scalar("SELECT domain FROM fedis.instance WHERE singleton")
+        .fetch_one(pool)
+        .await
+        .map_err(|_| Error::Database)?;
+    let (canonical, href) = finger(transport, address, &local).await?;
+    let (name, host) = account(&canonical, &local)?;
+    let url = endpoint(&href)?;
+    if url.domain() != Some(host) || url.port().is_some() {
+        return Err(Error::Invalid);
+    }
+    if canonical != address
+        && finger(transport, &canonical, &local).await? != (canonical.clone(), href)
+    {
+        return Err(Error::Invalid);
+    }
+    let headers = sign(&url, ACCEPT)?;
+    if !headers.contains_key("signature") || headers.get(header::ACCEPT).is_none_or(|v| v != ACCEPT)
+    {
+        return Err(Error::Signing);
+    }
+    let actor: Actor = read(transport, &url, Request::SignedGet { headers }).await?;
+    let pem = actor.validate(&url, name, transport)?;
+    sqlx::query_scalar("SELECT fedis.cache_actor($1,$2,$3,$4,$5,$6,$7)")
+        .bind(&actor.id)
+        .bind(&actor.preferred_username)
+        .bind(host)
+        .bind(&actor.public_key.id)
+        .bind(pem)
+        .bind(&actor.inbox)
+        .bind(actor.shared())
+        .fetch_one(pool)
+        .await
+        .map_err(|_| Error::Database)
+}

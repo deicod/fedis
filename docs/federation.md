@@ -54,6 +54,22 @@ single-type and [multiple-type actor fixtures](https://github.com/mastodon/masto
 resolve to the same `Person`, key owner and inboxes. Reject an actor with
 [no individual inbox](https://github.com/mastodon/mastodon/blob/v5.0.4/app/services/activitypub/process_account_service.rb#L22-L25).
 
+For remote discovery, `outbound::discovery::resolve` accepts a
+`name@host` and returns the reserved numeric account ID. If the subject
+changes, require the canonical WebFinger record to agree on both subject
+and full actor URI. Reject conflicting ActivityPub links. Initially require
+canonical HTTPS actor URLs on the account domain at the default port,
+same-origin inboxes and one actor-owned RSA public key identified by a
+fragment on the actor URL. Keep paths and query strings intact. Delegated
+actor hosts and cross-origin inboxes remain unsupported.
+
+Migration 0035 stores the current handle, public key and inboxes in
+`fedis.remote_actors`. Handle reassignment clears the old lookup while
+keeping the previous account and its grants bound to the original URI.
+Suspended and retired accounts cannot be revived by refreshing a document.
+The caller supplies headers for a signed actor GET. Only the isolated
+test transport has a caller until signed reads are implemented.
+
 ## Receiving an activity
 
 Consider Jo editing a remote note that Alex follows. The HTTP signature
