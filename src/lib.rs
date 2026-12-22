@@ -346,6 +346,18 @@ pub async fn serve_with_factors(
             get(oauth_metadata).head(reject).fallback(reject),
         )
         .route(
+            "/api/v1/admin/reports/{id}",
+            get(statuses::reports::show).head(reject),
+        )
+        .route(
+            "/api/v1/admin/reports/{id}/evidence/{post}",
+            get(statuses::reports::evidence).head(reject),
+        )
+        .route(
+            "/api/v1/admin/reports/{id}/{command}",
+            axum::routing::post(statuses::reports::change),
+        )
+        .route(
             "/api/v1/reports",
             axum::routing::post(statuses::reports::create)
                 .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),

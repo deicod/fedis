@@ -95,8 +95,36 @@ and their local media versions. For boosts this includes the accessible
 original. Only the submitted IDs appear in the response. Deleting a post leaves the case copy and
 durable renditions protected from retirement. Remote documents retain
 metadata only. Submission never fetches or pins disposable cache files.
-There is no case reader or expiry job yet. Future release of one case's
+Future release of one case's
 `report_media` rows must leave every other case's pins intact.
+
+### Case review
+
+Use a staff bearer token with the corresponding admin scope and a grant
+for the reported account. `GET /api/v1/admin/reports/{id}` requires
+`read_report`. It returns case details and selected post IDs without
+reporter, membership or reviewer identities. Treat comments as sensitive
+untrusted input. Append `/evidence/{post_id}` for a separate, logged
+inspection of one saved revision and media metadata. No file URLs or
+general visibility grants are issued. Unknown cases and missing target
+grants both return 404.
+
+POST to the same case path with one of these suffixes.
+
+- `/assign_to_self` claims an unassigned open case. `/unassign` releases an
+  assigned open case. Both require `assign_report`.
+- `/resolve` closes an open case without sanction. `/reopen` restores a
+  closed case. Both require `resolve_report` and preserve assignment.
+  Open cases hold evidence indefinitely. Resolution sets a minimum
+  30-day hold. Reopening clears the deadline. No expiry job runs yet.
+  Future cleanup must lock and recheck the case and pending appeals.
+
+Send the displayed revision in `X-Report-Revision` on writes. Stale or
+invalid transitions return 409. Successful writes return only case ID,
+revision, resolution and assignment flags and resolution time. Each
+successful operation commits a case-linked event indexed under the
+reviewing user before responding. Evidence reads record the post ID.
+Case listing and category changes are outside this interface.
 
 The [v5 admin API](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/api/v1/admin/reports_controller.rb#L37-L68)
 does not require a revision. For clients without one, read the current
