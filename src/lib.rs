@@ -211,7 +211,25 @@ pub async fn serve_with_factors(
             "/api/v1/accounts/{id}/statuses",
             get(statuses::account).head(reject),
         )
-        .route("/api/v1/timelines/home", get(statuses::home).head(reject))
+        .route(
+            "/api/v1/lists",
+            axum::routing::post(statuses::lists::change)
+                .layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
+        .route(
+            "/api/v1/lists/{id}/accounts",
+            axum::routing::post(statuses::lists::change)
+                .delete(statuses::lists::change)
+                .layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
+        .route(
+            "/api/v1/timelines/list/{id}",
+            get(statuses::personal).head(reject),
+        )
+        .route(
+            "/api/v1/timelines/home",
+            get(statuses::personal).head(reject),
+        )
         .route(
             "/api/v1/statuses/{id}",
             get(statuses::show)

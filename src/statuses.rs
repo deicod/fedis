@@ -1,3 +1,4 @@
+pub(super) mod lists;
 use crate::{
     Instance,
     posts::{self, Audience, Publication},
@@ -486,48 +487,71 @@ async fn feed(
     page_response(page, endpoint, false)
 }
 
-pub(super) async fn home(
+pub(super) async fn personal(
+    path: Option<axum::extract::Path<String>>,
     State(instance): State<Instance>,
     axum::extract::RawQuery(query): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
     use crate::pagination::{Cursor, Request};
     let profile = verification::profile(&instance, headers, &["read", "read:statuses"]).await?;
+    let list = path
+        .map(|axum::extract::Path(raw)| status_id(&raw).ok_or_else(|| error(StatusCode::NOT_FOUND)))
+        .transpose()?;
     let request = Request::parse(query.as_deref().unwrap_or_default())
         .ok_or_else(|| error(StatusCode::BAD_REQUEST))?;
     let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
     let load = async {
-        let mut conn = instance.pool.acquire().await.map_err(|_| ())?;
+        let mut conn = instance.pool.acquire().await.map_err(|_| unavailable())?;
         crate::database::check_session(&mut conn, &instance.domain)
             .await
-            .map_err(|_| ())?;
-        let partial: bool = sqlx::query_scalar("SELECT fedis.rebuild_home($1)")
-            .bind(profile.digest.as_slice())
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|_| ())?;
+            .map_err(|_| unavailable())?;
+        let partial: bool = if let Some(id) = list {
+            let owned: bool = sqlx::query_scalar("SELECT fedis.owns_list($1,$2)")
+                .bind(profile.digest.as_slice())
+                .bind(id)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|_| unavailable())?;
+            if !owned {
+                return Err(error(StatusCode::NOT_FOUND));
+            }
+            false
+        } else {
+            sqlx::query_scalar("SELECT fedis.rebuild_home($1)")
+                .bind(profile.digest.as_slice())
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|_| unavailable())?
+        };
         let page = request
             .page(async move |scan| {
-                let rows = sqlx::query("SELECT * FROM fedis.home_page($1,$2,$3,$4,$5)")
-                    .bind(profile.digest.as_slice())
-                    .bind(scan.above.map_or(0, Cursor::get))
-                    .bind(scan.below.map(Cursor::get))
-                    .bind(scan.ascending)
-                    .bind(scan.limit as i32)
-                    .fetch_all(&mut *conn)
-                    .await?;
+                let mut query = sqlx::query(if list.is_some() {
+                    "SELECT * FROM fedis.list_page($1,$2,$3,$4,$5,$6)"
+                } else {
+                    "SELECT * FROM fedis.home_page($1,$2,$3,$4,$5)"
+                })
+                .bind(profile.digest.as_slice())
+                .bind(scan.above.map_or(0, Cursor::get))
+                .bind(scan.below.map(Cursor::get))
+                .bind(scan.ascending)
+                .bind(scan.limit as i32);
+                if let Some(id) = list {
+                    query = query.bind(id);
+                }
+                let rows = query.fetch_all(&mut *conn).await?;
                 render_batch(&rows, true)
             })
             .await
-            .map_err(|_| ())?;
-        Ok::<_, ()>((page, partial))
+            .map_err(|_| unavailable())?;
+        Ok::<_, Response>((page, partial))
     };
     let (page, partial) = tokio::time::timeout(Duration::from_secs(3), load)
         .await
-        .map_err(|_| unavailable())?
-        .map_err(|_| unavailable())?;
+        .map_err(|_| unavailable())??;
+    let path = list.map_or_else(|| "home".to_owned(), |id| format!("list/{id}"));
     let endpoint = url::Url::parse(&format!(
-        "https://{}/api/v1/timelines/home",
+        "https://{}/api/v1/timelines/{path}",
         instance.domain
     ))
     .map_err(|_| unavailable())?;
