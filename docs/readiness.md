@@ -140,9 +140,9 @@ with [partial responses](compatibility.md#partial-response-support-in-c05c08).
   intentionally omit credentials. Web v5.0.4 registration returned 404
   and the simulated worker fell back to generic text. iOS `6891b7d`
   registered but required a missing token to decode. Android `4f503d6`
-  received 422. Forcing standard mode silently broadened `followed` to
-  `all`. Treat that path as unsupported and [test policy handling](tasks/m9.md#m9-22)
-  before [device checks](tasks/m9.md#m9-23).
+  received 422. Forcing standard mode now retains `followed` in the
+  [M9-22 fixture](tasks/m9.md#m9-22). Unmodified registration still
+  fails in that fixture. [Device checks](tasks/m9.md#m9-23) remain open.
 - [Private exchange](compatibility.md#m5-21-live-peer-exchange) matched
   Create replay, Update and Delete in both directions and layouts. The
   unrelated reader saw 404 at each probe. [Reaction cycles](compatibility.md#m7-05a-reaction-cycles)
