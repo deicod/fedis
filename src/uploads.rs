@@ -1,0 +1,345 @@
+use crate::{
+    Instance, database,
+    media::{Object, Storage, Store},
+    statuses::error,
+    verification,
+};
+use axum::{
+    Extension, Json,
+    body::{Body, Bytes},
+    extract::State,
+    http::{HeaderMap, StatusCode as Status, header},
+    response::{IntoResponse, Response},
+};
+use futures_util::StreamExt;
+use multer::{Constraints, Multipart, SizeLimit};
+use serde_json::json;
+use std::{
+    io::{self, Read},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    runtime::Handle,
+    sync::Semaphore,
+    time::{Instant, timeout, timeout_at},
+};
+
+const MAX: u64 = 8 * 1024 * 1024;
+const WIRE_MAX: u64 = MAX + 65536;
+const INVALID: Status = Status::UNPROCESSABLE_ENTITY;
+const BUSY: Status = Status::SERVICE_UNAVAILABLE;
+const LARGE: Status = Status::PAYLOAD_TOO_LARGE;
+
+#[derive(Clone)]
+pub(super) struct Service {
+    store: Option<Arc<Store>>,
+    slots: Arc<Semaphore>,
+}
+
+impl Service {
+    pub fn configured() -> io::Result<Self> {
+        let store = std::env::var_os("FEDIS_MEDIA_ROOT")
+            .map(|path| Store::open(path.as_ref()).map(Arc::new))
+            .transpose()?;
+        Ok(Self {
+            store,
+            slots: Arc::new(Semaphore::new(4)),
+        })
+    }
+}
+
+pub(super) async fn create(
+    State(instance): State<Instance>,
+    Extension(service): Extension<Service>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, Response> {
+    let profile =
+        verification::profile(&instance, headers.clone(), &["write", "write:media"]).await?;
+    let store = service.store.ok_or_else(|| error(BUSY))?;
+    let boundary = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| multer::parse_boundary(v).ok())
+        .filter(|s| {
+            (1..=70).contains(&s.len()) && headers.get_all(header::CONTENT_TYPE).iter().count() == 1
+        })
+        .ok_or_else(|| error(Status::BAD_REQUEST))?;
+    let slot = service.slots.try_acquire_owned().map_err(|_| error(BUSY))?;
+    // Own cleanup even if the request future is dropped on disconnect.
+    tokio::spawn(async move {
+        let _slot = slot;
+        upload(instance, store, profile.digest, body, boundary).await
+    })
+    .await
+    .map_err(|_| error(BUSY))?
+    .map_err(error)
+}
+
+fn database_error(e: sqlx::Error) -> Status {
+    if e.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501") {
+        Status::FORBIDDEN
+    } else {
+        BUSY
+    }
+}
+
+async fn connection(
+    instance: &Instance,
+) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>, Status> {
+    let mut conn = instance.pool.acquire().await.map_err(database_error)?;
+    database::check_session(&mut conn, &instance.domain)
+        .await
+        .map_err(|_| BUSY)?;
+    Ok(conn)
+}
+
+async fn upload(
+    instance: Instance,
+    store: Arc<Store>,
+    digest: [u8; 32],
+    body: Body,
+    boundary: String,
+) -> Result<Response, Status> {
+    let ticket = timeout(Duration::from_secs(3), async {
+        sqlx::query_scalar::<_, Option<String>>("SELECT fedis.reserve_media($1)")
+            .bind(digest.as_slice())
+            .fetch_one(&mut *connection(&instance).await?)
+            .await
+            .map_err(database_error)?
+            .ok_or(Status::INSUFFICIENT_STORAGE)
+    })
+    .await
+    .map_err(|_| BUSY)??;
+    let writer = store.clone();
+    let mut shutdown = instance.shutdown.clone();
+    let (draft, received) = tokio::task::spawn_blocking(move || {
+        let mut draft = Draft::default();
+        let mut transfer = Transfer {
+            deadline: Instant::now() + Duration::from_secs(60),
+            shutdown: &mut shutdown,
+        };
+        let result = transfer.receive(&writer, body, boundary, &mut draft);
+        (draft, result)
+    })
+    .await
+    .map_err(|_| BUSY)?;
+    let result = match received {
+        Ok(()) => timeout(
+            Duration::from_secs(3),
+            draft.commit(&instance, &digest, &ticket),
+        )
+        .await
+        .unwrap_or(Err(BUSY)),
+        Err(status) => Err(status),
+    };
+    if result.is_err() {
+        // A lost commit acknowledgement must never delete referenced files.
+        let cancelled = timeout(Duration::from_secs(3), async {
+            sqlx::query_scalar::<_, bool>("SELECT fedis.cancel_media($1)")
+                .bind(ticket)
+                .fetch_one(&mut *connection(&instance).await?)
+                .await
+                .map_err(database_error)
+        })
+        .await;
+        if matches!(cancelled, Ok(Ok(true))) {
+            tokio::task::spawn_blocking(move || {
+                for object in [draft.file, draft.thumbnail].into_iter().flatten() {
+                    let _ = store.delete(&object.key);
+                }
+            })
+            .await
+            .map_err(|_| BUSY)?;
+        }
+    }
+    result
+}
+
+#[derive(Default)]
+struct Draft {
+    file: Option<Object>,
+    thumbnail: Option<Object>,
+    description: Option<String>,
+    focus: Option<(f64, f64)>,
+}
+
+impl Draft {
+    async fn commit(
+        &self,
+        instance: &Instance,
+        digest: &[u8],
+        ticket: &str,
+    ) -> Result<Response, Status> {
+        let file = self.file.as_ref().ok_or(INVALID)?;
+        let thumb = self.thumbnail.as_ref();
+        let id: i64 = sqlx::query_scalar("SELECT fedis.accept_media($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+            .bind(digest)
+            .bind(ticket)
+            .bind(file.key.as_str())
+            .bind(file.bytes as i64)
+            .bind(thumb.map(|o| o.key.as_str()))
+            .bind(thumb.map(|o| o.bytes as i64))
+            .bind(&self.description)
+            .bind(self.focus.map(|p| p.0))
+            .bind(self.focus.map(|p| p.1))
+            .fetch_one(&mut *connection(instance).await?)
+            .await
+            .map_err(database_error)?;
+        let meta = self.focus.map(|(x, y)| json!({"focus":{"x":x,"y":y}}));
+        let pending = json!({
+            "id": id.to_string(), "type": "unknown", "url": null, "preview_url": null,
+            "remote_url": null, "preview_remote_url": null, "text_url": null,
+            "meta": meta, "description": self.description, "blurhash": null
+        });
+        Ok((
+            Status::ACCEPTED,
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(pending),
+        )
+            .into_response())
+    }
+}
+
+struct Transfer<'a> {
+    deadline: Instant,
+    shutdown: &'a mut tokio::sync::watch::Receiver<()>,
+}
+
+impl Transfer<'_> {
+    fn wait<T>(&mut self, f: impl Future<Output = Result<T, multer::Error>>) -> Result<T, Status> {
+        if Instant::now() >= self.deadline {
+            return Err(Status::REQUEST_TIMEOUT);
+        }
+        let result = Handle::current().block_on(async {
+            tokio::select! {
+                _ = self.shutdown.changed() => Err(BUSY),
+                result = timeout_at(self.deadline, f) => result.map_err(|_| Status::REQUEST_TIMEOUT)
+            }
+        })?;
+        result.map_err(|e| match e {
+            multer::Error::StreamSizeExceeded { .. } | multer::Error::FieldSizeExceeded { .. } => {
+                LARGE
+            }
+            multer::Error::StreamReadFailed(e)
+                if e.downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::StorageFull) =>
+            {
+                LARGE
+            }
+            _ => INVALID,
+        })
+    }
+
+    fn receive(
+        &mut self,
+        store: &Store,
+        body: Body,
+        boundary: String,
+        draft: &mut Draft,
+    ) -> Result<(), Status> {
+        let limits = SizeLimit::new()
+            .for_field("description", 6000)
+            .for_field("focus", 128);
+        let mut remaining = MAX;
+        let mut wire = WIRE_MAX;
+        let stream = body.into_data_stream().fuse().map(|item| {
+            let data = item.map_err(|_| io::ErrorKind::UnexpectedEof)?;
+            wire = wire
+                .checked_sub(data.len() as u64)
+                .ok_or(io::ErrorKind::StorageFull)?;
+            Ok::<_, io::Error>(data)
+        });
+        tokio::pin!(stream);
+        let mut form = Multipart::with_constraints(
+            &mut stream,
+            boundary,
+            Constraints::new().size_limit(limits),
+        );
+        while let Some(field) = self.wait(form.next_field())? {
+            match field.name() {
+                Some("description") if draft.description.is_none() => {
+                    let data = self.wait(field.bytes())?;
+                    let text = std::str::from_utf8(&data).map_err(|_| INVALID)?;
+                    if text.contains('\0') || text.chars().count() > 1500 {
+                        return Err(INVALID);
+                    }
+                    draft.description = Some(text.to_owned());
+                }
+                Some("focus") if draft.focus.is_none() => {
+                    let data = self.wait(field.bytes())?;
+                    let (x, y) = std::str::from_utf8(&data)
+                        .ok()
+                        .and_then(|s| s.split_once(','))
+                        .ok_or(INVALID)?;
+                    let coordinate = |s: &str| {
+                        s.trim()
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|v| (-1.0..=1.0).contains(v))
+                            .ok_or(INVALID)
+                    };
+                    draft.focus = Some((coordinate(x)?, coordinate(y)?));
+                }
+                name => {
+                    let target = match name {
+                        Some("file") if draft.file.is_none() => &mut draft.file,
+                        Some("thumbnail") if draft.thumbnail.is_none() => &mut draft.thumbnail,
+                        _ => return Err(INVALID),
+                    };
+                    let mut reader = FieldReader {
+                        transfer: self,
+                        field,
+                        chunk: Bytes::new(),
+                        failure: None,
+                    };
+                    let object = store
+                        .write(Storage::Staging, &mut reader, remaining)
+                        .map_err(|e| {
+                            reader.failure.unwrap_or(match e.kind() {
+                                io::ErrorKind::StorageFull => LARGE,
+                                io::ErrorKind::UnexpectedEof => INVALID,
+                                _ => BUSY,
+                            })
+                        })?;
+                    remaining -= object.bytes;
+                    *target = Some(object);
+                }
+            }
+        }
+        drop(form);
+        // The multipart terminator may precede the end of HTTP framing.
+        self.wait(async {
+            while let Some(item) = stream.next().await {
+                item.map_err(|e| multer::Error::StreamReadFailed(Box::new(e)))?;
+            }
+            Ok(())
+        })
+    }
+}
+
+struct FieldReader<'a, 'b, 'c> {
+    transfer: &'a mut Transfer<'b>,
+    field: multer::Field<'c>,
+    chunk: Bytes,
+    failure: Option<Status>,
+}
+
+impl Read for FieldReader<'_, '_, '_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        while self.chunk.is_empty() {
+            match self.transfer.wait(self.field.chunk()) {
+                Ok(Some(chunk)) => self.chunk = chunk,
+                Ok(None) => return Ok(0),
+                Err(status) => {
+                    self.failure = Some(status);
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+            }
+        }
+        let count = out.len().min(self.chunk.len());
+        out[..count].copy_from_slice(&self.chunk.split_to(count));
+        Ok(count)
+    }
+}

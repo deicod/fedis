@@ -120,7 +120,7 @@ fn parse(media: &str, body: &[u8]) -> Option<Publication> {
     })
 }
 
-fn error(status: StatusCode) -> Response {
+pub(super) fn error(status: StatusCode) -> Response {
     let cache = [(header::CACHE_CONTROL, "no-store")];
 
     (
