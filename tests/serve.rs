@@ -1479,7 +1479,7 @@ async fn local_accounts() -> (Cluster, Server, sqlx::PgConnection, [i64; 3]) {
     let _server = serving(&cluster.address(5432), "one.test");
     register(
         "application/json",
-        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read read:statuses write follow write:follows write:blocks write:media write:statuses"}"#,
+        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read read:accounts read:statuses write follow write:follows write:blocks write:media write:statuses"}"#,
         200,
     );
     let mut ids = vec![];
@@ -5594,5 +5594,81 @@ async fn search_library() -> Result<(), sqlx::Error> {
         .execute(&mut admin)
         .await?;
     assert!(page(1, "both", "word", 40, 0).await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn directory_search() -> Result<(), sqlx::Error> {
+    use serde_json::json;
+    use status_http::send;
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, _server, mut admin, [alice, bob, _]) = local_accounts().await;
+    grant(&mut admin, alice, 1, "write").await;
+    grant(&mut admin, bob, 2, "write").await;
+    grant(&mut admin, alice, 3, "read").await;
+    grant(&mut admin, alice, 4, "read:accounts").await;
+    let lookup =
+        |q: &str, key, code| feed(&format!("/api/v1/accounts/lookup?acct={q}"), key, code).1;
+    let search = |q: &str, key, code| feed(&format!("/api/v1/accounts/search?q={q}"), key, code).1;
+    sqlx::raw_sql("UPDATE fedis.accounts SET display_name='Bob Café',bio='A musician' WHERE username='alice';
+        UPDATE fedis.accounts SET display_name='Bob',bio='A musician',discoverable=true WHERE username='carol';
+        SELECT fedis.cache_actor('https://peer.test/users/bob','Bob','peer.test','k','p','i',NULL)").execute(&mut admin).await?;
+    assert_eq!(lookup("@BOB@One.test", 0, 200)["id"], bob.to_string());
+    assert_eq!(lookup("bob@peer.test", 4, 200)["username"], "Bob");
+    lookup("bo", 0, 404);
+    lookup("bob", 1, 403);
+    search("bob", 0, 401);
+    search("bob", 1, 403);
+    search("bob&offset=1001", 3, 400);
+    search("bob&limit=0", 3, 400);
+    assert_eq!(search("BOB&limit=1", 4, 200)[0]["username"], "bob");
+    assert_eq!(
+        search("bob&limit=1&offset=1", 3, 200)[0]["username"],
+        "alice"
+    );
+    assert_eq!(search("bob+cafe%CC%81", 3, 200)[0]["username"], "alice");
+    assert_eq!(search("musician", 3, 200).as_array().unwrap().len(), 1);
+    assert_eq!(
+        search("bob@pe&resolve=true", 3, 200)[0]["acct"],
+        "bob@peer.test"
+    );
+    assert_eq!(search("bob&following=true", 3, 200), json!([]));
+    send(&format!("/api/v1/accounts/{bob}/follow"), 1, "", "follow");
+    assert_eq!(search("bo&following=true", 3, 200)[0]["username"], "bob");
+
+    let pool = sqlx::PgPool::connect_with(cluster.primary().username("fedis_runtime")).await?;
+    let tags = |key: Option<i32>, reviewed, offset: i32| {
+        sqlx::query_scalar::<_,String>(
+        "SELECT * FROM fedis.tag_page(sha256(lpad(to_hex($1::int),64,'0')::bytea),'#CAFÉ',$2,40,$3)")
+        .bind(key).bind(reviewed).bind(offset).fetch_all(&pool)
+    };
+    send(
+        "/api/v1/statuses",
+        2,
+        "status=%23Caf%C3%A9s+%23Caf%C3%A9&visibility=public",
+        "public",
+    );
+    assert_eq!(tags(None, false, 0).await?, ["café", "cafés"]);
+    send(
+        "/api/v1/statuses",
+        2,
+        "status=%23Caf%C3%A9a+%23Caf%C3%A9s&visibility=private",
+        "secret",
+    );
+    assert_eq!(tags(None, false, 0).await?, ["café", "cafés"]);
+    assert_eq!(tags(Some(3), false, 1).await?, ["cafés"]);
+    assert!(tags(Some(4), false, 0).await?.is_empty());
+    assert!(tags(None, true, 0).await?.is_empty());
+    sqlx::query("INSERT INTO fedis.tag_reviews VALUES ('café',false),('cafés',true)")
+        .execute(&mut admin)
+        .await?;
+    assert_eq!(tags(None, true, 0).await?, ["cafés"]);
+    assert_eq!(tags(None, false, 0).await?, ["cafés"]);
+    send(&format!("/api/v1/accounts/{alice}/block"), 2, "", "block");
+    lookup("bob", 3, 404);
+    assert_eq!(search("bob&limit=1", 3, 200)[0]["username"], "alice");
+    assert!(tags(Some(3), false, 0).await?.is_empty());
+    assert_eq!(tags(None, false, 0).await?, ["cafés"]);
     Ok(())
 }

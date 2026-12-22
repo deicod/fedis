@@ -125,6 +125,26 @@ Require `read:search` or `read` for authorized searches.
   Decode Fedis IDs with [our layout](identifiers.md#allocating-local-ids).
   Test posts within the same millisecond and late imports separately.
 
+### Local directory in M8-04
+
+`GET /api/v1/accounts/lookup?acct=…` accepts anonymous requests and checks
+`read:accounts` or `read` on supplied tokens. `GET /api/v1/accounts/search?q=…`
+requires a user with either scope. Both use `fedis.account_page` and only
+consult local accounts and current cached handles, even with `resolve=true`.
+Lookup requires an exact handle. Search ranks exact handles before handle
+and display name prefixes, then matches within discoverable bios. Ties
+use handle and ID. `following=true` requires an active relationship.
+The account representation is partial. Display names and bios default to
+empty and discovery to off until profile writers supply them.
+
+`fedis.tag_page` returns normalized names from live public originals only.
+C ordering puts the exact prefix first. A missing `tag_reviews` row means
+unreviewed, hidden with `exclude_unreviewed`. A rejection always hides the
+tag. Reviews currently require database administration. Neither query
+includes suspended authors or accounts blocked in either direction.
+Both use the hashtag feed's Unicode fold. M8-05 adds explicit resolution
+and M8-06 connects the combined response, including tag serialization.
+
 ## Parsing and cost limits
 
 Parse [Mastodon's search syntax](https://docs.joinmastodon.org/user/network/)
