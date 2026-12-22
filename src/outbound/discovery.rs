@@ -254,7 +254,52 @@ pub async fn resolve(
         },
     )
     .await?;
-    let pem = actor.validate(&url, name, transport)?;
+    cache(pool, transport, &url, &actor, name, host).await
+}
+
+/// A boosted post names its author by URI. Verify that author's document
+/// and canonical handle independently of the server announcing the post.
+pub(crate) async fn boost_author(
+    pool: &sqlx::PgPool,
+    transport: &Transport,
+    local: &str,
+    url: &Url,
+    signer: &crate::actors::Signer,
+) -> Result<(i64, String), Error> {
+    let host = url.domain().ok_or(Error::Invalid)?;
+    if host == local || url.port().is_some() {
+        return Err(Error::Invalid);
+    }
+    let actor: Actor = read(
+        transport,
+        url,
+        Request::SignedGet {
+            signer: signer.clone(),
+        },
+    )
+    .await?;
+    if actor.id != url.as_str() || actor.suspended {
+        return Err(Error::Invalid);
+    }
+    let handle = format!("{}@{host}", actor.preferred_username.to_ascii_lowercase());
+    let (name, _) = account(&handle, local)?;
+    let (canonical, href) = finger(transport, &handle, local).await?;
+    if !canonical.eq_ignore_ascii_case(&handle) || href != url.as_str() {
+        return Err(Error::Invalid);
+    }
+    let id = cache(pool, transport, url, &actor, name, host).await?;
+    Ok((id, handle))
+}
+
+async fn cache(
+    pool: &sqlx::PgPool,
+    transport: &Transport,
+    url: &Url,
+    actor: &Actor,
+    name: &str,
+    host: &str,
+) -> Result<i64, Error> {
+    let pem = actor.validate(url, name, transport)?;
     sqlx::query_scalar::<_, Option<i64>>("SELECT fedis.cache_origin_actor($1,$2,$3,$4,$5,$6,$7,$8)")
         .bind(&actor.id)
         .bind(&actor.preferred_username)

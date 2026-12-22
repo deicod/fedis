@@ -274,12 +274,10 @@ pub(crate) async fn decorate(instance: &Instance, accounts: &mut [Value]) {
         return;
     };
     for (id, actor, handle, body) in rows {
-        let Some(account) = accounts.iter_mut().find(|a| {
+        let matches = |a: &&mut Value| {
             a["id"].as_str().and_then(status_id) == Some(id)
                 && a["uri"] == actor
                 && a["acct"] == handle
-        }) else {
-            continue;
         };
         let Ok(Value::Object(mut fields)) = serde_json::from_str(&body) else {
             continue;
@@ -292,12 +290,14 @@ pub(crate) async fn decorate(instance: &Instance, accounts: &mut [Value]) {
                     "https://{}/api/v1/accounts/{id}/images/{key}",
                     instance.domain
                 );
-                account[key] = json!(url);
-                account[format!("{key}_static")] = json!(url);
+                fields.insert(key.into(), json!(url));
+                fields.insert(format!("{key}_static"), json!(url));
             }
         }
-        if let Some(object) = account.as_object_mut() {
-            object.extend(fields);
+        for account in accounts.iter_mut().filter(matches) {
+            if let Some(object) = account.as_object_mut() {
+                object.extend(fields.clone());
+            }
         }
     }
 }
@@ -379,70 +379,5 @@ pub(super) async fn image() -> Response {
     error(MISSING)
 }
 
-// Fetch at most the first Mastodon outbox page. Only the authenticated
-// account timeline can request backfill. Pagination and search stay local.
-pub(super) async fn recent(instance: &Instance, service: &Service, id: i64, token: &[u8]) {
-    let _ = timeout(Duration::from_secs(6), outbox(instance, service, id, token)).await;
-}
-
-async fn outbox(instance: &Instance, service: &Service, id: i64, token: &[u8]) -> Option<()> {
-    use crate::outbound::Request;
-    let actor = claim(instance, id, Some(token)).await?;
-    if actor.query().is_some() || actor.domain() == Some(instance.domain.as_str()) {
-        return None;
-    }
-    let signer = service
-        .load_signer(&format!("https://{}/actor", instance.domain))
-        .await
-        .ok()?;
-    let request = || Request::SignedGet {
-        signer: signer.clone(),
-    };
-    let doc: Value = discovery::read(&service.transport, &actor, request())
-        .await
-        .ok()?;
-    let collection = format!("{}/outbox", actor.as_str().trim_end_matches('/'));
-    if doc["id"] != actor.as_str()
-        || doc["outbox"] != collection
-        || doc["suspended"] == true
-        || !doc["movedTo"].is_null()
-    {
-        return None;
-    }
-    let url = discovery::endpoint(&format!("{collection}?page=true")).ok()?;
-    let page: Value = discovery::read(&service.transport, &url, request())
-        .await
-        .ok()?;
-    if page["id"] != url.as_str()
-        || page["partOf"] != collection
-        || page["type"] != "OrderedCollectionPage"
-    {
-        return None;
-    }
-    let mut conn = connection(instance).await.ok()?;
-    for activity in page["orderedItems"].as_array()?.iter().take(20) {
-        let note = &activity["object"];
-        if activity["type"] != "Create"
-            || activity["actor"] != actor.as_str()
-            || note["type"] != "Note"
-            || note["attributedTo"] != actor.as_str()
-            || !note["inReplyTo"].is_null()
-            || ![&activity["id"], &note["id"]].iter().all(|v| {
-                v.as_str()
-                    .and_then(|raw| discovery::endpoint(raw).ok())
-                    .is_some_and(|url| url.origin() == actor.origin())
-            })
-        {
-            continue;
-        }
-        // Separate transactions prevent a malformed item spoiling its siblings.
-        let _ = sqlx::query("SELECT fedis.profile_create($1,$2,$3,$4)")
-            .bind(id)
-            .bind(token)
-            .bind(actor.as_str())
-            .bind(activity.to_string())
-            .execute(&mut *conn)
-            .await;
-    }
-    Some(())
-}
+mod history;
+pub(super) use history::recent;

@@ -96,14 +96,24 @@ Ordinary searches and lookups use cached data only. Refresh successful
 cards after five minutes and expire them after one day. Serve profile
 images through the local media policy and sandboxed PNG decoder.
 
-An authenticated first page of account statuses may fetch the actor and
-the first page of its Mastodon outbox with the instance signature. Inspect
-at most 20 activities once per two minutes per account. Import only the
-actor's public original Notes through the existing Create checks. Skip
-replies, boosts, private addressing and local recipients. Historical
-imports do not create live events or notification jobs. Pagination, pins
-and anonymous requests read stored posts only. Failure leaves the local
-timeline available. Featured tags, familiar followers and pinned posts
+Authenticated account timelines can fetch the first Mastodon outbox page
+and older pages with the instance signature. A local `max_id` must identify
+a readable public status by that actor. Derive the remote cursor from its
+URI, including the wrapper URI for a boost. Construct the URL on the verified
+actor origin. Never forward a user token or follow an arbitrary page link.
+Cache attempts by account, cursor and filter for two minutes. A request
+has ten seconds and can inspect up to three pages of 20 activities when
+earlier pages yield nothing. Anonymous, pinned and newer-page requests
+read local data only.
+
+For a public Announce, use a stored public original or fetch the original
+Mastodon Create independently at its origin. Verify its author and WebFinger
+binding. Ignore inline content and unavailable or restricted originals.
+Check blocks, suspensions, tombstones and prior Undo activities before
+creating a wrapper. Local IDs retain their sequence suffix. For whole-second
+publication times, recover the millisecond from a matching Mastodon status
+URI within the same second. Historical imports suppress live events and
+notification jobs. Featured tags, familiar followers and pinned posts
 return empty collections until Fedis supports them.
 
 ## Receiving an activity

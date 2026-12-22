@@ -682,12 +682,12 @@ fn origin_filter(query: &str) -> Option<Option<&'static str>> {
     }
 }
 
-#[derive(Default)]
-struct StatusFilter {
-    exclude: bool,
-    quotes: bool,
+#[derive(Clone, Default)]
+pub(crate) struct StatusFilter {
+    pub(crate) exclude: bool,
+    pub(crate) quotes: bool,
     replies: bool,
-    media: bool,
+    pub(crate) media: bool,
     pinned: bool,
     seen: std::collections::HashSet<String>,
 }
@@ -725,7 +725,7 @@ impl StatusFilter {
         })
     }
 
-    fn batch(
+    pub(crate) fn batch(
         &mut self,
         rows: &[sqlx::postgres::PgRow],
         authenticated: bool,
@@ -785,10 +785,17 @@ async fn feed(
     if let (Some(id), Some(service), Some(token)) = (target, service, &digest)
         && !filter.pinned
         && origin != Some("local")
-        && !url::form_urlencoded::parse(query.as_bytes())
-            .any(|(k, _)| matches!(k.as_ref(), "max_id" | "min_id" | "since_id"))
+        && let Some(before) = request.history()
     {
-        crate::profiles::recent(&instance, service, id, token).await;
+        crate::profiles::recent(
+            &instance,
+            service,
+            id,
+            token,
+            before.map(Cursor::get),
+            &filter,
+        )
+        .await;
     }
     let kind = origin.map(str::to_owned);
     let tag = hashtag.clone();
@@ -810,6 +817,9 @@ async fn feed(
             }
         }
         request
+            .filtered_profile(
+                target.is_some() && (media || exclude_boosts || replies || exclude_quotes),
+            )
             .page(async move |scan| {
                 // No pins are stored. Never duplicate the regular page as pinned.
                 if target.is_some() && filter.pinned {
@@ -834,14 +844,20 @@ async fn feed(
     let mut page = tokio::time::timeout(Duration::from_secs(3), load)
         .await
         .map_err(|_| unavailable())??;
-    if target.is_some()
-        && let Some(first) = page.items.first()
-    {
-        let mut author = first["account"].clone();
-        crate::profiles::decorate(&instance, std::slice::from_mut(&mut author)).await;
+    if target.is_some() {
+        let mut accounts = vec![];
         for post in &mut page.items {
-            if post["account"]["id"] == author["id"] {
-                post["account"] = author.clone();
+            accounts.push(post["account"].take());
+            if post["reblog"].is_object() {
+                accounts.push(post["reblog"]["account"].take());
+            }
+        }
+        crate::profiles::decorate(&instance, &mut accounts).await;
+        let mut accounts = accounts.into_iter();
+        for post in &mut page.items {
+            post["account"] = accounts.next().unwrap();
+            if post["reblog"].is_object() {
+                post["reblog"]["account"] = accounts.next().unwrap();
             }
         }
     }
