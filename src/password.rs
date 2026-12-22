@@ -41,7 +41,7 @@ struct Limits {
     accounts: HashMap<Vec<u8>, (Instant, u8)>,
 }
 
-fn admit<K: Eq + std::hash::Hash>(
+pub(super) fn admit<K: Eq + std::hash::Hash>(
     entries: &mut HashMap<K, (Instant, u8)>,
     key: K,
     max: u8,

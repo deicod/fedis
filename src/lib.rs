@@ -6,6 +6,7 @@ mod registration;
 pub mod session;
 mod team;
 mod token;
+mod totp;
 mod verification;
 
 use axum::{
@@ -27,6 +28,7 @@ struct Instance {
     domain: String,
     passkeys: passkey::Service,
     passwords: password::Service,
+    totp: totp::Service,
     registrations: registration::Limit,
     sessions: registration::Limit,
 }
@@ -93,6 +95,19 @@ pub async fn serve_with_mail(
     mail: LocalMail,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
+    let key = totp::parse_key(std::env::var("FEDIS_TOTP_KEY").ok());
+    serve_with_factors(listener, pool, domain, mail, key, shutdown).await
+}
+
+/// Like serve_with_mail, with an explicit external TOTP key for isolated instances.
+pub async fn serve_with_factors(
+    listener: TcpListener,
+    pool: sqlx::PgPool,
+    domain: String,
+    mail: LocalMail,
+    key: Option<[u8; 32]>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> io::Result<()> {
     if !listener.local_addr()?.ip().is_loopback() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -106,6 +121,10 @@ pub async fn serve_with_mail(
     let ready = get(readiness).head(reject).fallback(reject);
     let instance = get(discovery).head(reject).fallback(reject);
     let app = Router::new()
+        .route(
+            "/totp",
+            axum::routing::post(totp::handle).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
         .route(
             "/password",
             axum::routing::post(password::handle).layer(axum::extract::DefaultBodyLimit::max(4096)),
@@ -153,6 +172,7 @@ pub async fn serve_with_mail(
         .with_state(Instance {
             pool,
             passwords: Default::default(),
+            totp: totp::Service::new(key),
             passkeys: passkey::Service::new(&domain, mail)?,
             domain,
             registrations: Default::default(),

@@ -61,15 +61,21 @@ impl Browsers {
         data: serde_json::Value,
         status: u16,
     ) -> (Option<String>, String, Option<String>) {
+        let (code, set, body, cookie) = self.request(data);
+        assert_eq!(code, status);
+        (set, body, cookie)
+    }
+
+    fn request(
+        &mut self,
+        data: serde_json::Value,
+    ) -> (u16, Option<String>, String, Option<String>) {
         writeln!(self.0.stdin.as_mut().unwrap(), "{data}").unwrap();
         let mut line = String::new();
         BufReader::new(self.0.stdout.as_mut().unwrap())
             .read_line(&mut line)
             .unwrap();
-        let (code, set, body, cookie): (u16, Option<String>, String, Option<String>) =
-            serde_json::from_str(&line).unwrap();
-        assert_eq!(code, status);
-        (set, body, cookie)
+        serde_json::from_str(&line).unwrap()
     }
 }
 impl Drop for Browsers {
