@@ -67,8 +67,11 @@ from text or expose `limited` as a local visibility input.
 
 `POST /api/v1/statuses` accepts JSON or URL-encoded forms up to 16 KiB.
 Supply `status` and `visibility`, optionally `spoiler_text`, `sensitive`
-(true or false) and `language`. The response contains the decimal string
-`id`. Unknown fields and unsupported audiences return 422.
+(true or false) and `language`. Unknown fields and unsupported audiences
+return 422. With `read` or `read:statuses`, publication and retry return
+the current [status](#reading-local-statuses) for the stored ID, rendered
+before commit. A token without status read access receives only the
+decimal string `id`, even when it supplies an existing idempotency key.
 
 For private and direct posts the Fedis extension `recipient_ids` accepts up
 to 64 distinct local account IDs as decimal strings (repeat `recipient_ids[]`
@@ -102,6 +105,13 @@ edit times, HTML, warning, sensitivity, language and API visibility. Current sta
 also include `favourites_count`, `reblogs_count` and `reblog`. Authenticated
 readers with interaction permission receive the account's `reblogged`,
 `favourited` and `bookmarked` flags. Omit composition source and silent recipients.
+
+Migration 0107 adds the public author summary and the lists required by
+Mastodon for Android to the shared status response, including embedded
+statuses. Account creation time comes from the Fedis account ID. The
+profile note and image URLs are empty. `mentions` and `emojis` are empty
+arrays. `tags` includes up to 40 [normalized hashtags](timelines.md#hashtag-feeds-in-m6-07)
+in name order to bound the number of repeated URLs.
 
 ### Editing local text and reading history
 

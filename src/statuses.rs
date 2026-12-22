@@ -233,7 +233,7 @@ pub(super) async fn create(
         .await?;
     match tokio::time::timeout(
         Duration::from_secs(3),
-        posts::publish(&instance, profile.digest, key, post),
+        posts::publish(&instance, &profile, key, post),
     )
     .await
     {

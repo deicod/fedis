@@ -98,18 +98,28 @@ with the same ID. Both reads then returned 404 for Alice.
 The clients above print field names for comparison. These differences
 limit client compatibility even though the access checks matched.
 
-- **C05 and C08.** Fedis returns only `id` on publish, retry and delete.
-  Mastodon returned a status on publish and included `text` on deletion.
-- **C06.** The [Fedis lookup](posts.md#reading-local-statuses) has 13
-  top-level fields for Bob. Its account summary is limited to ID and
-  username. Mastodon also returned fields such as `application`,
-  `media_attachments`, `mentions`, `tags`, `poll` and interaction counts.
+- **C05 and C06.** With migration 0107 and a token that can read statuses,
+  publish and retry return the [same status as lookup](posts.md#reading-local-statuses).
+  The original write-only fixture still receives only `id`. The public
+  account summary omits profile text and images. Mentions and custom
+  emojis are empty, and the status lacks `application` and `replies_count`.
+- **C08.** Fedis returns only `id` on deletion. Mastodon included `text`.
 - **C07.** The [Fedis edit](posts.md#editing-local-text-and-reading-history)
   returns only `id`, `uri`, `url`, `created_at`, `edited_at`, `content`
   and `visibility`. Mastodon returned a status. History items shared
   `account`, `content`, `created_at`, `sensitive` and `spoiler_text`.
   Fedis also included `language`. Only Mastodon included `emojis` and
   `media_attachments`.
+
+Run `cargo test --locked --test serve android_status_response -- --ignored`
+with Docker and port 8080 free. The test publishes public text, retries
+with changed input, checks the response against GET and verifies that a
+silent direct recipient stays hidden. In a separate JVM check with Gson
+and Android stubs, Mastodon for Android's
+[Status](https://github.com/mastodon/mastodon-android/blob/4f503d66bb5a67cd34895325ca41b5e5c6eb03dd/mastodon/src/main/java/org/joinmastodon/android/model/Status.java)
+rejected the ID-only response. The updated loopback response passed
+`Status.postprocess()`, including the nested account check. This check
+covered a plain text post without attachments on the JVM.
 
 ### C01 partial comparison
 
