@@ -2130,9 +2130,45 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
     assert_eq!(timeline(&after, true).await, second);
     assert_eq!(count(), prior + 2);
     assert_eq!(timeline("", true).await.as_array().unwrap().len(), 3);
+    // The cached original is now a quote. A filter that hides it must
+    // also hide its wrapper and continue past that outbox page.
+    sqlx::query(
+        "INSERT INTO fedis.post_quotes(post_id,target_uri,target_id,state)
+        SELECT o.id,p.object_uri,p.id,'pending' FROM fedis.posts o CROSS JOIN fedis.posts p
+        WHERE o.object_uri=$1 AND p.object_uri=$2",
+    )
+    .bind(&original)
+    .bind(format!("{ACTOR}/statuses/1"))
+    .execute(&mut admin)
+    .await?;
+    let mut quoted = page("page=true", json!([event]));
+    quoted["next"] = json!(format!("{ACTOR}/outbox?max_id=13&page=true"));
+    put("/users/bob/outbox?page=true", ap, quoted);
+    put(
+        "/users/bob/outbox?max_id=13&page=true",
+        ap,
+        page("page=true&max_id=13", json!([note(10, public)])),
+    );
+    let quotes = timeline("", true).await;
+    assert_eq!(quotes[0]["reblog"]["quote"]["state"], "pending");
+    let plain = timeline("exclude_quotes=true", true).await;
+    assert!(
+        plain
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["reblog"].is_null())
+    );
+    assert!(
+        plain
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["uri"] == format!("{ACTOR}/statuses/10"))
+    );
     sqlx::query("INSERT INTO fedis.local_blocks SELECT a.id,i.id FROM fedis.accounts a CROSS JOIN fedis.account_ids i WHERE a.kind='local' AND i.actor_uri=$1")
         .bind(owner).execute(&mut admin).await?;
-    assert_eq!(timeline("", true).await.as_array().unwrap().len(), 2);
+    assert_eq!(timeline("", true).await.as_array().unwrap().len(), 3);
     // A cached boost whose original is now blocked must not stop loading.
     sqlx::query("DELETE FROM fedis.profile_history")
         .execute(&mut admin)

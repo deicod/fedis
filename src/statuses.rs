@@ -682,12 +682,12 @@ fn origin_filter(query: &str) -> Option<Option<&'static str>> {
     }
 }
 
-#[derive(Default)]
-struct StatusFilter {
-    exclude: bool,
-    quotes: bool,
+#[derive(Clone, Default)]
+pub(crate) struct StatusFilter {
+    pub(crate) exclude: bool,
+    pub(crate) quotes: bool,
     replies: bool,
-    media: bool,
+    pub(crate) media: bool,
     pinned: bool,
     seen: std::collections::HashSet<String>,
 }
@@ -725,7 +725,7 @@ impl StatusFilter {
         })
     }
 
-    fn batch(
+    pub(crate) fn batch(
         &mut self,
         rows: &[sqlx::postgres::PgRow],
         authenticated: bool,
@@ -793,8 +793,7 @@ async fn feed(
             id,
             token,
             before.map(Cursor::get),
-            exclude_boosts,
-            media,
+            &filter,
         )
         .await;
     }

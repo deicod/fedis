@@ -70,12 +70,14 @@ CREATE TABLE fedis.profile_history (
     anchor bigint NOT NULL,
     originals boolean NOT NULL,
     media boolean NOT NULL,
+    exclude_quotes boolean NOT NULL,
     expires timestamptz NOT NULL,
-    PRIMARY KEY(subject,anchor,originals,media)
+    PRIMARY KEY(subject,anchor,originals,media,exclude_quotes)
 );
 REVOKE ALL ON fedis.profile_history FROM PUBLIC,fedis_runtime,fedis_operator;
 
-CREATE FUNCTION fedis.claim_history(target bigint, digest bytea, before_id bigint, notes_only boolean, media_only boolean)
+CREATE FUNCTION fedis.claim_history(target bigint, digest bytea, before_id bigint, notes_only boolean,
+                                    media_only boolean, no_quotes boolean)
 RETURNS TABLE(actor text, object_uri text)
 LANGUAGE plpgsql STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 SET lock_timeout='500ms' AS $$
@@ -92,13 +94,30 @@ BEGIN
     END IF;
     DELETE FROM fedis.profile_history h WHERE h.subject=target AND h.expires<=now();
     -- A page usable for one filter may contain no matches for another.
-    INSERT INTO fedis.profile_history VALUES(target,before_id,notes_only,media_only,now()+interval '2 minutes')
+    INSERT INTO fedis.profile_history VALUES(target,before_id,notes_only,media_only,no_quotes,now()+interval '2 minutes')
         ON CONFLICT DO NOTHING;
     IF FOUND THEN RETURN NEXT; END IF;
 END
 $$;
-REVOKE ALL ON FUNCTION fedis.claim_history(bigint,bytea,bigint,boolean,boolean) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION fedis.claim_history(bigint,bytea,bigint,boolean,boolean) TO fedis_runtime;
+REVOKE ALL ON FUNCTION fedis.claim_history(bigint,bytea,bigint,boolean,boolean,boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION fedis.claim_history(bigint,bytea,bigint,boolean,boolean,boolean) TO fedis_runtime;
+
+-- Check this remote page with the same status representation as feed_page.
+-- Include cached entries and enforce both the local cursor and visibility.
+CREATE FUNCTION fedis.history_candidates(target bigint, digest bytea, before_id bigint, objects text[])
+RETURNS TABLE(candidate bigint, author bigint, audience_name text, viewer bigint, addressed boolean,
+    following boolean, blocked boolean, followers_access boolean, direct_access boolean, payload text)
+LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+BEGIN ATOMIC
+    SELECT s.* FROM fedis.status_batch(ARRAY(
+        SELECT p.id FROM fedis.posts p
+        WHERE p.object_uri=ANY(objects) AND p.author_id=target AND p.audience='public'
+          AND p.deleted_at IS NULL AND (before_id=0 OR p.id<before_id)
+          AND cardinality(objects)<=20 AND fedis.profile_visible(target,digest)
+    ),digest,'read:statuses') s WHERE NOT s.blocked ORDER BY s.post_id DESC;
+END;
+REVOKE ALL ON FUNCTION fedis.history_candidates(bigint,bytea,bigint,text[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION fedis.history_candidates(bigint,bytea,bigint,text[]) TO fedis_runtime;
 
 -- Public profile history has an authenticated reader instead of an inbox
 -- recipient. Preserve the Announce identity used by record_reaction and

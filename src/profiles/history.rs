@@ -1,6 +1,6 @@
 //! Authenticated, bounded backfill from a verified Mastodon outbox.
 use super::{Instance, Service, connection, discovery, status_id};
-use crate::{actors::Signer, outbound::Request};
+use crate::{actors::Signer, outbound::Request, statuses::StatusFilter};
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{collections::HashSet, time::Duration};
@@ -47,18 +47,18 @@ pub(crate) async fn recent(
     id: i64,
     token: &[u8],
     before: Option<i64>,
-    exclude_boosts: bool,
-    media: bool,
+    filter: &StatusFilter,
 ) {
-    let originals = exclude_boosts || media;
+    let originals = filter.exclude || filter.media;
     let _ = timeout(Duration::from_secs(10), async {
         let (uri, anchor): (String, Option<String>) =
-            sqlx::query_as("SELECT * FROM fedis.claim_history($1,$2,$3,$4,$5)")
+            sqlx::query_as("SELECT * FROM fedis.claim_history($1,$2,$3,$4,$5,$6)")
                 .bind(id)
                 .bind(token)
                 .bind(before.unwrap_or(0))
                 .bind(originals)
-                .bind(media)
+                .bind(filter.media)
+                .bind(filter.quotes)
                 .fetch_optional(&mut *connection(instance).await.ok()?)
                 .await
                 .ok()??;
@@ -82,7 +82,7 @@ pub(crate) async fn recent(
             actor,
             signer,
         }
-        .load(cursor, originals, media)
+        .load(cursor, before.unwrap_or(0), filter)
         .await
     })
     .await;
@@ -110,7 +110,12 @@ impl History<'_> {
         .ok()
     }
 
-    async fn load(&self, mut cursor: Option<i64>, originals: bool, media: bool) -> Option<()> {
+    async fn load(
+        &self,
+        mut cursor: Option<i64>,
+        before: i64,
+        filter: &StatusFilter,
+    ) -> Option<()> {
         let doc = self.read(&self.actor).await?;
         let collection = format!("{}/outbox", self.actor.as_str().trim_end_matches('/'));
         if doc["id"] != self.actor.as_str()
@@ -137,7 +142,7 @@ impl History<'_> {
             if items.len() > 20 {
                 return None;
             }
-            let mut found = false;
+            let mut objects = Vec::new();
             let mut groups = Vec::<(String, Vec<usize>)>::new();
             for (index, activity) in items.iter().enumerate() {
                 let Some(event) = activity["id"].as_str() else {
@@ -161,34 +166,23 @@ impl History<'_> {
                     && note["inReplyTo"].is_null()
                     && note["id"].as_str() == event.strip_suffix("/activity")
                 {
-                    let mut conn = connection(self.instance).await.ok()?;
-                    let stored = sqlx::query_scalar::<_, Option<i64>>(
+                    objects.push(note["id"].as_str()?);
+                    let _ = sqlx::query_scalar::<_, Option<i64>>(
                         "SELECT fedis.profile_create($1,$2,$3,$4)",
                     )
                     .bind(self.id)
                     .bind(self.token)
                     .bind(self.actor.as_str())
                     .bind(activity.to_string())
-                    .fetch_one(&mut *conn)
+                    .fetch_one(&mut *connection(self.instance).await.ok()?)
                     .await;
-                    if let Ok(Some(id)) = stored {
-                        // Only documents accepted by the importer are shown
-                        // to the client. A raw attachment may be discarded.
-                        found |= !media || sqlx::query_scalar::<_, bool>(
-                            "SELECT NOT blocked AND jsonb_array_length(payload::jsonb->'media_attachments')>0
-                             FROM fedis.status_lookup($1,$2)",
-                        )
-                        .bind(id)
-                        .bind(self.token)
-                        .fetch_one(&mut *conn)
-                        .await
-                        .unwrap_or(false);
-                    }
-                } else if !originals
+                } else if !filter.exclude
+                    && !filter.media
                     && activity["type"] == "Announce"
                     && let Some(src) = note.as_str().and_then(|s| discovery::endpoint(s).ok())
                     && let Some(host) = src.domain()
                 {
+                    objects.push(event);
                     if let Some((_, batch)) = groups.iter_mut().find(|(h, _)| h == host) {
                         batch.push(index)
                     } else {
@@ -198,26 +192,40 @@ impl History<'_> {
             }
             // The transport admits one regular request per origin. Keep each
             // origin serial, with a small bound across independent origins.
-            let batches = stream::iter(groups)
+            stream::iter(groups)
                 .map(|(_, batch)| async move {
                     let mut authors = HashSet::new();
-                    let mut usable = false;
                     for index in batch {
-                        let result = timeout(
+                        let _ = timeout(
                             Duration::from_secs(4),
                             self.boost(&items[index], &mut authors),
                         )
                         .await;
-                        usable |= matches!(result, Ok(Some(())));
                     }
-                    usable
                 })
                 .buffer_unordered(6)
-                .collect::<Vec<_>>()
+                .collect::<()>()
                 .await;
-            found |= batches.contains(&true);
-            if found {
-                return Some(());
+            // Deliveries, imports and cache hits all go through the same
+            // visibility and filter checks as the final timeline response.
+            if !objects.is_empty() {
+                let rows = sqlx::query("SELECT * FROM fedis.history_candidates($1,$2,$3,$4)")
+                    .bind(self.id)
+                    .bind(self.token)
+                    .bind(before)
+                    .bind(&objects)
+                    .fetch_all(&mut *connection(self.instance).await.ok()?)
+                    .await
+                    .ok()?;
+                if filter
+                    .clone()
+                    .batch(&rows, true)
+                    .ok()?
+                    .iter()
+                    .any(|(_, v)| v.is_some())
+                {
+                    return Some(());
+                }
             }
             let next = page_id(&collection, page["next"].as_str()?)??;
             if cursor.is_some_and(|n| next >= n)
