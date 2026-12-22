@@ -2648,3 +2648,96 @@ async fn remote_note() -> Result<(), sqlx::Error> {
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn mixed_home() {
+    use status_http::{mutate, read, send};
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
+    defer_home(&mut admin).await;
+    grant(&mut admin, alice, 1, "write").await;
+    grant(&mut admin, bob, 2, "write").await;
+    grant(&mut admin, bob, 3, "read:statuses").await;
+    let home = |query: &str, key: u8, code: u16| {
+        let mut socket = TcpStream::connect(HTTP).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(socket,"GET /api/v1/timelines/home{query} HTTP/1.1\r\nHost: one.test\r\nAuthorization: Bearer {key:064x}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {code} ")),
+            "{response}"
+        );
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("cache-control: no-store"));
+        (
+            headers.to_owned(),
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        )
+    };
+    home("", 1, 403);
+    home("", 9, 401);
+    home("?limit=41", 3, 400);
+    let publish = |key, visibility: &str, name: &str| {
+        send(
+            "/api/v1/statuses",
+            key,
+            &format!("status={name}&visibility={visibility}"),
+            name,
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    send(&format!("/api/v1/accounts/{bob}/follow"), 1, "", "follow");
+    let own = publish(1, "public", "own");
+    grant(&mut admin, alice, 4, "read").await;
+    let public = publish(2, "public", "open");
+    let private = publish(2, "private", "friends");
+    let dm = publish(2, &format!("direct&recipient_ids[]={alice}"), "dm");
+    publish(2, &format!("direct&recipient_ids[]={carol}"), "hidden");
+    let deleted = publish(2, "public", "gone");
+    sqlx::query("INSERT INTO fedis.home_entries SELECT $1,unnest($2::bigint[])")
+        .bind(alice)
+        .bind(
+            [&public, &dm, &deleted]
+                .map(|s| s.parse::<i64>().unwrap())
+                .to_vec(),
+        )
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    mutate("DELETE", &deleted, 2, "", &[200]);
+    let expected = [&dm, &private, &public, &own].map(|id| read(id, 4, 200));
+    let (headers, body) = home("?limit=2", 4, 200);
+    assert_eq!(body, serde_json::json!(&expected[..2]));
+    assert!(headers.contains(&format!(
+        "https://one.test/api/v1/timelines/home?limit=2&max_id={private}"
+    )));
+    assert!(headers.contains(&format!("min_id={dm}")));
+    assert_eq!(home("", 4, 200).1, serde_json::json!(expected));
+    assert_eq!(
+        home(&format!("?min_id={own}&limit=1"), 4, 200).1,
+        serde_json::json!([expected[2]])
+    );
+    assert_eq!(
+        home(&format!("?max_id={private}&since_id={own}"), 4, 200).1,
+        serde_json::json!([expected[2]])
+    );
+    sqlx::query("INSERT INTO fedis.account_memberships(user_id,account_id,role) SELECT user_id,$1,'editor' FROM fedis.account_memberships WHERE account_id=$2").bind(alice).bind(carol).execute(&mut admin).await.unwrap();
+    sqlx::query("INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
+        SELECT $1,$2,m.id,a.id,a.grant_generation,'https://a.test/end',ARRAY['read']
+        FROM fedis.account_memberships m CROSS JOIN fedis.oauth_applications a WHERE m.account_id=$3 AND m.role='editor'")
+        .bind(<sha2::Sha256 as sha2::Digest>::digest(format!("{:064x}",5)).as_slice()).bind(vec![5u8;32]).bind(alice).execute(&mut admin).await.unwrap();
+    assert_eq!(
+        home("", 5, 200).1,
+        serde_json::json!([expected[2], expected[3]])
+    );
+    assert_eq!(home("", 4, 200).1, serde_json::json!(expected));
+    send(&format!("/api/v1/accounts/{bob}/unfollow"), 1, "", "stop");
+    assert_eq!(home("", 4, 200).1, serde_json::json!([expected[3]]));
+    send(&format!("/api/v1/accounts/{bob}/follow"), 1, "", "again");
+    send(&format!("/api/v1/accounts/{alice}/block"), 2, "", "block");
+    assert_eq!(home("", 4, 200).1, serde_json::json!([expected[3]]));
+}

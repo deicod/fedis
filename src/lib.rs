@@ -203,6 +203,7 @@ pub async fn serve_with_factors(
         .route("/health", health)
         .route("/ready", ready)
         .route("/api/v2/instance", instance)
+        .route("/api/v1/timelines/home", get(statuses::home).head(reject))
         .route(
             "/api/v1/statuses/{id}",
             get(statuses::show)
