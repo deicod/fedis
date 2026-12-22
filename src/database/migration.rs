@@ -720,6 +720,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0096_restrictions.sql")),
             false,
         ),
+        Migration::new(
+            97,
+            "login_freezes".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0097_login_freezes.sql")),
+            false,
+        ),
     ]
 }
 
@@ -928,6 +935,7 @@ mod tests {
                 ("local_blocks".into(), "fedis_migrator".into()),
                 ("local_follow_versions".into(), "fedis_migrator".into()),
                 ("local_follows".into(), "fedis_migrator".into()),
+                ("login_freezes".into(), "fedis_migrator".into()),
                 ("media".into(), "fedis_migrator".into()),
                 ("media_files".into(), "fedis_migrator".into()),
                 ("media_reservations".into(), "fedis_migrator".into()),
@@ -1089,7 +1097,8 @@ mod tests {
                 (93, true),
                 (94, true),
                 (95, true),
-                (96, true)
+                (96, true),
+                (97, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")

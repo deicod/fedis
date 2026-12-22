@@ -6,6 +6,8 @@ use axum::extract::Path;
 struct Action {
     r#type: String,
     report_id: Option<String>,
+    user_id: Option<String>,
+    confirm_profiles: Option<String>,
     decision_id: Option<String>,
     #[serde(default)]
     text: String,
@@ -52,11 +54,19 @@ pub(crate) async fn apply(
     let parse_id = |s: &str| status_id(s).ok_or_else(invalid);
     let report = input.report_id.as_deref().map(parse_id).transpose()?;
     let reversal = input.decision_id.as_deref().map(parse_id).transpose()?;
+    let person = input.user_id.as_deref().map(parse_id).transpose()?;
+    let confirmed = input
+        .confirm_profiles
+        .as_deref()
+        .map(|list| list.split(',').map(parse_id).collect::<Result<Vec<_>, _>>())
+        .transpose()?;
+    if input.text.contains('\0') || input.text.chars().count() > 1000 {
+        return Err(invalid());
+    }
     match input.r#type.as_str() {
-        "none" | "silence" | "sensitive"
-            if reversal.is_none()
-                && !input.text.contains('\0')
-                && input.text.chars().count() <= 1000 => {}
+        "disable" if person.is_some() && reversal.is_none() => (),
+        _ if person.is_some() || confirmed.is_some() => return Err(invalid()),
+        "none" | "silence" | "sensitive" if reversal.is_none() => (),
         "reverse" if reversal.is_some() && report.is_none() && input.text.is_empty() => (),
         _ => return Err(invalid()),
     }
@@ -66,24 +76,44 @@ pub(crate) async fn apply(
         crate::database::check_session(&mut tx, &instance.domain)
             .await
             .map_err(|_| unavailable())?;
-        let decision =
-            sqlx::query_scalar::<_, Option<i64>>("SELECT fedis.account_action($1,$2,$3,$4,$5,$6)")
-                .bind(profile.digest.as_slice())
-                .bind(subject)
-                .bind(input.r#type)
-                .bind(report)
-                .bind(input.text)
-                .bind(reversal)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|_| unavailable())?
-                .ok_or_else(missing)?;
+        let result = if let Some(person) = person {
+            let (decision, profiles) = sqlx::query_as::<_, (Option<i64>, Vec<i64>)>(
+                "SELECT decision,profiles FROM fedis.freeze_login($1,$2,$3,$4,$5,$6)",
+            )
+            .bind(profile.digest.as_slice())
+            .bind(subject)
+            .bind(person)
+            .bind(report)
+            .bind(input.text)
+            .bind(confirmed)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| unavailable())?
+            .ok_or_else(missing)?;
+            match decision {
+                Some(id) => json!({"id":id.to_string()}),
+                None => {
+                    json!({"user_id":person.to_string(),"profiles":profiles.iter().map(i64::to_string).collect::<Vec<_>>()})
+                }
+            }
+        } else {
+            let decision = sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT fedis.account_action($1,$2,$3,$4,$5,$6)",
+            )
+            .bind(profile.digest.as_slice())
+            .bind(subject)
+            .bind(input.r#type)
+            .bind(report)
+            .bind(input.text)
+            .bind(reversal)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| unavailable())?
+            .ok_or_else(missing)?;
+            json!({"id":decision.to_string()})
+        };
         tx.commit().await.map_err(|_| unavailable())?;
-        Ok((
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(json!({"id":decision.to_string()})),
-        )
-            .into_response())
+        Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response())
     };
     tokio::time::timeout(Duration::from_secs(3), operation)
         .await

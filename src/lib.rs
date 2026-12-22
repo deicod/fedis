@@ -348,7 +348,7 @@ pub async fn serve_with_factors(
         .route(
             "/api/v1/admin/accounts/{id}/action",
             axum::routing::post(statuses::decisions::apply)
-                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+                .layer(axum::extract::DefaultBodyLimit::max(36 * 1024)),
         )
         .route(
             "/api/v1/admin/reports/{id}",
