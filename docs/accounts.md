@@ -48,8 +48,23 @@ CREATE INDEX memberships_by_user ON account_memberships (user_id);
 
 Only user-managed local accounts accept memberships. Remote accounts and
 the instance actor have none. A locally managed bot can have members.
-Enforce these rules in the membership operation. The foreign keys alone
-cannot enforce account kind or the presence of an owner.
+A composite foreign key enforces the local account kind. Foreign keys alone
+cannot ensure that an owner remains.
+
+### Provisioning synthetic profiles
+
+Call `database::accounts::provision` on a dedicated, autocommitting
+operator connection. Use a lowercase ASCII mailbox such as `alex@one.test`
+and a handle of 1–30 lowercase ASCII letters, digits or underscores.
+The database reserves `https://<stored-domain>/users/<handle>` using its
+clock. Only a fresh reservation can create a profile. Its pending owner
+receives the [handoff](authentication.md#signing-in-and-recovering-access)
+through the operator. Keep the returned secret out of logs.
+
+`fedis.active_memberships(user_id)` lists membership IDs, account IDs,
+usernames and roles for an active login on unsuspended profiles. The
+runtime must take the ID from authenticated state. Listing profiles
+does not authorize an action.
 
 ## Role defaults
 
