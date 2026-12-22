@@ -173,6 +173,24 @@ of dismissal and clearing. Concurrent writes and stale optional
 `notifications[version]` values return 409. Only the notifications
 timeline is implemented here.
 
+### Grouped API in M8-10
+
+Migration 0085 assigns keys in notification ID order during backfill and
+on insertion thereafter. The anchor uses the inbox row's UTC creation
+hour. Filtered arrivals remain individual even after acceptance.
+The staff event prefix is reserved. The M8-09 eligibility list still
+excludes staff events pending grants and producers.
+
+`GET /api/v2/notifications` selects distinct keys in scan order, using
+notification IDs for links. A group can recur on an older page. Its count
+and sample include eligible earlier events up to the page's upper bound.
+`/:key` expands the visible group without page fields and `/:key/accounts`
+pages by event ID. With `expand_accounts=partial_avatars`, each sample's
+first account is full. Other accounts appear once in `partial_accounts`
+unless already full. Avatar URLs are empty until profile images exist.
+`/unread_count`, POST `/:key/dismiss` and POST `/clear` share v1 membership
+state. Group dismissal covers only visible events at the time of the write.
+
 ## Web Push
 
 Follow [`/api/v1/push/subscription`](https://docs.joinmastodon.org/methods/push/)
