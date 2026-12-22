@@ -1530,7 +1530,7 @@ async fn defer_home(admin: &mut sqlx::PgConnection) {
         "CREATE FUNCTION public.defer_home() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN NEW.run_at := now()+interval '1 day'; RETURN NEW; END $$;
         CREATE TRIGGER defer_home BEFORE INSERT ON fedis.jobs FOR EACH ROW
-        WHEN (NEW.kind='home') EXECUTE FUNCTION public.defer_home()",
+        WHEN (NEW.kind IN ('home','notifications')) EXECUTE FUNCTION public.defer_home()",
     )
     .execute(admin)
     .await
@@ -5783,5 +5783,203 @@ async fn combined_search() -> Result<(), sqlx::Error> {
     for reader in readers {
         reader.join().unwrap();
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn account_inbox() -> Result<(), sqlx::Error> {
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, _server, mut db, [alice, bob, carol]) = local_accounts().await;
+    async fn drain(db: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+        let start = std::time::Instant::now();
+        while sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM fedis.jobs WHERE kind IN
+            ('notifications','remote_alert','mention','quote','follow','follow_request','favourite'))",
+        )
+        .fetch_one(&mut *db)
+        .await?
+        {
+            assert!(start.elapsed() < std::time::Duration::from_secs(20));
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+    sqlx::raw_sql("
+        INSERT INTO fedis.account_ids SELECT i,'https://one.test/users/f'||i FROM generate_series(70000,70066) i;
+        INSERT INTO fedis.accounts(id,kind,username) SELECT i,'local','f'||i FROM generate_series(70000,70066) i;
+    ").execute(&mut db).await?;
+    let mut tx = sqlx::Connection::begin(&mut db).await?;
+    sqlx::query(
+        "INSERT INTO fedis.local_follows(follower,followed,active,notify)
+            SELECT i,$1,true,true FROM generate_series(70000,70066) i
+            UNION ALL VALUES ($2,$1,true,true),($3,$1,true,false)",
+    )
+    .bind(alice)
+    .bind(bob)
+    .bind(carol)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("INSERT INTO fedis.local_blocks VALUES(70001,$1)")
+        .bind(alice)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let mut tx = sqlx::Connection::begin(&mut db).await?;
+    sqlx::query(
+        "INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
+            audience,source_text,content_html)
+            VALUES(80000,$1,'post','url',now(),now(),'public','word','word'),
+                  (80001,$2,'citation','url',now(),now(),'public','quote','quote')",
+    )
+    .bind(alice)
+    .bind(bob)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("INSERT INTO fedis.post_recipients(post_id,account_id,mentioned) VALUES(80000,$1,true),(80000,$2,false)")
+        .bind(bob).bind(carol).execute(&mut *tx).await?;
+    sqlx::raw_sql(
+        "SELECT fedis.enqueue('notifications',fedis.record_post_event(80000));
+        INSERT INTO fedis.post_quotes VALUES(80001,'post',80000,'approval','accepted');",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO fedis.interactions(account_id,post_id,kind) VALUES
+            ($1,80000,'favourite'),($2,80000,'bookmark'),($3,80000,'favourite')",
+    )
+    .bind(bob)
+    .bind(carol)
+    .bind(alice)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    grant(&mut db, carol, 3, "write").await;
+    sqlx::query("UPDATE fedis.user_tokens SET scopes=ARRAY['read','write']")
+        .execute(&mut db)
+        .await?;
+    status_http::mutate("POST", "80000/reblog", 3, "", &[200]);
+    drain(&mut db).await?;
+    let inbox = || {
+        sqlx::query_as::<_, (String, i64)>(
+            "SELECT kind,count(*) FROM fedis.notifications GROUP BY kind ORDER BY kind",
+        )
+    };
+    assert_eq!(
+        inbox().fetch_all(&mut db).await?,
+        [
+            ("favourite".into(), 1),
+            ("follow".into(), 68),
+            ("mention".into(), 1),
+            ("quote".into(), 1),
+            ("reblog".into(), 1),
+            ("status".into(), 66)
+        ]
+    );
+    // A concurrent delete owns the post before cancelling its jobs.
+    // The worker must release the job immediately, without a lock cycle.
+    let mut locker =
+        <sqlx::PgConnection as sqlx::Connection>::connect_with(&cluster.primary()).await?;
+    let mut deleting = sqlx::Connection::begin(&mut locker).await?;
+    sqlx::query("SELECT id FROM fedis.posts WHERE id=80000 FOR UPDATE")
+        .execute(&mut *deleting)
+        .await?;
+    let mut retry = sqlx::Connection::begin(&mut db).await?;
+    sqlx::query(
+        "SELECT fedis.enqueue('notifications',id) FROM fedis.post_events WHERE post_id=80000",
+    )
+    .execute(&mut *retry)
+    .await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT fedis.notification_batch(job_id,generation)
+        FROM fedis.claim_jobs('notifications',1)"
+        )
+        .fetch_one(&mut *retry)
+        .await?
+    );
+    retry.rollback().await?;
+    deleting.rollback().await?;
+    let favourite = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT source_event_id FROM fedis.notifications WHERE kind='favourite'",
+        )
+    };
+    let first = favourite().fetch_one(&mut db).await?;
+    sqlx::query("SELECT fedis.enqueue('favourite',$1)")
+        .bind(first)
+        .execute(&mut db)
+        .await?;
+    drain(&mut db).await?;
+    assert_eq!(favourite().fetch_all(&mut db).await?, [first]);
+    status_http::mutate("POST", "80000/unreblog", 3, "", &[200]);
+    sqlx::query("UPDATE fedis.post_quotes SET state='revoked',authorization_uri=NULL")
+        .execute(&mut db)
+        .await?;
+    sqlx::query("DELETE FROM fedis.interactions WHERE id=$1")
+        .bind(first)
+        .execute(&mut db)
+        .await?;
+    sqlx::query("SELECT fedis.enqueue('favourite',$1)")
+        .bind(first)
+        .execute(&mut db)
+        .await?;
+    sqlx::query(
+        "INSERT INTO fedis.interactions(account_id,post_id,kind) VALUES($1,80000,'favourite')",
+    )
+    .bind(bob)
+    .execute(&mut db)
+    .await?;
+    drain(&mut db).await?;
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM fedis.notifications WHERE kind IN ('quote','reblog'))"
+        )
+        .fetch_one(&mut db)
+        .await?
+    );
+    status_http::mutate("POST", "80000/reblog", 3, "", &[200]);
+    let fresh = favourite().fetch_all(&mut db).await?;
+    assert_eq!(fresh.len(), 1);
+    assert_ne!(fresh[0], first);
+    grant(&mut db, alice, 1, "write").await;
+    sqlx::query("SELECT fedis.delete_status(80000,token_digest) FROM fedis.user_tokens WHERE scopes=ARRAY['write']")
+        .execute(&mut db)
+        .await?;
+    drain(&mut db).await?;
+    assert_eq!(inbox().fetch_all(&mut db).await?, [("follow".into(), 68)]);
+
+    // A later personal delivery adds a mention after follower fan-out.
+    sqlx::raw_sql(
+        "INSERT INTO fedis.account_ids VALUES (71000,'https://two.test/author');
+        INSERT INTO fedis.accounts(id,kind,username) VALUES(71000,'remote','author');
+        INSERT INTO fedis.local_follows(follower,followed,active,notify)
+            VALUES(70000,71000,true,true);",
+    )
+    .execute(&mut db)
+    .await?;
+    sqlx::query("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,audience,content_html)
+            VALUES(81000,71000,'remote','url',now(),now(),'public','text')")
+        .execute(&mut db).await?;
+    drain(&mut db).await?;
+    let alerts = || {
+        sqlx::query_as::<_, (i64, String)>(
+            "SELECT id,kind FROM fedis.notifications
+        WHERE recipient_id=70000 AND post_id=81000",
+        )
+    };
+    let (id, kind) = alerts().fetch_one(&mut db).await?;
+    assert_eq!(kind, "status");
+    sqlx::query(
+        "INSERT INTO fedis.post_recipients(post_id,account_id,mentioned) VALUES(81000,70000,true)",
+    )
+    .execute(&mut db)
+    .await?;
+    drain(&mut db).await?;
+    assert_eq!(alerts().fetch_all(&mut db).await?, [(id, "mention".into())]);
+    sqlx::query("SELECT fedis.enqueue('mention',mention_event) FROM fedis.post_recipients WHERE post_id=81000")
+        .execute(&mut db).await?;
+    drain(&mut db).await?;
+    assert_eq!(alerts().fetch_all(&mut db).await?, [(id, "mention".into())]);
     Ok(())
 }

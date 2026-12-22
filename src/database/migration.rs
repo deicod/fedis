@@ -609,6 +609,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0081_search_api.sql")),
             false,
         ),
+        Migration::new(
+            82,
+            "notifications".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0082_notifications.sql")),
+            false,
+        ),
     ]
 }
 
@@ -820,6 +827,8 @@ mod tests {
                 ("media_reservations".into(), "fedis_migrator".into()),
                 ("membership_history".into(), "fedis_migrator".into()),
                 ("membership_permissions".into(), "fedis_migrator".into()),
+                ("notification_progress".into(), "fedis_migrator".into()),
+                ("notifications".into(), "fedis_migrator".into()),
                 ("oauth_applications".into(), "fedis_migrator".into()),
                 ("outbound_creates".into(), "fedis_migrator".into()),
                 ("outbound_deletes".into(), "fedis_migrator".into()),
@@ -942,7 +951,8 @@ mod tests {
                 (78, true),
                 (79, true),
                 (80, true),
-                (81, true)
+                (81, true),
+                (82, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -994,6 +1004,9 @@ mod tests {
             "SELECT * FROM fedis.outbound_creates",
             "DELETE FROM fedis.remote_actors",
             "DELETE FROM fedis.jobs",
+            "SELECT * FROM fedis.notifications",
+            "DELETE FROM fedis.notification_progress",
+            "SELECT fedis.add_alert(1,2,'follow',1,NULL)",
             "SELECT * FROM fedis.interactions",
             "DELETE FROM fedis.interactions",
             "DELETE FROM fedis.live_batches",

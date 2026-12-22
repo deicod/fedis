@@ -39,6 +39,30 @@ Otherwise an older ID might commit after a reader has already marked a
 newer ID as read. Batch work for busy recipients. Never hold these locks
 during external calls. Measure contention on popular accounts.
 
+### Account inbox in M8-07
+
+Migration 0082 uses the existing local post jobs and captures remote post
+inserts and withdrawals, late remote mentions, favourites, follow requests,
+active follows and accepted quotes. Boosts use the wrapper ID as their
+source and the original as their target. An accepted quote uses the quoting
+post ID and the original in the same way. A follow request and its approval
+share an edge ID but have different types. Undo removes the alert. A worker
+must still lock the live source to write, so a delayed retry cannot restore it.
+
+The leased worker runs `fedis.notification_batch` and commits the cursor
+with up to 64 candidates. A late mention replaces an opted-in status alert in place, retaining its
+inbox ID. Retries cannot downgrade it.
+Post alerts exclude replies, boosts and direct or limited audiences. The
+worker checks current follows and opt-ins against a snapshot taken at enqueue.
+`local_follows.notify` defaults to false and currently has no client setter.
+Existing jobs without a snapshot can still deliver mentions. Deletion jobs
+remove rows in batches. The recipient account row serializes ID allocation.
+
+The inbox holds IDs and event metadata only. No device configuration is
+required. Account policies, membership checks at read time, grouping,
+streaming and delivery are subsequent tasks. There is no historical
+backfill for events without pending work.
+
 ## Filtering and requests
 
 Apply blocks, notification mutes, muted conversations, [moderation rules](moderation.md#restrictions-and-appeals)

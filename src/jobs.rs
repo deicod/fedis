@@ -113,6 +113,8 @@ async fn process_batch(
     tx: &mut Transaction<'_, Postgres>,
 ) -> Result<Option<u16>, sqlx::Error> {
     let more: bool = sqlx::query_scalar(match kind {
+        "notifications" | "mention" | "quote" | "remote_alert" | "favourite" | "follow"
+        | "follow_request" => "SELECT fedis.notification_batch($1,$2)",
         "expand" => "SELECT fedis.expand_create($1,$2)",
         "search" => "SELECT fedis.search_batch($1,$2)",
         "home" => "SELECT fedis.prepare_home($1,$2)",
@@ -225,7 +227,19 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
     slots: usize,
     handle: impl Fn(i64) -> F,
 ) -> Result<(), &'static str> {
-    let mut queues = Vec::from(["expand", "home", "search", "worker_test"]);
+    let mut queues = Vec::from([
+        "expand",
+        "home",
+        "search",
+        "worker_test",
+        "notifications",
+        "remote_alert",
+        "mention",
+        "quote",
+        "favourite",
+        "follow",
+        "follow_request",
+    ]);
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let media_store = crate::uploads::configured_store().map_err(|_| "invalid media root")?;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
