@@ -203,6 +203,25 @@ independent and reconcile later restrictions before reopening.
    old leases and reconnect stream readers. Verify archiving on the new
    timeline. Rebuild a standby before claiming redundancy again.
 
+### Primary outage drill
+
+Run `cargo build --locked` then `python3 tests/outage.py` from the repository
+root with Docker. The drill publishes random loopback ports for Fedis.
+PostgreSQL 19 containers share replication sockets and an archive volume.
+Synthetic media lives outside Docker. All copies share a host, so this
+measures a database outage with surviving storage, not a site failure.
+
+First stop the synchronous standby and observe a commit waiting in
+`SyncRep` until restart. For the primary outage, record the media digest,
+revocation, eight leased jobs and flush position. Kill the worker and remove
+the primary container and its data before promotion. Require replay through
+the recorded position, rebuild synchronous replication, check the data,
+expire leases and reject completion with an old token. Verify new timeline
+archiving before restarting the worker. Measure downtime from fencing through
+the first observed completion via the fresh pool, then time the remaining
+drain. Finally replay a pre-outage base using only archived WAL through the
+post-drain restore point and check the paused database.
+
 ## Reopening after a rollback
 
 An application error can replicate to every standby. Prefer restoring the
