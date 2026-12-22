@@ -2819,15 +2819,28 @@ async fn switching_home() {
         ids("", 200),
         [third.as_str(), &second, &first, "80000", "79500", "79000"]
     );
+    // A personal redelivery can add a grant without a new post or generation.
+    import(80500).execute(&mut admin).await.unwrap();
+    sqlx::query("UPDATE fedis.posts SET audience='limited' WHERE id=80500")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert!(ids("?since_id=80000&max_id=81000", 200).is_empty());
+    sqlx::query("INSERT INTO fedis.post_recipients VALUES(80500,$1,false)")
+        .bind(alice)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(ids("?since_id=80000&max_id=81000", 200), ["80500"]);
     sqlx::query("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,content_html,audience)
         SELECT n,75000,'https://peer.test/'||n,'url',now(),now(),'text','public' FROM generate_series(81000,81259) n").execute(&mut admin).await.unwrap();
     assert_eq!(
         ids("?max_id=81002&limit=5", 200),
-        ["81001", "81000", "80000", "79500", "79000"]
+        ["81001", "81000", "80500", "80000", "79500"]
     );
     assert_eq!(
         ids("?min_id=79500&limit=3", 200),
-        ["81001", "81000", "80000"]
+        ["81000", "80500", "80000"]
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.home_entries WHERE account_id=$1")

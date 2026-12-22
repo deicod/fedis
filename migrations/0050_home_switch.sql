@@ -113,10 +113,9 @@ BEGIN
     IF NOT FOUND THEN RETURN true; END IF;
     ids := ARRAY(SELECT id FROM fedis.posts WHERE author_id=target.followed
         AND deleted_at IS NULL ORDER BY id DESC LIMIT 257);
-    INSERT INTO fedis.home_entries SELECT actor,p.id FROM fedis.posts p
-    WHERE p.id=ANY(ids[1:256]) AND (p.audience NOT IN ('direct','limited') OR EXISTS (
-        SELECT FROM fedis.post_recipients WHERE post_id=p.id AND account_id=actor))
-    ON CONFLICT DO NOTHING;
+    -- A later personal delivery can expand recipients without a new
+    -- post. Retain candidate IDs and authorize only in status_batch.
+    INSERT INTO fedis.home_entries SELECT actor,unnest(ids[1:256]) ON CONFLICT DO NOTHING;
     UPDATE fedis.local_follows SET home_generation=target.generation, rebuilt_at=clock_timestamp(),
         missing_through=coalesce(ids[257],0)
     WHERE follower=actor AND followed=target.followed;
