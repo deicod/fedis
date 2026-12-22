@@ -256,6 +256,7 @@ mod tests {
             }
         );
         assert!(reader.read(&original.key, 7, 0).is_ok());
+        assert!(reader.read(&original.key, 8, 0).is_err());
         assert!(reader.read(&original.key, 7, 1).is_err());
         assert!(reader.read(&original.key, 6, 2).is_err());
         reader.delete(&full.key)?;

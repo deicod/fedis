@@ -52,7 +52,7 @@ struct Entry {
 enum Request<'a> {
     Put(&'a [u8]),
     Range(u64, u64),
-    Head,
+    Head(u64),
     Delete,
     List,
 }
@@ -112,7 +112,7 @@ impl Bucket {
                     client.post_fields_copy(data)?;
                     client.custom_request("PUT")?;
                 }
-                Request::Head => client.nobody(true)?,
+                Request::Head(_) => client.nobody(true)?,
                 Request::Range(start, end) => client.range(&format!("{start}-{end}"))?,
                 Request::Delete => client.custom_request("DELETE")?,
                 Request::List => {}
@@ -133,9 +133,17 @@ impl Bucket {
         // Do not surface URLs, credentials or service error bodies.
         let code = setup().map_err(|_| io::Error::other("S3 transfer failed"))?;
         match (action, code) {
-            (Request::Put(_) | Request::Head | Request::List, 200)
+            (Request::Put(_) | Request::List, 200)
             | (Request::Delete, 204)
             | (Request::Range(..), 206) => Ok(()),
+            (Request::Head(minimum), 200) => {
+                let size = client.content_length_download().map_err(|_| InvalidData)?;
+                if size >= minimum as f64 {
+                    Ok(())
+                } else {
+                    Err(InvalidInput.into())
+                }
+            }
             (Request::Put(_), 412) => Err(io::ErrorKind::AlreadyExists.into()),
             (_, 404) => Err(io::ErrorKind::NotFound.into()),
             (_, 416) => Err(InvalidInput.into()),
@@ -172,17 +180,16 @@ impl Bucket {
         }
         let mut file = tempfile::tempfile()?;
         let path = format!("/{}", key.as_str());
-        if end == 0 {
-            self.request(&path, Request::Head, io::sink(), 0)?;
+        if length == 0 {
+            self.request(&path, Request::Head(offset), io::sink(), 0)?;
         } else {
-            let count = length.max(1);
             self.request(
                 &path,
-                Request::Range(end - count, end - 1),
+                Request::Range(offset, end - 1),
                 &mut file,
-                count as usize + 65536,
+                length as usize + 65536,
             )?;
-            if file.stream_position()? != count {
+            if file.stream_position()? != length {
                 return Err(InvalidInput.into());
             }
             file.rewind()?;
