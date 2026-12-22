@@ -1001,13 +1001,14 @@ async fn search_records() -> Result<(), sqlx::Error> {
          INSERT INTO fedis.post_quotes VALUES(80000,'post80001',80001,NULL,'pending');
          UPDATE fedis.posts SET source_text='private' WHERE id=80001;
          INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,audience,content_html)
-            VALUES(90000,70001,'remote','url',now(),now(),'public','<p>remote</p>');
+            VALUES(90000,70001,'remote','url',now(),now(),'public','<p>caf&eacute; &#233; &#xE9;</p>');
          DO $$ BEGIN
+            ASSERT fedis.search_plain_text('&amp;lt; &unknown; &#0; &auml;')='&lt; &unknown; � ä';
             ASSERT (SELECT count(*) FROM fedis.post_search)=65;
             ASSERT NOT EXISTS (SELECT FROM fedis.public_search);
             INSERT INTO fedis.interactions(account_id,post_id,kind) VALUES(70000,90000,'bookmark');
             INSERT INTO fedis.remote_documents VALUES(90000,1,'[{\"name\":\"caption\"}]');
-            ASSERT (SELECT terms=to_tsvector('simple','remote caption') FROM fedis.post_search WHERE post_id=90000);
+            ASSERT (SELECT terms=to_tsvector('simple','café é é caption') FROM fedis.post_search WHERE post_id=90000);
             UPDATE fedis.posts SET spoiler_text=repeat('word ',30000) WHERE id=90000;
             ASSERT (SELECT oversized AND terms=''::tsvector FROM fedis.post_search WHERE post_id=90000);
             DELETE FROM fedis.interactions WHERE post_id=90000;
@@ -1015,6 +1016,28 @@ async fn search_records() -> Result<(), sqlx::Error> {
          END $$;
          UPDATE fedis.accounts SET indexable=true WHERE id=70000;"
     ).execute(&mut admin).await?;
+    // Two boost writers can hold SHARE on the original at the same time.
+    let mut other = connect(&_cluster.primary()).await.unwrap();
+    let mut reader = other.begin().await?;
+    sqlx::query("SELECT id FROM fedis.posts WHERE id=90000 FOR SHARE")
+        .execute(&mut *reader)
+        .await?;
+    sqlx::raw_sql(
+        "BEGIN;
+         SET LOCAL lock_timeout='1s';
+         SELECT id FROM fedis.posts WHERE id=90000 FOR SHARE;
+         INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
+            audience,content_html,boost_of_id)
+         VALUES(91000,70000,'boost','url',now(),now(),'public','',90000);
+         DO $$ BEGIN
+            ASSERT EXISTS (SELECT FROM fedis.post_search WHERE post_id=90000);
+            ASSERT NOT EXISTS (SELECT FROM fedis.post_search WHERE post_id=91000);
+         END $$;
+         ROLLBACK;",
+    )
+    .execute(&mut admin)
+    .await?;
+    reader.rollback().await?;
     let run = async |job: &Lease| {
         job.finish(&pool, "one.test", async |tx| {
             process_batch("search", job, tx).await
