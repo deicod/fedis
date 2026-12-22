@@ -67,6 +67,23 @@ This design keeps frequently joined keys at [8 bytes](https://www.postgresql.org
 independent allocation but uses [16 bytes](https://www.postgresql.org/docs/19/datatype-uuid.html).
 Revisit that choice if an instance needs independent writable databases.
 
+### Account reservations
+
+The operator calls `database::account_ids::reserve` with the verified stable
+actor URI and local receipt time in the profile creation transaction.
+Only `Created` allows creation. Publish the ID after commit. A rollback
+discards the reservation but consumes sequence values.
+
+Keep each committed `fedis.account_ids` row permanently. Profiles reference
+this registry, so removing one leaves both the numeric key and actor URI
+reserved. Even after retirement, the same URI returns `Existing`. That
+result alone conveys no authority to restore a profile.
+
+`fedis.reserve_account_id` tries at most 16 suffixes at the original
+millisecond to bound work under contention. Only a primary key collision
+retries. After 16 collisions the caller gets `Exhausted`, even if other
+suffixes remain free. Other database errors are separate.
+
 ## Importing the same object twice
 
 For a verified incoming object, PostgreSQL 19 can [return the existing row](https://www.postgresql.org/docs/19/sql-insert.html)
@@ -111,5 +128,5 @@ instance before claiming compatibility.
 
 ## Open implementation questions
 
-- How many times should a writer retry a numeric ID collision?
-- How should Fedis prevent reuse of deleted IDs during historical imports?
+- Should status writers also limit numeric collisions to 16 attempts?
+- How should Fedis prevent reuse of deleted status IDs during historical imports?
