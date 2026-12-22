@@ -58,13 +58,9 @@ pub(super) fn routes(pool: PgPool, domain: String) -> io::Result<Router> {
         Ok("none") => false,
         _ => return Err(invalid()),
     };
-    let raw = match env::var("FEDIS_ACTOR_KEY") {
-        Ok(value) => Zeroizing::new(value),
-        Err(env::VarError::NotPresent) => return Ok(Router::new()),
-        Err(_) => return Err(invalid()),
+    let Some(key) = wrapping_key()? else {
+        return Ok(Router::new());
     };
-    let mut key = Zeroizing::new([0; 32]);
-    hex::decode_to_slice(raw.as_bytes(), key.as_mut()).map_err(|_| invalid())?;
     Ok(router(
         pool,
         domain,
@@ -72,6 +68,18 @@ pub(super) fn routes(pool: PgPool, domain: String) -> io::Result<Router> {
         required,
         Transport::new(Default::default()),
     ))
+}
+
+pub(crate) fn wrapping_key() -> io::Result<Option<Zeroizing<[u8; 32]>>> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
+    let raw = match env::var("FEDIS_ACTOR_KEY") {
+        Ok(value) => Zeroizing::new(value),
+        Err(env::VarError::NotPresent) => return Ok(None),
+        Err(_) => return Err(invalid()),
+    };
+    let mut key = Zeroizing::new([0; 32]);
+    hex::decode_to_slice(raw.as_bytes(), key.as_mut()).map_err(|_| invalid())?;
+    Ok(Some(key))
 }
 
 pub(crate) fn router(
@@ -93,7 +101,8 @@ pub(crate) fn router(
     let actor = get(handle).head(|| async { StatusCode::METHOD_NOT_ALLOWED });
     Router::new()
         .route("/actor", actor.clone())
-        .route("/users/{name}", actor)
+        .route("/users/{name}", actor.clone())
+        .route("/users/{name}/statuses/{id}", actor)
         .route("/inbox", post(handle))
         .route("/actor/inbox", post(handle))
         .route("/users/{name}/inbox", post(handle))
@@ -156,13 +165,26 @@ impl Service {
         database::check(&self.pool, &self.domain)
             .await
             .map_err(|_| BUSY)?;
-        if let Some(proof) = proof {
-            self.authenticate(&request, &proof).await?;
+        if let Some(proof) = &proof {
+            self.authenticate(&request, proof).await?;
             if post {
-                return self.accept(&request, &proof).await;
+                return self.accept(&request, proof).await;
             }
         }
         let uri = format!("https://{}{}", self.domain, request.uri().path());
+        if request.uri().path().contains("/statuses/") {
+            let note: Option<String> = sqlx::query_scalar("SELECT fedis.read_note($1,$2)")
+                .bind(uri)
+                .bind(proof.as_ref().map(|p| p.actor.as_str()))
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|_| BUSY)?;
+            return Ok((
+                [(header::CONTENT_TYPE, "application/activity+json")],
+                note.ok_or(StatusCode::NOT_FOUND)?,
+            )
+                .into_response());
+        }
         let mut db = self.pool.acquire().await.map_err(|_| BUSY)?;
         let doc = actors::document(&mut db, &uri, &self.wrapping_key)
             .await

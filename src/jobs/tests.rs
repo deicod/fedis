@@ -131,14 +131,20 @@ async fn bounded_restart_and_drain() -> Result<(), sqlx::Error> {
         let (stop, shutdown) = watch::channel(false);
         let gate = gate.clone();
         let started = started.clone();
-        let task = tokio::spawn(run_queues(pool, "one.test".into(), shutdown, move |id| {
-            let gate = gate.clone();
-            let started = started.clone();
-            async move {
-                started.send(id).unwrap();
-                gate.acquire().await.unwrap().forget();
-            }
-        }));
+        let task = tokio::spawn(run_queues(
+            pool,
+            "one.test".into(),
+            shutdown,
+            SLOTS,
+            move |id| {
+                let gate = gate.clone();
+                let started = started.clone();
+                async move {
+                    started.send(id).unwrap();
+                    gate.acquire().await.unwrap().forget();
+                }
+            },
+        ));
         (stop, task)
     };
     let limit = Duration::from_secs(5);
@@ -545,5 +551,67 @@ async fn delivery_budget() -> Result<(), sqlx::Error> {
         results,
         vec![("exhausted".into(), 6), ("permanent".into(), 1)]
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn note_addressing_and_grants() -> Result<(), sqlx::Error> {
+    use serde_json::json;
+    let (_cluster, mut admin, pool) = setup().await?;
+    sqlx::raw_sql(
+        "INSERT INTO fedis.account_ids VALUES (70000,'https://one.test/users/alice'),
+            (70001,'https://peer.test/bob'),(70002,'https://peer.test/carol');
+         INSERT INTO fedis.accounts(id,kind,username) VALUES
+            (70000,'local','alice'), (70001,'remote','bob'),(70002,'remote','carol');
+         INSERT INTO fedis.remote_actors(account_id,key_id,public_pem,inbox)
+            SELECT id,'key','pem',actor_uri || '/inbox' FROM fedis.account_ids WHERE id>70000;
+         INSERT INTO fedis.local_follows(follower,followed,active) VALUES(70001,70000,true);",
+    )
+    .execute(&mut admin)
+    .await?;
+    let public = "https://www.w3.org/ns/activitystreams#Public";
+    let followers = "https://one.test/users/alice/followers";
+    for (audience, to, cc) in [
+        ("public", json!([public]), json!([followers])),
+        ("unlisted", json!([followers]), json!([public])),
+        ("followers", json!([followers]), json!([])),
+        ("direct", json!([]), json!([])),
+    ] {
+        let open = matches!(audience, "public" | "unlisted");
+        let recipients = if open { vec![] } else { vec![70002_i64] };
+        let event: i64 = sqlx::query_scalar(
+            "SELECT fedis.record_post_event(fedis.insert_text_post(
+                70000,100,'test','test','',false,NULL,$1,$2,
+                array_fill(false,ARRAY[cardinality($2::bigint[])])))",
+        )
+        .bind(audience)
+        .bind(recipients)
+        .fetch_one(&mut admin)
+        .await?;
+        let payload: String =
+            sqlx::query_scalar("SELECT payload::text FROM fedis.outbound_creates WHERE event=$1")
+                .bind(event)
+                .fetch_one(&mut admin)
+                .await?;
+        assert!(!payload.contains("peer.test"));
+        let doc: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        for layer in [&doc, &doc["object"]] {
+            assert_eq!(layer["to"], to);
+            assert_eq!(layer["cc"], cc);
+        }
+        for (reader, allowed) in [
+            (None, open),
+            (Some("https://peer.test/bob"), audience != "direct"),
+            (Some("https://peer.test/carol"), true),
+        ] {
+            let note: Option<String> = sqlx::query_scalar("SELECT fedis.read_note($1,$2)")
+                .bind(doc["object"]["id"].as_str())
+                .bind(reader)
+                .fetch_one(&pool)
+                .await?;
+            assert_eq!(note.is_some(), allowed);
+        }
+    }
     Ok(())
 }

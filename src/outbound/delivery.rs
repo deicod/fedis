@@ -31,8 +31,7 @@ async fn target(
         })
 }
 
-/// Claim and process one origin. Call only once publication supplies frozen
-/// activities. None indicates no claim, false indicates a lost lease.
+/// Claim and process one origin. None indicates no claim, false indicates a lost lease.
 pub async fn deliver_one(
     pool: &PgPool,
     domain: &str,

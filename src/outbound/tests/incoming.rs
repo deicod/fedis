@@ -70,14 +70,25 @@ fn signed_body(
     request
 }
 
-async fn send(address: SocketAddr, request: http::Request<Bytes>) -> u16 {
+async fn fetch(address: SocketAddr, request: http::Request<Bytes>) -> (u16, Bytes) {
     let stream = TcpStream::connect(address).await.unwrap();
     let (mut client, connection) = http1::handshake(TokioIo::new(stream)).await.unwrap();
     tokio::spawn(connection);
     let response = client.send_request(request.map(Full::new)).await.unwrap();
     assert_eq!(response.headers()["cache-control"], "no-store");
     let status = response.status().as_u16();
+    if status == 200 {
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/activity+json"
+        );
+    }
     let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, body)
+}
+
+async fn send(address: SocketAddr, request: http::Request<Bytes>) -> u16 {
+    let (status, body) = fetch(address, request).await;
     if status == 200 {
         let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(doc["id"], "https://local.test/users/alice");
@@ -339,4 +350,186 @@ async fn incoming_proofs_and_rotation() {
         .unwrap();
     assert_eq!(check(rotated).await, 401);
     assert_eq!(log.requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19, redis:7-alpine and Mastodon v5.0.4"]
+async fn followers_create() -> Result<(), sqlx::Error> {
+    use std::process::{Command, Stdio};
+    let _guard = TEST_SIGNER.lock().await;
+    let (_cluster, mut admin, pool) = local_database().await;
+    sqlx::raw_sql(
+        "SELECT fedis.provision_owner('alice@local.test','alice',repeat('x',32)::bytea);
+         UPDATE fedis.users SET state='active',handoff_digest=NULL,handoff_expires_at=NULL;
+         UPDATE fedis.accounts SET locked=true;
+         INSERT INTO fedis.oauth_applications(client_id,secret_digest,name,callbacks,scopes)
+         VALUES('app',repeat('a',32)::bytea,'app',ARRAY['https://a.test/end'],ARRAY['write']);
+         INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,
+             grant_generation,callback,scopes)
+         SELECT repeat('b',32)::bytea,repeat('c',32)::bytea,m.id,a.id,a.grant_generation,
+             a.callbacks[1],a.scopes FROM fedis.account_memberships m CROSS JOIN fedis.oauth_applications a;"
+    ).execute(&mut admin).await?;
+    let carol = "https://peer.test/users/carol#key";
+    let server = "https://peer.test/actor#key";
+    let mut keys = Vec::new();
+    for (name, kid) in [("bob", KID), ("carol", carol), ("server", server)] {
+        let key = SigningKey::generate_rsa(RsaBits::Rsa2048).unwrap();
+        let id: i64 = sqlx::query_scalar(
+            "SELECT fedis.cache_actor($1,$2,'peer.test',$3,$4,
+                $1 || '/inbox','https://peer.test/inbox')",
+        )
+        .bind(kid.split_once('#').unwrap().0)
+        .bind(name)
+        .bind(kid)
+        .bind(key.verifying_key().to_pem())
+        .fetch_one(&pool)
+        .await?;
+        keys.push((id, kid, key));
+    }
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO fedis.inbox(sender,key_id,target,body)
+         VALUES($1,$2,'https://local.test/inbox',$3) RETURNING id",
+    )
+    .bind(ACTOR)
+    .bind(KID)
+    .bind(BODY)
+    .fetch_one(&mut admin)
+    .await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT fedis.record_follow($1)")
+            .bind(id)
+            .fetch_one(&pool)
+            .await?
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT incoming FROM fedis.local_relationship(repeat('b',32)::bytea,$1,'authorize',1)"
+        )
+        .bind(keys[0].0)
+        .fetch_one(&pool)
+        .await?
+    );
+    let Fixture { transport, log } = Fixture::start().await;
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(crate::jobs::run_federation_worker(
+        pool.clone(),
+        "local.test".into(),
+        shutdown,
+        transport,
+        [1; 32].into(),
+    ));
+    let wait = async |n: usize| {
+        timeout(Duration::from_secs(10), async {
+            while log.requests.lock().unwrap().len() < n {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    wait(1).await;
+    let post: i64 = sqlx::query_scalar(
+        "SELECT fedis.publish(repeat('b',32)::bytea,NULL,'a < b','heads up',
+            true,'en','followers','{}')",
+    )
+    .fetch_one(&pool)
+    .await?;
+    wait(2).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let path = format!("/users/alice/statuses/{post}");
+    let body = {
+        let requests = log.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let mut bodies = Vec::new();
+        for (request, target) in requests.iter().zip(["/users/bob/inbox", "/inbox"]) {
+            assert_eq!(request.uri().path(), target);
+            assert!(request.headers().contains_key("signature"));
+            bodies.push(std::str::from_utf8(request.body()).unwrap().to_owned());
+        }
+        bodies
+    };
+    let create: serde_json::Value = serde_json::from_str(&body[1]).unwrap();
+    let note = &create["object"];
+    assert_eq!(create["type"], "Create");
+    assert_eq!(create["actor"], "https://local.test/users/alice");
+    assert_eq!(create["id"], format!("https://local.test{path}/activity"));
+    assert_eq!(note["id"], format!("https://local.test{path}"));
+    assert_eq!(note["type"], "Note");
+    assert_eq!(note["attributedTo"], create["actor"]);
+    assert_eq!(note["content"], "<p>a &lt; b</p>");
+    assert_eq!(note["contentMap"]["en"], note["content"]);
+    assert_eq!(note["summary"], "heads up");
+    assert_eq!(note["sensitive"], true);
+    for doc in [&create, note] {
+        assert_eq!(
+            doc["to"],
+            json!(["https://local.test/users/alice/followers"])
+        );
+        assert_eq!(doc["cc"], json!([]));
+        assert_eq!(doc["published"], note["published"]);
+        assert!(doc.get("bcc").is_none());
+    }
+    let app = crate::incoming::router(
+        pool,
+        "local.test".into(),
+        [1; 32].into(),
+        false,
+        Fixture::start().await.transport,
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let read = |i: usize| signed(&keys[i].2, keys[i].1, &path, true, SystemTime::now());
+    let (status, response) = fetch(address, read(0)).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&response).unwrap(),
+        *note
+    );
+    for request in [
+        read(1),
+        read(2),
+        http::Request::builder()
+            .uri(&path)
+            .header("host", "local.test")
+            .body(Bytes::new())
+            .unwrap(),
+    ] {
+        assert_eq!(send(address, request).await, 404);
+    }
+    sqlx::query("INSERT INTO fedis.local_blocks SELECT followed,follower FROM fedis.local_follows")
+        .execute(&mut admin)
+        .await?;
+    assert_eq!(send(address, read(0)).await, 404);
+    sqlx::query("DELETE FROM fedis.local_blocks")
+        .execute(&mut admin)
+        .await?;
+    sqlx::query("DELETE FROM fedis.local_follows")
+        .execute(&mut admin)
+        .await?;
+    assert_eq!(send(address, read(0)).await, 404);
+    sqlx::query("SELECT fedis.delete_status($1,repeat('b',32)::bytea)")
+        .bind(post)
+        .execute(&mut admin)
+        .await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT payload IS NULL FROM fedis.outbound_creates")
+            .fetch_one(&mut admin)
+            .await?
+    );
+
+    drop(_guard);
+    let mut peer = Command::new("bash")
+        .arg("docs/experiments/mastodon-create.sh")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = peer.stdin.take().unwrap();
+    for activity in body {
+        writeln!(input, "{activity}").unwrap();
+    }
+    drop(input);
+    assert!(peer.wait().unwrap().success());
+    Ok(())
 }

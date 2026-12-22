@@ -824,9 +824,7 @@ async fn signed_delivery() -> Result<(), sqlx::Error> {
     async fn publish(admin: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
         sqlx::raw_sql(
         "SELECT fedis.record_post_event(fedis.insert_text_post(70000,100,'test','test','',false,
-            NULL,'followers','{}','{}'));
-         UPDATE fedis.outbound_creates SET payload=jsonb_build_object('id',uri,'type','Create',
-            'actor','https://local.test/users/alice','bcc','secret') WHERE payload IS NULL;"
+            NULL,'followers','{}','{}'));"
     ).execute(&mut *admin).await?;
         sqlx::query(
             "SELECT fedis.expand_create(job_id,generation) FROM fedis.claim_jobs('expand',1)",

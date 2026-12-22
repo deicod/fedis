@@ -343,6 +343,26 @@ change, using the original reader ID for lookup and history. These
 snapshots cannot rule out transient exposure. Lost acknowledgement
 replay and both Fedis directions remain untested.
 
+#### M5-17 Fedis publication to the reference reader
+
+On the Fedis `12f07ad` base with M5-17, run
+`cargo test --locked --lib followers_create -- --ignored --nocapture`
+with Docker, PostgreSQL 19, Redis 7 and Mastodon v5.0.4. The
+[HTTPS fixture](../src/outbound/tests/incoming.rs) captured Fedis's signed
+Accept to Bob and the signed Create sent to the shared inbox after
+publication. The [isolated reader](experiments/mastodon-create.sh) passed
+these bodies to Mastodon's processing worker with a preconfigured Alice.
+It applied the Accept and processed the same Create twice. After running
+the queued distribution and feed jobs, Bob had one private post in his
+home feed and could read it. Carol's feed was empty and her read policy
+denied access.
+
+On Fedis, signed Note lookup returned 200 for Bob and 404 for Carol
+and the server actor on the same origin. Blocking Bob or removing the
+follow also returned 404. This fixture starts with a stored Follow and
+replays captured bodies after the reader's HTTP authentication boundary.
+Live two-server HTTP exchange remains open.
+
 ### Outgoing HTTP signatures
 
 On the Fedis `cfb9cd7` base with M5-08a, run
