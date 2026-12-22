@@ -9,7 +9,7 @@ can see before and after permissions change.
 
 The first reference is [Mastodon v5.0.4](README.md#reference-release).
 The [roadmap](roadmap.md#milestones) maps the cases to proposed milestones.
-**Every Fedis result is pending.** A passing reference test describes
+A passing reference test describes
 Mastodon. A Fedis match requires the same observable result from a running
 Fedis build. Existing SQL experiments check individual design assumptions.
 
@@ -22,7 +22,7 @@ Bob's request is pending.
 | Case | Action | Observed on Mastodon v5.0.4 | Fedis |
 | --- | --- | --- | --- |
 | C01 | Read [instance information](https://docs.joinmastodon.org/methods/instance/) and [OAuth metadata](https://docs.joinmastodon.org/methods/oauth/#authorization-server-metadata) | Both return JSON and `200`. The instance reports API level `12`. OAuth advertises app registration and `S256`. | Pending |
-| C02 | [Register an app](https://docs.joinmastodon.org/methods/apps/#create) and request a `read` token with `client_credentials` | App verification returns `200` and the same app ID without client credentials. Account verification returns `422`. | Pending |
+| C02 | [Register an app](https://docs.joinmastodon.org/methods/apps/#create) and request a `read` token with `client_credentials` | App verification returns `200` and the same app ID without client credentials. Account verification returns `422`. | Intentional enrollment difference. Verification matches after enrollment. |
 | C03 | [Revoke](https://docs.joinmastodon.org/methods/oauth/#revoke) the app token twice | Each revocation returns `200` and `{}`. App verification returns `401` after each attempt. | Pending |
 | C04 | Resolve Alice with [WebFinger](https://docs.joinmastodon.org/spec/webfinger/) and fetch the advertised actor without a signature | WebFinger returns `200` in both runs. With `AUTHORIZED_FETCH=actors` the actor request returns `401`. With `none` it returns `200`, the same actor URI and `manuallyApprovesFollowers=true`. | Pending |
 | C05 | [Publish](https://docs.joinmastodon.org/methods/statuses/#create) with `visibility=private` and repeat with the same `Idempotency-Key` | Both responses identify the same status by its decimal string ID. Before approval, Bob, Carol and anonymous readers receive `404` on direct lookup. | Pending |
@@ -41,6 +41,23 @@ Fedis uses `one.test` for both domain and title in this test, reports its own
 version and closes registration. It leaves configuration and API versions
 empty. C01 remains pending because OAuth metadata returns `404` and Fedis
 has no verified Mastodon API level.
+
+### C02 app verification
+
+Run `cargo test --locked --test serve app_tokens -- --ignored` at
+`147301e` with Docker and loopback port 8080 available. The HTTP/1.1
+socket client in `tests/serve.rs` calls Fedis 0.1.0 at `one.test` with
+disposable PostgreSQL 19 and separate migration and runtime roles.
+Register an app with `read write` and an HTTPS test callback. The form
+grant with default scope `read` returns `401` for this ordinary registration.
+This intentionally differs from the direct grant in the
+[Mastodon v5.0.4 reference](experiments/mastodon.sh).
+
+After a separate fixture enrollment via `fedis.enroll_client`, the grant
+returns a `read` bearer. App verification returns `200`, the same string ID,
+name and null website without client credentials. Account verification
+returns `422`. These match the reference assertions. M2-08 will repeat
+the lifecycle against both systems.
 
 ### Reproduce the reference results
 

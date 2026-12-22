@@ -191,7 +191,7 @@ use a fresh registration for any future enrollment.
 on Mastodon v5.0.4 proceeds directly from registration to an app grant.
 Record the Fedis denial for an ordinary registration as an intentional
 difference when tested. Report the operator step separately before
-comparing the enrolled app's verification responses. Both Fedis runs are pending.
+comparing the enrolled app's verification responses. See the [Fedis C02 results](compatibility.md#c02-app-verification).
 
 **Open product decision.** Should operators ever enroll third-party
 servers? Limit M2 to operator-controlled fixtures until the project
