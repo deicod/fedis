@@ -26,23 +26,94 @@ connected. An app requesting `write` can never override a team restriction.
 
 ## Signing in and recovering access
 
+**M3 decision for isolated tests.** Provision each synthetic login locally.
+Keep public signup closed. App registration creates no user. Use the
+[team role defaults](accounts.md#role-defaults) only after authentication.
+These are acceptance criteria for later tasks, not available endpoints.
+
+| Transition | Required proof | Result and invalidation |
+| --- | --- | --- |
+| Provision | Local `fedis_operator` database login | Atomically create a pending user with unique email, profile and owner membership. Record the operator and time. No usable rights or grants. |
+| First enrollment | Operator handoff secret plus confirmation from the provisioned mailbox, then registration of a user-verified passkey | Bind both proofs to that pending user and one protected browser interaction. Activate and consume both atomically with registration. End the interaction and require a new login. |
+| Normal login | Passkey with user verification, or email and password followed by registered TOTP or security key | Rotate into an authenticated session with live membership rights. Password alone creates only a pending challenge. Consume pending state on completion. |
+| Add a method | Repeat a complete login in this session within five minutes of the change | Rotate on reauthentication. Enable a password only with a confirmed second factor. Verify possession of each new factor. Keep other sessions and grants. |
+| Session ends | CSRF-protected logout, 30 minutes idle or 12 hours from login, whichever comes first | Drop that session and its pending interactions only. Activity extends only the idle deadline. Rotation cannot extend the absolute deadline. |
+| Lost factor | Use another complete login method to sign in normally. To replace lost credentials require both a verified mailbox link and an unused offline recovery code. | Either recovery proof alone grants nothing. Both permit only enrollment of a replacement verified passkey. Apply the reset below. Without both, deny reset. |
+| Disable login | Audited local operator action | Block all memberships immediately, even for a sole owner. Cancel pending invitations to and from this user, bootstrap and recovery proofs, sessions, pending interactions, authorization codes and user grants across profiles. Deny login and recovery. |
+
+Use `FEDIS_DOMAIN=fedis.test` with local loopback resolution, a loopback
+TLS proxy on port 443 and a certificate trusted by the disposable browser.
+Forward only the expected host to the loopback server. Pin the origin to
+`https://fedis.test` and WebAuthn RP ID to `fedis.test` from configuration.
+Ignore forwarding headers. Keep browser traffic inside the isolated test
+environment. Deliver synthetic mail only to a private per-test memory sink
+with no outbound transport or public reader. Never log proofs or link URLs.
+
+Hand the operator secret directly to the intended tester outside email.
+Use independent random, single-use, digest-backed proofs. Expire bootstrap
+secrets, confirmation and recovery links after 15 minutes. Reissue voids
+the previous proof and its pending interactions. Only a pending user can
+repeat bootstrap. Bind proof presentation to protected POSTs, never consume
+on GET. Limit pending challenges and recovery interactions to five minutes
+and never outlive a constituent proof. Rate-limit issuance and attempts by
+source and login. Return generic failures.
+
+After fresh authentication, display ten random recovery codes once for offline
+storage. Regeneration supersedes the set. Reserve both recovery proofs for
+one interaction atomically on redemption. Never release redeemed proofs for
+reuse. Commit replacement only after verified registration. In one transaction
+remove all prior factors including the password, invalidate all sessions,
+pending interactions, recovery material, OAuth codes and user grants for this
+login, and enqueue a local notification. Require a new login and new codes.
+Failure before commit leaves existing access unchanged. Serialize these
+changes with issuance and recheck active status at use and commit across
+processes. Membership records and unrelated users' grants survive.
+
+**Walkthroughs**
+
+- **Owner.** The operator provisions Alex with dormant ownership. Handoff
+  and email confirmation permit only enrollment. Passkey registration
+  burns both proofs. A verified assertion starts a new owner session.
+  Fresh reauthentication rotates it and permits issuing recovery codes
+  and inviting Jo. No app acts until separate consent and exchange.
+- **Member.** Jo signs in with a verified passkey and accepts Alex's
+  still-valid editor invitation. Acceptance consumes it and permits public
+  posting, with no access to direct messages. After losing a TOTP device,
+  password alone gives no rights. Mail plus a saved code consumes both
+  proofs but grants no profile access. Replacement registration cancels
+  Jo's prior access as above. New passkey login restores editor rights.
+  Alex's grants survive.
+- **Disabled user.** The operator disables Alex. All Alex's access ends
+  as above. An existing bearer, fresh assertion or recovery attempt now
+  fails. Jo retains editor rights and cannot assume ownership.
+
+**Deferred.** No password-only enrollment, standalone password reset,
+mail-only recovery, recovery address changes, staff bypass or public
+account creation in M3. Production mail, identity checks for users without
+recovery proofs, reactivation and succession for a locked sole owner remain
+open product decisions.
+
+### Implementation constraints
+
 - **Prefer passkeys.** Allow multiple passkeys per user. Use a maintained
   [WebAuthn implementation](https://www.w3.org/TR/webauthn-2/#sctn-verifying-assertion)
   with user verification required for passwordless login. Verify the configured
   login origin, relying party ID and a fresh, session-bound challenge. Consume
   it once. Store the credential ID and public key with the user.
 - **Passwords.** Support email and password. Follow [NIST password guidance](https://pages.nist.gov/800-63-4/sp800-63b.html)
-  for length and compromised-password checks. Use [Argon2id](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)
-  with a unique salt and stored parameters. Rate-limit by login and source
+  for length and compromised-password checks. Accept 15–128 Unicode code
+  points after NFC normalization, including spaces, without truncation or
+  composition rules. Reject common and compromised values via a local blocklist. Use [Argon2id](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)
+  with at least 19 MiB, two iterations, one lane, a unique salt and stored parameters. Rate-limit by login and source
   before expensive work. Use generic failures and bound [blocking work](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html)
   by both memory and CPU. Release database connections during hashing.
-- **Second factor.** When enabled, password login also requires a registered
+- **Second factor.** In M3, password login also requires a registered
   security key or an authenticator app. Encrypt TOTP seeds with a key stored
   outside PostgreSQL. [Accept a time step once](https://www.rfc-editor.org/rfc/rfc6238.html#section-5.2)
   using a conditional database update. A verified passkey can complete login
   on its own. A touch-only security key is a second factor.
 - **Recovery.** Encourage a second passkey. Issue [single-use recovery codes](https://cheatsheetseries.owasp.org/cheatsheets/Multifactor_Authentication_Cheat_Sheet.html)
-  and store only their hashes. Require independent proof such as a verified
+  and store only their hashes. Require a verified
   recovery email plus an unused code to replace a lost last factor. A
   [password reset](https://cheatsheetseries.owasp.org/cheatsheets/Forgot_Password_Cheat_Sheet.html)
   alone keeps MFA enabled. After account recovery, revoke the user's sessions,
@@ -53,7 +124,7 @@ Use an opaque [session cookie](https://cheatsheetseries.owasp.org/cheatsheets/Se
 with a `__Host-` prefix, `Secure`, `HttpOnly`, `SameSite=Lax` and `Path=/`.
 Protect state-changing forms against CSRF, including approval and denial.
 Rotate the session ID after login or elevation. Require fresh authentication
-for changes to factors, recovery addresses or ownership. Signing out of
+for changes to factors or team access. Signing out of
 one browser ends that session. Offer separate controls for connected apps
 and for revoking all access.
 
@@ -67,13 +138,13 @@ consent. The app directs the user there and receives an authorization code.
 | `GET /.well-known/oauth-authorization-server` | Publish verified [metadata](https://docs.joinmastodon.org/methods/oauth/#authorization-server-metadata), including `app_registration_endpoint`, scopes, S256 and supported prompts. |
 | `POST /api/v1/apps` | Register [one or more callbacks](https://docs.joinmastodon.org/methods/apps/#create). Accept both newline-separated and array forms. Return the client secret on creation. |
 | `GET /api/v1/apps/verify_credentials` | Accept [app and user tokens](https://docs.joinmastodon.org/methods/apps/#verify_credentials). Return app details without the secret. |
-| `GET /oauth/authorize` | Support [`prompt=login`, `prompt=create`, invitations and `force_login`](https://docs.joinmastodon.org/methods/oauth/#authorize). Return the caller's `state` on approval or denial. |
+| `GET /oauth/authorize` | M3 honors login and forced reauthentication. Reject creation and signup invitations. Reference [`prompt=login`, `prompt=create`, invitations and `force_login`](https://docs.joinmastodon.org/methods/oauth/#authorize). Return the caller's `state` on approval or denial. |
 | `POST /oauth/token` | Support [`authorization_code` and `client_credentials`](https://docs.joinmastodon.org/methods/oauth/#token) with [Basic or form authentication](https://github.com/mastodon/mastodon/blob/v5.0.4/app/presenters/oauth_metadata_presenter.rb#L64-L74). Preserve the code's approved scopes even if the request supplies others. |
 | `GET /api/v1/accounts/verify_credentials` | Return the selected profile, subject to [the endpoint's scopes and account state](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/api/v1/accounts/credentials_controller.rb#L3-L13). |
 | `GET` or `POST /oauth/userinfo` | Require `profile`. Return the [account's actor URI as `sub`](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/oauth_userinfo_serializer.rb#L6-L14). Keep the login and team roster private. |
 | `POST /oauth/revoke` | Check the calling client, revoke its token and remove [associated push access](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/oauth/tokens_controller.rb#L6-L16). Match [revocation responses](https://docs.joinmastodon.org/methods/oauth/#revoke) for repeated requests. |
 
-Test [deprecated account creation](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/api/v1/accounts_controller.rb#L11-L27)
+Beyond M3, test [deprecated account creation](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/api/v1/accounts_controller.rb#L11-L27)
 at `POST /api/v1/accounts` separately from OAuth app registration. Cover
 unconfirmed and approval-pending accounts without granting normal write access.
 
