@@ -2,6 +2,13 @@
 # Run with bash docs/experiments/mastodon-pair.sh. Exit (including Ctrl-C)
 # removes the pair, its network namespace, certificates and disposable data.
 set -euo pipefail
+# Optional arguments replace one Mastodon instance with a Fedis test build.
+fedis=${1:-}
+layout=${2:-combined}
+case "$fedis/$layout" in
+    /combined|author/combined|reader/combined|author/split|reader/split) ;;
+    *) echo "usage: $0 [author|reader [combined|split]]" >&2; exit 2 ;;
+esac
 image=ghcr.io/mastodon/mastodon:v5.0.4@sha256:43636fa58e4a441c44ad99aa2366de73f970b01517c69f1a32f8664d9067b526
 run=fedis-pair-$(openssl rand -hex 12)
 echo "Pair label: fedis.pair=$run"
@@ -25,12 +32,20 @@ proxy=$(start --network none --memory 128m --add-host author.test:127.0.0.2 \
     --add-host reader.test:127.0.0.3 nginx:1.30 sleep 1800)
 net=container:$proxy
 db=$(start --network "$net" --memory 1g -e POSTGRES_HOST_AUTH_METHOD=trust postgres:19)
-docker exec -i "$proxy" sh -eu <<'PROXY'
+docker exec -i -e FEDIS_SITE="$fedis" "$proxy" sh -eu <<'PROXY'
 for site in author reader; do
     if [ "$site" = author ]; then ip=127.0.0.2; else ip=127.0.0.3; fi
     openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=$site.test" \
-        -addext "subjectAltName=DNS:$site.test" -keyout "/tmp/$site.key" \
+        -addext "basicConstraints=CA:FALSE" -addext "subjectAltName=DNS:$site.test" -keyout "/tmp/$site.key" \
         -out "/tmp/$site.crt" 2>/dev/null
+    extra=""
+    if [ "$site" = "$FEDIS_SITE" ]; then
+        extra="location ~ ^/(users/|actor|inbox) { proxy_pass http://$ip:3001; }"
+    fi
+    if [ "$site" = reader ] && [ -n "$FEDIS_SITE" ]; then
+        # The client drops one upstream acknowledgement on this path.
+        extra="location ~ /inbox$ { proxy_pass http://127.0.0.1:3002; } $extra"
+    fi
     cat > "/etc/nginx/conf.d/$site.conf" <<CONF
 server {
     listen $ip:443 ssl;
@@ -38,9 +53,11 @@ server {
     ssl_certificate /tmp/$site.crt;
     ssl_certificate_key /tmp/$site.key;
     access_log off;
+    proxy_set_header Host \$host;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_http_version 1.0;
+    $extra
     location / {
-        proxy_set_header Host \$host;
-        proxy_set_header X-Forwarded-Proto https;
         proxy_pass http://$ip:3000;
     }
 }
@@ -93,13 +110,29 @@ end
 puts "#{domain}: loopback only, test mail, created #{names.join(', ')}"
 RUBY
 SETUP
+    if [[ $fedis == author ]]; then
+        docker exec -i --user root "$web" sh -ec 'cat >> app/workers/activitypub/processing_worker.rb' <<'OBSERVER'
+
+# Instrument only the disposable reader's worker. Record completion, never
+# the activity body. Count the second delivery even if it is a no-op.
+module PairCompletion
+  def perform(actor, body, ...)
+    super
+    doc = JSON.parse(body)
+    File.open('/tmp/completed', 'a') { |io| io.puts Digest::SHA256.hexdigest(doc.fetch('id')) }
+  end
+end
+ActivityPub::ProcessingWorker.prepend(PairCompletion)
+OBSERVER
+    fi
     docker exec -d "$web" bash -c 'source /tmp/keys && exec bundle exec puma -C config/puma.rb >/tmp/puma.log 2>&1'
     docker exec -d "$web" bash -c 'source /tmp/keys && exec bundle exec sidekiq -c 4 -q default -q push -q ingress -q pull >/tmp/worker.log 2>&1'
 }
-setup author 127.0.0.2 6379
-setup reader 127.0.0.3 6380
+if [[ $fedis != author ]]; then setup author 127.0.0.2 6379; peer=author; fi
+if [[ $fedis != reader ]]; then setup reader 127.0.0.3 6380; peer=reader; fi
 
 for site in author reader; do
+    if [[ $site == "$fedis" ]]; then continue; fi
     docker exec "$run-$site" bash -ec '
         curl -fs --retry 30 --retry-connrefused --retry-delay 1 --max-time 3 \
             --cacert "$SSL_CERT_FILE" "https://$LOCAL_DOMAIN/health" | grep -qx OK'
@@ -116,14 +149,56 @@ raise unless uri.origin == "https://#{account.domain}" && !uri.path.empty?
 puts "#{ENV.fetch('LOCAL_DOMAIN')}: worker ready, resolved #{account.uri}"
 RUBY
 }
-resolve author bob@reader.test
-resolve reader alice@author.test
+docker exec -i "$run-$peer" sh -ec 'cat > /tmp/pair-client.rb' < "$(dirname "$0")/pair-client.rb"
+if [[ -z $fedis ]]; then
+    resolve author bob@reader.test
+    resolve reader alice@author.test
 
-# Pass Alice's disposable credential only through stdin to the test client.
-docker exec -i "$run-reader" sh -c 'cat > /tmp/baseline.rb' < "$(dirname "$0")/mastodon-pair.rb"
-docker exec "$run-author" bash -ec 'source /tmp/keys; bundle exec rails runner "
+    # Pass Alice's disposable credential only through stdin to the test client.
+    docker exec -i "$run-reader" sh -c 'cat > /tmp/baseline.rb' < "$(dirname "$0")/mastodon-pair.rb"
+    docker exec "$run-author" bash -ec 'source /tmp/keys; bundle exec rails runner "
     user = Account.find_by!(username: :alice, domain: nil).user
     app = Doorkeeper::Application.find_by!(superapp: true)
     puts Doorkeeper::AccessToken.create!(application: app, resource_owner_id: user.id,
                                          scopes: %q[read write]).token
 "' | docker exec -i "$run-reader" bash -ec 'source /tmp/keys; bundle exec rails runner /tmp/baseline.rb'
+    exit
+fi
+
+web="$run-$peer"
+docker exec "$db" createdb -h 127.0.0.1 -U postgres pair
+docker exec "$proxy" openssl x509 -in "/tmp/$peer.crt" -outform DER |
+    docker exec -i "$web" sh -ec 'cat > /tmp/peer.der'
+
+# Use the host test binary with its own Linux dynamic loader and libraries,
+# without mounting any host directories or changing the image's libraries.
+binary=$(cargo test --locked --lib --no-run --message-format=json |
+    jq -r 'select(.executable != null) | .executable')
+libs=$(ldd "$binary" | awk '/=> \// {print $3} $1 ~ /^\// {print $1}')
+docker exec "$web" mkdir /tmp/pair-libs
+tar -chf - --transform='s|.*/||' -T - <<< "$libs" 2>/dev/null |
+    docker exec -i "$web" tar -xf - -C /tmp/pair-libs
+docker exec -i "$web" sh -ec 'cat > /tmp/pair; chmod +x /tmp/pair' < "$binary"
+docker exec "$web" sh -ec 'umask 077; openssl rand -hex 32 > /tmp/actor-key'
+launch() {
+    docker exec -d -e FEDIS_PAIR_ROLE="$1" -e FEDIS_PAIR_SITE="$fedis" "$web" bash -ec '
+        umask 077
+        export FEDIS_ACTOR_KEY=$(cat /tmp/actor-key)
+        cmd=(/tmp/pair-libs/ld-linux*.so.* --library-path /tmp/pair-libs /tmp/pair
+             --ignored --nocapture --exact outbound::tests::pair::mixed_peer)
+        exec >"/tmp/fedis-$FEDIS_PAIR_ROLE.log" 2>&1
+        # The test client kills the worker once during the replay scenario.
+        "${cmd[@]}" || [[ $? == 137 && $FEDIS_PAIR_ROLE != api ]]
+        export FEDIS_PAIR_RESUME=1
+        exec "${cmd[@]}"'
+}
+if [[ $layout == combined ]]; then launch combined; else launch api; fi
+for ((i=0; i<60; i++)); do
+    if docker exec "$web" test -f /tmp/ready; then break; fi
+    sleep 0.5
+done
+docker exec "$web" test -f /tmp/ready || { echo "Fedis startup or discovery failed" >&2; exit 1; }
+if [[ $layout == split ]]; then launch worker; fi
+if [[ $peer == reader ]]; then resolve reader alice@author.test; else resolve author bob@reader.test; fi
+docker exec -i "$web" sh -ec 'cat > /tmp/peer.rb' < "$(dirname "$0")/fedis-pair.rb"
+docker exec "$web" bash -ec 'source /tmp/keys; bundle exec rails runner /tmp/peer.rb'

@@ -919,3 +919,6 @@ async fn signed_delivery() -> Result<(), sqlx::Error> {
     assert_eq!(doc["object"], request);
     Ok(())
 }
+
+#[cfg(unix)]
+mod pair;

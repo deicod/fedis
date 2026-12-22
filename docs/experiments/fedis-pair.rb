@@ -1,0 +1,160 @@
+# Runs inside the sole Mastodon peer with its Rails environment loaded.
+require_relative 'pair-client'
+require 'socket'
+
+FEDIS_READER = ENV.fetch('LOCAL_DOMAIN') == 'author.test'
+DB = PG.connect(host: '127.0.0.1', user: 'postgres', dbname: 'pair')
+ALICE = FEDIS_READER ? credential('alice') : File.read('/tmp/alice.token')
+BOB = FEDIS_READER ? File.read('/tmp/bob.token') : credential('bob')
+CAROL = FEDIS_READER ? File.read('/tmp/carol.token') : credential('carol')
+
+def restart_worker
+  path = '/tmp/worker.pid'
+  pid = Integer(File.read(path))
+  raise unless pid > 1
+  Process.kill('KILL', pid)
+  measure('Fedis worker restart') do
+    -> { File.read(path).to_i.then { |current| current > 1 && current != pid } }
+  end
+end
+
+# Nginx sends buffered HTTP/1.0 requests with Connection: close. Forward
+# their signed bytes unchanged. Closing before relaying the first Create's
+# 202 triggers a 502 for Mastodon. Fedis loses its in-flight lease.
+EVENTS = Queue.new
+server = TCPServer.new('127.0.0.1', 3002)
+Thread.new do
+  Thread.current.abort_on_exception = true
+  dropped = false
+  loop do
+    client = server.accept
+    begin
+      header = client.gets("\r\n\r\n", 32_768)
+      size = Integer(header[/^Content-Length: (\d+)/i, 1])
+      raise unless size.between?(1, 1_048_576)
+      body = client.read(size)
+      response = TCPSocket.open('127.0.0.3', FEDIS_READER ? 3001 : 3000) do |socket|
+        socket.write(header, body)
+        socket.read
+      end
+      raise "Inbox returned #{response.split[1]}" unless response.split[1] == '202'
+      doc = JSON.parse(body)
+      kind = doc.fetch('type')
+      if kind == 'Create' && !dropped
+        # Interrupt the Fedis sender with the delivery lease still open.
+        restart_worker unless FEDIS_READER
+        dropped = true
+      else
+        client.write(response)
+      end
+      if %w[Create Update Delete].include?(kind)
+        object = doc.fetch('object')
+        EVENTS << [kind, doc.fetch('id'), object.is_a?(Hash) ? object.fetch('id') : object]
+      end
+    ensure
+      client.close
+    end
+  end
+end
+
+def scalar(query, *args)
+  DB.exec_params(query, args).column_values(0).sole
+end
+
+# Both servers require signed user actor reads. The setup has already
+# resolved each remote account through the opposite server's signed fetch.
+http = Net::HTTP.new('author.test', 443, nil)
+http.use_ssl = true
+http.ca_file = ENV.fetch('SSL_CERT_FILE')
+http.open_timeout = http.read_timeout = 5
+finger = http.get('/.well-known/webfinger?resource=acct:alice@author.test')
+raise unless finger.code == '200' && finger.content_type == 'application/jrd+json'
+record = JSON.parse(finger.body)
+raise unless record.fetch('subject') == 'acct:alice@author.test'
+link = record.fetch('links').find { |l| l['rel'] == 'self' && l['type'] == 'application/activity+json' }
+actor = URI(link.fetch('href'))
+raise unless actor.origin == 'https://author.test'
+raise unless http.get(actor.request_uri, 'Accept' => 'application/activity+json').code == '401'
+if FEDIS_READER
+  alice = scalar('SELECT id FROM fedis.account_ids WHERE actor_uri=$1', actor.to_s)
+else
+  account = Account.find_by!(uri: actor.to_s)
+  raise unless account.locked? && account.acct == 'alice@author.test'
+  alice = account.id
+end
+puts 'C04: 200 WebFinger, 401 unsigned, signed resolution verified'
+
+bob = measure('Follow request') do
+  relation = api(BOB, "accounts/#{alice}/follow", :Post)
+  raise unless relation.fetch('requested') && !relation.fetch('following')
+  if FEDIS_READER
+    -> { api(ALICE, 'follow_requests').find { |a| a.fetch('acct') == 'bob@reader.test' }&.fetch('id') }
+  else
+    -> { DB.exec('SELECT follower FROM fedis.local_follows WHERE NOT active').column_values(0).first }
+  end
+end
+measure('Approval') do
+  raise unless api(ALICE, "follow_requests/#{bob}/authorize", :Post).fetch('followed_by')
+  if FEDIS_READER
+    -> { scalar('SELECT active FROM fedis.local_follows') == 't' }
+  else
+    -> { api(BOB, "accounts/relationships?id[]=#{alice}").first.fetch('following') }
+  end
+end
+
+def completed(activity)
+  if FEDIS_READER
+    scalar(<<~SQL, activity).to_i
+      SELECT count(*) FROM fedis.inbox i WHERE convert_from(body,'UTF8')::jsonb->>'id'=$1
+      AND NOT EXISTS (SELECT FROM fedis.jobs WHERE kind='inbox' AND work_id=i.id)
+    SQL
+  else
+    File.readlines('/tmp/completed', chomp: true).count(Digest::SHA256.hexdigest(activity))
+  end
+end
+
+def observe(kind, uri, occurrence = 1)
+  activity = nil
+  measure("#{kind} #{occurrence}", limit: 90) do
+    lambda do
+      unless activity
+        next if EVENTS.empty?
+        event, activity, object = EVENTS.pop
+        raise 'Unexpected delivery' unless event == kind && object == uri
+      end
+      next unless completed(activity) == occurrence
+      if FEDIS_READER
+        row = DB.exec_params('SELECT id, deleted_at IS NOT NULL FROM fedis.posts WHERE object_uri=$1', [uri]).values.sole
+        raise unless row.last == (kind == 'Delete' ? 't' : 'f')
+        raise if scalar(<<~SQL) != '0'
+          SELECT count(*) FROM fedis.incoming_recipients r JOIN fedis.accounts a ON a.id=r.recipient
+          WHERE a.username='carol'
+        SQL
+        row.first
+      elsif kind == 'Delete'
+        Status.uncached { !Status.exists?(uri:) && Tombstone.exists?(uri:) }
+      else
+        id = Status.uncached { Status.where(uri:).sole.id.to_s }
+        id if api(BOB, 'timelines/home').any? { |s| s.fetch('id') == id && s.fetch('uri') == uri }
+      end
+    end
+  end.then { |result| [activity, result] }
+end
+
+first, second = Array.new(2) { SecureRandom.hex }
+post = api(ALICE, 'statuses', :Post, { visibility: 'private', status: first })
+source = "statuses/#{post.fetch('id')}"
+uri = api(ALICE, source).fetch('uri')
+create, id = observe('Create', uri)
+check_views(id, uri, [first], timeline: !FEDIS_READER)
+# The reference sender retries through Sidekiq. Restart the Fedis reader
+# between attempts, after the first committed import.
+restart_worker if FEDIS_READER
+raise 'Create changed on retry' unless observe('Create', uri, 2) == [create, id]
+check_views(id, uri, [first], timeline: !FEDIS_READER)
+api(ALICE, source, :Put, { status: second })
+raise unless observe('Update', uri).last == id
+check_views(id, uri, [first, second], timeline: !FEDIS_READER)
+api(ALICE, source, :Delete)
+observe('Delete', uri)
+check_views(id, uri, [], timeline: !FEDIS_READER)
