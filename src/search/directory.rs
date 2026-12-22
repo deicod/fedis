@@ -10,15 +10,15 @@ use sha2::{Digest, Sha256};
 use sqlx::Connection;
 use std::{sync::Arc, time::Duration};
 
-struct Page {
-    term: String,
-    limit: i32,
-    offset: i32,
-    following: bool,
-    resolve: bool,
+pub(super) struct Page {
+    pub(super) term: String,
+    pub(super) limit: i32,
+    pub(super) offset: i32,
+    pub(super) following: bool,
+    pub(super) resolve: bool,
 }
 
-fn parse(raw: &str, lookup: bool) -> Option<Page> {
+pub(super) fn parse(raw: &str, lookup: bool) -> Option<Page> {
     if raw.len() > 4096 {
         return None;
     }

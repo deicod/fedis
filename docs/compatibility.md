@@ -282,6 +282,36 @@ such as `display_name`, `avatar`, `source` and `roles`. The 401 after
 revocation also differed in wording (`invalid_token` on Fedis and
 `The access token was revoked` on Mastodon).
 
+## M8-06 status search
+
+With the v5.0.4 image pinned in [mastodon.sh](experiments/mastodon.sh),
+run Elasticsearch 8.13.4 in the same isolated loopback namespace, set
+`ES_ENABLED=true` and `ES_HOST=127.0.0.1`, then enable indexing for Bob.
+Post A (`Häuser 東京駅 🌍 foo-bar`) followed by B (`Häuser 東京 🌍 foo-bar`)
+publicly. Reset the Chewy statuses, public statuses, accounts and tags
+indexes and refresh before Alice requests `GET /api/v2/search` with
+`type=statuses`. A disabled or unreachable Elasticsearch can yield empty
+results, so verify the positive control first.
+
+On Fedis base `b76349f` with M8-06 and PostgreSQL 19, run
+`cargo test --locked --test serve combined_search -- --ignored`.
+The same posts also include `#Bob` to exercise hashtag search. Compare
+the status IDs in the combined response in returned order.
+
+| Query | Mastodon | Fedis |
+| --- | --- | --- |
+| Häuser | B, A | B, A |
+| Hauser | B, A | none |
+| Haus | none | none |
+| 東京 | B, A | B |
+| 🌍 | B, A | B, A |
+| foo-bar | B, A | B, A |
+
+The shared matches agree on descending ID order. PostgreSQL's simple
+dictionary retains the accent and treats 東京駅 as one token. The reference
+content analyzer folds accents and matches 東京 within 東京駅. These results
+cover the fixture only. Neither server matched the singular Haus.
+
 ## Next scenarios
 
 | Order | Scenario | What to check on both servers |

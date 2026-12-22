@@ -54,6 +54,13 @@ fn canonical(name: &str) -> Result<&str, Denial> {
 }
 
 impl Policy {
+    pub(crate) fn search_denials(&self) -> Vec<String> {
+        self.rules
+            .iter()
+            .filter(|(_, r)| r.severity != Severity::Noop)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
     /// Replace the rule at exactly this DNS name, or remove it with None.
     pub fn set(&mut self, name: &str, rule: Option<Restrictions>) -> Result<(), Denial> {
         let Ok(Host::Domain(ascii)) = Host::parse(name) else {

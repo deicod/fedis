@@ -130,7 +130,7 @@ async fn oauth_metadata(State(instance): State<Instance>) -> Discovery {
         "code_challenge_methods_supported": ["S256"],
         "prompt_values_supported": ["login"],
         // Only advertise scopes backed by protected resources.
-        "scopes_supported": ["read", "read:accounts","read:statuses", "profile", "write:statuses", "write:follows","write:blocks","write:media", "write", "follow"]
+        "scopes_supported": ["read", "read:accounts","read:statuses","read:search","profile", "write:statuses", "write:follows","write:blocks","write:media", "write", "follow"]
     })))
 }
 
@@ -191,7 +191,11 @@ pub async fn serve_with_factors(
         )
         .route(
             "/api/v1/accounts/search",
-            directory::route(directory, false, _verifier.clone()).head(reject),
+            directory::route(directory.clone(), false, _verifier.clone()).head(reject),
+        )
+        .route(
+            "/api/v2/search",
+            search::api::route(directory, _verifier.clone()).head(reject),
         );
     #[cfg(unix)]
     let app = app
