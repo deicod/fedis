@@ -59,16 +59,16 @@ async fn only_health_is_available_without_a_database() {
                 .await
                 .starts_with("HTTP/1.1 400 ")
         );
-        for (method, path) in [
-            ("GET", "/.well-known/oauth-authorization-server"),
-            ("GET", "/oauth/authorize"),
-        ] {
-            assert!(
-                request(addr, method, path)
-                    .await
-                    .starts_with("HTTP/1.1 404 ")
-            );
-        }
+        assert!(
+            request(addr, "GET", "/oauth/authorize")
+                .await
+                .starts_with("HTTP/1.1 400 ")
+        );
+        assert!(
+            request(addr, "GET", "/.well-known/oauth-authorization-server")
+                .await
+                .starts_with("HTTP/1.1 404 ")
+        );
         for path in ["/health", "/ready", "/api/v2/instance"] {
             for method in ["POST", "HEAD"] {
                 let response = request(addr, method, path).await;

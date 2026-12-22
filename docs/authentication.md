@@ -325,6 +325,24 @@ Compare repeated authorizations and app revocation against the reference.
 Store indexed digests of random tokens, codes and session IDs. Redact secrets
 from requests, redirects, traces and logs.
 
+### Pending authorization requests
+
+`GET /oauth/authorize` accepts a code request with an exact registered
+`redirect_uri`, a `client_id`, optional `state` and registered `scope`
+(default `read`). Supply a canonical unpadded base64url SHA-256 challenge
+and `code_challenge_method=S256`. Only enrolled confidential clients may
+omit both. The query limit is 16 KiB. Duplicate fields, `invite_code`,
+unsupported prompts and invalid requests fail locally without a redirect.
+
+For M3-12 the JSON response contains only an opaque `interaction` handle.
+PostgreSQL links its digest to a browser session and saves the application
+generation, callback, display flag, scopes, state and decoded challenge.
+A session holds up to 16 live requests, each lasting five minutes. Requests
+follow cookie rotation and disappear on logout. M3-13 must check the handle
+and live session together, enforce expiry and require a login after request
+creation for `prompt=login` or `force_login=true` (also `1`). Check current
+enrollment before relying on any confidential-client exemption.
+
 ### Public application registration
 
 On the loopback server, `POST /api/v1/apps` accepts JSON or URL-encoded

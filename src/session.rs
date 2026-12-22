@@ -88,7 +88,7 @@ fn single(headers: &HeaderMap, key: HeaderName) -> Result<&str, StatusCode> {
     value.to_str().map_err(|_| DENIED)
 }
 
-fn session_id(headers: &HeaderMap, domain: &str) -> Result<Option<String>, StatusCode> {
+pub(super) fn session_id(headers: &HeaderMap, domain: &str) -> Result<Option<String>, StatusCode> {
     if single(headers, HOST)? != domain {
         return Err(DENIED);
     }
