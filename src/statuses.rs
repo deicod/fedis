@@ -19,6 +19,8 @@ use std::time::Duration;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
+    quoted_status_id: Option<String>,
+    quote_policy: Option<String>,
     in_reply_to_id: Option<String>,
     status: String,
     visibility: String,
@@ -47,7 +49,8 @@ fn parse(media: &str, body: &[u8]) -> Option<Publication> {
             match k.as_ref() {
                 "recipient_ids[]" => ids.push(v.into_owned()),
                 "sensitive" => fields["sensitive"] = Value::Bool(v.parse().ok()?),
-                "in_reply_to_id" | "status" | "visibility" | "language" | "spoiler_text" => {
+                "quote_policy" | "quoted_status_id" | "in_reply_to_id" | "status"
+                | "visibility" | "language" | "spoiler_text" => {
                     fields[k.as_ref()] = Value::String(v.into_owned())
                 }
                 _ => return None,
@@ -93,6 +96,11 @@ fn parse(media: &str, body: &[u8]) -> Option<Publication> {
         _ => return None,
     };
     Some(Publication {
+        quoted: match input.quoted_status_id {
+            Some(raw) => Some(status_id(&raw)?),
+            None => None,
+        },
+        policy: input.quote_policy.unwrap_or_else(|| "manual".to_owned()),
         parent: match input.in_reply_to_id {
             Some(raw) => Some(status_id(&raw)?),
             None => None,
@@ -157,6 +165,47 @@ pub(super) async fn create(
         })),
         _ => Err(error(StatusCode::SERVICE_UNAVAILABLE)),
     }
+}
+
+pub(super) async fn decide_quote(
+    State(instance): State<Instance>,
+    axum::extract::Path((raw, action)): axum::extract::Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let profile = verification::profile(&instance, headers, &["write", "write:statuses"]).await?;
+    let missing = || error(StatusCode::NOT_FOUND);
+    let id = status_id(&raw).ok_or_else(missing)?;
+    let decision = match action.as_str() {
+        "approve" => "accepted",
+        "deny" => "denied",
+        "revoke" => "revoked",
+        _ => return Err(missing()),
+    };
+    let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
+    let update = async {
+        let mut conn = instance.pool.acquire().await.map_err(|_| unavailable())?;
+        crate::database::check_session(&mut conn, &instance.domain)
+            .await
+            .map_err(|_| unavailable())?;
+        sqlx::query_scalar::<_, bool>("SELECT fedis.decide_quote($1,$2,$3)")
+            .bind(profile.digest.as_slice())
+            .bind(id)
+            .bind(decision)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|_| unavailable())
+    };
+    if !tokio::time::timeout(Duration::from_secs(3), update)
+        .await
+        .map_err(|_| unavailable())??
+    {
+        return Err(missing());
+    }
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"state":decision})),
+    )
+        .into_response())
 }
 
 fn status_id(raw: &str) -> Option<i64> {
@@ -263,7 +312,7 @@ async fn mutate(
 
 enum Read {
     Status,
-    History,
+    History(bool),
     Context,
 }
 
@@ -284,11 +333,14 @@ pub(super) async fn show(
 }
 
 pub(super) async fn history(
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     State(instance): State<Instance>,
     axum::extract::Path(raw): axum::extract::Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    read(instance, raw, headers, Read::History).await
+    let filter = StatusFilter::parse(query.as_deref().unwrap_or_default())
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST))?;
+    read(instance, raw, headers, Read::History(filter.quotes)).await
 }
 
 async fn read(
@@ -349,7 +401,7 @@ async fn lookup(
         }
         return Ok(root.then(|| json!({"ancestors":ancestors,"descendants":descendants})));
     }
-    let history = matches!(mode, Read::History);
+    let history = matches!(mode, Read::History(_));
     let Some(row) = sqlx::query(if history {
         "SELECT * FROM fedis.status_history($1,$2)"
     } else {
@@ -362,7 +414,15 @@ async fn lookup(
     else {
         return Ok(None);
     };
-    render(&row, digest.is_some(), history)
+    let mut result = render(&row, digest.is_some(), history)?;
+    if matches!(mode, Read::History(true))
+        && let Some(Value::Array(versions)) = &mut result
+    {
+        for version in versions {
+            version["quote"] = Value::Null;
+        }
+    }
+    Ok(result)
 }
 
 pub(crate) fn render(
@@ -505,28 +565,34 @@ fn origin_filter(query: &str) -> Option<Option<&'static str>> {
 }
 
 #[derive(Default)]
-struct BoostFilter {
+struct StatusFilter {
     exclude: bool,
+    quotes: bool,
     seen: std::collections::HashSet<String>,
 }
 
-impl BoostFilter {
+impl StatusFilter {
     fn parse(query: &str) -> Option<Self> {
-        let mut exclude = None;
+        let mut reblogs = None;
+        let mut quotes = None;
         for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
-            if key == "exclude_reblogs" {
-                if exclude.is_some() {
-                    return None;
-                }
-                exclude = Some(match value.as_ref() {
-                    "true" | "1" => true,
-                    "false" | "0" => false,
-                    _ => return None,
-                });
+            let exclude = match key.as_ref() {
+                "exclude_reblogs" => &mut reblogs,
+                "exclude_quotes" => &mut quotes,
+                _ => continue,
+            };
+            if exclude.is_some() {
+                return None;
             }
+            *exclude = Some(match value.as_ref() {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                _ => return None,
+            });
         }
         Some(Self {
-            exclude: exclude.unwrap_or_default(),
+            exclude: reblogs.unwrap_or_default(),
+            quotes: quotes.unwrap_or_default(),
             ..Self::default()
         })
     }
@@ -538,6 +604,13 @@ impl BoostFilter {
     ) -> Result<Vec<(crate::pagination::Cursor, Option<Value>)>, sqlx::Error> {
         let mut items = render_batch(rows, authenticated)?;
         for (_, item) in &mut items {
+            if self.quotes
+                && item
+                    .as_ref()
+                    .is_some_and(|v| !v["quote"].is_null() || !v["reblog"]["quote"].is_null())
+            {
+                *item = None;
+            }
             if let Some(id) = item.as_ref().and_then(|v| v["reblog"]["id"].as_str())
                 && (self.exclude || !self.seen.insert(id.to_owned()))
             {
@@ -569,8 +642,9 @@ async fn feed(
     let invalid = || error(StatusCode::BAD_REQUEST);
     let request = Request::parse(query).ok_or_else(invalid)?;
     let origin = origin_filter(query).ok_or_else(invalid)?;
-    let mut boosts = BoostFilter::parse(query).ok_or_else(invalid)?;
-    let exclude_boosts = boosts.exclude;
+    let mut filter = StatusFilter::parse(query).ok_or_else(invalid)?;
+    let exclude_boosts = filter.exclude;
+    let exclude_quotes = filter.quotes;
     let kind = origin.map(str::to_owned);
     let tag = hashtag.clone();
     let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
@@ -603,7 +677,7 @@ async fn feed(
                     .bind(tag.as_deref())
                     .fetch_all(&mut *conn)
                     .await?;
-                boosts.batch(&rows, digest.is_some())
+                filter.batch(&rows, digest.is_some())
             })
             .await
             .map_err(|_| unavailable())
@@ -627,6 +701,11 @@ async fn feed(
     }
     if let Some(origin) = origin {
         endpoint.query_pairs_mut().append_pair(origin, "true");
+    }
+    if exclude_quotes {
+        endpoint
+            .query_pairs_mut()
+            .append_pair("exclude_quotes", "true");
     }
     if exclude_boosts {
         endpoint
@@ -661,9 +740,10 @@ pub(super) async fn personal(
             });
         }
     }
-    let mut boosts = BoostFilter::parse(query.as_deref().unwrap_or_default())
+    let mut filter = StatusFilter::parse(query.as_deref().unwrap_or_default())
         .ok_or_else(|| error(StatusCode::BAD_REQUEST))?;
-    let exclude_boosts = boosts.exclude;
+    let exclude_boosts = filter.exclude;
+    let exclude_quotes = filter.quotes;
     let skip = exclude.unwrap_or(false);
     let request = Request::parse(query.as_deref().unwrap_or_default())
         .ok_or_else(|| error(StatusCode::BAD_REQUEST))?;
@@ -709,7 +789,7 @@ pub(super) async fn personal(
                     query = query.bind(skip);
                 }
                 let rows = query.fetch_all(&mut *conn).await?;
-                boosts.batch(&rows, true)
+                filter.batch(&rows, true)
             })
             .await
             .map_err(|_| unavailable())?;
@@ -728,6 +808,11 @@ pub(super) async fn personal(
         endpoint
             .query_pairs_mut()
             .append_pair("exclude_replies", "true");
+    }
+    if exclude_quotes {
+        endpoint
+            .query_pairs_mut()
+            .append_pair("exclude_quotes", "true");
     }
     if exclude_boosts {
         endpoint

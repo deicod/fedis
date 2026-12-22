@@ -224,6 +224,34 @@ streaming, notifications and [search results](search.md#what-a-reader-can-find).
 - **Favourite.** Enforce uniqueness on `(account_id, post_id)`. Use a separate
   favourite ID for pagination. Count interactions separately from post edits.
 
+### Local quotes in M7-04
+
+These are Fedis extensions. In a status POST, set `quoted_status_id` to
+the decimal ID of a readable local text post. A quote can have a different
+audience from its target. Set `quote_policy` on publication to control
+quotes **of the new post**. The default `manual` creates pending requests,
+`public` immediately accepts requests from eligible readers and `nobody`
+rejects creation with 422. A missing row in `quote_policies` means manual.
+The reference in `post_quotes` is immutable through text edits.
+
+The target author can POST to
+`/api/v1/statuses/{quoting_id}/quote/{action}` with `approve` or `deny`
+for a pending request, or `revoke` for an accepted one. Require read and
+write status scopes, current access to both posts and edit permission on
+the target. Denial and revocation are final. The response gives the new
+state. Only accepted requests have a local authorization URI.
+
+Status reads, including boosts and live events, return `quote.state` and
+`quote.quoted_status` for a quoting post. Embed one level of current
+content only when accepted and readable. Otherwise the embedded value
+is null and an inaccessible accepted target appears as `unauthorized`.
+History applies the same decision to every revision. No preview is saved
+with an edit. On history, `exclude_quotes=true` suppresses the quote field's
+value while retaining all revisions. On home, list, public, tag and profile
+pages it filters out quoting posts and their boosts across pagination.
+Decisions take effect on subsequent reads. They do not generate edit
+events or federate quote metadata.
+
 ### Boosts in M7-03
 
 Use an empty `POST /api/v1/statuses/{id}/reblog` or `/unreblog` with

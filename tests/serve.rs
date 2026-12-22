@@ -3951,3 +3951,129 @@ async fn boost_delivery() {
     assert_eq!(delete.event, "delete");
     assert_eq!(delete.payload, wrapper);
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn local_quotes() {
+    use sha2::{Digest, Sha256};
+    use status_http::{mutate, read, send};
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
+    defer_home(&mut admin).await;
+    for (account, key) in [(alice, 1), (bob, 2), (carol, 3)] {
+        grant(&mut admin, account, key, "write").await;
+    }
+    sqlx::query(
+        "UPDATE fedis.user_tokens SET scopes=ARRAY['read','write'] WHERE scopes=ARRAY['write']",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let publish = |key, body: &str, retry: &str| {
+        send(
+            "/api/v1/statuses",
+            key,
+            &format!("visibility=public&{body}"),
+            retry,
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let target = publish(3, "status=original", "target");
+    let quote = |retry: &str| {
+        publish(
+            2,
+            &format!("status=comment&quoted_status_id={target}"),
+            retry,
+        )
+    };
+    let decide = |id: &str, action: &str, key, code| {
+        mutate("POST", &format!("{id}/quote/{action}"), key, "", &[code])
+    };
+    let denied = quote("deny");
+    assert_eq!(
+        read(&denied, 3, 200)["quote"],
+        serde_json::json!({"state":"pending","quoted_status":null})
+    );
+    decide(&denied, "approve", 2, 404);
+    decide(&denied, "deny", 3, 200);
+    decide(&denied, "approve", 3, 404);
+    assert_eq!(read(&denied, 0, 200)["quote"]["state"], "denied");
+    let id = quote("approve");
+    assert_eq!(id, quote("approve"));
+    mutate("PUT", &id, 2, "status=edited", &[200]);
+    let history = format!("{id}/history");
+    assert!(!read(&history, 1, 200).to_string().contains(&target));
+    decide(&id, "approve", 3, 200);
+    assert!(
+        !read(&format!("{history}?exclude_quotes=1"), 1, 200)
+            .to_string()
+            .contains(&target)
+    );
+    let revisions = read(&history, 1, 200);
+    assert_eq!(revisions[0]["content"], "<p>comment</p>");
+    assert_eq!(revisions[1]["content"], "<p>edited</p>");
+    for version in revisions.as_array().unwrap() {
+        assert_eq!(version["quote"]["quoted_status"]["id"], target);
+    }
+    let home = "/api/v1/timelines/home";
+    assert_eq!(feed(home, 2, 200).1[0]["id"], id);
+    assert_eq!(
+        feed(&format!("{home}?exclude_quotes=true"), 2, 200).1,
+        serde_json::json!([])
+    );
+    feed(&format!("{home}?exclude_quotes=yes"), 2, 400);
+    let boost = mutate("POST", &format!("{id}/reblog"), 1, "", &[200]);
+    let wrapper = boost["id"].as_str().unwrap();
+    let live = async |db: &mut sqlx::PgConnection| {
+        sqlx::query_scalar::<_, String>("SELECT payload FROM fedis.live_view($1,NULL,$2,1)")
+            .bind(Sha256::digest(format!("{:064x}", 1)).as_slice())
+            .bind(wrapper.parse::<i64>().unwrap())
+            .fetch_one(db)
+            .await
+            .unwrap()
+    };
+    assert!(live(&mut admin).await.contains("original"));
+    send(&format!("/api/v1/accounts/{alice}/block"), 3, "", "block");
+    for payload in [
+        read(&id, 1, 200).to_string(),
+        read(&history, 1, 200).to_string(),
+        read(wrapper, 1, 200).to_string(),
+        live(&mut admin).await,
+    ] {
+        assert!(
+            payload.contains("edited")
+                && !payload.contains("original")
+                && !payload.contains(&target)
+        );
+    }
+    assert_eq!(read(&id, 2, 200)["quote"]["state"], "accepted");
+    decide(&id, "revoke", 3, 200);
+    decide(&id, "approve", 3, 404);
+    assert_eq!(
+        read(&id, 2, 200)["quote"],
+        serde_json::json!({"state":"revoked","quoted_status":null})
+    );
+    assert!(!read(&history, 2, 200).to_string().contains(&target));
+
+    let closed = publish(3, "status=closed&quote_policy=nobody", "closed");
+    let automatic = publish(3, "status=open&quote_policy=public", "open");
+    for (key, forbidden) in [(2, &closed), (1, &automatic)] {
+        let response=post_with_headers("/api/v1/statuses","application/json",
+            &serde_json::json!({"status":"test","visibility":"public","quoted_status_id":forbidden}).to_string(),
+            &format!("Authorization: Bearer {key:064x}\r\n"));
+        assert!(response.starts_with("HTTP/1.1 422 "), "{response}");
+    }
+    let accepted = publish(
+        2,
+        &format!("status=test&quoted_status_id={automatic}"),
+        "auto",
+    );
+    assert_eq!(
+        read(&accepted, 0, 200)["quote"]["quoted_status"]["id"],
+        automatic
+    );
+    mutate("DELETE", &automatic, 3, "", &[200]);
+    assert_eq!(read(&accepted, 0, 200)["quote"]["state"], "unauthorized");
+}
