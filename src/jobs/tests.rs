@@ -887,3 +887,100 @@ async fn live_batches() -> Result<(), sqlx::Error> {
         .fetch_one(&mut admin).await?);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn live_readers() -> Result<(), sqlx::Error> {
+    use crate::live::{Change, Reader, Update};
+    use tokio::time::{sleep, timeout};
+    let (cluster, mut admin, pool) = setup().await?;
+    let second = PgPool::connect_with(
+        cluster
+            .primary()
+            .username("fedis_runtime")
+            .application_name("second-reader"),
+    )
+    .await?;
+    let publish = async |id: i64| {
+        sqlx::query("INSERT INTO fedis.live_changes(post_id,version,event) VALUES ($1,1,'create')")
+            .bind(id)
+            .execute(&mut connect(&cluster.primary()).await.unwrap())
+            .await?;
+        sqlx::query_scalar::<_, bool>("SELECT fedis.publish_live_batch()")
+            .fetch_one(&pool)
+            .await
+    };
+    let batch = |id| {
+        Update::Batch(vec![Change {
+            post_id: id,
+            version: 1,
+            event: "create".into(),
+            previous_audience: None,
+            previous_recipients: None,
+        }])
+    };
+    assert!(publish(1).await?);
+    let mut a = Reader::start(pool.clone(), "one.test".into()).await?;
+    let mut b = Reader::start(second, "one.test".into()).await?;
+    let exercise = async {
+        // Both readers are waiting when a publication omits both signals.
+        let (first, second, _) = tokio::try_join!(a.next(), b.next(), async {
+            sleep(Duration::from_millis(100)).await;
+            assert!(publish(2).await?);
+            Ok(())
+        })?;
+        assert_eq!(first, batch(2));
+        assert_eq!(second, first);
+
+        let listener = || {
+            sqlx::query_scalar::<_, i32>(
+                "SELECT pid FROM pg_stat_activity WHERE application_name='second-reader' AND query ILIKE '%LISTEN%fedis_live%'",
+            )
+        };
+        let pid = listener().fetch_one(&mut admin).await?;
+        assert!(
+            sqlx::query_scalar::<_, bool>("SELECT pg_terminate_backend($1,2000)")
+                .bind(pid)
+                .fetch_one(&mut admin)
+                .await?
+        );
+        assert!(publish(3).await?);
+        while listener()
+            .fetch_optional(&mut admin)
+            .await?
+            .is_none_or(|new| new == pid)
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(a.next().await?, batch(3));
+        assert_eq!(b.next().await?, batch(3));
+
+        assert!(publish(4).await?);
+        assert_eq!(a.next().await?, batch(4));
+        sqlx::query("UPDATE fedis.live_batches SET published=now()-interval '6 minutes'")
+            .execute(&mut admin)
+            .await?;
+        assert!(!publish_live_batch(&pool, "one.test").await?);
+        assert!(publish(5).await?);
+        assert_eq!(b.next().await?, Update::ReconnectAndResync);
+        assert_eq!(a.next().await?, batch(5));
+
+        // One oversized batch is immediately outside the retained range.
+        sqlx::query(
+            "INSERT INTO fedis.live_changes(post_id,version,event,previous_recipients)
+            VALUES(6,2,'delete',array_fill(1::bigint,ARRAY[524288]))",
+        )
+        .execute(&mut admin)
+        .await?;
+        assert!(publish_live_batch(&pool, "one.test").await?);
+        assert_eq!(a.next().await?, Update::ReconnectAndResync);
+        assert_eq!(b.next().await?, Update::ReconnectAndResync);
+        assert!(publish(7).await?);
+        assert_eq!(a.next().await?, batch(7));
+        assert_eq!(b.next().await?, batch(7));
+        Ok(())
+    };
+    timeout(Duration::from_secs(12), exercise)
+        .await
+        .expect("readers stalled")
+}
