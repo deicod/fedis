@@ -373,13 +373,125 @@ fn render(
     Ok(Some(status))
 }
 
+pub(super) async fn public(
+    State(instance): State<Instance>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    feed(instance, headers, query, None).await
+}
+
+pub(super) async fn account(
+    State(instance): State<Instance>,
+    axum::extract::Path(raw): axum::extract::Path<String>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let target = status_id(&raw).ok_or_else(|| error(StatusCode::NOT_FOUND))?;
+    feed(instance, headers, query, Some(target)).await
+}
+
+fn origin_filter(query: &str) -> Option<Option<&'static str>> {
+    let (mut local, mut remote) = (None, None);
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        let slot = match key.as_ref() {
+            "local" => &mut local,
+            "remote" => &mut remote,
+            _ => continue,
+        };
+        if slot.is_some() {
+            return None;
+        }
+        *slot = Some(match value.as_ref() {
+            "true" | "1" => true,
+            "false" | "0" => false,
+            _ => return None,
+        });
+    }
+    match (local.unwrap_or_default(), remote.unwrap_or_default()) {
+        (true, true) => None,
+        (true, false) => Some(Some("local")),
+        (false, true) => Some(Some("remote")),
+        _ => Some(None),
+    }
+}
+
+async fn feed(
+    instance: Instance,
+    headers: HeaderMap,
+    query: Option<String>,
+    target: Option<i64>,
+) -> Result<Response, Response> {
+    use crate::pagination::{Cursor, Request};
+    let digest = if headers.contains_key(header::AUTHORIZATION) {
+        Some(
+            verification::profile(&instance, headers, &["read", "read:statuses"])
+                .await?
+                .digest,
+        )
+    } else {
+        None
+    };
+    let query = query.as_deref().unwrap_or_default();
+    let invalid = || error(StatusCode::BAD_REQUEST);
+    let request = Request::parse(query).ok_or_else(invalid)?;
+    let origin = origin_filter(query).ok_or_else(invalid)?;
+    let kind = origin.map(str::to_owned);
+    let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
+    let load = async {
+        let mut conn = instance.pool.acquire().await.map_err(|_| unavailable())?;
+        crate::database::check_session(&mut conn, &instance.domain)
+            .await
+            .map_err(|_| unavailable())?;
+        if let Some(id) = target {
+            let visible: bool = sqlx::query_scalar("SELECT fedis.profile_visible($1,$2)")
+                .bind(id)
+                .bind(digest.as_ref().map(|d| d.as_slice()))
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|_| unavailable())?;
+            if !visible {
+                return Err(error(StatusCode::NOT_FOUND));
+            }
+        }
+        request
+            .page(async move |scan| {
+                let rows = sqlx::query("SELECT * FROM fedis.feed_page($1,$2,$3,$4,$5,$6,$7)")
+                    .bind(digest.as_ref().map(|d| d.as_slice()))
+                    .bind(scan.above.map_or(0, Cursor::get))
+                    .bind(scan.below.map(Cursor::get))
+                    .bind(scan.ascending)
+                    .bind(scan.limit as i32)
+                    .bind(target)
+                    .bind(kind.as_deref())
+                    .fetch_all(&mut *conn)
+                    .await?;
+                render_batch(&rows, digest.is_some())
+            })
+            .await
+            .map_err(|_| unavailable())
+    };
+    let page = tokio::time::timeout(Duration::from_secs(3), load)
+        .await
+        .map_err(|_| unavailable())??;
+    let path = target.map_or_else(
+        || "timelines/public".to_owned(),
+        |id| format!("accounts/{id}/statuses"),
+    );
+    let mut endpoint = url::Url::parse(&format!("https://{}/api/v1/{path}", instance.domain))
+        .map_err(|_| unavailable())?;
+    if let Some(origin) = origin {
+        endpoint.query_pairs_mut().append_pair(origin, "true");
+    }
+    page_response(page, endpoint, false)
+}
+
 pub(super) async fn home(
     State(instance): State<Instance>,
     axum::extract::RawQuery(query): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
     use crate::pagination::{Cursor, Request};
-    use sqlx::Row;
     let profile = verification::profile(&instance, headers, &["read", "read:statuses"]).await?;
     let request = Request::parse(query.as_deref().unwrap_or_default())
         .ok_or_else(|| error(StatusCode::BAD_REQUEST))?;
@@ -404,18 +516,7 @@ pub(super) async fn home(
                     .bind(scan.limit as i32)
                     .fetch_all(&mut *conn)
                     .await?;
-                rows.iter()
-                    .map(|row| {
-                        let id = Cursor::new(row.try_get("candidate")?)
-                            .ok_or(sqlx::Error::RowNotFound)?;
-                        let item = if row.try_get::<Option<i64>, _>("author")?.is_some() {
-                            render(row, true, false)?
-                        } else {
-                            None
-                        };
-                        Ok::<_, sqlx::Error>((id, item))
-                    })
-                    .collect()
+                render_batch(&rows, true)
             })
             .await
             .map_err(|_| ())?;
@@ -430,6 +531,34 @@ pub(super) async fn home(
         instance.domain
     ))
     .map_err(|_| unavailable())?;
+    page_response(page, endpoint, partial)
+}
+
+fn render_batch(
+    rows: &[sqlx::postgres::PgRow],
+    authenticated: bool,
+) -> Result<Vec<(crate::pagination::Cursor, Option<Value>)>, sqlx::Error> {
+    use crate::pagination::Cursor;
+    use sqlx::Row;
+    rows.iter()
+        .map(|row| {
+            let id = Cursor::new(row.try_get("candidate")?).ok_or(sqlx::Error::RowNotFound)?;
+            let item = if row.try_get::<Option<i64>, _>("author")?.is_some() {
+                render(row, authenticated, false)?
+            } else {
+                None
+            };
+            Ok::<_, sqlx::Error>((id, item))
+        })
+        .collect()
+}
+
+fn page_response(
+    page: crate::pagination::Page<Value>,
+    endpoint: url::Url,
+    partial: bool,
+) -> Result<Response, Response> {
+    let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
     let link = page.link(&endpoint);
     let mut response = ([(header::CACHE_CONTROL, "no-store")], Json(page.items)).into_response();
     if partial {
