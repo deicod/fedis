@@ -258,8 +258,8 @@ Use an empty `POST /api/v1/statuses/{id}/reblog` or `/unreblog` with
 the same scopes and interaction permission as favourites. Creation also
 requires publication permission for the original's audience. Only public
 and unlisted statuses qualify. Wrappers inherit that audience. Reject
-options to avoid widening a requested visibility. Boosts stay local and
-never enter Note delivery.
+options to avoid widening a requested visibility. Boosts federate as
+[Announce](federation.md#reactions-in-m7-05a) and never enter Note delivery.
 
 Creation returns the live wrapper. Its `reblog` contains the current
 original, with its own interaction flags. Undo returns the original.
@@ -280,8 +280,9 @@ adds keep the original relationship ID. Adding after undo gets a new ID.
 without interaction permission see empty lists. Each read checks the
 current audience, even for an older saved relationship. Losing access hides
 the post without removing the row. Favourite counts reflect stored
-relationships across accounts. Neither action edits the post or sends a
-federation activity. Bookmarks stay local.
+relationships across accounts. Neither action edits the post. Favourites on
+remote Notes send [Like](federation.md#reactions-in-m7-05a). Bookmarks and
+favourites on wrappers stay local.
 
 ### Reply context in M7-01
 

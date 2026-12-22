@@ -4077,3 +4077,198 @@ async fn local_quotes() {
     mutate("DELETE", &automatic, 3, "", &[200]);
     assert_eq!(read(&accepted, 0, 200)["quote"]["state"], "unauthorized");
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn federated_reactions() {
+    use serde_json::{Value, json};
+    use status_http::{read, send};
+    const PEER: &str = "https://peer.test/users/sam";
+    const LOCAL: &str = "https://one.test/users/alice";
+    const PUBLIC: &str = "https://www.w3.org/ns/activitystreams#Public";
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, [alice, bob, _]) = local_accounts().await;
+    grant(&mut db, alice, 1, "write").await;
+    grant(&mut db, bob, 2, "read").await;
+    let peer: i64 = sqlx::query_scalar(
+        "SELECT fedis.cache_actor($1,'sam','peer.test','key','pem',$1 || '/inbox',NULL)",
+    )
+    .bind(PEER)
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    async fn receive(db: &mut sqlx::PgConnection, doc: &Value, target: &str) -> bool {
+        sqlx::query_scalar(
+            "WITH receipt AS (INSERT INTO fedis.inbox(sender,key_id,target,body)
+             VALUES($1,'key',$2,$3) RETURNING id)
+             SELECT fedis.record_reaction(id) FROM receipt",
+        )
+        .bind(PEER)
+        .bind(format!("{target}/inbox"))
+        .bind(doc.to_string().as_bytes())
+        .fetch_one(db)
+        .await
+        .unwrap()
+    }
+    let post = send(
+        "/api/v1/statuses",
+        1,
+        "status=text&visibility=public",
+        "original",
+    );
+    let original = read(post["id"].as_str().unwrap(), 0, 200);
+    let id = original["id"].as_str().unwrap();
+    let secret = send(
+        "/api/v1/statuses",
+        1,
+        "status=secret&visibility=private",
+        "secret",
+    );
+    let secret_uri = format!("{LOCAL}/statuses/{}", secret["id"].as_str().unwrap());
+    for (kind, count) in [("Like", "favourites_count"), ("Announce", "reblogs_count")] {
+        let make = |n| json!({"id":format!("{PEER}#{kind}/{n}"),"actor":PEER,"type":kind,"object":original["uri"],"to":[PUBLIC]});
+        let undo = |object: &Value, n| json!({"id":format!("{PEER}#{kind}/undo/{n}"),"actor":PEER,"type":"Undo","object":object});
+        let mut hidden = make(0);
+        hidden["object"] = json!(secret_uri);
+        assert!(!receive(&mut db, &hidden, LOCAL).await);
+        assert!(!receive(&mut db, &make(1), "https://one.test/users/bob").await);
+        if kind == "Announce" {
+            let mut private = make(0);
+            private["to"] = json!([format!("{PEER}/followers")]);
+            assert!(!receive(&mut db, &private, LOCAL).await);
+        }
+        let first = make(1);
+        assert!(receive(&mut db, &first, LOCAL).await);
+        assert!(!receive(&mut db, &first, LOCAL).await);
+        let mut forged = undo(&first, 1);
+        forged["object"]["object"] = json!(secret_uri);
+        assert!(!receive(&mut db, &forged, LOCAL).await);
+        forged = undo(&first, 1);
+        forged["actor"] = json!("https://peer.test/users/other");
+        assert!(!receive(&mut db, &forged, LOCAL).await);
+        assert_eq!(read(id, 2, 200)[count], 1);
+        let old = undo(&first, 1);
+        assert!(receive(&mut db, &old, LOCAL).await);
+        assert_eq!(read(id, 2, 200)[count], 0);
+        assert!(receive(&mut db, &undo(&make(2), 2), LOCAL).await);
+        assert!(!receive(&mut db, &make(2), LOCAL).await);
+        assert!(receive(&mut db, &make(3), LOCAL).await);
+        assert!(!receive(&mut db, &old, LOCAL).await);
+        assert!(!receive(&mut db, &undo(&first["id"], 3), LOCAL).await);
+        assert_eq!(read(id, 2, 200)[count], 1);
+    }
+    let wrapper: String = sqlx::query_scalar(
+        "SELECT id::text FROM fedis.posts WHERE boost_of_id IS NOT NULL AND deleted_at IS NULL",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    let boost = read(&wrapper, 2, 200);
+    assert_eq!(boost["reblog"]["id"], id);
+    // The verified actor cannot turn an existing wrapper into a Note.
+    let collision = json!({"actor":PEER, "type":"Create", "id":format!("{PEER}#create"),
+        "object":{"attributedTo":PEER,"type":"Note","id":boost["uri"],"to":[PUBLIC],"content":"replacement"}});
+    assert!(
+        sqlx::query_scalar::<_, Option<i64>>(
+            "WITH receipt AS (INSERT INTO fedis.inbox(sender,key_id,target,body)
+         VALUES($1,'key','https://one.test/inbox',$2) RETURNING id)
+         SELECT fedis.import_note(id) FROM receipt"
+        )
+        .bind(PEER)
+        .bind(collision.to_string().as_bytes())
+        .fetch_one(&mut db)
+        .await
+        .unwrap()
+        .is_none()
+    );
+    for blocked in [peer, alice] {
+        sqlx::query("INSERT INTO fedis.local_blocks VALUES($1,$2)")
+            .bind(bob)
+            .bind(blocked)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        read(&wrapper, 2, 404);
+        read(id, 2, if blocked == peer { 200 } else { 404 });
+        sqlx::query("DELETE FROM fedis.local_blocks")
+            .execute(&mut db)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn reaction_deliveries() {
+    use status_http::mutate;
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, [alice, _, _]) = local_accounts().await;
+    grant(&mut db, alice, 1, "write").await;
+    sqlx::raw_sql(
+        "UPDATE fedis.user_tokens SET scopes=ARRAY['read','write'];
+         SELECT fedis.cache_actor('https://peer.test/sam','sam','peer.test',
+                                 'key','pem','https://peer.test/sam/inbox',NULL);
+         INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
+                                 content_html,audience)
+         SELECT 65536,account_id,'https://peer.test/n','https://peer.test/n',now(),now(),
+                'hello','public' FROM fedis.remote_actors",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let action = |verb: &str| mutate("POST", &format!("65536/{verb}"), 1, "", &[200]);
+    action("bookmark");
+    action("unbookmark");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.deliveries")
+            .fetch_one(&mut db)
+            .await
+            .unwrap(),
+        0
+    );
+    action("favourite");
+    action("favourite");
+    let first = deliver(&mut db).await;
+    assert_eq!(first["type"], "Like");
+    assert_eq!(first["object"], "https://peer.test/n");
+    action("unfavourite");
+    action("favourite");
+    // Make the new Like overtake the old Undo, as on a retry.
+    sqlx::query(
+        "UPDATE fedis.deliveries SET due=now()-interval '1 minute'
+        WHERE id=(SELECT max(id) FROM fedis.deliveries)",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let second = deliver(&mut db).await;
+    assert_eq!(second["type"], "Like");
+    assert_ne!(first["id"], second["id"]);
+    assert!(deliver(&mut db).await.is_null());
+    action("unfavourite");
+    let undo = deliver(&mut db).await;
+    assert_eq!(undo["type"], "Undo");
+    assert_eq!(undo["object"]["id"], second["id"]);
+    action("favourite");
+    action("reblog");
+    tokio::time::timeout(LIMIT, async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM fedis.deliveries WHERE event IS NOT NULL)",
+        )
+        .fetch_one(&mut db)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO fedis.local_blocks SELECT $1,account_id FROM fedis.remote_actors")
+        .bind(alice)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert!(deliver(&mut db).await.is_null());
+    assert!(deliver(&mut db).await.is_null());
+}

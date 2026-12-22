@@ -175,7 +175,22 @@ def check_parent(reply_id, parent_id)
   raise unless api(CAROL, "statuses/#{parent_id}").fetch('id') == parent_id
 end
 check_parent(reply_id, parent_id)
+# Mastodon rounds wire timestamps to seconds. The fixture handles only
+# strictly newer edits, so avoid an ambiguous same-second Update.
+sleep 1 if FEDIS_READER
 api(ALICE, "statuses/#{reply.fetch('id')}", :Put, { status: SecureRandom.hex })
 raise unless observe('Update', reply.fetch('uri')).last == reply_id
 check_parent(reply_id, parent_id)
 puts 'Reply parent resolved before and after edit, independent access verified'
+
+# Bob reacts to Alice's public parent. Wait for the authoritative counts
+# after each operation, including the second generation on the same pair.
+parent_path = "statuses/#{parent.fetch('id')}"
+[["favourite", "favourites_count"], ["reblog", "reblogs_count"]].each do |action, field|
+  2.times do
+    [[action, 1], ["un#{action}", 0]].each do |verb, count|
+      api(BOB, "statuses/#{parent_id}/#{verb}", :Post)
+      measure(verb) { -> { api(ALICE, parent_path).fetch(field) == count } }
+    end
+  end
+end
