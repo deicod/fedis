@@ -541,11 +541,7 @@ async fn single_use_team_invitations() {
     );
 }
 
-#[tokio::test]
-#[ignore = "requires local Docker with postgres:19"]
-async fn staff_authority_is_personal_and_locked_until_commit() {
-    use sqlx::Connection;
-
+async fn staff_fixture() -> (Cluster, PgConnection, PgConnection, PgConnection) {
     let cluster = Cluster::start(19);
     let mut admin = connect(&cluster.primary()).await.unwrap();
     sqlx::raw_sql(
@@ -561,10 +557,10 @@ async fn staff_authority_is_personal_and_locked_until_commit() {
     migrate(&cluster.primary().username("fedis_migrator"), "one.test")
         .await
         .unwrap();
-    let mut op = connect(&cluster.primary().username("tester"))
+    let op = connect(&cluster.primary().username("tester"))
         .await
         .unwrap();
-    let mut runtime = connect(&cluster.primary().username("fedis_runtime"))
+    let runtime = connect(&cluster.primary().username("fedis_runtime"))
         .await
         .unwrap();
 
@@ -579,6 +575,16 @@ async fn staff_authority_is_personal_and_locked_until_commit() {
          INSERT INTO fedis.browser_sessions(digest,user_id,method,authenticated_at,idle_until,ends_at)
             VALUES (sha256('session'),1,'passkey',now(),now()+interval '10 minutes',now()+interval '1 hour');"
     ).execute(&mut admin).await.unwrap();
+
+    (cluster, admin, op, runtime)
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
+async fn staff_authority_is_personal_and_locked_until_commit() {
+    use sqlx::Connection;
+
+    let (_cluster, mut admin, mut op, mut runtime) = staff_fixture().await;
 
     const APPOINT: &str = "SELECT fedis.set_staff(1,1,ARRAY['read_report'],ARRAY['65537'])";
     const REMOVE: &str = "SELECT fedis.set_staff(1,NULL,NULL,NULL)";
@@ -684,5 +690,95 @@ async fn staff_authority_is_personal_and_locked_until_commit() {
             .await
             .unwrap(),
         None
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
+async fn staff_audit_is_atomic_and_private() {
+    let (_cluster, mut admin, mut op, mut runtime) = staff_fixture().await;
+
+    for statement in [
+        "SELECT * FROM fedis.audit_events",
+        "INSERT INTO fedis.audit_events DEFAULT VALUES",
+        "UPDATE fedis.audit_events SET reason_code='operator'",
+        "DELETE FROM fedis.audit_events",
+        "TRUNCATE fedis.audit_events",
+        "SELECT fedis.staff_state(1)",
+        "SELECT fedis.replace_staff(1,NULL,NULL,NULL)",
+    ] {
+        for connection in [&mut runtime, &mut op] {
+            let error = sqlx::query(statement)
+                .execute(connection)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.as_database_error().unwrap().code().as_deref(),
+                Some("42501")
+            );
+        }
+    }
+    sqlx::query("SELECT fedis.set_staff(1,1,ARRAY['read_audit','read_report'],ARRAY['1','private evidence'])")
+        .execute(&mut op).await.unwrap();
+    sqlx::query("UPDATE fedis.browser_sessions SET authenticated_at=clock_timestamp()")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    const READ: &str = "SELECT (fedis.read_audit(NULL,sha256('session'),$1,1)).id";
+    const REMOVE: &str = "SELECT fedis.set_staff(1,NULL,NULL,NULL)";
+    sqlx::query("REVOKE INSERT ON fedis.audit_events FROM fedis_migrator")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert!(sqlx::query(REMOVE).execute(&mut op).await.is_err());
+    assert!(
+        sqlx::query(READ)
+            .bind(1_i64)
+            .execute(&mut runtime)
+            .await
+            .is_err()
+    );
+    sqlx::query("GRANT INSERT ON fedis.audit_events TO fedis_migrator")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    for (target, expected) in [(2_i64, None), (1, Some(1_i64))] {
+        let result: Option<i64> = sqlx::query_scalar(READ)
+            .bind(target)
+            .fetch_one(&mut runtime)
+            .await
+            .unwrap();
+        assert_eq!(result, expected);
+    }
+    sqlx::query(REMOVE).execute(&mut op).await.unwrap();
+    assert!(sqlx::query_scalar::<_,bool>(
+        "SELECT count(*)=3 AND count(DISTINCT request_id)=3
+         AND bool_and(e::text !~ 'private evidence|session|secret|one.test')
+         AND count(*) FILTER (WHERE action='read_audit' AND inspected_id=1 AND actor_user_id=1)=1
+         AND count(*) FILTER (WHERE action='remove_staff' AND actor_login='tester'
+             AND new_state IS NULL AND old_state=(SELECT new_state FROM fedis.audit_events WHERE id=1)
+             AND old_state->>'membership'='1')=1 FROM fedis.audit_events e"
+    ).fetch_one(&mut admin).await.unwrap());
+
+    sqlx::query("SELECT fedis.set_staff(1,1,ARRAY['read_report'],ARRAY['65537'])")
+        .execute(&mut op)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO fedis.owner_proofs VALUES (sha256('owner'),3,clock_timestamp())")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    sqlx::query("SELECT fedis.change_membership(sha256('owner'),65536,1,'remove')")
+        .execute(&mut runtime)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT actor_user_id=3 AND target_user_id=1 AND old_state->>'membership'='1'
+         AND new_state IS NULL FROM fedis.audit_events WHERE reason_code='membership_removed'"
+        )
+        .fetch_one(&mut admin)
+        .await
+        .unwrap()
     );
 }

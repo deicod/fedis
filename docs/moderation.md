@@ -28,7 +28,8 @@ sessions and tokens on loss of authority. Record the human operator privately.
 The operator calls `fedis.set_staff(user_id, membership_id, actions, targets)`
 to replace one appointment with up to 1,024 exact action and target pairs.
 Use the canonical decimal ID of the affected account, or the canonical
-domain for `manage_domain`. There are no wildcard grants. A null membership
+domain for `manage_domain`. For staff audit events, `read_audit` targets
+the decimal user ID of the appointment holder. There are no wildcard grants. A null membership
 withdraws the appointment. Replacement clears admin codes and tokens on
 the old and new memberships. The staff session is the combination of a
 live appointment and a browser login verified after appointment within
@@ -202,6 +203,21 @@ previous and new state and request ID. Record reversals as new events.
 Fail the change if the event cannot be written. Exclude credentials,
 comments, message bodies and evidence from the audit trail and application
 logs. Restrict and record reads of the trail itself.
+
+Migration 0091 records each `set_staff` call under the authenticated
+database login. Use individual operator logins. A membership removal
+records the acting owner before the appointment disappears. Each event
+gets a database-generated request UUID. Grant snapshots include membership,
+appointment time and ordered action and target pairs. Invalid nonnumeric
+ID targets and domain targets with unexpected characters become null.
+Staff decisions have no linked case.
+
+Call `fedis.read_audit(token_digest, session_digest, user_id, event_id)`
+with one credential. It returns null on denied or missing events and
+records the inspecting user and event ID on success. Commit before
+releasing the result to the caller. This assumes trusted application
+transaction handling because a database client can roll back a read.
+Neither runtime nor operator has direct table access.
 
 Keep table ownership separate from the application. Grant the decision
 writer insert-only access to events. This protects history against ordinary
