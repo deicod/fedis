@@ -111,6 +111,9 @@ ancestors. These rules cover the event types emitted by M8-07.
 
 Requests are derived from pending rows, grouped by sender, in pages of 64
 after a sender ID. The latest ID identifies a visible mention or quote.
+As in v5.0.4, `follow_request` is filterable. A filtered follow alert
+alone opens no notification request. The pending follow remains actionable
+through `/api/v1/follow_requests/{id}` and its authorize and reject routes.
 A decision records the highest pending ID under the inbox lock. Acceptance
 also supplies the ongoing sender exception. Leased jobs apply disjoint
 ID ranges in pages of 64, rechecking access and retaining suppression keys

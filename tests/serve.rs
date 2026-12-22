@@ -6015,6 +6015,36 @@ async fn notification_requests() -> Result<(), sqlx::Error> {
         policy(1).fetch_one(&mut db).await?.as_deref(),
         Some("filter")
     );
+    // A follow request is actionable via the follow API even when its
+    // notification is filtered. Only mentions and quotes open inbox requests.
+    let mut follow = sqlx::Connection::begin(&mut db).await?;
+    sqlx::query(
+        "WITH edge AS (INSERT INTO fedis.local_follows(follower,followed,active)
+        VALUES($1,$2,false) RETURNING notification_event)
+        SELECT fedis.add_alert($2,$1,'follow_request',notification_event,NULL) FROM edge",
+    )
+    .bind(carol)
+    .bind(alice)
+    .execute(&mut *follow)
+    .await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT n.filtered FROM fedis.notifications n
+        JOIN fedis.local_follows f ON f.notification_event=n.source_event_id
+        WHERE n.kind='follow_request' AND NOT f.active"
+        )
+        .fetch_one(&mut *follow)
+        .await?
+    );
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM fedis.notification_requests($1))"
+        )
+        .bind(key(1))
+        .fetch_one(&mut *follow)
+        .await?
+    );
+    follow.rollback().await?;
     sqlx::query("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
             audience,source_text,content_html)
             SELECT i,$1,'post'||i,'url',now(),now(),CASE WHEN i=80000 THEN 'public' ELSE 'direct' END,'word','word'
