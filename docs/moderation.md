@@ -198,6 +198,21 @@ restriction with its source decision. Evaluate all applicable restrictions.
 | `disable` | Freeze the identified local login across its memberships. Revoke its sessions, grants and live access. Preserve published content. |
 | `suspend` | Hide the profile, posts and files from ordinary access. Prevent all members from acting as that account. Revoke affected grants and close its streams. |
 
+M9-07 accepts form or JSON fields `type`, optional `report_id` and private
+`text` (up to 1,000 characters). Use the target's `moderate_account` grant
+and additionally `warn` for `none`. The response contains the decision
+`id` as a decimal string. To lift one decision, send `type=reverse` with
+its `decision_id` to the same endpoint under the same permissions.
+Report resolution is independent. Notices and appeals belong to M9-09.
+
+Silence filters account, tag and post searches, public and tag feeds,
+tag subscriptions and alerts unless the viewer is the author or an active
+follower. Exact account lookup, profile posts and direct status access
+retain their usual audience checks. New local and incoming follows from
+a silenced account stay pending until approved. Media sensitivity applies
+per revision with attachments, including newly serialized local Notes.
+Already queued federation payloads retain their original snapshot.
+
 Mastodon [maps `disable` to a user](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/admin/account_action.rb#L86-L90).
 For a shared profile Fedis must never guess which [login](accounts.md#ownership-and-access-changes)
 to freeze. Reject an ambiguous account-based request with `422`. Require an

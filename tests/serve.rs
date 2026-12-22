@@ -7070,3 +7070,153 @@ async fn forward_reports() -> Result<(), sqlx::Error> {
     assert!(deliver(&mut db).await.is_null());
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn account_restrictions() -> Result<(), sqlx::Error> {
+    use status_http::{read, send};
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, [alice, bob, carol]) = local_accounts().await;
+    defer_home(&mut db).await;
+    grant(&mut db, alice, 1, "write").await;
+    grant(&mut db, bob, 2, "write").await;
+    grant(&mut db, bob, 3, "read").await;
+    grant(&mut db, carol, 4, "read").await;
+    sqlx::query("UPDATE fedis.oauth_applications SET scopes=scopes||ARRAY['admin:write']")
+        .execute(&mut db)
+        .await?;
+    sqlx::query("SELECT fedis.set_staff(user_id,id,ARRAY['moderate_account','warn','moderate_account'],ARRAY[$1,$1,$2]::text[])
+        FROM fedis.account_memberships WHERE account_id=$3").bind(alice.to_string()).bind(bob.to_string()).bind(carol).execute(&mut db).await?;
+    grant(&mut db, carol, 5, "admin:write").await;
+    grant(&mut db, bob, 6, "admin:write").await;
+    let report = send(
+        "/api/v1/reports",
+        2,
+        &format!("account_id={alice}"),
+        "report",
+    );
+    let case = report["id"].as_str().unwrap();
+    let path = format!("/api/v1/admin/accounts/{alice}/action");
+    let reject = |target, key: u8, body: &str| {
+        let reply = post_with_headers(
+            &format!("/api/v1/admin/accounts/{target}/action"),
+            "application/x-www-form-urlencoded",
+            body,
+            &format!("Authorization: Bearer {key:064x}\r\n"),
+        );
+        assert!(reply.starts_with("HTTP/1.1 404 "), "{reply}");
+    };
+    reject(alice, 6, "type=silence");
+    reject(bob, 5, &format!("type=silence&report_id={case}"));
+    send(
+        &path,
+        5,
+        &format!("type=none&report_id={case}&text=warning"),
+        "warn",
+    );
+    sqlx::query("INSERT INTO fedis.local_follows(follower,followed,active) VALUES($1,$2,true)")
+        .bind(bob)
+        .bind(alice)
+        .execute(&mut db)
+        .await?;
+    sqlx::query(
+        "INSERT INTO fedis.media(account_id,uploader,kind,state)
+        SELECT account_id,id,'image','ready' FROM fedis.account_memberships WHERE account_id=$1",
+    )
+    .bind(alice)
+    .execute(&mut db)
+    .await?;
+    sqlx::query("INSERT INTO fedis.media_files(object_key,media_id,version,rendition,byte_count,content_type)
+        VALUES('d'||repeat('1',64),1,1,'full',10,'image/png')").execute(&mut db).await?;
+    let publish = |body: &str, key: &str| {
+        send("/api/v1/statuses", 1, body, key)["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let photo = publish("status=image&visibility=public&media_ids[]=1", "photo");
+    let plain = publish("status=text&visibility=public", "plain");
+    let marked = publish("status=warning&visibility=public&sensitive=true", "marked");
+    let timeline = |key| {
+        feed("/api/v1/timelines/public", key, 200)
+            .1
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(timeline(4), 3);
+    let decide = |action: &str| {
+        send(&path, 5, &format!("type={action}"), "action")["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let lift = |id: &str| decide(&format!("reverse&decision_id={id}"));
+    let first = decide("sensitive");
+    let second = decide("sensitive");
+    let limit = decide("silence");
+    assert_ne!(first, second);
+    assert_eq!(lift(&first), first);
+    reject(alice, 5, &format!("type=reverse&decision_id={first}"));
+    assert_eq!(read(&photo, 4, 200)["sensitive"], true);
+    assert_eq!(
+        read(&format!("{photo}/history"), 4, 200)[0]["sensitive"],
+        true
+    );
+    let search = |key| feed("/api/v1/accounts/search?q=alice", key, 200).1;
+    assert_eq!(search(3)[0]["id"], alice.to_string());
+    assert_eq!(search(4), serde_json::json!([]));
+    assert_eq!(read(&plain, 4, 200)["sensitive"], false);
+    lift(&second);
+    assert_eq!(read(&photo, 4, 200)["sensitive"], false);
+    assert_eq!(read(&marked, 4, 200)["sensitive"], true);
+    assert_eq!(timeline(3), 3);
+    assert_eq!(timeline(4), 0);
+    sqlx::query(
+        "SELECT fedis.add_alert(dst,$1,'mention',$4,$4) FROM unnest(ARRAY[$2,$3]::bigint[]) dst",
+    )
+    .bind(alice)
+    .bind(bob)
+    .bind(carol)
+    .bind(photo.parse::<i64>().unwrap())
+    .execute(&mut db)
+    .await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT recipient_id FROM fedis.notifications WHERE kind='mention'"
+        )
+        .fetch_all(&mut db)
+        .await?,
+        [bob]
+    );
+    let pending = send(
+        &format!("/api/v1/accounts/{carol}/follow"),
+        1,
+        "",
+        "pending",
+    );
+    assert_eq!(pending["requested"], true);
+    lift(&limit);
+    assert_eq!(timeline(4), 3);
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT active FROM fedis.local_follows WHERE follower=$1 AND followed=$2"
+        )
+        .bind(alice)
+        .bind(carol)
+        .fetch_one(&mut db)
+        .await?
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM fedis.audit_events
+        WHERE action='reverse_action' AND old_state->>'active'='true'
+        AND new_state->>'active'='false' AND new_state->>'target'=$1"
+        )
+        .bind(alice.to_string())
+        .fetch_one(&mut db)
+        .await?,
+        3
+    );
+    Ok(())
+}
