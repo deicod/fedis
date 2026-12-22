@@ -5,29 +5,8 @@ export LC_ALL=C
 umask 077
 cargo build --locked
 work=$(mktemp -d)
-container=
-cleanup() {
-    if [[ -n $container ]]; then docker rm -v "$container" >/dev/null; fi
-    rm -rf "$work"
-}
-trap cleanup EXIT
-
-# Use PostgreSQL's userspace with the host's Linux kernel. Keep host
-# binaries and their loader separate from the image's libraries.
-root=$work/root
-mkdir "$root"
-container=$(docker create --network none postgres:19)
-docker export "$container" | tar -xf - -C "$root" --no-same-owner --same-permissions
-mkdir "$root/tools"
-cp tests/replacement/init "$root/init"
-chmod 755 "$root/init" "$root" "$root/tools"
-for binary in target/debug/fedis /usr/bin/ip /usr/bin/curl; do
-    strip -o "$root/tools/${binary##*/}" "$binary"
-    ldd "$binary" | awk '/=> \// {print $3} /^[[:space:]]*\// {print $1}' >"$work/libs"
-    while read -r lib; do cp -L "$lib" "$root/tools/"; done <"$work/libs"
-done
-chmod -R a+rX "$root/tools"
-(cd "$root" && find . -print0 | cpio --null -o -H newc --owner=0:0) >"$work/initrd"
+trap 'rm -rf "$work"' EXIT
+bash tests/guest-image.sh "$work" tests/replacement/init
 cd "$work"
 truncate -s 256M backup
 truncate -s 1M history

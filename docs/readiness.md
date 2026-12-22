@@ -90,8 +90,9 @@ lost acknowledged writes and 15 minutes to recover a primary. The
 [PostgreSQL 19.0 outage](tasks/m9.md#m9-16) lost none through `0/050BC6A0`,
 took 2.57 s from fencing to first completion and another 2.37 s to drain
 eight jobs. [Standby loss blocked acknowledgement](operations.md#primary-outage-drill).
-First completion on shared hardware leaves [service recovery across
-failure domains](tasks/m9.md#m9-21) unmeasured.
+Two [primary VM losses](operations.md#primary-vm-loss) preserved all
+acknowledged fixture changes. Safe local reads resumed in 1.333–1.350 s
+and writes in 1.405–1.421 s. Physical failure domains remain untested.
 
 **Both profiles.** The [release drill](tasks/m9.md#m9-14) preserved revoked
 membership through overlapping writers and rejected mismatched histories.
