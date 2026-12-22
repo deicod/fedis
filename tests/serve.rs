@@ -5800,6 +5800,37 @@ async fn search_library() -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+fn assert_search_account(account: &serde_json::Value) {
+    for field in [
+        "id",
+        "username",
+        "acct",
+        "url",
+        "display_name",
+        "avatar",
+        "avatar_static",
+        "header",
+        "header_static",
+        "note",
+    ] {
+        assert!(account[field].is_string(), "{field}");
+    }
+    let id = account["id"].as_str().unwrap().parse::<i64>().unwrap();
+    let created = time::OffsetDateTime::parse(
+        account["created_at"].as_str().unwrap(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    assert_eq!(
+        created.unix_timestamp_nanos() / 1_000_000,
+        i128::from(id >> 16)
+    );
+    for field in ["fields", "emojis"] {
+        assert!(account[field].is_array(), "{field}");
+    }
+    assert!(account.get("source").is_none());
+}
+
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
 async fn directory_search() -> Result<(), sqlx::Error> {
@@ -5818,7 +5849,11 @@ async fn directory_search() -> Result<(), sqlx::Error> {
         UPDATE fedis.accounts SET display_name='Bob',bio='A musician',discoverable=true WHERE username='carol';
         SELECT fedis.cache_actor('https://peer.test/users/bob','Bob','peer.test','k','p','i',NULL)").execute(&mut admin).await?;
     assert_eq!(lookup("@BOB@One.test", 0, 200)["id"], bob.to_string());
-    assert_eq!(lookup("bob@peer.test", 4, 200)["username"], "Bob");
+    let remote = lookup("bob@peer.test", 4, 200);
+    assert_eq!(remote["username"], "Bob");
+    assert_search_account(&remote);
+    let combined = feed("/api/v2/search?q=%40bob%40peer.test&type=accounts", 3, 200).1;
+    assert_eq!(combined["accounts"], json!([remote]));
     lookup("bo", 0, 404);
     lookup("bob", 1, 403);
     search("bob", 0, 401);
@@ -5826,10 +5861,7 @@ async fn directory_search() -> Result<(), sqlx::Error> {
     search("bob@peer.test&resolve=true", 0, 401);
     search("bob@peer.test&resolve=true", 1, 403);
     search("bob&resolve=invalid", 3, 400);
-    assert_eq!(
-        search("bob@peer.test&resolve=false", 4, 200)[0]["username"],
-        "Bob"
-    );
+    assert_eq!(search("bob@peer.test&resolve=false", 4, 200)[0], remote);
     search("bob&offset=1001", 3, 400);
     search("bob&limit=0", 3, 400);
     assert_eq!(search("BOB&limit=1", 4, 200)[0]["username"], "bob");
@@ -5920,6 +5952,7 @@ async fn combined_search() -> Result<(), sqlx::Error> {
     }
     let anon = search("bob", 0, 200);
     assert_eq!(anon["accounts"][0]["id"], bob.to_string());
+    assert_search_account(&anon["accounts"][0]);
     assert_eq!(anon["hashtags"][0]["name"], "bob");
     assert_eq!(anon["statuses"], json!([]));
     let results = |q: &str| {

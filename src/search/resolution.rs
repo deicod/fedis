@@ -122,7 +122,10 @@ impl Resolver<'_> {
                 .await
                 .map_err(|_| Error::Unavailable)?;
         let Some(json) = result else { return Ok(None) };
-        let value: Value = serde_json::from_str(&json).map_err(|_| Error::Unavailable)?;
+        let mut value: Value = serde_json::from_str(&json).map_err(|_| Error::Unavailable)?;
+        if let Some(account) = value.get_mut("account") {
+            super::directory::complete_account(account).ok_or(Error::Unavailable)?;
+        }
         let policy = self.transport.policy.try_read().map_err(|_| Error::Busy)?;
         let permitted = |object: &Value| {
             object["uri"]
