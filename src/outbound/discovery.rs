@@ -275,3 +275,52 @@ pub(crate) async fn sender_key(
     let pem = actor.validate(url, &actor.preferred_username, transport)?;
     Ok((actor.public_key.id, pem))
 }
+
+/// Process a verified Update receipt. Retry if the Create is still missing
+/// or a concurrent edit won the race during the signed origin read.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Update {
+    Applied,
+    Ignored,
+    Retry,
+}
+
+pub async fn reconcile_update(
+    pool: &sqlx::PgPool,
+    transport: &Transport,
+    signer: &crate::actors::Signer,
+    work: i64,
+) -> Result<Update, Error> {
+    let mut expected = None;
+    let mut fetched = None;
+    loop {
+        let row: Option<(String, Option<String>, Option<i64>)> =
+            sqlx::query_as("SELECT * FROM fedis.update_note($1,$2,$3)")
+                .bind(work)
+                .bind(expected)
+                .bind(fetched.as_deref())
+                .fetch_optional(pool)
+                .await
+                .map_err(|_| Error::Database)?;
+        let Some((action, uri, version)) = row else {
+            return Ok(Update::Ignored);
+        };
+        match action.as_str() {
+            "applied" => return Ok(Update::Applied),
+            "fetch" if fetched.is_none() => {
+                let url = endpoint(&uri.ok_or(Error::Invalid)?)?;
+                let note: serde_json::Value = read(
+                    transport,
+                    &url,
+                    Request::SignedGet {
+                        signer: signer.clone(),
+                    },
+                )
+                .await?;
+                expected = version;
+                fetched = Some(note.to_string());
+            }
+            _ => return Ok(Update::Retry),
+        }
+    }
+}
