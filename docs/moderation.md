@@ -141,9 +141,14 @@ to remain within the original disclosure.
 **Outbound.** Default `forward` to false. With explicit forwarding to a remote
 target, default to the target origin only. An explicit `forward_to_domains`
 list replaces that default, including an empty list. Normalize and deduplicate
-domains. Derive eligible inboxes from verified actors and replies, never
+up to 32 domain names. Clients should warn before submission that the
+comment or reply context could identify the reporter. Derive eligible inboxes
+from verified actors and replies, never
 from caller-supplied URLs. Recheck access, routing and policy at send time.
 Cancel a stale delivery if its approved contents are no longer permitted.
+Fedis checks the original grant and status revisions on each attempt. A
+revoked grant cancels pending delivery. One personal inbox per domain
+receives the Flag, using the lowest eligible parent author ID for replies.
 
 | Destination | Allowed contents |
 | --- | --- |

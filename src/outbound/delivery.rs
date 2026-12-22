@@ -99,6 +99,7 @@ async fn send(
                 "Create"
                     | "Update"
                     | "Delete"
+                    | "Flag"
                     | "Follow"
                     | "Like"
                     | "QuoteRequest"

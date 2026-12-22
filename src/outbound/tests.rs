@@ -1070,3 +1070,49 @@ async fn signed_delivery() -> Result<(), sqlx::Error> {
 
 #[cfg(unix)]
 mod pair;
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn signed_report() -> Result<(), sqlx::Error> {
+    let _guard = TEST_SIGNER.lock().await;
+    let (_cluster, mut admin, pool) = local_database().await;
+    incoming::owner(&mut admin).await?;
+    let fixture = Fixture::start().await;
+    fixture.log.documents.lock().unwrap().insert(
+        "/bob/inbox".into(),
+        ("application/json", serde_json::json!({})),
+    );
+    sqlx::raw_sql(
+        "SELECT fedis.cache_actor('https://peer.test/bob','bob','peer.test',
+        'key','pem','https://peer.test/bob/inbox',NULL);
+        SELECT * FROM fedis.submit_report(repeat('b',32)::bytea,
+        (SELECT account_id FROM fedis.remote_actors),'{}','comment','other','{}',true,NULL)",
+    )
+    .execute(&mut admin)
+    .await?;
+    assert_eq!(
+        deliver_one(&pool, "local.test", &fixture.transport, &[42; 32]).await?,
+        Some(true)
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT outcome FROM fedis.deliveries WHERE flag")
+            .fetch_one(&mut admin)
+            .await?,
+        "sent"
+    );
+    let requests = fixture.log.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert!(
+        request.headers()["signature"]
+            .to_str()
+            .unwrap()
+            .contains("https://local.test/actor#")
+    );
+    let doc: serde_json::Value = serde_json::from_slice(request.body()).unwrap();
+    assert_eq!(doc["type"], "Flag");
+    assert_eq!(doc["actor"], "https://local.test/actor");
+    assert_eq!(doc["object"], serde_json::json!(["https://peer.test/bob"]));
+    Ok(())
+}

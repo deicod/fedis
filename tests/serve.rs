@@ -6737,7 +6737,8 @@ async fn local_reports() -> Result<(), sqlx::Error> {
         json!({"comment":"é".repeat(1001)}),
         json!({"rule_ids":["5"]}),
         json!({"category":"invalid"}),
-        json!({"forward":true}),
+        json!({"forward":true,"forward_to_domains":null}),
+        json!({"forward":true,"forward_to_domains":["https://evil.test"]}),
     ] {
         let mut bad = account.clone();
         bad.as_object_mut()
@@ -6976,5 +6977,96 @@ async fn review_report() -> Result<(), sqlx::Error> {
     assert_eq!(get("", 4, 200)["action_taken"], false);
     assert!(sqlx::query_scalar::<_,bool>("SELECT suspended AND hold_until='infinity' FROM fedis.accounts a JOIN fedis.reports r ON r.target=a.id").fetch_one(&mut db).await?);
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM fedis.audit_events WHERE case_id IS NOT NULL AND action IN ('resolve','reopen','read_evidence')").fetch_one(&mut db).await?,3);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn forward_reports() -> Result<(), sqlx::Error> {
+    use serde_json::json;
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, [alice, _, _]) = local_accounts().await;
+    grant(&mut db, alice, 1, "write:reports").await;
+    let target: i64 = sqlx::query_scalar(
+        "SELECT fedis.cache_actor('https://origin.test/sam','sam','origin.test',
+                                 'key','pem','https://origin.test/inbox',NULL)",
+    )
+    .fetch_one(&mut db)
+    .await?;
+    sqlx::raw_sql("SELECT fedis.cache_actor('https://peer.test/jo','jo','peer.test',
+                                 'key','pem','https://peer.test/inbox',NULL);
+    INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,content_html,audience,reply_to_uri)
+    SELECT n,account_id,uri,uri,now(),now(),'private evidence',audience,parent
+    FROM fedis.remote_actors JOIN (VALUES
+    (65536,'jo@peer.test','https://peer.test/root','public',NULL),
+    (65537,'sam@origin.test','https://origin.test/reply','public','https://peer.test/root'),
+    (65538,'sam@origin.test','https://origin.test/limited','direct','https://peer.test/root'),
+    (65539,'sam@origin.test','https://origin.test/other','public',NULL)
+    ) AS data(n,address,uri,audience,parent) ON handle=address").execute(&mut db).await?;
+    sqlx::query("INSERT INTO fedis.post_recipients VALUES(65538,$1,true)")
+        .bind(alice)
+        .execute(&mut db)
+        .await?;
+    let submit = |options: &str| {
+        status_http::send(
+            "/api/v1/reports",
+            1,
+            &format!(
+                "account_id={target}&status_ids[]=65537&status_ids[]=65538&status_ids[]=65539&comment=confidential{options}"
+            ),
+            "report",
+        )
+    };
+    assert_eq!(
+        submit("&forward_to_domains[]=peer.test")["forwarded"],
+        false
+    );
+    let response = post_with_headers(
+        "/api/v1/reports",
+        "application/json",
+        &json!({"account_id":target.to_string(),"forward":true,"forward_to_domains":[]})
+            .to_string(),
+        &format!("Authorization: Bearer {:064x}\r\n", 1),
+    );
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.report_flags")
+            .fetch_one(&mut db)
+            .await?,
+        0
+    );
+    assert_eq!(submit("&forward=true")["forwarded"], true);
+    let origin = deliver(&mut db).await;
+    assert_eq!(
+        origin,
+        json!({"@context":"https://www.w3.org/ns/activitystreams","actor":"https://one.test/actor","id":"https://one.test/actor#flags/1","type":"Flag","object":["https://origin.test/sam","https://origin.test/reply","https://origin.test/limited","https://origin.test/other"],"content":"confidential"})
+    );
+    let peers = "&forward=true&forward_to_domains[]=PEER.TEST.&forward_to_domains[]=peer.test&forward_to_domains[]=unknown.test";
+    assert_eq!(submit(peers)["forwarded"], false);
+    let peer = deliver(&mut db).await;
+    assert_eq!(
+        peer,
+        json!({"@context":"https://www.w3.org/ns/activitystreams","actor":"https://one.test/actor","id":"https://one.test/actor#flags/2","type":"Flag","object":["https://origin.test/sam","https://origin.test/reply"]})
+    );
+    assert_eq!(
+        submit(&format!("{peers}&forward_to_domains[]=origin.test"))["forwarded"],
+        true
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM fedis.deliveries WHERE outcome='pending'"
+        )
+        .fetch_one(&mut db)
+        .await?,
+        2
+    );
+    sqlx::raw_sql(
+        "UPDATE fedis.remote_actors SET inbox='https://peer.test/new' WHERE handle='jo@peer.test';
+        DELETE FROM fedis.post_recipients WHERE post_id=65538",
+    )
+    .execute(&mut db)
+    .await?;
+    assert!(deliver(&mut db).await.is_null());
+    assert!(deliver(&mut db).await.is_null());
     Ok(())
 }
