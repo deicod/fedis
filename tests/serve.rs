@@ -812,7 +812,7 @@ async fn authorization_tabs() {
     let server = serving(&cluster.address(5432), "one.test");
     let app = |callback: &str| {
         let body = serde_json::json!({
-            "client_name":"demo", "redirect_uris":callback, "scopes":"read profile"
+            "client_name":"demo", "redirect_uris":callback, "scopes":"read profile read:accounts push"
         });
         let registration = register("application/json", &body.to_string(), 200);
         (
@@ -1003,9 +1003,9 @@ async fn authorization_tabs() {
         .bind(Sha256::digest(code).as_slice()).bind(member).bind(&a)
         .bind(base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, challenge).unwrap())
         .fetch_one(&mut admin).await.unwrap());
-    let approve_again = || {
-        let (_, pending) = authorize(&format!("{base}{pkce}&scope=profile"), &live, 200);
-        let response = decide(pending["interaction"].as_str().unwrap(), &approval);
+    let approve = |scope: &str, approval: &str| {
+        let (_, pending) = authorize(&format!("{base}{pkce}&scope={scope}"), &live, 200);
+        let response = decide(pending["interaction"].as_str().unwrap(), approval);
         response
             .split_once("location: https://a.test/end?code=")
             .unwrap()
@@ -1015,6 +1015,7 @@ async fn authorization_tabs() {
             .0
             .to_owned()
     };
+    let approve_again = || approve("profile", &approval);
     let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     let exchange = |code: &str| {
         format!(
@@ -1095,6 +1096,97 @@ async fn authorization_tabs() {
     // Verified replay revoked only the competing grant.
     assert!(sqlx::query_scalar::<_,bool>("SELECT count(*)=1 AND bool_and(token_digest=$1 AND membership_id=$2 AND scopes=ARRAY['profile']) FROM fedis.user_tokens")
         .bind(Sha256::digest(token).as_slice()).bind(member).fetch_one(&mut admin).await.unwrap());
+    // A second browser approval must not retarget the first bearer.
+    let pat_owner: i64 =
+        sqlx::query_scalar("SELECT fedis.provision_owner('pat@one.test','pat',$1)")
+            .bind(vec![3u8; 32])
+            .fetch_one(&mut admin)
+            .await
+            .unwrap();
+    let pat: i64 = sqlx::query_scalar(
+        "INSERT INTO fedis.account_memberships(user_id,account_id,role)
+         SELECT $1,account_id,'editor' FROM fedis.account_memberships WHERE user_id=$2 RETURNING id"
+    ).bind(user).bind(pat_owner).fetch_one(&mut admin).await.unwrap();
+    let verify = |method: &str, path: &str, bearer: &str, status: u16| {
+        let mut socket = TcpStream::connect(HTTP).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(socket,"{method} {path} HTTP/1.1\r\nHost: one.test\r\nAuthorization: Bearer {bearer}\r\nCookie: {live}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(
+            headers.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{headers} {body}"
+        );
+        assert!(headers.contains("cache-control: no-store"));
+        serde_json::from_str::<serde_json::Value>(body).unwrap()
+    };
+    let account = "/api/v1/accounts/verify_credentials";
+    let info = "/oauth/userinfo";
+    for (scope, status) in [("read", 200), ("read:accounts", 200), ("push", 403)] {
+        let code = approve(
+            scope,
+            &format!("csrf={csrf}&membership={pat}&decision=approve"),
+        );
+        let response = send(&exchange(&code));
+        let grant: serde_json::Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let bearer = grant["access_token"].as_str().unwrap();
+        let identity = verify("GET", account, bearer, status);
+        if status == 200 {
+            assert_eq!(identity["username"], "pat");
+        }
+        verify("GET", info, bearer, 403);
+    }
+    let sam: i64 =
+        sqlx::query_scalar("SELECT account_id FROM fedis.account_memberships WHERE id=$1")
+            .bind(member)
+            .fetch_one(&mut admin)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE fedis.accounts SET username='sam2' WHERE id=$1")
+        .bind(sam)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(
+        verify("GET", account, token, 200),
+        serde_json::json!({
+            "id":sam.to_string(),"acct":"sam2","username":"sam2","uri":"https://one.test/users/sam","url":"https://one.test/@sam2"
+        })
+    );
+    for method in ["GET", "POST"] {
+        assert_eq!(
+            verify(method, info, token, 200),
+            serde_json::json!({
+                "iss":"https://one.test/","sub":"https://one.test/users/sam",
+                "preferred_username":"sam2","profile":"https://one.test/@sam2"
+            })
+        );
+    }
+    assert_eq!(
+        verify("GET", "/api/v1/apps/verify_credentials", token, 200)["name"],
+        "demo"
+    );
+    sqlx::query("UPDATE fedis.accounts SET suspended=true WHERE id=$1")
+        .bind(sam)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    verify("GET", account, token, 401);
+    sqlx::query("UPDATE fedis.accounts SET suspended=false WHERE id=$1")
+        .bind(sam)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    verify("GET", account, token, 200);
+    let pat_response = send(&exchange(&approve(
+        "profile",
+        &format!("csrf={csrf}&membership={pat}&decision=approve"),
+    )));
+    let pat_grant: serde_json::Value =
+        serde_json::from_str(pat_response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let pat_token = pat_grant["access_token"].as_str().unwrap();
     let stale = exchange(&approve_again());
     let (_, removed) = authorize(&format!("{base}{pkce}"), &live, 200);
     let removed = removed["interaction"].as_str().unwrap();
@@ -1105,6 +1197,7 @@ async fn authorization_tabs() {
         .await
         .unwrap();
     invalid(&stale);
+    verify("GET", account, token, 401);
     assert!(decide(removed, &approval).starts_with("HTTP/1.1 403"));
     let denied = decide(removed, &format!("csrf={csrf}&decision=deny"));
     assert!(denied.contains("location: https://a.test/end?error=access_denied\r\n"));
@@ -1125,6 +1218,16 @@ async fn authorization_tabs() {
         .execute(&mut admin)
         .await
         .unwrap();
+    assert_eq!(
+        verify("GET", info, pat_token, 200)["sub"],
+        "https://one.test/users/pat"
+    );
+    sqlx::query("UPDATE fedis.users SET state='disabled' WHERE id=$1")
+        .bind(user)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    verify("GET", info, pat_token, 401);
     let (fresh, _) = authorize(&other, "", 200);
     for _ in 1..16 {
         authorize(&other, &fresh, 200);

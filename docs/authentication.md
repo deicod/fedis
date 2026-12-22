@@ -370,6 +370,22 @@ scopes. The row retains the code digest, callback and challenge so a verified
 replay can revoke just that grant even after the code's original deadline.
 An invalid or reused code returns `invalid_grant`.
 
+### Authorized identity
+
+Send one bearer in the Authorization header. Both token kinds identify
+the app at `GET /api/v1/apps/verify_credentials`. Account verification
+accepts user tokens with `profile`, `read` or `read:accounts` and returns
+`id`, `username`, `acct`, `uri` and `url`. This is the identity subset of
+a credential account. GET and POST at `/oauth/userinfo` require `profile`
+and return `iss`, `sub`, `preferred_username` and `profile`.
+
+The token selects the membership regardless of the browser cookie.
+Both `uri` and `sub` use the original `fedis.account_ids.actor_uri`
+reservation even when the current handle changes. Invalid bearers,
+inactive users, suspended accounts and lost memberships yield 401.
+A valid user token lacking scope yields 403. An app-only token at
+either profile endpoint yields 422.
+
 ### Public application registration
 
 On the loopback server, `POST /api/v1/apps` accepts JSON or URL-encoded
@@ -381,7 +397,7 @@ a reverse-domain scheme such as `org.example.app:/callback`, or the OOB
 value above. Fragments and user information are rejected. The optional
 `website` accepts HTTP or HTTPS.
 
-The initial space-separated scope list accepts `read` (the default),
+The space-separated scope list accepts `read` (the default), `read:accounts`,
 `write`, `follow`, `push` and `profile`. Registration records requested
 scopes without granting access. The server admits ten validated attempts
 per rolling minute across the process, including failed database attempts.
