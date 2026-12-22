@@ -378,6 +378,40 @@ review and temporarily throttle distribution. Keep the reason and expiry.
 Report volume alone must never suspend a target. Review imported blocklist
 changes before applying them and preserve the source of each rule.
 
+### Shared admission limits
+
+Migration 0101 starts a 60-second window on the first attempt for each
+key. Each local user and acting account can attempt 60 posts (including
+edits and boosts), 40 follows (including tags) and 20 reports per window.
+The same limits apply to authenticated remote senders. A verified host
+shares four times each allowance across its senders. All signed inbox
+submissions also consume a general allowance of 120 per sender and 480
+per host before activity parsing. One host can occupy four of 16 service
+slots after verification and 512 of 4096 queued inbox bodies.
+
+Admission commits before publication, report evidence capture or durable
+enqueue. Retries and failed operations consume attempts. Each class has
+4096 partitions of at most 128 keys. A full partition rejects new keys
+until expiry. Access reclaims expired rows in that partition. A disposable
+PostgreSQL 19 pgbench run with eight clients doing 1000 conditional upserts
+each averaged 10.8 ms per transaction on one key and 2.6 ms over 500 random
+keys. These provisional windows keep the admitted rate per hot key well
+below that synthetic throughput. They allow bursts at window boundaries.
+
+Mention cost uses the larger of the number of literal @ characters and
+the number of explicit recipients or remote Mention tags. Count distinct
+remote to/cc addresses on the object, falling back to the envelope when
+both fields are absent. Exclude Public and the sender’s followers collection.
+Allow 128 units
+per user and actor, 512 per host. For open reports, authorized audited
+reads include `priority_signals` with reasons and expiry. `mention_burst`
+starts at 15 attempts containing mentions per actor and throttles after
+30. `duplicate` starts at four attempts with the same trimmed text digest
+per actor and throttles after eight. These are conservative indicators
+of possible unsolicited contact. They cannot establish consent or prove
+publication. Neither signal changes account state. Reviewers receive
+neither fingerprints nor counts.
+
 ## Audit trail
 
 Append an event with time, actor, target, action, reason code, linked case,

@@ -23,6 +23,17 @@ impl Service {
         {
             return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         }
+        let mut conn = self.pool.acquire().await.map_err(|_| BUSY)?;
+        database::check_session(&mut conn, &self.domain)
+            .await
+            .map_err(|_| BUSY)?;
+        use crate::abuse::Attempt;
+        if let Err(response) = Attempt::new("inbox")
+            .check(&mut conn, None, Some(&proof.actor))
+            .await
+        {
+            return Ok(response);
+        }
         let body = request.body();
         let Some(doc) = activity(body) else {
             return Err(StatusCode::BAD_REQUEST);
@@ -51,10 +62,29 @@ impl Service {
                 .map_err(|_| super::DENIED)?;
         }
         let target = format!("https://{}{}", self.domain, request.uri());
-        let mut conn = self.pool.acquire().await.map_err(|_| BUSY)?;
-        database::check_session(&mut conn, &self.domain)
-            .await
-            .map_err(|_| BUSY)?;
+        let attempt = match doc["type"].as_str() {
+            Some("Flag") => Attempt::new("report"),
+            Some("Follow") => Attempt::new("follow"),
+            Some("Announce") => Attempt::new("post"),
+            Some("Create" | "Update") => {
+                let object = &doc["object"];
+                let tags = &object["tag"];
+                let count = tags.as_array().map_or_else(
+                    || usize::from(tags["type"] == "Mention"),
+                    |list| list.iter().filter(|tag| tag["type"] == "Mention").count(),
+                );
+                Attempt::post(
+                    object["content"].as_str().unwrap_or_default(),
+                    count.max(explicit_recipients(&doc, proof.actor.as_str())),
+                )
+            }
+            _ => Attempt::new("inbox"),
+        };
+        if attempt.action != "inbox"
+            && let Err(response) = attempt.check(&mut conn, None, Some(&proof.actor)).await
+        {
+            return Ok(response);
+        }
         let mut tx = conn.begin().await.map_err(|_| BUSY)?;
         sqlx::query("SELECT pg_advisory_xact_lock_shared(1178944585,100)")
             .execute(&mut *tx)
@@ -73,7 +103,7 @@ impl Service {
         if !allowed {
             return Err(super::DENIED);
         }
-        let accepted: Option<bool> = sqlx::query_scalar(if doc["type"] == "Flag" {
+        let accepted: Result<Option<bool>, _> = sqlx::query_scalar(if doc["type"] == "Flag" {
             "SELECT fedis.accept_flag($1,$2,$3,$4)
              WHERE convert_from($4,'UTF8') IS JSON OBJECT WITH UNIQUE KEYS"
         } else {
@@ -85,8 +115,14 @@ impl Service {
         .bind(target)
         .bind(body.as_ref())
         .fetch_optional(&mut *tx)
-        .await
-        .map_err(|_| BUSY)?;
+        .await;
+        let accepted = match accepted {
+            Ok(value) => value,
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("P0429") => {
+                return Ok(crate::abuse::limited(60));
+            }
+            Err(_) => return Err(BUSY),
+        };
         match accepted {
             None => Err(StatusCode::BAD_REQUEST),
             Some(false) => Err(StatusCode::NOT_FOUND),
@@ -96,6 +132,32 @@ impl Service {
             }
         }
     }
+}
+
+// Mirror record_create: only fall back to the envelope when neither
+// addressing field occurs on the object. Explicit recipients can trigger
+// notifications without a Mention tag or visible handle.
+fn explicit_recipients(doc: &Value, sender: &str) -> usize {
+    let object = &doc["object"];
+    let source = if object.get("to").is_some() || object.get("cc").is_some() {
+        object
+    } else {
+        doc
+    };
+    let followers = format!("{sender}/followers");
+    let mut recipients = std::collections::HashSet::new();
+    for field in [&source["to"], &source["cc"]] {
+        let values = field
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(field));
+        for address in values.iter().filter_map(Value::as_str) {
+            if address != "https://www.w3.org/ns/activitystreams#Public" && address != followers {
+                recipients.insert(address);
+            }
+        }
+    }
+    recipients.len()
 }
 
 // Read only literal ActivityStreams fields. Never expand aliases, load
@@ -143,6 +205,20 @@ fn activity(body: &[u8]) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn address_only_mentions() {
+        let actor = "https://peer.test/users/a";
+        let alice = "https://local.test/users/alice";
+        let bob = "https://local.test/users/bob";
+        let mut doc = serde_json::json!({"object":{"content":"hi"},"to":alice,
+            "cc":[alice,bob,format!("{actor}/followers"),"https://www.w3.org/ns/activitystreams#Public"]});
+        assert_eq!(explicit_recipients(&doc, actor), 2);
+        doc["object"]["cc"] = serde_json::json!([bob]);
+        assert_eq!(explicit_recipients(&doc, actor), 1);
+        doc["object"]["to"] = serde_json::json!(alice);
+        assert_eq!(explicit_recipients(&doc, actor), 2);
+    }
+
     #[test]
     fn bounded_activities() {
         let supported = |bytes: &[u8]| activity(bytes).is_some();

@@ -98,6 +98,9 @@ pub(crate) async fn create(
         return Err(error(StatusCode::NOT_FOUND));
     }
     let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
+    crate::abuse::Attempt::new("report")
+        .local(&instance, &profile.digest)
+        .await?;
     let submit = async {
         let mut tx = instance.pool.begin().await.map_err(|_| unavailable())?;
         crate::database::check_session(&mut tx, &instance.domain)
