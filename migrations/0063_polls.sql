@@ -345,6 +345,10 @@ BEGIN
     UPDATE fedis.post_revisions SET poll=fedis.poll_view(target,NULL)
     WHERE post_id=target AND version=(SELECT version-1 FROM fedis.posts WHERE id=target);
     PERFORM fedis.set_poll(target,spec);
+    -- Only return reader-specific data to a token with current read access.
+    IF EXISTS (SELECT FROM fedis.polls WHERE post_id=target) THEN
+        RETURN coalesce((SELECT payload FROM fedis.status_lookup(target,digest)),result);
+    END IF;
     RETURN result;
 END
 $$;

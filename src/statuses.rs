@@ -163,7 +163,7 @@ pub(super) async fn create(
     )
     .await
     {
-        Ok(Ok(id)) => Ok((cache, Json(json!({"id":id.to_string()}))).into_response()),
+        Ok(Ok(status)) => Ok((cache, Json(status)).into_response()),
         Ok(Err(sqlx::Error::Database(e))) => Err(error(match e.code().as_deref() {
             Some("42501") => StatusCode::FORBIDDEN,
             Some("22023") => StatusCode::UNPROCESSABLE_ENTITY,

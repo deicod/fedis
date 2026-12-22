@@ -60,12 +60,13 @@ pub(crate) async fn publish(
     digest: [u8; 32],
     key: Option<&str>,
     post: Publication,
-) -> Result<i64, sqlx::Error> {
+) -> Result<serde_json::Value, sqlx::Error> {
+    let with_poll = post.poll.is_some();
     let mut tx = instance.pool.begin().await?;
     crate::database::check_session(&mut tx, &instance.domain)
         .await
         .map_err(|e| sqlx::Error::Protocol(e.into()))?;
-    let id = sqlx::query_scalar(
+    let id: i64 = sqlx::query_scalar(
         "SELECT fedis.publish($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::text::jsonb)",
     )
     .bind(digest.as_slice())
@@ -88,8 +89,19 @@ pub(crate) async fn publish(
     .bind(post.poll)
     .fetch_one(&mut *tx)
     .await?;
+    let mut result = serde_json::json!({"id":id.to_string()});
+    if with_poll
+        && let Some(row) = sqlx::query("SELECT * FROM fedis.status_lookup($1,$2)")
+            .bind(id)
+            .bind(digest.as_slice())
+            .fetch_optional(&mut *tx)
+            .await?
+        && let Some(status) = crate::statuses::render(&row, true, false)?
+    {
+        result = status;
+    }
     tx.commit().await?;
-    Ok(id)
+    Ok(result)
 }
 
 #[cfg(test)]

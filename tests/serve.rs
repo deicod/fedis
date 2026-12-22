@@ -4369,6 +4369,7 @@ async fn local_polls() {
         )
     };
     let first = path();
+    assert_eq!(status["poll"], read(id, 1, 200)["poll"]);
     let vote = |url: &str, key, choices: &str| {
         post(
             &format!("{url}/votes"),
@@ -4394,7 +4395,7 @@ async fn local_polls() {
     assert!(feed(&first, 0, 200).1.get("own_votes").is_none());
     mutate("PUT", id, 1, "status=new", &[200]);
     assert_eq!(feed(&first, 2, 200).1["votes_count"], 1);
-    mutate(
+    let edited = mutate(
         "PUT",
         id,
         1,
@@ -4402,6 +4403,8 @@ async fn local_polls() {
         &[200],
     );
     let second = path();
+    assert_eq!(edited["poll"], read(id, 1, 200)["poll"]);
+    assert_eq!(edited["poll"]["votes_count"], 0);
     assert_ne!(first, second);
     assert!(vote(&first, 3, "[0]").starts_with("HTTP/1.1 404 "));
     assert_eq!(feed(&second, 2, 200).1["votes_count"], 0);
