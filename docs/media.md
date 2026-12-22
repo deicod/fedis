@@ -36,6 +36,29 @@ Concurrent changes make this an estimate for reconciliation. Reserve quota
 separately before transfer. Removing a membership clears the draft uploader
 without deleting files or transferring access to a later membership.
 
+### Shared bucket
+
+Set `FEDIS_MEDIA_S3_CONFIG` on every server and worker to the path of a
+service-only JSON file (0600). Leave `FEDIS_MEDIA_ROOT` unset. Setting both
+fails startup. Supply five string fields, `endpoint` (a canonical HTTPS
+origin like `https://objects.example.org`, without a trailing slash),
+`bucket` (lowercase letters, digits and hyphens), `region`, `access_key`
+and `secret_key`. Keep credentials outside web roots and logs. Grant only
+list, get, put and delete on a dedicated private, unversioned bucket.
+Block all public access and disable independent lifecycle deletions.
+Clients still read through the authorized Fedis handler.
+
+Use a path-style service supporting SigV4, conditional PUT with
+`If-None-Match: *`, range GET and ListObjectsV2. Use libcurl with SigV4
+support. Each request has a ten-second timeout. PUT buffers up to 17 MiB
+per object before signing (allow for a second copy in libcurl). Reads
+spool to an anonymous local temporary file, so keep temporary storage
+private and provision space for concurrent readers. Ambiguous writes
+leave cleanup to the usual orphan pass, which checks up to 64 objects
+per page by LastModified. Run `bash tests/shared-bucket.sh` with Docker,
+OpenSSL and curl to exercise a disposable loopback MinIO service.
+Plain HTTP on loopback is enabled only in unit test builds.
+
 ## From upload to post
 
 1. Require a user token with `write:media` or `write` and an active
@@ -70,7 +93,7 @@ without deleting files or transferring access to a later membership.
 ### Initial v2 upload limits
 
 On Unix, set `FEDIS_MEDIA_ROOT` to the private store directory before
-starting `serve`. An unset root disables upload storage (503). Each server
+starting `serve`. Without either storage setting, uploads return 503. Each server
 accepts four concurrent transfers with a 60-second deadline. File and
 optional thumbnail share 8 MiB. The entire multipart body may use another
 64 KiB for framing and fields. Descriptions allow 1,500 Unicode scalar
@@ -103,7 +126,7 @@ compare pixels. The parent checks framing, dimensions and chunk types and
 requires successful exit before returning both files (17 MiB total including
 framing). Treat invalid input separately from capacity, sandbox and process
 failures. Use the same private
-`FEDIS_MEDIA_ROOT` for `serve` and `worker`. Only configured x86-64 Linux
+store for `serve` and `worker`. Only configured x86-64 Linux
 processes claim image work.
 
 After writing both PNGs, migration 0068 checks the leased job, live draft,
@@ -370,7 +393,7 @@ cleanup commits cannot recover a released key.
 
 After commit, unlinking an already absent key succeeds. To recover interrupted
 deletions and abandoned writes, each pass also examines up to 64 directory
-entries. Only reconcile regular objects older than 24 hours. Recheck all
+entries or bucket objects. Only reconcile regular objects older than 24 hours. Recheck all
 references and defer local orphan removal while any upload reservation
 or media lease exists, and cache orphan removal during pending fetches.
 Under sustained activity orphan recovery may need a quiet interval.

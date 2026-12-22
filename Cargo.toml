@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+curl = "0.4.51"
+quick-xml = {version = "0.39", features = ["serialize"]}
+time = {version = "0.3", features = ["parsing"]}
+tempfile = "3.27.0"
 actpub-httpsig = "0.2.3"
 argon2 = "0.5"
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json", "ws"] }
@@ -40,7 +44,6 @@ zeroize = "1"
 [dev-dependencies]
 tokio-tungstenite = "0.29"
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
-tempfile = "3.27.0"
 webauthn-authenticator-rs = { version = "0.6.3", features = ["softpasskey"] }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]

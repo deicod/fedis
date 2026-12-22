@@ -102,8 +102,8 @@ pub(crate) async fn serve(
             None => admit()?,
         };
         let key = Key::parse(key).ok_or(MISSING)?;
-        let offset = span.start;
-        let file = tokio::task::spawn_blocking(move || reader.read(&key, offset, size - offset))
+        let (offset, bytes) = storage_range(head, &span, size);
+        let file = tokio::task::spawn_blocking(move || reader.read(&key, offset, bytes))
             .await
             .map_err(|_| BUSY)?
             .map_err(|_| MISSING)?;
@@ -235,4 +235,21 @@ fn single_range(value: &str, size: u64) -> Option<Range<u64>> {
         }
     };
     (!span.is_empty()).then_some(span)
+}
+
+// A zero-byte read at EOF checks the expected size without fetching a body.
+fn storage_range(head: bool, span: &Range<u64>, size: u64) -> (u64, u64) {
+    if head || span.is_empty() {
+        (size, 0)
+    } else {
+        (span.start, span.end - span.start)
+    }
+}
+
+#[test]
+fn fetch_only_response_bytes() {
+    assert_eq!(storage_range(true, &(0..100), 100), (100, 0));
+    assert_eq!(storage_range(false, &(0..0), 100), (100, 0));
+    assert_eq!(storage_range(false, &(0..1), 100), (0, 1));
+    assert_eq!(storage_range(false, &(20..25), 100), (20, 5));
 }
