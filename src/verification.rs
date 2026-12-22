@@ -24,7 +24,7 @@ struct Identity {
     website: Option<String>,
 }
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
     let (scheme, value) = values.next()?.to_str().ok()?.split_once(' ')?;
     let value = value.trim_start_matches(' ');

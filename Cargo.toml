@@ -6,10 +6,11 @@ edition = "2024"
 [dependencies]
 actpub-httpsig = "0.2.3"
 argon2 = "0.5"
-axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json"] }
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json", "ws"] }
 base64 = "0.22"
 chacha20poly1305 = "0.10"
 flate2 = "1"
+futures-util = {version = "0.3", features = ["sink"]}
 getrandom = "0.4"
 hex = "0.4"
 http-body-util = "0.1"
@@ -35,6 +36,7 @@ webpki-roots = "1"
 zeroize = "1"
 
 [dev-dependencies]
+tokio-tungstenite = "0.29"
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 tempfile = "3.27.0"
 tokio = { version = "1", features = ["io-util"] }

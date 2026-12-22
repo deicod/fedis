@@ -3291,3 +3291,141 @@ async fn live_routing() {
             .is_none()
     );
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn websocket_subscriptions() {
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use status_http::{mutate, read, send};
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{Error, Message, client::IntoClientRequest},
+    };
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, _]) = local_accounts().await;
+    for (account, key, scope) in [
+        (alice, 1, "write"),
+        (bob, 2, "write"),
+        (alice, 3, "read:statuses"),
+        (bob, 4, "read"),
+    ] {
+        grant(&mut admin, account, key, scope).await;
+    }
+    send(&format!("/api/v1/accounts/{bob}/follow"), 1, "", "follow");
+    let list = send("/api/v1/lists", 1, "title=Live", "list")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    send(
+        &format!("/api/v1/lists/{list}/accounts"),
+        1,
+        &format!("account_ids[]={bob}"),
+        "add",
+    );
+    let url = format!("ws://{HTTP}/api/v1/streaming");
+    for (query, code) in [
+        (format!("stream=user&access_token={:064x}", 1), 401),
+        (
+            format!("stream=list&list={list}&access_token={:064x}", 4),
+            403,
+        ),
+        (format!("stream=public&access_token={:064x}", 3), 400),
+    ] {
+        let Err(Error::Http(response)) = connect_async(format!("{url}?{query}")).await else {
+            panic!("expected rejection")
+        };
+        assert_eq!(response.status(), code);
+        assert!(response.body().as_ref().is_none_or(Vec::is_empty));
+    }
+    let mut request = url.clone().into_client_request().unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {:064x}", 4).parse().unwrap(),
+    );
+    let (mut foreign, _) = connect_async(request).await.unwrap();
+    let subscribe = json!({"type":"subscribe","stream":"list","list":list});
+    foreign
+        .send(Message::Text(subscribe.to_string().into()))
+        .await
+        .unwrap();
+    type Socket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn disconnected(socket: &mut Socket) {
+        assert!(matches!(
+            tokio::time::timeout(LIMIT, socket.next()).await.unwrap(),
+            None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+        ));
+    }
+    disconnected(&mut foreign).await;
+    let mut request = format!("{url}?stream=user").into_client_request().unwrap();
+    let protocol = format!("{:064x}", 3);
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", protocol.parse().unwrap());
+    let (mut socket, response) = connect_async(request).await.unwrap();
+    assert_eq!(response.headers()["sec-websocket-protocol"], protocol);
+    async fn command(socket: &mut Socket, command: &Value) {
+        socket
+            .send(Message::Text(command.to_string().into()))
+            .await
+            .unwrap();
+        // A pong fences earlier commands without relying on a delay.
+        socket
+            .send(Message::Ping(Default::default()))
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(LIMIT, socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            Message::Pong(Default::default())
+        );
+    }
+    async fn frame(socket: &mut Socket) -> Value {
+        let message = tokio::time::timeout(LIMIT, socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Text(text) = message else {
+            panic!("expected text")
+        };
+        serde_json::from_str(&text).unwrap()
+    }
+    command(&mut socket, &subscribe).await;
+    command(&mut socket, &subscribe).await;
+    let post = send(
+        "/api/v1/statuses",
+        2,
+        "status=first&visibility=private",
+        "first",
+    );
+    let id = post["id"].as_str().unwrap();
+    let payload = read(id, 3, 200).to_string();
+    let frames = [frame(&mut socket).await, frame(&mut socket).await];
+    for stream in [json!(["user"]), json!(["list", list])] {
+        assert!(frames.contains(&json!({"stream":stream,"event":"update","payload":payload})));
+    }
+    command(&mut socket, &json!({"type":"unsubscribe","stream":"user"})).await;
+    mutate("PUT", id, 2, "status=second", &[200]);
+    assert_eq!(
+        frame(&mut socket).await,
+        json!({"stream":["list",list],"event":"status.update","payload":read(id,3,200).to_string()})
+    );
+    mutate("DELETE", id, 2, "", &[200]);
+    assert_eq!(
+        frame(&mut socket).await,
+        json!({"stream":["list",list],"event":"delete","payload":id})
+    );
+    sqlx::query("DELETE FROM fedis.user_tokens WHERE token_digest=$1")
+        .bind(Sha256::digest(protocol).as_slice())
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    disconnected(&mut socket).await;
+}
