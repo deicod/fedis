@@ -74,7 +74,7 @@ separate decision. These defaults define permissions as features arrive.
 | Role | Default permissions |
 | --- | --- |
 | Editor | Upload media and publish or edit public and unlisted posts |
-| Manager | Editor actions plus profile changes, follows, blocks, notification policies and requests (`manage_notifications`), boosts, favourites and bookmarks (`manage_interactions`), reading followers-only posts and reading or sending private correspondence |
+| Manager | Editor actions plus profile changes, follows, blocks, local reports (`submit_reports`), notification policies and requests (`manage_notifications`), boosts, favourites and bookmarks (`manage_interactions`), reading followers-only posts and reading or sending private correspondence |
 | Owner | Manager actions plus invitations, membership changes, ownership transfer and account deletion |
 
 ## Individual permissions

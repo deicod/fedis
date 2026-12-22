@@ -894,7 +894,7 @@ fn metadata() -> serde_json::Value {
             "token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"],
             "code_challenge_methods_supported":["S256"],
             "prompt_values_supported":["login"],
-            "scopes_supported":["read","read:accounts","read:statuses","read:search","read:notifications","write:notifications","profile","write:statuses","write:follows","write:blocks","write:media","write","follow"]
+            "scopes_supported":["read","read:accounts","read:statuses","read:search","read:notifications","write:notifications","profile","write:statuses","write:follows","write:blocks","write:media","write:reports","write","follow"]
         })
     );
     data
@@ -1502,7 +1502,7 @@ async fn local_accounts() -> (Cluster, Server, sqlx::PgConnection, [i64; 3]) {
     let _server = serving(&cluster.address(5432), "one.test");
     register(
         "application/json",
-        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read read:accounts read:statuses read:search read:notifications write:notifications write follow write:follows write:blocks write:media write:statuses"}"#,
+        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read read:accounts read:statuses read:search read:notifications write:notifications write follow write:follows write:blocks write:media write:reports write:statuses"}"#,
         200,
     );
     let mut ids = vec![];
@@ -6690,5 +6690,144 @@ async fn notification_clients() -> Result<(), sqlx::Error> {
         );
         assert!(result.starts_with(&format!("HTTP/1.1 {code} ")), "{result}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn local_reports() -> Result<(), sqlx::Error> {
+    use status_http::{mutate, read, send};
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, [alice, bob, carol]) = local_accounts().await;
+    defer_home(&mut db).await;
+    grant(&mut db, alice, 1, "write").await;
+    grant(&mut db, bob, 2, "write:reports").await;
+    grant(&mut db, bob, 3, "read").await;
+    grant(&mut db, carol, 4, "write").await;
+    let path = "/api/v1/reports";
+    let submit = |key: u8, body: serde_json::Value, status: u16| {
+        let response = post_with_headers(
+            path,
+            "application/json",
+            &body.to_string(),
+            &format!("Authorization: Bearer {key:064x}\r\n"),
+        );
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("cache-control: no-store"));
+        serde_json::from_str::<serde_json::Value>(body).unwrap()
+    };
+    use serde_json::json;
+    let account = json!({"account_id":alice.to_string()});
+    submit(9, account.clone(), 401);
+    submit(3, account.clone(), 403);
+    let alone = send(
+        path,
+        4,
+        &format!("account_id={alice}&category=spam"),
+        "alone",
+    );
+    assert_eq!(alone["target_account"]["id"], alice.to_string());
+    assert_eq!(alone["status_ids"], json!([]));
+    assert_eq!(alone["forwarded"], false);
+    for field in [
+        json!({"comment":"é".repeat(1001)}),
+        json!({"rule_ids":["5"]}),
+        json!({"category":"invalid"}),
+        json!({"forward":true}),
+    ] {
+        let mut bad = account.clone();
+        bad.as_object_mut()
+            .unwrap()
+            .extend(field.as_object().unwrap().clone());
+        submit(2, bad, 422);
+    }
+    sqlx::query("INSERT INTO fedis.report_rules VALUES(5,2,'example')")
+        .execute(&mut db)
+        .await?;
+    sqlx::query(
+        "INSERT INTO fedis.media(account_id,uploader,kind,state)
+        SELECT account_id,id,'image','ready' FROM fedis.account_memberships WHERE account_id=$1",
+    )
+    .bind(alice)
+    .execute(&mut db)
+    .await?;
+    sqlx::query("INSERT INTO fedis.media_files(object_key,media_id,version,rendition,byte_count,content_type)
+        VALUES('d'||repeat('1',64),1,1,'full',10,'image/png')").execute(&mut db).await?;
+    let post = send(
+        "/api/v1/statuses",
+        1,
+        &format!("status=evidence&visibility=direct&recipient_ids[]={bob}&media_ids[]=1"),
+        "reported",
+    );
+    let id = post["id"].as_str().unwrap();
+    let report =
+        |target: i64, post: &str| json!({"account_id":target.to_string(),"status_ids":[post]});
+    let missing = submit(2, report(alice, "99999"), 404);
+    assert_eq!(submit(2, report(carol, id), 404), missing);
+    assert_eq!(submit(4, report(alice, id), 404), missing);
+    let mut valid = report(alice, id);
+    valid["rule_ids"] = json!(["5"]);
+    valid["comment"] = json!("é".repeat(1000));
+    let result = submit(2, valid, 200);
+    assert_eq!(result["category"], "violation");
+    assert_eq!(result["status_ids"], json!([id]));
+    assert!(!result.to_string().contains("evidence"));
+    read(id, 2, 403);
+    read(id, 3, 200);
+    let other = send(
+        "/api/v1/statuses",
+        1,
+        &format!("status=unrelated&visibility=direct&recipient_ids[]={carol}"),
+        "other",
+    );
+    let hidden = other["id"].as_str().unwrap();
+    read(hidden, 3, 404);
+    assert_eq!(submit(2, report(alice, hidden), 404), missing);
+    assert_eq!(
+        submit(
+            2,
+            json!({"account_id":alice.to_string(),"status_ids":[id,hidden]}),
+            404
+        ),
+        missing
+    );
+    mutate("DELETE", id, 1, "", &[200]);
+    read(id, 3, 404);
+    assert_eq!(submit(2, report(alice, id), 404), missing);
+    sqlx::query("SELECT fedis.retire_media()")
+        .execute(&mut db)
+        .await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT evidence->>'content' FROM fedis.report_posts")
+            .fetch_all(&mut db)
+            .await?,
+        ["<p>evidence</p>"]
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.media_files")
+            .fetch_one(&mut db)
+            .await?,
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.reports")
+            .fetch_one(&mut db)
+            .await?,
+        2
+    );
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT has_table_privilege('fedis_runtime','fedis.report_posts','SELECT')"
+        )
+        .fetch_one(&mut db)
+        .await?
+    );
+    sqlx::query("INSERT INTO fedis.membership_permissions SELECT id,'submit_reports',false FROM fedis.account_memberships WHERE account_id=$1").bind(bob).execute(&mut db).await?;
+    grant(&mut db, bob, 5, "write").await;
+    submit(5, account, 403);
     Ok(())
 }
