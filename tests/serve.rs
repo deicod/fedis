@@ -409,8 +409,8 @@ async fn validates_before_listening_and_on_each_readiness_probe() {
 
     for change in [
         "INSERT INTO fedis._sqlx_migrations (version, description, success, checksum, execution_time)
-         VALUES (5, 'future', true, 'future', 0)",
-        "DELETE FROM fedis._sqlx_migrations WHERE version = 5;
+         VALUES (9223372036854775807, 'future', true, 'future', 0)",
+        "DELETE FROM fedis._sqlx_migrations WHERE version = 9223372036854775807;
          UPDATE fedis._sqlx_migrations SET success = false",
         "UPDATE fedis._sqlx_migrations SET success = true, checksum = 'changed'",
         "DELETE FROM fedis._sqlx_migrations",
@@ -602,6 +602,31 @@ async fn app_tokens() {
     request(&form, "", 503);
     withdrawal.rollback().await.unwrap();
 
+    let verify = |resource: &str, headers: &str, status: u16| {
+        let mut socket = TcpStream::connect(HTTP).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(socket, "GET /api/v1/{resource}/verify_credentials HTTP/1.1\r\nHost: one.test\r\n{headers}Connection: close\r\n\r\n").unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")));
+        assert!(!response.contains(id) && !response.contains(secret));
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("cache-control: no-store"));
+        let value: serde_json::Value = serde_json::from_str(body).unwrap();
+        if status != 200 {
+            assert!(value.as_object().unwrap().len() == 1 && value["error"].is_string());
+        }
+        value
+    };
+    for resource in ["apps", "accounts"] {
+        verify(resource, "", 401);
+        verify(resource, &basic, 401);
+        verify(
+            resource,
+            &format!("Authorization: Bearer {secret}\r\n"),
+            401,
+        );
+    }
     let mut sensitive = vec![secret.to_string(), encoded.clone()];
     for (body, headers, scope, generation) in [
         (form.clone(), "", "read", 0_i64),
@@ -633,17 +658,29 @@ async fn app_tokens() {
         .await
         .unwrap();
         assert!(stored);
+        let auth = format!("Authorization: Bearer {bearer}\r\n");
+        let verified = verify("apps", &auth, 200);
+        assert!(
+            verified
+                == serde_json::json!({
+                    "id":app["id"], "name":"Example", "website": null
+                })
+        );
+        verify("accounts", &auth, 422);
+        verify("apps", &auth.repeat(2), 401);
         sqlx::query("SELECT fedis.withdraw_client($1)")
             .bind(id)
             .execute(&mut admin)
             .await
             .unwrap();
+        verify("apps", &auth, 401);
         request(&form, "", 401);
         sqlx::query(enroll)
             .bind(id)
             .execute(&mut admin)
             .await
             .unwrap();
+        verify("apps", &auth, 401);
     }
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.app_tokens")
