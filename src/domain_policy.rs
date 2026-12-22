@@ -53,6 +53,13 @@ fn canonical(name: &str) -> Result<&str, Denial> {
         .ok_or(Denial::InvalidDomain)
 }
 
+pub(crate) fn normalize(name: &str) -> Result<String, Denial> {
+    let Ok(Host::Domain(ascii)) = Host::parse(name) else {
+        return Err(Denial::InvalidDomain);
+    };
+    canonical(&ascii).map(str::to_owned)
+}
+
 impl Policy {
     pub(crate) fn search_denials(&self) -> Vec<String> {
         self.rules
@@ -63,14 +70,11 @@ impl Policy {
     }
     /// Replace the rule at exactly this DNS name, or remove it with None.
     pub fn set(&mut self, name: &str, rule: Option<Restrictions>) -> Result<(), Denial> {
-        let Ok(Host::Domain(ascii)) = Host::parse(name) else {
-            return Err(Denial::InvalidDomain);
-        };
-        let key = canonical(&ascii)?;
+        let key = normalize(name)?;
         if let Some(rule) = rule {
-            self.rules.insert(key.to_owned(), rule);
+            self.rules.insert(key, rule);
         } else {
-            self.rules.remove(key);
+            self.rules.remove(&key);
         }
         Ok(())
     }

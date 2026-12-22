@@ -100,6 +100,7 @@ pub(crate) fn build(
     require_signature: bool,
     transport: Transport,
 ) -> (Router, Option<Arc<Service>>) {
+    let transport = transport.for_instance(&pool);
     let service = Arc::new(Service {
         pool,
         domain,
@@ -272,19 +273,29 @@ impl Service {
         request: &Request<Bytes>,
         proof: &Proof,
     ) -> Result<(), StatusCode> {
-        let permitted = || {
+        let permitted = || async {
             self.transport
-                .permits_actor(&proof.actor)
-                .then_some(())
-                .ok_or(DENIED)
+                .check(
+                    &proof.actor,
+                    &proof.actor,
+                    crate::domain_policy::Operation::Federation,
+                )
+                .await
+                .map_err(|e| {
+                    if e == crate::outbound::Error::Denied {
+                        DENIED
+                    } else {
+                        BUSY
+                    }
+                })
         };
-        permitted()?;
+        permitted().await?;
         let actor = proof.actor.as_str();
         let cached = self.cached(actor).await?;
         if let Some((key, true)) = &cached
             && proof.matches(request, key).await?
         {
-            return permitted();
+            return permitted().await;
         }
 
         // Serialize only misses for the same actor. Recheck after waiting:
@@ -296,7 +307,7 @@ impl Service {
             && let Some((key, true)) = &current
             && proof.matches(request, key).await?
         {
-            return permitted();
+            return permitted().await;
         }
         let recent = state.attempted.is_some_and(|t| t.elapsed() < COOLDOWN);
         let key = if recent {
@@ -319,7 +330,7 @@ impl Service {
             self.refresh(request, proof, &mut state, observed, current.is_none())
                 .await?
         };
-        permitted()?;
+        permitted().await?;
         if let Some(((old_id, old_pem), _)) = current {
             let updated: Option<bool> =
                 sqlx::query_scalar("SELECT fedis.refresh_sender_key($1,$2,$3,$4,$5)")
@@ -337,7 +348,7 @@ impl Service {
         } else if self.cached(actor).await?.is_some() {
             return Err(BUSY);
         }
-        permitted()
+        permitted().await
     }
 
     async fn refresh(

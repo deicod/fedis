@@ -230,6 +230,7 @@ pub async fn resolve(
     address: &str,
     signer: &crate::actors::Signer,
 ) -> Result<i64, Error> {
+    let transport = &transport.for_instance(pool);
     let local: String = sqlx::query_scalar("SELECT domain FROM fedis.instance WHERE singleton")
         .fetch_one(pool)
         .await
@@ -298,6 +299,7 @@ pub async fn reconcile_update(
     signer: &crate::actors::Signer,
     work: i64,
 ) -> Result<Update, Error> {
+    let transport = &transport.for_instance(pool);
     let mut expected = None;
     let mut fetched = None;
     loop {

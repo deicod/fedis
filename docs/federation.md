@@ -194,6 +194,9 @@ and the SHA-256 Digest (Cavage) or Content-Digest (RFC 9421). Delivery
 retries must reuse the activity URI and bytes. Attempts within the same
 second can have identical signatures.
 
+Discovery, delivery and the incoming service bind the transport to the
+instance pool for [staff-managed rules](moderation.md#domain-rules).
+A standalone `Transport::new` only knows the supplied in-memory policy.
 For each hop, check both domains and resolve the absolute DNS name.
 Reject the whole answer if any address is forbidden. Exclude special
 ranges from the IANA [IPv4](https://www.iana.org/assignments/iana-ipv4-special-registry/)

@@ -79,7 +79,7 @@ impl Resolver<'_> {
         let mut handle = Some(term.strip_prefix('@').unwrap_or(term).to_ascii_lowercase());
         if let Some(url) = &url {
             let Ok(doc) = discovery::read::<Value>(
-                self.transport,
+                &self.transport.for_instance(pool),
                 url,
                 Request::SignedGet {
                     signer: self.signer.clone(),
