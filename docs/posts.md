@@ -338,6 +338,21 @@ and a poll. Allow one poll per post and one ballot per voting account per
 poll. Validate the selected choices against the mode and expiry. Changing
 options or single/multiple choice mode [resets votes](https://docs.joinmastodon.org/methods/statuses/#edit).
 
+For local polls, send a JSON `poll` object with 2–4 distinct `options` (up
+to 100 characters each), `expires_in` (1–2,592,000 seconds) and optional
+`multiple` and `hide_totals` booleans. A text-only edit preserves the poll.
+A replacement with different choices, order or mode gets a fresh ID. Other
+updates retain ballots and set expiry relative to the edit. The current
+status and `GET /api/v1/polls/{id}` show participation counts. With
+`hide_totals`, individual option counts stay null until expiry. History
+captures the old projection at edit time without personal votes.
+
+Submit zero-based indexes in `choices` to `POST /api/v1/polls/{id}/votes`.
+Voting requires `write`, status read access and `manage_interactions`.
+Serialize on the parent before checking current visibility, poll identity
+and expiry. Only members with interaction access can see their account's
+selections. A local deletion removes both poll and ballots.
+
 ## Writes and timeline reads
 
 Persist the post, related rows and [pending delivery](project-structure.md#publishing-a-post)

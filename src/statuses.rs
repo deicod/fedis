@@ -1,5 +1,6 @@
 pub(super) mod interactions;
 pub(super) mod lists;
+pub(super) mod polls;
 use crate::{
     Instance,
     posts::{self, Audience, Publication},
@@ -19,6 +20,7 @@ use std::time::Duration;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
+    poll: Option<polls::Spec>,
     quoted_status_id: Option<String>,
     quote_policy: Option<String>,
     in_reply_to_id: Option<String>,
@@ -96,6 +98,10 @@ fn parse(media: &str, body: &[u8]) -> Option<Publication> {
         _ => return None,
     };
     Some(Publication {
+        poll: match input.poll {
+            Some(spec) => Some(spec.encode()?),
+            None => None,
+        },
         quoted: match input.quoted_status_id {
             Some(raw) => Some(status_id(&raw)?),
             None => None,
@@ -217,10 +223,11 @@ fn status_id(raw: &str) -> Option<i64> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Edit {
+    poll: Option<polls::Spec>,
     status: String,
 }
 
-fn edit_text(headers: &HeaderMap, body: &[u8]) -> Option<String> {
+fn edit_text(headers: &HeaderMap, body: &[u8]) -> Option<Edit> {
     let media = headers
         .get(header::CONTENT_TYPE)?
         .to_str()
@@ -228,22 +235,25 @@ fn edit_text(headers: &HeaderMap, body: &[u8]) -> Option<String> {
         .split(';')
         .next()?
         .trim();
-    let source = if media.eq_ignore_ascii_case("application/json") {
+    let edit = if media.eq_ignore_ascii_case("application/json") {
         if body.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
             return None;
         }
-        serde_json::from_slice::<Edit>(body).ok()?.status
+        serde_json::from_slice::<Edit>(body).ok()?
     } else if media.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
         let mut fields = url::form_urlencoded::parse(body);
         let (key, value) = fields.next()?;
         if key != "status" || fields.next().is_some() || value.contains('\u{fffd}') {
             return None;
         }
-        value.into_owned()
+        Edit {
+            status: value.into_owned(),
+            poll: None,
+        }
     } else {
         return None;
     };
-    (!source.trim().is_empty() && !source.contains('\0')).then_some(source)
+    (!edit.status.trim().is_empty() && !edit.status.contains('\0')).then_some(edit)
 }
 
 pub(super) async fn edit(
@@ -273,12 +283,21 @@ async fn mutate(
         verification::profile(&instance, headers.clone(), &["write", "write:statuses"]).await?;
     let id = status_id(&raw).ok_or_else(|| error(StatusCode::NOT_FOUND))?;
     let query = if let Some(body) = edit {
-        let source =
+        let edit =
             edit_text(&headers, &body).ok_or_else(|| error(StatusCode::UNPROCESSABLE_ENTITY))?;
-        sqlx::query_scalar::<_, Option<String>>("SELECT fedis.edit_status($1,$2,$3)")
-            .bind(id)
-            .bind(profile.digest.as_slice())
-            .bind(source)
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT fedis.edit_status($1,$2,$3,$4::text::jsonb)",
+        )
+        .bind(id)
+        .bind(profile.digest.as_slice())
+        .bind(edit.status)
+        .bind(match edit.poll {
+            Some(spec) => Some(
+                spec.encode()
+                    .ok_or_else(|| error(StatusCode::UNPROCESSABLE_ENTITY))?,
+            ),
+            None => None,
+        })
     } else {
         sqlx::query_scalar::<_, Option<String>>("SELECT fedis.delete_status($1,$2)")
             .bind(id)
@@ -863,6 +882,21 @@ fn page_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_poll_options() {
+        for poll in [
+            r#"{"options":["a"],"expires_in":30}"#,
+            r#"{"options":["a","b","c","d","e"],"expires_in":30}"#,
+            r#"{"options":["a"," a"],"expires_in":30}"#,
+            r#"{"options":["a"," "],"expires_in":30}"#,
+            r#"{"options":["a","b"],"expires_in":0}"#,
+            r#"{"options":["a","b"],"expires_in":2592001}"#,
+        ] {
+            let input = format!(r#"{{"status":"x","visibility":"public","poll":{poll}}}"#);
+            assert!(parse("application/json", input.as_bytes()).is_none());
+        }
+    }
 
     #[test]
     fn only_explicit_plain_text() {

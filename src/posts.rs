@@ -43,6 +43,7 @@ pub fn can_read(author_id: i64, audience: Audience, reader: Option<Reader>) -> b
 }
 
 pub(crate) struct Publication {
+    pub poll: Option<String>,
     pub quoted: Option<i64>,
     pub policy: String,
     pub parent: Option<i64>,
@@ -64,26 +65,29 @@ pub(crate) async fn publish(
     crate::database::check_session(&mut tx, &instance.domain)
         .await
         .map_err(|e| sqlx::Error::Protocol(e.into()))?;
-    let id = sqlx::query_scalar("SELECT fedis.publish($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
-        .bind(digest.as_slice())
-        .bind(key)
-        .bind(post.source)
-        .bind(post.warning)
-        .bind(post.sensitive)
-        .bind(post.language)
-        .bind(match post.audience {
-            Audience::Public => "public",
-            Audience::Unlisted => "unlisted",
-            Audience::Followers => "followers",
-            Audience::Direct => "direct",
-            Audience::Limited => return Err(sqlx::Error::Protocol("invalid audience".into())),
-        })
-        .bind(post.recipients)
-        .bind(post.parent)
-        .bind(post.quoted)
-        .bind(post.policy)
-        .fetch_one(&mut *tx)
-        .await?;
+    let id = sqlx::query_scalar(
+        "SELECT fedis.publish($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::text::jsonb)",
+    )
+    .bind(digest.as_slice())
+    .bind(key)
+    .bind(post.source)
+    .bind(post.warning)
+    .bind(post.sensitive)
+    .bind(post.language)
+    .bind(match post.audience {
+        Audience::Public => "public",
+        Audience::Unlisted => "unlisted",
+        Audience::Followers => "followers",
+        Audience::Direct => "direct",
+        Audience::Limited => return Err(sqlx::Error::Protocol("invalid audience".into())),
+    })
+    .bind(post.recipients)
+    .bind(post.parent)
+    .bind(post.quoted)
+    .bind(post.policy)
+    .bind(post.poll)
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(id)
 }

@@ -171,6 +171,15 @@ pub async fn serve_with_factors(
     let (stop, stopping) = tokio::sync::watch::channel(());
     use statuses::interactions::{change, saved};
     let app = Router::new()
+        .route(
+            "/api/v1/polls/{id}",
+            get(statuses::polls::show).head(reject),
+        )
+        .route(
+            "/api/v1/polls/{id}/votes",
+            axum::routing::post(statuses::polls::vote)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
         .route("/api/v1/favourites", saved("favourite").head(reject))
         .route("/api/v1/bookmarks", saved("bookmark").head(reject))
         .route(
