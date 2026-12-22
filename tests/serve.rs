@@ -3857,3 +3857,97 @@ async fn boost_statuses() {
     }
     assert_eq!(feed(public, 0, 200).1, serde_json::json!([]));
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn boost_delivery() {
+    use fedis::live::{Change, Channel, Router, Update};
+    use sha2::{Digest, Sha256};
+    use sqlx::Connection;
+    use status_http::{mutate, send};
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
+    defer_home(&mut admin).await;
+    for (account, key) in [(alice, 1), (bob, 2), (carol, 3)] {
+        grant(&mut admin, account, key, "write").await;
+    }
+    grant(&mut admin, alice, 4, "read").await;
+    send(&format!("/api/v1/accounts/{bob}/follow"), 1, "", "follow");
+    sqlx::query(
+        "UPDATE fedis.user_tokens SET scopes=ARRAY['read','write'] WHERE scopes=ARRAY['write']",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let original = send(
+        "/api/v1/statuses",
+        3,
+        "status=original&visibility=public",
+        "original",
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let wrapper = mutate("POST", &format!("{original}/reblog"), 2, "", &[200])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let post = wrapper.parse::<i64>().unwrap();
+    let mut tx = admin.begin().await.unwrap();
+    sqlx::query("UPDATE fedis.jobs j SET run_at=now() FROM fedis.post_events e WHERE j.kind='home' AND j.work_id=e.id AND e.post_id=$1")
+        .bind(post).execute(&mut *tx).await.unwrap();
+    sqlx::query("SELECT fedis.prepare_home(job_id,generation) FROM fedis.claim_jobs('home',1)")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM fedis.home_entries WHERE account_id=$1 AND post_id=$2)"
+        )
+        .bind(alice)
+        .bind(post)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+    );
+    tx.rollback().await.unwrap();
+    let pool = sqlx::PgPool::connect_with(cluster.primary().username("fedis_runtime"))
+        .await
+        .unwrap();
+    let router = Router::new(pool, "one.test".into());
+    let (id, writer) = router
+        .connect(Sha256::digest(format!("{:064x}", 4)).into())
+        .await
+        .unwrap();
+    router.subscribe(id, Channel::Home).await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    tokio::spawn(writer.run(async move |d| tx.send(d).await.map_err(|_| ())));
+    let change = |post_id, version, event: &str| {
+        Update::Batch(vec![Change {
+            post_id,
+            version,
+            event: event.into(),
+            previous_audience: None,
+            previous_recipients: None,
+        }])
+    };
+    router.route(change(post, 1, "create")).await;
+    let update = tokio::time::timeout(LIMIT, rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&update.payload).unwrap()["id"],
+        wrapper
+    );
+    mutate("DELETE", &original, 3, "", &[200]);
+    router
+        .route(change(original.parse().unwrap(), 2, "delete"))
+        .await;
+    let delete = tokio::time::timeout(LIMIT, rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(delete.event, "delete");
+    assert_eq!(delete.payload, wrapper);
+}

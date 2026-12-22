@@ -17,7 +17,15 @@ DECLARE
     suffix text := '/activity';
 BEGIN
     IF EXISTS (SELECT FROM fedis.posts WHERE id=NEW.post_id AND boost_of_id IS NOT NULL)
-    THEN RETURN NEW; END IF;
+    THEN
+        -- The home writer shares publication metadata with expansion.
+        -- Keep a completed snapshot without payload or delivery work.
+        INSERT INTO fedis.outbound_creates(event,uri,audience,explicit_ids,publication,last_follower,complete)
+        SELECT NEW.id,p.object_uri,p.audience,'{}',pg_current_snapshot(),
+            (SELECT max(follower) FROM fedis.local_follows WHERE followed=p.author_id AND active),true
+        FROM fedis.posts p WHERE p.id=NEW.post_id AND p.deleted_at IS NULL;
+        RETURN NEW;
+    END IF;
     IF NEW.version > 1 THEN
         SELECT c.* INTO prior FROM fedis.outbound_creates c JOIN fedis.post_events e ON e.id=c.event
         WHERE e.post_id=NEW.post_id AND e.version=NEW.version-1;
@@ -327,3 +335,51 @@ END
 $$;
 REVOKE ALL ON FUNCTION fedis.change_boost(bytea,bigint,boolean) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION fedis.change_boost(bytea,bigint,boolean) TO fedis_runtime;
+
+-- Treat a deleted original like a retired wrapper for receipt-backed removals.
+CREATE OR REPLACE FUNCTION fedis.live_view(digest bytea, wanted bigint, target bigint, revision bigint)
+RETURNS TABLE(member bigint, removed boolean, author bigint, audience_name text,
+    viewer bigint, addressed boolean, following boolean, blocked boolean,
+    followers_access boolean, direct_access boolean, payload text)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+BEGIN ATOMIC
+    WITH reader AS MATERIALIZED (
+        SELECT v.account_id, t.membership_id
+        FROM fedis.verify_token(digest) v
+        JOIN fedis.user_tokens t ON t.token_digest=digest
+        WHERE v.scopes && ARRAY['read','read:statuses']
+          AND (wanted IS NULL OR fedis.owns_list(digest,wanted))
+    ), eligible AS (
+        SELECT p.id,p.author_id,retired.gone
+        FROM reader r JOIN fedis.posts p ON p.id=target AND p.version=revision
+        LEFT JOIN fedis.posts original ON original.id=p.boost_of_id
+        CROSS JOIN LATERAL (SELECT p.deleted_at IS NOT NULL OR original.deleted_at IS NOT NULL AS gone) retired
+        JOIN fedis.accounts a ON a.id=p.author_id AND NOT a.suspended
+        WHERE NOT EXISTS (SELECT FROM fedis.local_blocks b
+            WHERE (b.blocker,b.blocked) IN ((r.account_id,p.author_id),(p.author_id,r.account_id)))
+        AND (retired.gone OR fedis.include_reply(p,r.account_id,wanted,false,digest))
+        AND CASE WHEN wanted IS NULL THEN
+            p.author_id=r.account_id OR (
+                NOT EXISTS (SELECT FROM fedis.list_members m JOIN fedis.lists l ON l.id=m.list_id
+                    WHERE m.owner_id=r.account_id AND m.author_id=p.author_id AND l.exclusive)
+                AND (EXISTS (SELECT FROM fedis.local_follows f WHERE f.follower=r.account_id
+                            AND f.followed=p.author_id AND f.active)
+                    OR (p.audience='public' AND EXISTS (SELECT FROM fedis.post_tags t
+                        JOIN fedis.tag_follows h USING(tag)
+                        WHERE t.post_id=p.id AND h.account_id=r.account_id))
+                    -- Tags are erased on deletion. Require proof of actual
+                    -- delivery on this subscription in the writer.
+                    OR retired.gone))
+        ELSE (retired.gone OR p.audience IN ('public','unlisted','followers'))
+            AND EXISTS (SELECT FROM fedis.list_members m JOIN fedis.local_follows f
+                ON f.follower=m.owner_id AND f.followed=m.author_id AND f.active
+                WHERE m.owner_id=r.account_id AND m.list_id=wanted AND m.author_id=p.author_id)
+        END
+    )
+    SELECT r.membership_id, coalesce(e.gone,false),
+        CASE WHEN e.gone THEN e.author_id ELSE s.author END,
+        s.audience_name,s.viewer,s.addressed,s.following,s.blocked,
+        s.followers_access,s.direct_access,s.payload
+    FROM reader r LEFT JOIN eligible e ON true
+    LEFT JOIN LATERAL fedis.status_batch(ARRAY[e.id],digest) s ON e.id IS NOT NULL;
+END;
