@@ -11,6 +11,8 @@ pub mod domain_policy;
 mod incoming;
 mod jobs;
 pub mod live;
+#[cfg(unix)]
+pub mod media;
 pub use jobs::run_worker;
 pub mod outbound;
 pub mod pagination;

@@ -497,6 +497,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0065_ballots_exchange.sql")),
             false,
         ),
+        Migration::new(
+            66,
+            "private media".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0066_private_media.sql")),
+            false,
+        ),
     ]
 }
 
@@ -569,6 +576,56 @@ mod tests {
     use crate::database::connect;
     use sqlx::{Connection, PgConnection};
     use std::time::Duration;
+
+    #[tokio::test]
+    #[ignore = "requires local Docker with postgres:19"]
+    async fn private_media_ownership() {
+        let cluster = Cluster::start(19);
+        let mut admin = setup(&cluster).await;
+        sqlx::query("CREATE ROLE fedis_runtime LOGIN")
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        let mut owner = connect(&cluster.primary().username("fedis_migrator"))
+            .await
+            .unwrap();
+        migrate(&mut owner, "one.test").await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO fedis.account_ids VALUES (65536,'https://one.test/a'),(65537,'https://one.test/b');
+             INSERT INTO fedis.accounts VALUES (65536,'local','a'),(65537,'local','b');
+             INSERT INTO fedis.users(email) VALUES ('a@one.test');
+             INSERT INTO fedis.account_memberships(account_id,user_id,role) VALUES (65536,1,'editor'),(65537,1,'editor');
+             INSERT INTO fedis.media(account_id,uploader) VALUES(65536,1);
+             INSERT INTO fedis.media_files(object_key, media_id, version, rendition, byte_count, content_type)
+                 VALUES ('s'||repeat('a',64),1,1,'input',7,'application/octet-stream');"
+        ).execute(&mut admin).await.unwrap();
+        for statement in [
+            "INSERT INTO fedis.media(account_id,uploader) VALUES(65536,2)",
+            "INSERT INTO fedis.media(account_id) VALUES(65536)",
+            "UPDATE fedis.media_files SET rendition='full'",
+            "UPDATE fedis.media_files SET object_key='../raw'",
+            "UPDATE fedis.media SET state='ready'",
+        ] {
+            assert!(
+                sqlx::query(statement).execute(&mut admin).await.is_err(),
+                "{statement}"
+            );
+        }
+        sqlx::raw_sql(
+            "DELETE FROM fedis.account_memberships WHERE id=1;
+             INSERT INTO fedis.account_memberships(account_id,user_id,role) VALUES (65536,1,'editor');"
+        ).execute(&mut admin).await.unwrap();
+        assert!(
+            sqlx::query("UPDATE fedis.media SET uploader=3")
+                .execute(&mut admin)
+                .await
+                .is_err()
+        );
+        assert!(sqlx::query_scalar::<_,bool>(
+            "SELECT uploader IS NULL AND account_id=65536 AND state='processing' AND byte_count=7
+             FROM fedis.media m JOIN fedis.media_files f ON (m.id,m.version)=(f.media_id,f.version)"
+        ).fetch_one(&mut admin).await.unwrap());
+    }
 
     async fn setup(cluster: &Cluster) -> PgConnection {
         let mut admin = connect(&cluster.primary()).await.unwrap();
@@ -652,6 +709,8 @@ mod tests {
                 ("local_blocks".into(), "fedis_migrator".into()),
                 ("local_follow_versions".into(), "fedis_migrator".into()),
                 ("local_follows".into(), "fedis_migrator".into()),
+                ("media".into(), "fedis_migrator".into()),
+                ("media_files".into(), "fedis_migrator".into()),
                 ("membership_history".into(), "fedis_migrator".into()),
                 ("membership_permissions".into(), "fedis_migrator".into()),
                 ("oauth_applications".into(), "fedis_migrator".into()),
@@ -753,7 +812,8 @@ mod tests {
                 (62, true),
                 (63, true),
                 (64, true),
-                (65, true)
+                (65, true),
+                (66, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -769,6 +829,8 @@ mod tests {
             "DELETE FROM fedis._sqlx_migrations",
             "SELECT * FROM fedis.reserve_account_id('https://one.test/a', 1)",
             "DELETE FROM fedis.account_ids",
+            "SELECT * FROM fedis.media",
+            "SELECT * FROM fedis.media_files",
             "SELECT * FROM fedis.vote_notes",
             "SELECT * FROM fedis.ballots",
             "UPDATE fedis.polls SET votes=1",
