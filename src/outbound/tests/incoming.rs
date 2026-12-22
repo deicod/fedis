@@ -869,3 +869,111 @@ async fn quote_responses() -> Result<(), sqlx::Error> {
     assert_eq!(retired, 2);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn remote_questions() -> Result<(), sqlx::Error> {
+    let (_cluster, mut admin, pool) = local_database().await;
+    sqlx::query("SELECT fedis.cache_actor($1,'bob','peer.test','key','pem',$1 || '/inbox',NULL)")
+        .bind(ACTOR)
+        .execute(&pool)
+        .await?;
+    let mut store = async |doc: &serde_json::Value| {
+        sqlx::query_scalar::<_, i64>(
+            "INSERT INTO fedis.inbox(sender,key_id,target,body)
+             VALUES($1,'key','https://local.test/inbox',$2) RETURNING id",
+        )
+        .bind(doc["actor"].as_str().unwrap())
+        .bind(doc.to_string().into_bytes())
+        .fetch_one(&mut admin)
+        .await
+    };
+    let import = async |work| {
+        sqlx::query_scalar::<_, Option<i64>>("SELECT fedis.import_note($1)")
+            .bind(work)
+            .fetch_one(&pool)
+            .await
+    };
+    let update = async |work| {
+        sqlx::query_scalar::<_, String>("SELECT action FROM fedis.update_note($1,NULL,NULL)")
+            .bind(work)
+            .fetch_optional(&pool)
+            .await
+    };
+    let read = async |post| {
+        let body: String = sqlx::query_scalar("SELECT payload FROM fedis.status_lookup($1,NULL)")
+            .bind(post)
+            .fetch_one(&pool)
+            .await?;
+        Ok::<serde_json::Value, sqlx::Error>(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["poll"].clone(),
+        )
+    };
+    let mut doc = json!({"type":"Create","actor":ACTOR,"id":"https://peer.test/create",
+        "object":{"type":"Question","attributedTo":ACTOR,"id":"https://peer.test/q",
+        "published":"2026-01-01T00:00:00Z","content":"pick","to":["https://www.w3.org/ns/activitystreams#Public"],
+        "endTime":"2026-01-04T00:00:00Z","oneOf":[
+            {"type":"Note","name":"a","replies":{"totalItems":2}},
+            {"type":"Note","name":"b","replies":{"totalItems":0}}]}});
+    let mut invalid = doc.clone();
+    invalid["object"]["oneOf"][0]["name"] = "b".into();
+    assert_eq!(import(store(&invalid).await?).await?, None);
+    let create = store(&doc).await?;
+    let post = import(create).await?.unwrap();
+    let first = read(post).await?;
+    assert_eq!(first["expired"], true);
+    assert_eq!(first["votes_count"], 2);
+    doc["type"] = "Update".into();
+    doc["id"] = "https://peer.test/count".into();
+    doc["object"]["updated"] = "2026-01-02T00:00:00Z".into();
+    doc["object"]["oneOf"][0]["replies"]["totalItems"] = 4.into();
+    let mut forged = doc.clone();
+    forged["actor"] = "https://peer.test/users/carol".into();
+    forged["object"]["attributedTo"] = forged["actor"].clone();
+    assert_eq!(update(store(&forged).await?).await?, None);
+    assert_eq!(read(post).await?, first);
+    let tally = store(&doc).await?;
+    assert_eq!(update(tally).await?.as_deref(), Some("applied"));
+    assert_eq!(update(tally).await?, None);
+    assert_eq!(import(create).await?, Some(post));
+    let second = read(post).await?;
+    assert_eq!(second["votes_count"], 4);
+    assert_eq!(second["id"], first["id"]);
+    let mut stale = doc.clone();
+    stale["id"] = "https://peer.test/late".into();
+    doc["id"] = "https://peer.test/edit".into();
+    doc["object"]["updated"] = "2026-01-03T00:00:00Z".into();
+    doc["object"]["oneOf"][0]["name"] = "c".into();
+    doc["object"]["oneOf"][0]["replies"]["totalItems"] = 0.into();
+    assert_eq!(
+        update(store(&doc).await?).await?.as_deref(),
+        Some("applied")
+    );
+    assert_eq!(update(store(&stale).await?).await?, None);
+    let replacement = read(post).await?;
+    assert_ne!(replacement["id"], first["id"]);
+    assert_eq!(replacement["votes_count"], 0);
+    assert_eq!(replacement["options"][0]["title"], "c");
+
+    // Fill the remaining 62 history slots with real edits. A tally
+    // refresh still fits, but an additional content edit does not.
+    for version in 3..=65 {
+        doc["id"] = format!("https://peer.test/edit/{version}").into();
+        doc["object"]["updated"] = format!("2026-01-03T00:00:00.{version:03}Z").into();
+        doc["object"]["content"] = format!("pick {version}").into();
+        assert_eq!(
+            update(store(&doc).await?).await?.as_deref(),
+            (version <= 64).then_some("applied")
+        );
+    }
+    doc["id"] = "https://peer.test/final".into();
+    doc["object"]["updated"] = "2026-01-03T00:00:01Z".into();
+    doc["object"]["content"] = "pick 64".into();
+    doc["object"]["oneOf"][0]["replies"]["totalItems"] = 7.into();
+    assert_eq!(
+        update(store(&doc).await?).await?.as_deref(),
+        Some("applied")
+    );
+    assert_eq!(read(post).await?["votes_count"], 7);
+    Ok(())
+}

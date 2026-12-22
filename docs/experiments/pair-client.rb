@@ -14,7 +14,12 @@ def api(token, path, verb = :Get, form = nil, expected: 200)
   http.open_timeout = http.read_timeout = 5
   req = Net::HTTP.const_get(verb).new("/api/v1/#{path}")
   req['Authorization'] = "Bearer #{token}"
-  req.set_form_data(form) if form
+  if form&.key?(:poll)
+    req['Content-Type'] = 'application/json'
+    req.body = JSON.generate(form)
+  elsif form
+    req.set_form_data(form)
+  end
   res = http.request(req)
   raise "#{host} #{verb} #{path}: expected #{expected}, got #{res.code}" unless res.code.to_i == expected
   body = JSON.parse(res.body)

@@ -530,3 +530,13 @@ proofs or handle URI-only request echoes and withdrawals. Ordinary Note
 delivery carries commentary only. This experiment does not establish
 third-party rendering or exchange with peers that already cached the
 commentary. The local decision endpoint and policy remain Fedis extensions.
+
+### M7-08 Question exchange
+
+With `bash docs/experiments/mastodon-pair.sh author` and the same command
+with `reader`, Fedis and Mastodon v5.0.4 exchanged a private single-choice
+Question and an Update switching to multiple choices and replacing one
+option. Bob saw the ordered options and an open poll on the same status.
+Carol received 404 before and after the edit. The pair uses its test
+inbox worker. Production dispatch, vote delivery and end-of-poll updates
+remain open. See [the ballot version issue](federation.md#polls-in-m7-08).

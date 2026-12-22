@@ -159,6 +159,27 @@ api(ALICE, source, :Delete)
 observe('Delete', uri)
 check_views(id, uri, [], timeline: !FEDIS_READER)
 
+# Exchange single and multiple choice on the same status URI.
+question = { visibility: 'private', status: SecureRandom.hex,
+             poll: { options: %w[red green], multiple: false, expires_in: 600 } }
+local = api(ALICE, 'statuses', :Post, question)
+path = "statuses/#{local.fetch('id')}"
+question_uri = api(ALICE, path).fetch('uri')
+remote = observe('Create', question_uri).last
+def check_question(remote, spec)
+  poll = api(BOB, "statuses/#{remote}").fetch('poll')
+  raise unless poll.fetch('multiple') == spec.fetch(:multiple) && !poll.fetch('expired')
+  raise unless poll.fetch('options').map { |option| option.fetch('title') } == spec.fetch(:options)
+  api(CAROL, "statuses/#{remote}", expected: 404)
+end
+check_question(remote, question[:poll])
+sleep 1
+question[:poll].merge!(options: %w[red blue], multiple: true)
+api(ALICE, path, :Put, question.except(:visibility))
+raise unless observe('Update', question_uri).last == remote
+check_question(remote, question[:poll])
+puts 'Question choices, mode and access checked on Create and Update'
+
 # A public parent has a different database identity on each side.
 # Confirm the receiver maps the URI to its own ID, including after an edit.
 parent = api(ALICE, 'statuses', :Post, { visibility: 'public', status: SecureRandom.hex })
