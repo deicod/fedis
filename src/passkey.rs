@@ -19,6 +19,8 @@ use std::{
 };
 use webauthn_rs::prelude::*;
 
+mod replacement;
+
 const DENIED: StatusCode = StatusCode::FORBIDDEN;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 const DONE: StatusCode = StatusCode::NO_CONTENT;
@@ -100,6 +102,7 @@ enum Request {
         confirmation: Option<String>,
     },
     Login,
+    Replace,
     RegisterKey,
     UseKey,
     Finish {
@@ -120,8 +123,20 @@ pub(super) async fn handle(
     let service = &instance.passkeys;
     let digest = session::digest(&id);
     let mut tx = instance.pool.begin().await.map_err(|_| UNAVAILABLE)?;
+    // Lock a recovering login before taking its challenge. Disablement
+    // acquires these locks in the same order.
+    let recovering: Option<i64> = if matches!(request, Request::Finish { .. }) {
+        sqlx::query_scalar("SELECT fedis.recovery_context($1)")
+            .bind(&digest)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| UNAVAILABLE)?
+    } else {
+        None
+    };
     let (owner, _) = session::current(&mut tx, &id).await?;
     let (options, person, state) = match request {
+        Request::Replace => replacement::start(&mut tx, service, &digest).await?,
         Request::Mail { email, handoff } => {
             if owner.is_some() || email.len() > 254 {
                 return Err(DENIED);
@@ -165,20 +180,12 @@ pub(super) async fn handle(
             if exclude.len() >= 10 {
                 return Err(DENIED);
             }
-            let (options, state) = service
-                .rp
-                .start_passkey_registration(
-                    handle.parse().map_err(|_| DENIED)?,
-                    &email,
-                    &email,
-                    Some(exclude),
-                )
-                .map_err(|_| DENIED)?;
-            let mut options = json!(options);
-            // Require a discoverable credential for the username-free login.
-            let selection = &mut options["publicKey"]["authenticatorSelection"];
-            selection["residentKey"] = json!("required");
-            selection["requireResidentKey"] = json!(true);
+            let (options, state) = registration_options(
+                service,
+                handle.parse().map_err(|_| DENIED)?,
+                &email,
+                exclude,
+            )?;
             (options, Some(user), serialized(&state)?)
         }
         Request::RegisterKey | Request::UseKey => {
@@ -239,7 +246,27 @@ pub(super) async fn handle(
             // Keep the challenge consumed on a rejected response. Roll back
             // any counter, factor or session changes made by verification.
             let mut attempt = tx.begin().await.map_err(|_| UNAVAILABLE)?;
+            let mut notice = None;
             let result = match person {
+                Some(user) if state.starts_with("replace:") => {
+                    if recovering == Some(user) {
+                        replacement::finish(
+                            &mut attempt,
+                            &instance,
+                            &digest,
+                            user,
+                            &state[8..],
+                            credential,
+                        )
+                        .await
+                        .map(|(response, pending)| {
+                            notice = pending;
+                            response
+                        })
+                    } else {
+                        Err(DENIED)
+                    }
+                }
                 Some(user) if state.starts_with("key:") => {
                     finish_key(&mut attempt, &instance, &id, user, &state[4..], credential).await
                 }
@@ -271,7 +298,13 @@ pub(super) async fn handle(
                 attempt.rollback().await.map_err(|_| UNAVAILABLE)?;
             }
             tx.commit().await.map_err(|_| UNAVAILABLE)?;
-            return if valid { result } else { Err(DENIED) };
+            if !valid {
+                return Err(DENIED);
+            }
+            if let Some(notice) = notice {
+                notice.deliver(&instance).await;
+            }
+            return result;
         }
     };
     sqlx::query("SELECT fedis.start_ceremony($1,$2,$3,$4)")
@@ -286,21 +319,34 @@ pub(super) async fn handle(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(options)).into_response())
 }
 
-async fn register(
-    db: &mut PgConnection,
+fn registration_options(
     service: &Service,
-    digest: &[u8],
-    user: i64,
-    bootstrap: bool,
-    state: &str,
+    handle: Uuid,
+    email: &str,
+    exclude: Vec<Vec<u8>>,
+) -> Result<(Value, PasskeyRegistration), StatusCode> {
+    let (options, state) = service
+        .rp
+        .start_passkey_registration(handle, email, email, Some(exclude))
+        .map_err(|_| DENIED)?;
+    let mut options = json!(options);
+    // Require a discoverable credential for the username-free login.
+    let selection = &mut options["publicKey"]["authenticatorSelection"];
+    selection["residentKey"] = json!("required");
+    selection["requireResidentKey"] = json!(true);
+    Ok((options, state))
+}
+
+fn verified_registration(
+    service: &Service,
+    state: &PasskeyRegistration,
     credential: Value,
-) -> Result<Response, StatusCode> {
+) -> Result<Passkey, StatusCode> {
     let response: RegisterPublicKeyCredential =
         serde_json::from_value(credential).map_err(|_| DENIED)?;
-    let state = serde_json::from_str(state).map_err(|_| DENIED)?;
     let key = service
         .rp
-        .finish_passkey_registration(&response, &state)
+        .finish_passkey_registration(&response, state)
         .map_err(|_| DENIED)?;
     if response.type_ != "public-key"
         || &response.raw_id != key.cred_id()
@@ -311,6 +357,20 @@ async fn register(
     {
         return Err(DENIED);
     }
+    Ok(key)
+}
+
+async fn register(
+    db: &mut PgConnection,
+    service: &Service,
+    digest: &[u8],
+    user: i64,
+    bootstrap: bool,
+    state: &str,
+    credential: Value,
+) -> Result<Response, StatusCode> {
+    let state = serde_json::from_str(state).map_err(|_| DENIED)?;
+    let key = verified_registration(service, &state, credential)?;
     let saved: bool = sqlx::query_scalar("SELECT fedis.store_passkey($1,$2,$3,$4)")
         .bind(digest)
         .bind(user)
@@ -327,6 +387,22 @@ async fn register(
     } else {
         DONE.into_response()
     })
+}
+
+fn verify_assertion(
+    service: &Service,
+    response: &PublicKeyCredential,
+    state: DiscoverableAuthentication,
+    key: &mut Passkey,
+) -> Result<bool, StatusCode> {
+    let verified = service
+        .rp
+        .finish_discoverable_authentication_v2(response, state, &*key)
+        .map_err(|_| DENIED)?;
+    if !verified.user_verified() {
+        return Err(DENIED);
+    }
+    key.update_credential(&verified).ok_or(DENIED)
 }
 
 async fn login(
@@ -351,14 +427,7 @@ async fn login(
         .ok_or(DENIED)?;
     let mut key: Passkey = serde_json::from_str(&material).map_err(|_| DENIED)?;
     let state = serde_json::from_str(state).map_err(|_| DENIED)?;
-    let verified = service
-        .rp
-        .finish_discoverable_authentication_v2(&response, state, &key)
-        .map_err(|_| DENIED)?;
-    if !verified.user_verified() {
-        return Err(DENIED);
-    }
-    if key.update_credential(&verified).ok_or(DENIED)? {
+    if verify_assertion(service, &response, state, &mut key)? {
         sqlx::query("SELECT fedis.update_passkey($1,$2,$3)")
             .bind(user)
             .bind(credential_id)

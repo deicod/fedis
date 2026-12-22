@@ -192,6 +192,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0022_revocation.sql")),
             false,
         ),
+        Migration::new(
+            23,
+            "replace passkey".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0023_replace_passkey.sql")),
+            false,
+        ),
     ]
 }
 
@@ -363,7 +370,8 @@ mod tests {
                 (19, true),
                 (20, true),
                 (21, true),
-                (22, true)
+                (22, true),
+                (23, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
