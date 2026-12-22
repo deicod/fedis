@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Exercise the release image on a private bridge with disposable PostgreSQL 19.
 set -euo pipefail
-image=${1:?usage: tests/container.sh IMAGE}
-docker run --rm --network none "$image" --version
+image=${1:?usage: tests/container.sh IMAGE [VERSION]}
+version=$(docker run --rm --network none "$image" --version)
+echo "$version"
+if [[ $# -ge 2 && $version != "fedis $2" ]]; then
+    echo "Expected fedis $2, got $version" >&2
+    exit 1
+fi
 test "$(docker run --rm --network none --entrypoint id "$image" -u)" = 65532
 
 network="fedis-test-$(openssl rand -hex 8)"
