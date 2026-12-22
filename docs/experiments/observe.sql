@@ -17,9 +17,10 @@ SELECT json_build_object(
     'database_bytes',pg_database_size(current_database()),
     'media_bytes',(SELECT coalesce(sum(byte_count),0) FROM fedis.media_files),
     'replicas',(SELECT count(*) FROM pg_stat_replication),
+    'unknown_replay_positions',(SELECT count(*) FROM pg_stat_replication WHERE replay_lsn IS NULL),
     'max_replay_bytes',(SELECT max(pg_wal_lsn_diff(pg_current_wal_lsn(),replay_lsn)) FROM pg_stat_replication),
     'archive_enabled',current_setting('archive_mode') <> 'off',
     'archive_failures',failed_count,
     'archive_age_seconds',extract(epoch FROM statement_timestamp()-last_archived_time),
     'archive_failed',coalesce(last_failed_time > coalesce(last_archived_time,'-infinity'),false)
-)::text FROM pg_stat_archiver;
+)::text FROM pg_stat_archiver

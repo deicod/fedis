@@ -142,6 +142,19 @@ async fn isolated_signals() {
         push: true,
         media: true,
     };
+    // A sender still starting replay must remain visible alongside a caught-up one.
+    let result: String = sqlx::query_scalar(concat!(
+        "WITH pg_stat_replication(replay_lsn) AS (VALUES (pg_current_wal_lsn()), (NULL::pg_lsn)) SELECT * FROM (",
+        include_str!("../docs/experiments/observe.sql"),
+        ") snapshot"
+    ))
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    let stats: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(stats["replicas"], 2);
+    assert_eq!(stats["unknown_replay_positions"], 1);
+    assert!(stats["max_replay_bytes"].is_number());
     let baseline = roles.sample(&pool, "one.test").await;
     for key in [
         "api",

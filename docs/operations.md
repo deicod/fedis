@@ -233,7 +233,7 @@ Suggested initial alerts and isolated drills follow.
 | --- | --- |
 | Queue depth and overdue seconds | Stop workers. Alert on five minutes past earliest scheduled run or lease expiry. Depth includes delayed work. Check sustained growth in unbatched live changes too. |
 | Peers cooling | Fail two connections to one origin. Investigate sustained cooldowns separately from readiness. |
-| Replica count and maximum replay gap | Pause replay while writing. Alert on missing expected senders, unknown required replay positions or a growing byte gap over five samples. Compare to the recovery budget using measured write rates. |
+| Replica count, unknown replay positions and maximum known replay gap | Pause replay while writing. Alert on missing expected senders, unknown required replay positions or a growing byte gap over five samples. Compare to the recovery budget using measured write rates. |
 | Archive enabled, failures, last failure outstanding and age | Fail the archive command and switch WAL. Alert on disabled required archiving, any increase in failures, an outstanding failure or missing/stale success beyond the recovery budget. Track resets. |
 | Database and referenced media bytes | Fill a disposable volume. Compare trends with filesystem free bytes and bucket quota. Alert before remaining capacity falls below a day of peak growth. Include WAL and unreferenced objects in external measurements. |
 
