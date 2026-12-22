@@ -35,6 +35,18 @@ The [job queue](jobs.md) assigns a batch to one worker. Every process that
 holds client connections needs its own read position. Competing for the
 same queue entry would send an update to only one process.
 
+[Migration 0054](../migrations/0054_live_batches.sql) captures inserts and
+version changes on `fedis.posts`, including remote creates without a post
+event. A deletion keeps the former audience and explicit account IDs.
+The tombstone supplies the author. These are routing candidates only.
+
+Pending rows in `fedis.live_changes` have a null `batch_position`. Since
+publication requires only local writes, `fedis.publish_live_batch()` claims
+the counter row and stamps up to 64 changes in one transaction without
+separate leases. Readers order committed rows by `(batch_position,id)`.
+The worker signals `jobs::LIVE_READY` and sends an empty `NOTIFY fedis_live`
+after a successful publication.
+
 ## Mastodon 5 client contract
 
 Advertise `configuration.urls.streaming` through [instance discovery](https://docs.joinmastodon.org/methods/streaming/#hostname-discovery).

@@ -189,6 +189,32 @@ async fn backoff(stop: &mut watch::Receiver<bool>, delay: &mut u64) {
     *delay = (*delay * 2).min(1000);
 }
 
+// One local reader per process. Missed signals are recovered by polling.
+pub(crate) static LIVE_READY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+async fn publish_live_batch(pool: &PgPool, domain: &str) -> Result<bool, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    crate::database::check_session(&mut conn, domain)
+        .await
+        .map_err(|e| sqlx::Error::Protocol(e.into()))?;
+    // Autocommit must finish before either wakeup. A failed NOTIFY cannot
+    // undo the batch or require another publication.
+    let published: bool = sqlx::query_scalar("SELECT fedis.publish_live_batch()")
+        .fetch_one(&mut *conn)
+        .await?;
+    if published {
+        LIVE_READY.notify_one();
+        if sqlx::query("NOTIFY fedis_live")
+            .execute(&mut *conn)
+            .await
+            .is_err()
+        {
+            eprintln!("live notification failed");
+        }
+    }
+    Ok(published)
+}
+
 async fn run_queues<F: Future<Output = ()> + Send + 'static>(
     pool: PgPool,
     domain: String,
@@ -214,6 +240,14 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
                 .map_err(|_| "worker task failed")?;
             continue;
         }
+        // Spend at most one free slot on a short, lease-free live batch
+        // before rotating through the leased queues.
+        let published = publish_live_batch(&pool, &domain)
+            .await
+            .unwrap_or_else(|_| {
+                eprintln!("live publication failed");
+                false
+            });
         let mut kind = queues[0];
         let mut jobs = claim(&pool, &domain, kind, free).await;
         for next in &queues[1..] {
@@ -246,6 +280,10 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
                         }
                     });
                 }
+                continue;
+            }
+            Ok(_) if published => {
+                delay = 100;
                 continue;
             }
             Err(_) => eprintln!("job claim failed"),
