@@ -262,6 +262,44 @@ For a full point-in-time recovery, use the following order.
    file and pending delivery. Verify backups on the new timeline. Enable
    client traffic and then outbound workers with bounded concurrency.
 
+### Fedis rollback drill
+
+Run `cargo build --locked` and [`python3 -B tests/rollback.py`](../tests/rollback.py)
+from the repository root with Docker. The drill migrates a disposable
+PostgreSQL 19 instance and takes a verified base backup. The only writer
+records a restore point before a bad profile edit. It then deletes a public
+post, revokes the owner's grant, reserves another actor and status, and
+removes a manager. It saves [later records](../tests/rollback/export.sql)
+outside the restored database. The harness keeps the file checksums and
+last acknowledged WAL position separately and removes the source.
+
+Three restores reached the named point on timeline 1. Each had networking
+disabled, no TCP listener, no Fedis logins and no workers. In a read-only
+probe with runtime privileges the grant worked, the manager had access,
+the Note was public and a leased Create was still deliverable.
+
+- A checksummed export ending before the membership removal left WAL replay
+  paused and runtime login disabled. A truncated tombstone file in the
+  complete export stopped reopening independently.
+- With complete records, [reconciliation](../tests/rollback/reconcile.sql)
+  disabled both logins pending recovery, invalidated sessions, grants, codes,
+  recovery proofs and push subscriptions, removed the manager and reset
+  streaming history. It kept the later actor reservation and both tombstones,
+  fenced the old lease and expanded the Delete. [Checks](../tests/rollback/check.sql)
+  compared the queue to the later destination and activity URI and forced
+  an ID collision. A new base backup passed `pg_verifybackup`.
+- Only then could a local `fedis_runtime` client connect over a Unix socket.
+  Stale access and lease completion failed. A second connection claimed
+  just the Delete and rolled back. All three runs kept the original one
+  charged attempt and zero sends.
+
+These are synthetic SQL probes on one host. The fixture has one destination,
+no media, signing keys, other credentials or external caches and no ambiguous
+delivery. The harness knows every writer and which records cover this incident.
+Matching checksums alone cannot establish that coverage. Keep the instance
+offline without a trusted end point and a complete account of later changes.
+The fixture SQL is specific to these rows. No HTTP or transport process runs.
+
 ## Health and alerts
 
 Keep HTTP `GET /health` local. `GET /ready` checks the runtime identity,
@@ -330,6 +368,6 @@ Three fresh PostgreSQL 19.0 runs completed the same sequence.
 
 This tests a controlled switchover and recovery in one isolated container.
 The history is known, the media sample is synthetic and storage is in RAM.
-Next, fail a host during concurrent writes, lose a standby, interrupt object
-backups and rehearse a restore with an unknown gap. Measure on representative
-hardware with the actual Fedis roles before committing to recovery times.
+See the [primary outage](#primary-outage-drill), [backup](#recovery-set-drill)
+and [Fedis rollback](#fedis-rollback-drill) drills for additional failure
+cases. Measure on representative hardware before committing to recovery times.

@@ -25,7 +25,7 @@ def wait(check):
 
 
 class Node:
-    def __init__(self, stack, shared, name):
+    def __init__(self, stack, shared, name, *, isolated=False):
         self.socket = f"/shared/{name}"
         self.id = docker(
             "run",
@@ -33,8 +33,7 @@ class Node:
             "--memory=1g",
             "--cpus=2",
             "--tmpfs=/var/lib/postgresql:size=512m",
-            "-p",
-            "127.0.0.1::5432",
+            *(["--network=none"] if isolated else ["-p", "127.0.0.1::5432"]),
             "-v",
             shared + ":/shared",
             "-e",
