@@ -1,3 +1,4 @@
+mod authorize;
 pub mod config;
 pub mod database;
 mod passkey;
@@ -144,6 +145,7 @@ pub async fn serve_with_factors(
             "/team",
             axum::routing::post(team::handle).layer(axum::extract::DefaultBodyLimit::max(2048)),
         )
+        .route("/oauth/authorize", get(authorize::begin).head(reject))
         .route("/session", get(session::show).head(reject))
         .route(
             "/logout",

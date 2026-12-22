@@ -367,7 +367,9 @@ async fn validates_before_listening_and_on_each_readiness_probe() {
     );
 
     let history = || {
-        sqlx::query_scalar::<_, String>("SELECT row_to_json(m)::text FROM fedis._sqlx_migrations m")
+        sqlx::query_scalar::<_, String>(
+            "SELECT row_to_json(m)::text FROM fedis._sqlx_migrations m ORDER BY version",
+        )
     };
     let before = history().fetch_all(&mut admin).await.unwrap();
     let server = serving(&primary, domain);
@@ -771,4 +773,181 @@ async fn app_tokens() {
     verify("apps", &sibling_auth, 401);
     let start = restarted.terminate();
     restarted.assert_drained(start, &mut admin).await;
+}
+
+fn authorize(query: &str, cookie: &str, status: u16) -> (String, serde_json::Value) {
+    let mut socket = TcpStream::connect(HTTP).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    write!(socket,"GET /oauth/authorize?{query} HTTP/1.1\r\nHost: one.test\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n").unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(
+        headers.starts_with(&format!("HTTP/1.1 {status} ")),
+        "{headers} {body}"
+    );
+    assert!(!headers.to_ascii_lowercase().contains("location:"));
+    assert!(headers.contains("cache-control: no-store"));
+    assert!(!body.contains("tab-"));
+    let cookie = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("set-cookie: "))
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap();
+    (cookie.to_owned(), serde_json::from_str(body).unwrap())
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn authorization_tabs() {
+    use sha2::{Digest, Sha256};
+    let _port = HTTP_PORT.lock().await;
+    let cluster = Cluster::for_binary();
+    let mut admin = provision(&cluster).await;
+    migrate(&cluster.primary().username("fedis_migrator"), "one.test")
+        .await
+        .unwrap();
+    let server = serving(&cluster.address(5432), "one.test");
+    let app = |callback: &str| {
+        let body = serde_json::json!({
+            "client_name":"demo", "redirect_uris":callback, "scopes":"read profile"
+        });
+        register("application/json", &body.to_string(), 200)["client_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let a = app("https://a.test/end");
+    let b = app("urn:ietf:wg:oauth:2.0:oob");
+    let base = format!("response_type=code&client_id={a}&redirect_uri=https://a.test/end");
+    let other = format!("response_type=code&client_id={b}&redirect_uri=urn:ietf:wg:oauth:2.0:oob");
+    let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    let pkce = format!("&code_challenge={challenge}&code_challenge_method=S256");
+    for invalid in [
+        base.clone(),
+        other.clone(),
+        format!("{base}&code_challenge={challenge}"),
+        format!("{base}&code_challenge_method=S256"),
+        format!("{base}{}", pkce.replace("S256", "plain")),
+        format!("{base}{}", pkce.replace("cM", "cN")),
+        format!("{base}{}", pkce.replace(challenge, "short")),
+        format!("{base}/{pkce}"),
+        format!("{}{pkce}", base.replace("a.test", "A.test")),
+        format!("{base}{pkce}&prompt=create"),
+        format!("{base}{pkce}&invite_code=x"),
+        format!("{base}{pkce}&state=1&st%61te=2"),
+        format!("{base}{pkce}&state=%ff"),
+        format!("{}{pkce}", base.replace("=code", "=token")),
+    ] {
+        let (cookie, error) = authorize(&invalid, "", 400);
+        assert!(cookie.is_empty());
+        assert_eq!(error["error"], "invalid_request");
+    }
+    assert_eq!(
+        authorize(&format!("{base}{pkce}&scope=write"), "", 400).1["error"],
+        "invalid_scope"
+    );
+    let (cookie, first) = authorize(
+        &format!("{base}{pkce}&state=tab-%2B%26&prompt=login&scope=profile"),
+        "",
+        200,
+    );
+    let (set, second) = authorize(
+        &format!("{other}{pkce}&state=tab-2&force_login=true"),
+        &cookie,
+        200,
+    );
+    assert!(set.is_empty());
+    assert_ne!(first, second);
+    let id = cookie.strip_prefix("__Host-fedis=").unwrap();
+    let user = sqlx::query_scalar(
+        "INSERT INTO fedis.users(email,state) VALUES ('jo@one.test','active') RETURNING id",
+    )
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    let next = fedis::session::authenticate(
+        &mut admin,
+        id,
+        user,
+        fedis::session::Authentication::VerifiedPasskey,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for (response, client, state, display, scope, callback) in [
+        (first, a, "tab-+&", false, "profile", "https://a.test/end"),
+        (
+            second,
+            b.clone(),
+            "tab-2",
+            true,
+            "read",
+            "urn:ietf:wg:oauth:2.0:oob",
+        ),
+    ] {
+        let valid: bool = sqlx::query_scalar(
+            "SELECT client_id=$1 AND p.state=$2 AND p.display_only=$3
+                AND p.scopes=ARRAY[$4::text] AND p.callback=$5 AND p.require_login
+                AND p.session_digest=$6 AND p.s256=$7 AND p.expires_at>clock_timestamp()
+             FROM fedis.pending_authorizations p
+             JOIN fedis.oauth_applications a ON p.application_id=a.id
+             WHERE p.digest=$8",
+        )
+        .bind(client)
+        .bind(state)
+        .bind(display)
+        .bind(scope)
+        .bind(callback)
+        .bind(Sha256::digest(&next).as_slice())
+        .bind(
+            base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, challenge)
+                .unwrap(),
+        )
+        .bind(Sha256::digest(response["interaction"].as_str().unwrap()).as_slice())
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+        assert!(valid);
+    }
+    sqlx::query("SELECT fedis.logout($1)")
+        .bind(Sha256::digest(next).as_slice())
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.pending_authorizations")
+            .fetch_one(&mut admin)
+            .await
+            .unwrap(),
+        0
+    );
+    sqlx::query("SELECT fedis.enroll_client($1)")
+        .bind(b)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let (fresh, _) = authorize(&other, "", 200);
+    for _ in 1..16 {
+        authorize(&other, &fresh, 200);
+    }
+    authorize(&other, &fresh, 429);
+    sqlx::query("UPDATE fedis.pending_authorizations SET expires_at=clock_timestamp()")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    authorize(&other, &fresh, 200);
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT count(*)=1 AND bool_and(s256 IS NULL AND NOT require_login)
+         FROM fedis.pending_authorizations"
+        )
+        .fetch_one(&mut admin)
+        .await
+        .unwrap()
+    );
+    let start = server.terminate();
+    server.assert_drained(start, &mut admin).await;
 }
