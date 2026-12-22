@@ -10,7 +10,30 @@ struct Report {
     category: Option<String>,
     comment: String,
     forward: bool,
-    forward_to_domains: Vec<String>,
+    #[serde(deserialize_with = "domains")]
+    forward_to_domains: Option<Vec<String>>,
+}
+
+// Missing selects the origin. An explicit empty list selects nobody.
+// Reject null so a malformed choice never widens disclosure.
+fn domains<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Vec<String>>, D::Error> {
+    let mut names = Vec::<String>::deserialize(input)?;
+    if names.len() > 32 {
+        return Err(serde::de::Error::custom("too many domains"));
+    }
+    for name in &mut names {
+        let Ok(url::Host::Domain(host)) = url::Host::parse(name) else {
+            return Err(serde::de::Error::custom("invalid domain"));
+        };
+        let host = host.strip_suffix('.').unwrap_or(&host);
+        if !crate::config::canonical_host(host) {
+            return Err(serde::de::Error::custom("invalid domain"));
+        }
+        *name = host.to_owned();
+    }
+    names.sort_unstable();
+    names.dedup();
+    Ok(Some(names))
 }
 
 fn parse_report(media: &str, body: &[u8]) -> Option<Report> {
@@ -68,12 +91,7 @@ pub(crate) async fn create(
     let target = status_id(&input.account_id).ok_or_else(invalid)?;
     let statuses = ids(&input.status_ids).ok_or_else(invalid)?;
     let rules = ids(&input.rule_ids).ok_or_else(invalid)?;
-    // No forwarding or collection resources yet. Never silently omit evidence.
-    if input.forward
-        || !input.forward_to_domains.is_empty()
-        || input.comment.contains('\0')
-        || input.comment.chars().count() > 1000
-    {
+    if input.comment.contains('\0') || input.comment.chars().count() > 1000 {
         return Err(invalid());
     }
     if !input.collection_ids.is_empty() {
@@ -86,13 +104,15 @@ pub(crate) async fn create(
             .await
             .map_err(|_| unavailable())?;
         let (code, payload): (i32, Option<String>) =
-            sqlx::query_as("SELECT * FROM fedis.submit_report($1,$2,$3,$4,$5,$6)")
+            sqlx::query_as("SELECT * FROM fedis.submit_report($1,$2,$3,$4,$5,$6,$7,$8)")
                 .bind(profile.digest.as_slice())
                 .bind(target)
                 .bind(statuses)
                 .bind(input.comment)
                 .bind(input.category.as_deref().unwrap_or("other"))
                 .bind(rules)
+                .bind(input.forward)
+                .bind(input.forward_to_domains)
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(|_| unavailable())?;
