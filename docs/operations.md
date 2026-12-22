@@ -197,15 +197,52 @@ For a full point-in-time recovery, use the following order.
 
 ## Health and alerts
 
-**Proposal.** Keep liveness local to the process. Report readiness separately per role
-using schema compatibility, recovery state, database access and required
-storage. A single slow peer must not make the entire instance unready.
+Keep HTTP `GET /health` local. `GET /ready` checks the runtime identity,
+writable primary, migration history and domain within 950 ms. For both
+`serve` and `worker`, set `FEDIS_OBSERVE=1` to emit a JSON line under
+`fedis` on stderr at startup and 30 seconds after each sample. Collect
+privately. A missing sample for two minutes warrants investigation.
 
-Alert on failed or stale [WAL archiving](https://www.postgresql.org/docs/19/monitoring-stats.html),
-disk exhaustion, replication lag, media copy backlog, missing key versions,
-overdue restore tests, saturated pools, queue age and rising API errors.
-Measure end-to-end backup coverage with a periodic known write on quiet
-instances. Keep metrics free of bearer tokens, private URLs and post text.
+* `pool_size`, `pool_idle` and `pool_limit` precede the probe. Hold every
+  connection to test saturation. Alert after two full samples with zero
+  idle connections or immediately on a failed `database` check.
+* `api` mirrors the database check. `streaming` adds batch read permission.
+  Both appear only on `serve`. `worker` checks claims and live publication.
+  Configured `federation`, `push` and Linux x86-64 `media_jobs` check delivery
+  claims, push attempts and media input respectively. Treat false or
+  missing expected roles as degraded. Revoke batch read in a disposable
+  instance to isolate streaming. These are dependency probes. Verify actual
+  progress through queue ages, synthetic requests and socket reads.
+* On Linux x86-64 with configured storage, `media_list` opens the configured
+  store afresh and reads one cleanup page. Test by denying list access.
+  Alert on false and monitor write failures and space separately.
+
+Run [observe.sql](experiments/observe.sql) once per minute on the primary
+with a separate trusted collector. Use a read-only transaction, a short
+statement timeout (start with five seconds) and a fixed `pg_catalog` search
+path. It needs schema usage, SELECT on the referenced columns and access
+to replication statistics. Keep runtime grants unchanged. Count timeouts
+as missing data. Aggregates can scan large tables. Export only the result,
+never query errors. Keep labels to the fixed role keys above and the
+literal queue list in the query plus `other`. Absent queues are empty.
+Never label by peer, object, account, search, message or credential.
+
+Suggested initial alerts and isolated drills follow.
+
+| Signal | Trigger and exercise |
+| --- | --- |
+| Queue depth and overdue seconds | Stop workers. Alert on five minutes past earliest scheduled run or lease expiry. Depth includes delayed work. Check sustained growth in unbatched live changes too. |
+| Peers cooling | Fail two connections to one origin. Investigate sustained cooldowns separately from readiness. |
+| Replica count and maximum replay gap | Pause replay while writing. Alert on missing expected senders, unknown required replay positions or a growing byte gap over five samples. Compare to the recovery budget using measured write rates. |
+| Archive enabled, failures, last failure outstanding and age | Fail the archive command and switch WAL. Alert on disabled required archiving, any increase in failures, an outstanding failure or missing/stale success beyond the recovery budget. Track resets. |
+| Database and referenced media bytes | Fill a disposable volume. Compare trends with filesystem free bytes and bucket quota. Alert before remaining capacity falls below a day of peak growth. Include WAL and unreferenced objects in external measurements. |
+
+Archiver statistics cannot prove continuous coverage. Periodically commit a
+known write even on quiet instances, force segment completion in drills and
+verify every required segment and timeline history through replay to that
+write. Alert on gaps, media copy backlog beyond the recovery objective,
+missing key versions and overdue restore tests. Track rising API errors at
+the proxy by status class only.
 
 ## PostgreSQL 19 recovery drill
 

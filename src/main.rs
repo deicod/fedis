@@ -49,6 +49,7 @@ async fn serve(pool: sqlx::PgPool, domain: String, worker_only: bool) -> Result<
     let (stop, mut shutdown) = tokio::sync::watch::channel(false);
     let worker = fedis::run_worker(pool.clone(), domain.clone(), shutdown.clone());
     let http_pool = pool.clone();
+    let monitor = fedis::observe::monitor(pool.clone(), domain.clone(), worker_only);
     let server = async move {
         if let Some(listener) = listener {
             fedis::serve(listener, http_pool, domain, async move {
@@ -66,6 +67,7 @@ async fn serve(pool: sqlx::PgPool, domain: String, worker_only: bool) -> Result<
     tokio::pin!(services);
     tokio::select! {
         result = &mut services => return result,
+        () = monitor => unreachable!(),
         _ = terminate => {}
     }
 
