@@ -130,8 +130,12 @@ requires a user with either scope. Both use `fedis.account_page` for local accou
 Lookup requires an exact handle. Search ranks exact handles before handle
 and display name prefixes, then matches within discoverable bios. Ties
 use handle and ID. `following=true` requires an active relationship.
-The account representation is partial. Display names and bios default to
-empty and discovery to off until profile writers supply them.
+Directory results, including resolved accounts in v1 and v2, use the same
+public defaults as status authors. The account ID supplies `created_at`,
+which for a remote account records when Fedis first stored it. The summary
+returns empty strings for `avatar`, `avatar_static`, `header`, `header_static`
+and `note`, plus empty `fields` and `emojis` lists. It omits credential
+data and does not fetch profile images.
 
 `fedis.tag_page` returns normalized names from live public originals only.
 C ordering puts the exact prefix first. A missing `tag_reviews` row means

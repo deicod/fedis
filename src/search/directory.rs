@@ -6,9 +6,41 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{MethodRouter, get},
 };
+use chrono::{DateTime, SecondsFormat};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::Connection;
 use std::{sync::Arc, time::Duration};
+
+// Directory rows omit profile media and bios. Use the same public defaults
+// and local account timestamp as status authors, also for newly resolved hits.
+pub(super) fn complete_account(account: &mut Value) -> Option<()> {
+    let id = account["id"].as_str()?.parse::<i64>().ok()?;
+    let created = DateTime::from_timestamp_millis(id >> 16)?;
+    let fields = account.as_object_mut()?;
+    fields
+        .entry("created_at")
+        .or_insert_with(|| Value::String(created.to_rfc3339_opts(SecondsFormat::Millis, true)));
+    for key in ["avatar", "avatar_static", "header", "header_static", "note"] {
+        fields
+            .entry(key)
+            .or_insert_with(|| Value::String(String::new()));
+    }
+    for key in ["emojis", "fields"] {
+        fields
+            .entry(key)
+            .or_insert_with(|| Value::Array(Vec::new()));
+    }
+    Some(())
+}
+
+pub(super) fn account_page(payload: &str) -> Option<Value> {
+    let mut rows: Value = serde_json::from_str(payload).ok()?;
+    for account in rows.as_array_mut()? {
+        complete_account(account)?;
+    }
+    Some(rows)
+}
 
 pub(super) struct Page {
     pub(super) term: String,
@@ -127,8 +159,7 @@ pub(crate) fn route(
                         Status::from_u16(code as u16).unwrap_or(Status::SERVICE_UNAVAILABLE),
                     ));
                 };
-                let mut rows: serde_json::Value =
-                    serde_json::from_str(&payload).map_err(|_| unavailable())?;
+                let mut rows = account_page(&payload).ok_or_else(unavailable)?;
                 if page.resolve
                     && page.offset == 0
                     && super::resolution::candidate(&page.term, &instance.domain)

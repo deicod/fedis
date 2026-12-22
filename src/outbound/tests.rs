@@ -793,10 +793,13 @@ async fn remote_identity() {
     assert!(search("https://peer.test/missing").await.unwrap().is_none());
     assert!(transport.active.lock().unwrap().is_empty());
     for term in ["@JO@peer.test", first] {
-        assert_eq!(
-            search(term).await.unwrap().unwrap()["account"]["id"],
-            old.to_string()
-        );
+        let hit = search(term).await.unwrap().unwrap();
+        let account = &hit["account"];
+        assert_eq!(account["id"], old.to_string());
+        for field in ["avatar", "header", "note", "created_at"] {
+            assert!(account[field].is_string(), "{field}");
+        }
+        assert!(account.get("source").is_none());
     }
     let post = "https://peer.test/post";
     put(

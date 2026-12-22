@@ -143,7 +143,7 @@ async fn local(
             .await
             .map_err(|_| BUSY)?;
     let rows = rows.ok_or_else(|| Status::from_u16(code as u16).unwrap_or(BUSY))?;
-    let accounts: Value = serde_json::from_str(&rows).map_err(|_| BUSY)?;
+    let accounts = directory::account_page(&rows).ok_or(BUSY)?;
     let mut hashtags = Vec::new();
     if req.wants("hashtags") {
         let tags: Vec<String> =

@@ -1,5 +1,20 @@
 use super::*;
 
+#[test]
+fn directory_accounts_use_public_defaults_and_preserve_existing_fields() {
+    let rows = directory::account_page(
+        r#"[{"id":"65537","display_name":"Sam"},{"id":"131072","avatar":"https://one.test/a"}]"#,
+    )
+    .unwrap();
+    assert_eq!(rows[0]["created_at"], "1970-01-01T00:00:00.001Z");
+    assert_eq!(rows[0]["display_name"], "Sam");
+    assert_eq!(rows[0]["avatar"], "");
+    assert_eq!(rows[1]["avatar"], "https://one.test/a");
+    assert_eq!(rows[1]["header"], "");
+    assert_eq!(rows[1]["note"], "");
+    assert!(directory::account_page(r#"[{"id":"bad"}]"#).is_none());
+}
+
 fn parse(q: &str) -> Result<Search, Error> {
     Search::parse(q, "Jo", "local.test", Some("Europe/Berlin"), 20, 0)
 }
