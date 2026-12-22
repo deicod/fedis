@@ -458,6 +458,45 @@ async fn finish_send(
 
 #[tokio::test]
 #[ignore = "requires Docker with postgres:19"]
+async fn cancel_content() -> Result<(), sqlx::Error> {
+    let (_cluster, mut admin, pool) = delivery_setup().await?;
+    sqlx::raw_sql(
+        "INSERT INTO fedis.deliveries(event,inbox)
+            SELECT event,'https://peer.test/'||n FROM fedis.outbound_creates,generate_series(1,65) n;"
+    ).execute(&mut admin).await?;
+    let old = reserve(&pool).await?.unwrap();
+    sqlx::raw_sql(
+        "UPDATE fedis.posts SET deleted_at=now(),version=2,url=NULL,published_at=NULL,
+            received_at=NULL,source_text=NULL,content_html=NULL,spoiler_text=NULL,
+            sensitive=NULL,audience=NULL;
+         SELECT fedis.record_post_event(id) FROM fedis.posts;",
+    )
+    .execute(&mut admin)
+    .await?;
+    for _ in 0..2 {
+        let job = claim(&pool, "one.test", "expand", 1).await?.pop().unwrap();
+        assert!(
+            job.finish(&pool, "one.test", async |tx| expand(&job, tx).await)
+                .await?
+        );
+    }
+    assert!(claim(&pool, "one.test", "expand", 1).await?.is_empty());
+    assert!(finish_send(&pool, old, "temporary", 0).await?);
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT count(*) FILTER (WHERE event IS NOT NULL AND outcome='permanent'),
+                count(*) FILTER (WHERE retirement IS NOT NULL AND outcome='pending')
+         FROM fedis.deliveries"
+        )
+        .fetch_one(&mut admin)
+        .await?,
+        (65, 65)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
 async fn origin_scheduling() -> Result<(), sqlx::Error> {
     let (_cluster, mut admin, pool) = delivery_setup().await?;
     sqlx::raw_sql(

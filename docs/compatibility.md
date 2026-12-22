@@ -377,6 +377,15 @@ Carol received 404 for both, as did Bob after unfollowing. In a separate
 direct Note, an HTML mention of Carol granted her no access. This tests
 import and REST reads. Live signed exchange remains open.
 
+#### M5-20 Fedis deletion on the reference reader
+
+On the Fedis `a49a934` base with M5-20, the M5-17 command also captured
+a signed Delete sent to the same shared inbox after an edit and unfollow.
+The isolated Mastodon v5.0.4 processing worker applied that body to the
+imported Create. The status was gone, Bob's home feed was empty and
+Mastodon retained a tombstone for Alice and the exact Note URI. The test
+checks the Update separately on Fedis. Live HTTP exchange remains open.
+
 ### Outgoing HTTP signatures
 
 On the Fedis `cfb9cd7` base with M5-08a, run

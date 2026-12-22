@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The followers_create Rust test provides captured Accept and Create bodies.
+# The followers_create Rust test provides captured Accept, Create and Delete bodies.
 set -euo pipefail
 image=ghcr.io/mastodon/mastodon:v5.0.4@sha256:43636fa58e4a441c44ad99aa2366de73f970b01517c69f1a32f8664d9067b526
 label=fedis.create=$(openssl rand -hex 12)
@@ -63,7 +63,7 @@ uri = 'https://local.test/users/alice'
 alice = Account.create!(username: 'alice', domain: 'local.test', protocol: :activitypub,
                         locked: true, uri: uri, inbox_url: "#{uri}/inbox", followers_url: "#{uri}/followers")
 FollowRequest.create!(account: bob, target_account: alice, uri: 'https://peer.test/f/1')
-accept, create = File.readlines('/tmp/activities')
+accept, create, deletion = File.readlines('/tmp/activities')
 worker = ActivityPub::ProcessingWorker.new
 worker.perform(alice.id, accept, bob.id)
 raise unless bob.reload.following?(alice)
@@ -79,5 +79,8 @@ end
 raise unless HomeFeed.new(bob).get(20).to_a == [post] && StatusPolicy.new(bob, post).show?
 raise unless HomeFeed.new(carol).get(20).empty? && !StatusPolicy.new(carol, post).show?
 puts 'Mastodon reader verified a single private post for Bob and no access for Carol'
+worker.perform(alice.id, deletion)
+raise if Status.exists?(uri: post.uri) || HomeFeed.new(bob).get(20).any?
+raise unless Tombstone.exists?(uri: post.uri, account: alice)
 RUBY
 SETUP
