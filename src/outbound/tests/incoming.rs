@@ -1908,7 +1908,7 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
     .unwrap();
     assert_eq!(image.headers()[header::CONTENT_TYPE], "image/png");
     let public = "https://www.w3.org/ns/activitystreams#Public";
-    let note = |n: i32, to: &str| {
+    let note = |n: i64, to: &str| {
         json!({"id":format!("{ACTOR}/statuses/{n}/activity"),"type":"Create","actor":ACTOR,
         "to":[to],"cc":[format!("{ACTOR}/followers")],"object":{"type":"Note","attributedTo":ACTOR,
         "id":format!("{ACTOR}/statuses/{n}"),"to":[to],"cc":[format!("{ACTOR}/followers")],
@@ -2133,14 +2133,63 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
     sqlx::query("INSERT INTO fedis.local_blocks SELECT a.id,i.id FROM fedis.accounts a CROSS JOIN fedis.account_ids i WHERE a.kind='local' AND i.actor_uri=$1")
         .bind(owner).execute(&mut admin).await?;
     assert_eq!(timeline("", true).await.as_array().unwrap().len(), 2);
+    // A cached boost whose original is now blocked must not stop loading.
+    sqlx::query("DELETE FROM fedis.profile_history")
+        .execute(&mut admin)
+        .await?;
+    let mut hidden = page("page=true", json!([event]));
+    hidden["next"] = json!(format!("{ACTOR}/outbox?max_id=13&page=true"));
+    put("/users/bob/outbox?page=true", ap, hidden);
+    put(
+        "/users/bob/outbox?max_id=13&page=true",
+        ap,
+        page("page=true&max_id=13", json!([note(11, public)])),
+    );
+    let visible = timeline("", true).await;
+    assert!(
+        visible
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["uri"] == format!("{ACTOR}/statuses/11"))
+    );
+
+    // Pre-upgrade delivery truncated .900 to .000 in the local ID. Both
+    // kinds of older outbox entry must still fit below that exact max_id.
+    let day = base + 3 * 86_400_000;
+    let anchor = (day << 16) | 2;
+    let cursor = (day + 900) << 16;
+    sqlx::query("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,content_html,audience)
+        VALUES($1,$2,$3,$3,'2026-01-04T00:00:00Z',now(),'Legacy','public')")
+        .bind(anchor).bind(id).bind(format!("{ACTOR}/statuses/{cursor}")).execute(&mut admin).await?;
+    let earlier = (day + 800) << 16;
+    let mut entry = note(earlier, public);
+    entry["object"]["published"] = json!("2026-01-04T00:00:00Z");
+    let mut share = announce(19);
+    share["id"] = json!(format!("{ACTOR}/statuses/{}/activity", (day + 700) << 16));
+    share["published"] = json!("2026-01-04T00:00:00Z");
+    share["object"] = result[0]["uri"].clone();
+    put(
+        &format!("/users/bob/outbox?max_id={cursor}&page=true"),
+        ap,
+        page(&format!("page=true&max_id={cursor}"), json!([entry, share])),
+    );
+    let history = timeline(&format!("max_id={anchor}&limit=2"), true).await;
+    assert_eq!(history[0]["uri"], format!("{ACTOR}/statuses/{earlier}"));
+    assert_eq!(history[1]["uri"], share["id"]);
+    // Only the simulated live delivery can enqueue a change or an alert.
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.live_changes")
-            .fetch_one(&mut admin)
-            .await?,
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM fedis.live_changes WHERE post_id IS DISTINCT FROM $1"
+        )
+        .bind(anchor)
+        .fetch_one(&mut admin)
+        .await?,
         0
     );
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.jobs WHERE kind='remote_alert'")
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.jobs WHERE kind='remote_alert' AND work_id IS DISTINCT FROM $1")
+            .bind(anchor)
             .fetch_one(&mut admin)
             .await?,
         0

@@ -1,6 +1,6 @@
 -- Mastodon serializes published with second precision. Recover only the
 -- milliseconds within that same second from the status URI. Keep the
--- published value, signed document, local suffix and existing IDs intact.
+-- published value, signed document and existing IDs intact.
 CREATE FUNCTION fedis.profile_millis(uri text, fallback bigint, received timestamptz)
 RETURNS bigint LANGUAGE plpgsql IMMUTABLE STRICT SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
@@ -15,18 +15,50 @@ END
 $$;
 REVOKE ALL ON FUNCTION fedis.profile_millis(text,bigint,timestamptz) FROM PUBLIC;
 
--- Specialize only the outbox receipt in the existing Note importer.
--- Do not duplicate its replay, visibility or ID collision handling.
+-- Inbox and outbox delivery must use the same ordering for both kinds
+-- of status. Old inbox IDs can still have a whole-second timestamp even
+-- when the source ID contains milliseconds. Leave them in place and cap
+-- older IDs below them so the client's exclusive max_id remains valid.
+CREATE FUNCTION fedis.remote_post_id(owner_id bigint, uri text, stamp bigint, received timestamptz, attempt integer)
+RETURNS bigint LANGUAGE plpgsql VOLATILE STRICT SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    milliseconds bigint := fedis.profile_millis(uri,stamp,received);
+    candidate bigint := (milliseconds << 16) | (nextval('fedis.status_suffix') & 65535);
+    source_id bigint := substring(uri FROM '/statuses/([1-9][0-9]{0,17})(?:/activity)?$')::bigint;
+    boundary bigint;
+BEGIN
+    IF source_id IS NULL OR source_id >> 16 <> milliseconds THEN RETURN candidate; END IF;
+    -- Use posts_by_author over just this second and one millisecond of
+    -- spill space. Leave room between older entries fetched out of order
+    -- (64 suffix slots per millisecond fit in one local millisecond).
+    SELECT min(p.id - (((p.remote_id >> 16) - milliseconds) << 6)) INTO boundary
+    FROM (
+        SELECT id, substring(object_uri FROM '/statuses/([1-9][0-9]{0,17})(?:/activity)?$')::bigint AS remote_id
+        FROM fedis.posts
+        WHERE author_id=owner_id AND deleted_at IS NULL
+          AND id BETWEEN ((milliseconds - milliseconds%1000 - 1) << 16) AND candidate
+    ) p
+    WHERE p.remote_id>source_id AND (p.remote_id >> 16)/1000=milliseconds/1000;
+    RETURN least(candidate,boundary-attempt);
+END
+$$;
+REVOKE ALL ON FUNCTION fedis.remote_post_id(bigint,text,bigint,timestamptz,integer) FROM PUBLIC;
+
+-- Keep the existing importers' authorization, replay and collision loops.
 DO $$
 DECLARE
     definition text := pg_get_functiondef('fedis.import_create(bigint)'::regprocedure);
-    marker constant text := 'milliseconds := floor(extract(epoch FROM published)*1000);';
+    note_id constant text := $pattern$(milliseconds << 16) | (nextval('fedis.status_suffix') & 65535)$pattern$;
+    boost_id constant text := $pattern$(floor(extract(epoch FROM published)*1000)::bigint << 16)
+                     | (nextval('fedis.status_suffix') & 65535)$pattern$;
 BEGIN
-    IF strpos(definition,marker)=0 THEN RAISE EXCEPTION 'unknown Note importer'; END IF;
-    EXECUTE replace(definition,marker,marker || $patch$
-        IF receipt.key_id='outbox' THEN
-            milliseconds := fedis.profile_millis(note_uri,milliseconds,receipt.received_at);
-        END IF;$patch$);
+    IF strpos(definition,note_id)=0 THEN RAISE EXCEPTION 'unknown Note importer'; END IF;
+    EXECUTE replace(definition,note_id,
+        'fedis.remote_post_id(author,note_uri,milliseconds,receipt.received_at,attempt)');
+    definition := pg_get_functiondef('fedis.record_reaction(bigint)'::regprocedure);
+    IF strpos(definition,boost_id)=0 THEN RAISE EXCEPTION 'unknown Announce importer'; END IF;
+    EXECUTE replace(definition,boost_id,
+        'fedis.remote_post_id(src,activity_uri,floor(extract(epoch FROM published)*1000)::bigint,receipt.received_at,attempt)');
 END
 $$;
 
@@ -105,8 +137,10 @@ BEGIN
     IF stamp IS NULL OR stamp<timestamptz 'epoch' + interval '1 millisecond'
         OR stamp>clock_timestamp()+interval '5 minutes' THEN RETURN NULL; END IF;
     PERFORM pg_advisory_xact_lock(hashtextextended(activity,47));
-    IF EXISTS (SELECT FROM fedis.posts p WHERE p.object_uri=activity AND p.author_id=target
-               AND p.deleted_at IS NULL AND p.boost_of_id IS NOT NULL) THEN RETURN 'stored'; END IF;
+    IF EXISTS (SELECT FROM fedis.posts p
+               JOIN fedis.visible_posts(ARRAY[p.id],digest,'read:statuses') v ON v.post_id=p.id
+               WHERE p.object_uri=activity AND p.author_id=target AND p.audience='public'
+               AND p.boost_of_id IS NOT NULL AND NOT v.blocked) THEN RETURN 'stored'; END IF;
     IF EXISTS (SELECT FROM fedis.incoming_activities a WHERE a.uri=activity)
         OR EXISTS (SELECT FROM fedis.incoming_notes n WHERE n.uri=activity)
         OR EXISTS (SELECT FROM fedis.posts p WHERE p.object_uri=activity)
@@ -137,10 +171,9 @@ BEGIN
     INSERT INTO fedis.incoming_activities VALUES(activity,NULL,sha256(convert_to(doc::text,'UTF8')))
         ON CONFLICT DO NOTHING;
     IF NOT FOUND THEN RETURN NULL; END IF;
-    milliseconds := fedis.profile_millis(activity,floor(extract(epoch FROM stamp)*1000)::bigint,clock_timestamp());
+    milliseconds := floor(extract(epoch FROM stamp)*1000);
     FOR attempt IN 1..16 LOOP
-        candidate := (milliseconds << 16)
-                     | (nextval('fedis.status_suffix') & 65535);
+        candidate := fedis.remote_post_id(target,activity,milliseconds,clock_timestamp(),attempt);
         INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
                                 content_html,audience,boost_of_id)
         VALUES(candidate,target,activity,activity,stamp,clock_timestamp(),'','public',original.id)
