@@ -38,6 +38,7 @@ permit [passkey replacement](#m3-17-account-recovery).
 | Transition | Required proof | Result and invalidation |
 | --- | --- | --- |
 | Provision | Local `fedis_operator` database login | Atomically create a pending user with unique email, profile and owner membership. Record the operator and time. No usable rights or grants. |
+| [Public signup](administration.md#public-signup) | Opt-in instance, anonymous browser session, emailed confirmation and verified discoverable passkey | Create the user and owner membership only on successful registration. Consume the proof and require a separate sign-in. |
 | First enrollment | Operator handoff secret plus confirmation from the provisioned mailbox, then registration of a user-verified passkey | Bind both proofs to that pending user and one protected browser interaction. Activate and consume both atomically with registration. End the interaction and require a new login. |
 | Normal login | Passkey with user verification, or email and password followed by registered TOTP or security key | Rotate into an authenticated session with live membership rights. Password alone creates only a pending challenge. Consume pending state on completion. |
 | Add a method | Repeat a complete login in this session within five minutes of the change | Rotate on reauthentication. Enable a password only with a confirmed second factor. Verify possession of each new factor. Keep other sessions and grants. |
@@ -329,7 +330,7 @@ consent. The app directs the user there and receives an authorization code.
 | `GET /.well-known/oauth-authorization-server` | Publish verified [metadata](https://docs.joinmastodon.org/methods/oauth/#authorization-server-metadata), including `app_registration_endpoint`, scopes, S256 and supported prompts. |
 | `POST /api/v1/apps` | Register [one or more callbacks](https://docs.joinmastodon.org/methods/apps/#create). Accept both newline-separated and array forms. Return the client secret on creation. |
 | `GET /api/v1/apps/verify_credentials` | Accept [app and user tokens](https://docs.joinmastodon.org/methods/apps/#verify_credentials). Return app details without the secret. |
-| `GET /oauth/authorize` | M3 honors login and forced reauthentication. Reject creation and signup invitations. Reference [`prompt=login`, `prompt=create`, invitations and `force_login`](https://docs.joinmastodon.org/methods/oauth/#authorize). Return the caller's `state` on approval or denial. |
+| `GET /oauth/authorize` | Honor login and forced reauthentication. Accept creation only with public signup and S256. Reject invitations. Reference [`prompt=login`, `prompt=create`, invitations and `force_login`](https://docs.joinmastodon.org/methods/oauth/#authorize). Return the caller's `state` on approval or denial. |
 | `POST /oauth/token` | Support [`authorization_code` and `client_credentials`](https://docs.joinmastodon.org/methods/oauth/#token) with [Basic or form authentication](https://github.com/mastodon/mastodon/blob/v5.0.4/app/presenters/oauth_metadata_presenter.rb#L64-L74). Preserve the code's approved scopes even if the request supplies others. |
 | `GET /api/v1/accounts/verify_credentials` | Return the selected profile, subject to [the endpoint's scopes and account state](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/api/v1/accounts/credentials_controller.rb#L3-L13). |
 | `GET` or `POST /oauth/userinfo` | Require `profile`. Return the [account's actor URI as `sub`](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/oauth_userinfo_serializer.rb#L6-L14). Keep the login and team roster private. |
@@ -366,8 +367,9 @@ token grants with Basic and form authentication. Advertise `read`,
 `follow` for local follow commands. Blocking accepts `write:blocks`, `write` or `follow`.
 Publishing accepts `write:statuses` or `write`. Authenticated status lookup
 accepts `read:statuses` or `read`. Clients can
-register applications, but account signup remains closed, including
-through OAuth (`registrations.oauth` is false).
+register applications regardless of signup settings. With public signup
+and mail delivery enabled, advertise the `create` prompt and set both
+`registrations.enabled` and `registrations.oauth` to true. Both default to false.
 
 ### Pending authorization requests
 
@@ -378,7 +380,10 @@ and `code_challenge_method=S256`. Only enrolled confidential clients may
 omit both. The query limit is 16 KiB. Duplicate fields, `invite_code`,
 unsupported prompts and invalid requests fail locally without a redirect.
 
-HTML browsers receive a 303 to `/oauth/consent/{handle}`. Other clients
+HTML browsers receive a 303 to `/oauth/consent/{handle}`. For `prompt=create`,
+require S256 even for confidential clients and append `?create=1` to show
+signup in a signed-out session. This view grants no access. Users who
+are already signed in must authenticate again. Other clients
 receive JSON containing only the opaque `interaction` handle. Callback
 query parameters named `code`, `state` or `error` are rejected to prevent
 ambiguous responses.

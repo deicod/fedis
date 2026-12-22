@@ -88,15 +88,19 @@ impl Mail {
                 },
             )
             .map_err(|_| BUSY)?;
-        sqlx::query("SELECT fedis.queue_mail($1,$2,$3,$4,$5)")
-            .bind(email)
-            .bind(kind)
-            .bind(digest)
-            .bind(browser)
-            .bind([nonce.as_slice(), &encrypted].concat())
-            .execute(db)
-            .await
-            .map_err(|_| BUSY)?;
+        sqlx::query(if kind == "signup" {
+            "SELECT fedis.queue_signup($1,$2,$3,$4,$5)"
+        } else {
+            "SELECT fedis.queue_mail($1,$2,$3,$4,$5)"
+        })
+        .bind(email)
+        .bind(kind)
+        .bind(digest)
+        .bind(browser)
+        .bind([nonce.as_slice(), &encrypted].concat())
+        .execute(db)
+        .await
+        .map_err(|_| BUSY)?;
         Ok(())
     }
 
@@ -118,7 +122,9 @@ impl Mail {
         }
         tx.commit().await.map_err(|_| BUSY)?;
         if deliver && let Self::Test(mail) = self {
-            if kind == "appeal" {
+            if kind == "signup" {
+                mail.deliver(format!("signup:{email}"), proof)
+            } else if kind == "appeal" {
                 mail.deliver_appeal(&email, proof)
             } else {
                 mail.deliver(email, proof)
@@ -213,6 +219,12 @@ impl Sender {
         );
         let proof = std::str::from_utf8(&clear).ok()?;
         let (subject, body) = match kind {
+            "signup" => (
+                "Create your Fedis account",
+                format!(
+                    "Enter this code in the same signup window on {domain} within 15 minutes. If you did not request an account, ignore this message. Never share the code.\r\n\r\n{proof}"
+                ),
+            ),
             "enroll" => (
                 "Confirm your mailbox",
                 format!(
@@ -250,11 +262,12 @@ impl Sender {
             .await
             .map_err(|e| sqlx::Error::Protocol(e.into()))?;
         let start = tokio::time::Instant::now();
-        let row: Option<Prepared> = sqlx::query_as("SELECT * FROM fedis.prepare_mail($1,$2)")
-            .bind(job.id)
-            .bind(job.generation)
-            .fetch_optional(&mut *conn)
-            .await?;
+        let row: Option<Prepared> =
+            sqlx::query_as("SELECT * FROM fedis.prepare_outgoing_mail($1,$2)")
+                .bind(job.id)
+                .bind(job.generation)
+                .fetch_optional(&mut *conn)
+                .await?;
         drop(conn);
         let Some((email, kind, digest, encrypted, ms)) = row else {
             return Ok(());
@@ -295,6 +308,9 @@ pub async fn cleanup(pool: &PgPool, domain: &str) -> Result<(), sqlx::Error> {
     database::check_session(&mut conn, domain)
         .await
         .map_err(|e| sqlx::Error::Protocol(e.into()))?;
+    sqlx::query("SELECT fedis.clean_signups()")
+        .execute(&mut *conn)
+        .await?;
     sqlx::query("SELECT fedis.clean_mail()")
         .execute(&mut *conn)
         .await?;

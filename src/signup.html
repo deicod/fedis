@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Create an account · Fedis</title>
+<style>
+  :root {color-scheme:light dark; font: 1rem/1.5 system-ui,sans-serif; --accent:#18574c; --paper:#fff; --ink:#16362f; --muted:#45615b; --line:#9badab; background:#edf4f1; color:var(--ink)}
+  @media (prefers-color-scheme:dark) {
+    :root {--accent:#94ead3; --paper:#162623; --ink:#eff9f6; --muted:#bfd1cc; --line:#678b83; background:#0f1b18}
+  }
+  body {margin:0; padding:clamp(1rem,6vh,5rem) 1rem}
+  main {max-width:26rem; margin:auto; padding:clamp(1.25rem,5vw,2.25rem); background:var(--paper); border-radius:1.25rem; box-shadow:0 6px 36px #1036290c}
+  h1 {font-size:1.8rem; line-height:1.2; margin:.6rem 0 1rem; letter-spacing:-.03em}
+  p,small {color:var(--muted)}
+  strong {color:var(--accent); overflow-wrap:anywhere}
+  label {display:block; font-weight:600; margin-top:1.2rem}
+  input,button {box-sizing:border-box; width:100%; padding:.8rem; border:1px solid var(--line); border-radius:.6rem; font:inherit}
+  input {margin:.3rem 0; background:var(--paper); color:inherit}
+  button {margin-top:1rem; font-weight:650; background:var(--accent); color:var(--paper); border:0; cursor:pointer}
+  button:disabled {opacity:.65; cursor:wait}
+  #status {margin-bottom:0}
+  #status:empty {display:none}
+</style>
+<script defer src="/enroll.js"></script>
+<main id="signup">
+  <strong id="host">Fedis</strong>
+  <h1>Create an account</h1>
+  <section id="setup">
+    <p>Confirm your email, then create a passkey on this device. Keep this window open.</p>
+    <label for="email">Email address</label>
+    <input id="email" type="email" autocomplete="email" maxlength="254" required>
+    <button id="signup-send">Send confirmation code</button>
+    <section id="verify" hidden>
+      <label for="confirmation">Email confirmation code</label>
+      <input id="confirmation" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" required>
+      <label for="username">Public username</label>
+      <input id="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="30" pattern="[a-z0-9_]{1,30}" aria-describedby="hint" required>
+      <small id="hint">Use lowercase letters, numbers or underscores. Up to 30 characters.</small>
+      <button id="signup-register">Create account with a passkey</button>
+    </section>
+  </section>
+  <p id="status" role="status"></p>
+  <button id="login" hidden>Sign in to review app access</button>
+  <noscript>Enable JavaScript to create a passkey.</noscript>
+</main>
+</html>

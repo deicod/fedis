@@ -39,7 +39,9 @@ Run `fedis serve` as `fedis_runtime` with the same domain on 127.0.0.1:8080.
 For a new instance with signup disabled, [configure SMTP and create the
 first administrator](docs/administration.md) with a separate operator login.
 The guide covers Docker Compose, browser passkey enrollment, user management
-and recovery if the last administrator loses access.
+and recovery if the last administrator loses access. You can then
+[open public signup](docs/administration.md#public-signup) with email
+confirmation and a passkey.
 
 ## Tagged releases
 

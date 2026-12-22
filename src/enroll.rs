@@ -3,10 +3,21 @@ use axum::{
     body::Bytes,
     extract::State,
     http::{HeaderMap, StatusCode, header},
-    response::{Html, IntoResponse},
+    response::{Html, IntoResponse, Response},
 };
 
+pub async fn signup(State(instance): State<Instance>) -> Result<Response, StatusCode> {
+    if !instance.signup_enabled().await {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(browser_page(include_str!("signup.html")).into_response())
+}
+
 pub async fn page() -> impl IntoResponse {
+    browser_page(include_str!("enroll.html"))
+}
+
+fn browser_page(html: &'static str) -> impl IntoResponse {
     (
         [
             (header::CACHE_CONTROL, "no-store"),
@@ -16,7 +27,7 @@ pub async fn page() -> impl IntoResponse {
                 "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
             ),
         ],
-        Html(include_str!("enroll.html")),
+        Html(html),
     )
 }
 

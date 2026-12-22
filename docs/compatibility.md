@@ -152,9 +152,10 @@ Remaining differences against the v5.0.4 serializers keep C01 partial.
 
 - [Instance](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/rest/instance_serializer.rb)
   lacks `source_url`, `usage`, `thumbnail`, `icon`, `languages`,
-  `wrapstodon`, `contact` and `rules` in Fedis. Registration is closed and
-  `registrations.oauth` is false. Fedis omits `approval_required`,
-  `reason_required`, `message`, `min_age` and `url`. [`configuration.urls.streaming`](streaming.md#server-sent-events-in-m6-12)
+  `wrapstodon`, `contact` and `rules` in Fedis. Registration defaults to closed.
+  [Public signup](administration.md#public-signup) enables OAuth registration
+  and adds `approval_required`, `reason_required` and `url`. Fedis omits
+  `message` and `min_age`. [`configuration.urls.streaming`](streaming.md#server-sent-events-in-m6-12)
   is present. Configured upload storage also enables
   [`configuration.media_attachments`](media.md#audio-processing).
   Fedis omits other URLs, `vapid`, `accounts`,
@@ -162,7 +163,7 @@ Remaining differences against the v5.0.4 serializers keep C01 partial.
   `limited_federation` and `collections`.
 - [OAuth](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/oauth_metadata_serializer.rb)
   lacks `service_documentation` in Fedis. The [advertised subset](authentication.md#authorization-server-discovery)
-  excludes the `create` prompt and scopes without implemented resources.
+  includes `create` only for open signup and excludes unimplemented scopes.
   Client credentials require operator enrollment.
 
 ### C02 app verification
