@@ -1877,6 +1877,107 @@ mod status_http {
 
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn android_status_response() {
+    use serde_json::json;
+    use status_http::read;
+
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, _]) = local_accounts().await;
+    grant(&mut admin, alice, 1, "write").await;
+    grant(&mut admin, alice, 2, "write:statuses").await;
+    sqlx::query(
+        "UPDATE fedis.user_tokens SET scopes=ARRAY['read','write'] WHERE scopes=ARRAY['write']",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+
+    let publish = |key: &str, body: serde_json::Value| {
+        let response = post_with_headers(
+            "/api/v1/statuses",
+            "application/json",
+            &body.to_string(),
+            &format!(
+                "Authorization: Bearer {:064x}\r\nIdempotency-Key: {key}\r\n",
+                1
+            ),
+        );
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 "), "{response}");
+        assert!(headers.contains("cache-control: no-store"));
+        serde_json::from_str::<serde_json::Value>(body).unwrap()
+    };
+    let post = publish(
+        "first",
+        json!({"status":"Hello & welcome\nhttps://one.test/","visibility":"public"}),
+    );
+    let id = post["id"].as_str().unwrap();
+    let account = &post["account"];
+    assert_eq!(account["id"], alice.to_string());
+    assert_eq!(account["username"], "alice");
+    assert_eq!(account["acct"], "alice");
+    assert_eq!(account["url"], "https://one.test/@alice");
+    for key in ["created_at", "display_name", "note", "avatar", "header"] {
+        assert!(account[key].is_string(), "{key}");
+    }
+    assert!(account.get("source").is_none());
+    assert_eq!(
+        post["uri"],
+        format!("https://one.test/users/alice/statuses/{id}")
+    );
+    assert!(post["created_at"].is_string());
+    assert_eq!(post["visibility"], "public");
+    assert_eq!(
+        post["content"],
+        "<p>Hello &amp; welcome<br>https://one.test/</p>"
+    );
+    assert_eq!(post["spoiler_text"], "");
+    for key in ["media_attachments", "mentions", "tags", "emojis"] {
+        assert_eq!(post[key], json!([]), "{key}");
+    }
+    assert_eq!(read(id, 1, 200), post);
+    assert_eq!(
+        publish("first", json!({"status":"changed","visibility":"private"})),
+        post
+    );
+
+    let dm = publish(
+        "dm",
+        json!({"status":"#Hello","visibility":"direct","recipient_ids":[bob.to_string()]}),
+    );
+    assert_eq!(dm["visibility"], "direct");
+    assert_eq!(dm["mentions"], json!([]));
+    assert_eq!(
+        dm["tags"],
+        json!([{"name":"hello","url":"https://one.test/tags/hello"}])
+    );
+    assert!(dm.get("recipient_ids").is_none());
+    // A write-only token cannot use a retry to read a previous post.
+    assert_eq!(
+        status_http::send("/api/v1/statuses", 2, "status=x&visibility=public", "dm"),
+        json!({"id":dm["id"]})
+    );
+    read(dm["id"].as_str().unwrap(), 2, 403);
+
+    sqlx::query("UPDATE fedis.user_tokens SET scopes=ARRAY['read:statuses','write:statuses'] WHERE scopes=ARRAY['write:statuses']")
+        .execute(&mut admin).await.unwrap();
+    let tags = (0..50)
+        .map(|n| format!("%23tag{n:02}"))
+        .collect::<Vec<_>>()
+        .join("+");
+    let tagged = status_http::send(
+        "/api/v1/statuses",
+        2,
+        &format!("status={tags}&visibility=private"),
+        "tags",
+    );
+    assert_eq!(tagged["account"]["id"], alice.to_string());
+    assert_eq!(tagged["tags"].as_array().unwrap().len(), 40);
+    assert_eq!(tagged["tags"][39]["name"], "tag39");
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
 async fn local_post_compatibility() {
     use status_http::{mutate, read, send};
     let _port = HTTP_PORT.lock().await;
@@ -2062,8 +2163,15 @@ async fn status_visibility() {
     assert_eq!(race[3]["content"], read(&id, 4, 200)["content"]);
     let post_id = id.parse::<i64>().unwrap();
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM fedis.jobs j JOIN fedis.post_events e ON j.work_id=e.id WHERE e.post_id=$1 AND j.kind IN ('home','notifications')").bind(post_id).fetch_one(&mut admin).await.unwrap(),8);
-    for _ in 4..64 {
-        edit(1, "status=more", 200);
+    // Reach the revision limit across two post quota windows.
+    for version in 4..64 {
+        if version == 32 {
+            sqlx::query("UPDATE fedis.abuse_counts SET expires_at=now()")
+                .execute(&mut admin)
+                .await
+                .unwrap();
+        }
+        edit(1, &format!("status=more{version}"), 200);
     }
     edit(1, "status=overflow", 422);
     assert_eq!(read(&history, 4, 200).as_array().unwrap().len(), 64);
@@ -5241,7 +5349,7 @@ async fn post_media_revisions() {
         post_with_headers(
             "/api/v1/statuses",
             "application/json",
-            r#"{"status":"one","visibility":"public","media_ids":["5"]}"#,
+            r#"{"status":"denied upload","visibility":"public","media_ids":["5"]}"#,
             &format!("Authorization: Bearer {:064x}\r\n", 3)
         )
         .starts_with("HTTP/1.1 403 ")

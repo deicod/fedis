@@ -58,11 +58,11 @@ pub(crate) struct Publication {
 
 pub(crate) async fn publish(
     instance: &crate::Instance,
-    digest: [u8; 32],
+    profile: &crate::verification::Profile,
     key: Option<&str>,
     post: Publication,
 ) -> Result<serde_json::Value, sqlx::Error> {
-    let expanded = post.poll.is_some() || post.attachments.is_some();
+    let digest = profile.digest.as_slice();
     let mut tx = instance.pool.begin().await?;
     crate::database::check_session(&mut tx, &instance.domain)
         .await
@@ -70,7 +70,7 @@ pub(crate) async fn publish(
     let id: i64 = sqlx::query_scalar(
         "SELECT fedis.publish($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::text::jsonb,$13::text::jsonb)",
     )
-    .bind(digest.as_slice())
+    .bind(digest)
     .bind(key)
     .bind(post.source)
     .bind(post.warning)
@@ -90,17 +90,22 @@ pub(crate) async fn publish(
     .bind(post.poll).bind(post.attachments)
     .fetch_one(&mut *tx)
     .await?;
-    let mut result = serde_json::json!({"id":id.to_string()});
-    if expanded
-        && let Some(row) = sqlx::query("SELECT * FROM fedis.status_lookup($1,$2)")
-            .bind(id)
-            .bind(digest.as_slice())
-            .fetch_optional(&mut *tx)
-            .await?
-        && let Some(status) = crate::statuses::render(&row, true, false)?
+    // A retry can refer to an earlier post with different content. Only
+    // expand it for readers, using the same access checks as GET.
+    let result = if profile
+        .scopes
+        .iter()
+        .any(|scope| matches!(scope.as_str(), "read" | "read:statuses"))
     {
-        result = status;
-    }
+        let row = sqlx::query("SELECT * FROM fedis.status_lookup($1,$2)")
+            .bind(id)
+            .bind(digest)
+            .fetch_one(&mut *tx)
+            .await?;
+        crate::statuses::render(&row, true, false)?.ok_or(sqlx::Error::RowNotFound)?
+    } else {
+        serde_json::json!({"id":id.to_string()})
+    };
     tx.commit().await?;
     Ok(result)
 }
