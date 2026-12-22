@@ -42,7 +42,9 @@ time to drain the backlog. A missed objective must never bypass access checks.
 Use ordinary roles without elevated privileges or membership in each other.
 Before migration 0003, including on an existing installation, run
 `CREATE ROLE fedis_operator NOLOGIN` once per cluster. Grant membership
-only to trusted local operator logins for [client enrollment](authentication.md#confidential-client-enrollment).
+only to trusted local operator logins for
+[administrator and user management](administration.md) and
+[client enrollment](authentication.md#confidential-client-enrollment).
 Membership applies across databases in the cluster, so keep unrelated
 instances in separate clusters.
 

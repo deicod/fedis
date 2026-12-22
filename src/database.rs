@@ -68,14 +68,45 @@ pub(crate) async fn check_session(
     connection: &mut PgConnection,
     domain: &str,
 ) -> Result<(), &'static str> {
+    check_role(connection, domain, false).await
+}
+
+pub async fn check_operator(
+    connection: &mut PgConnection,
+    domain: &str,
+) -> Result<(), &'static str> {
+    check_role(connection, domain, true).await
+}
+
+async fn check_role(
+    connection: &mut PgConnection,
+    domain: &str,
+    operator: bool,
+) -> Result<(), &'static str> {
     preflight(connection).await?;
+    if operator {
+        let authorized: bool = sqlx::query_scalar(
+            "SELECT current_user=session_user
+            AND session_user NOT IN ('fedis_runtime','fedis_migrator')
+            AND pg_has_role(session_user,'fedis_operator','USAGE')
+            AND NOT pg_has_role(session_user,'fedis_runtime','MEMBER')
+            AND NOT pg_has_role(session_user,'fedis_migrator','MEMBER')",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(|_| "operator check failed")?;
+        if !authorized {
+            return Err("admin requires a dedicated operator login");
+        }
+    }
 
     // Read history and binding in one snapshot, even during a release.
     let expected = migration::migrations();
     let versions: Vec<_> = expected.iter().map(|m| m.version).collect();
     let checksums: Vec<_> = expected.iter().map(|m| m.checksum.as_ref()).collect();
     let (runtime, compatible, stored): (bool, bool, Option<String>) = sqlx::query_as(
-        "SELECT current_user = 'fedis_runtime' AND session_user = 'fedis_runtime',
+        "SELECT current_user = 'fedis_runtime' AND session_user = 'fedis_runtime'
+                AND NOT pg_has_role(session_user,'fedis_operator','MEMBER'),
                 (SELECT coalesce(bool_and(success)
                         AND array_agg(version ORDER BY version) = $1
                         AND array_agg(checksum ORDER BY version) = $2, false)
@@ -87,7 +118,7 @@ pub(crate) async fn check_session(
     .fetch_one(connection)
     .await
     .map_err(|_| "PostgreSQL schema check failed")?;
-    if !runtime {
+    if !operator && !runtime {
         return Err("serve requires the fedis_runtime role");
     }
     if !compatible {

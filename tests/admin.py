@@ -1,0 +1,512 @@
+"""Linux release-image drill. Run with uv run --with playwright tests/admin.py IMAGE [--crash]."""
+
+import base64
+import email
+import email.policy
+import http.client
+import http.server
+import os
+import queue
+import re
+import secrets
+import socket
+import socketserver
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from contextlib import ExitStack
+from pathlib import Path
+
+from playwright.sync_api import expect, sync_playwright
+
+HOST = "127.0.0.1"
+received = queue.Queue()
+stages = queue.Queue()
+password = secrets.token_hex(16)
+
+
+class Receiver(socketserver.StreamRequestHandler):
+    def handle(self):
+        def reply(line):
+            self.wfile.write(line.encode() + b"\r\n")
+
+        mode = stages.get(timeout=10)
+        if mode == "outage":
+            received.put("outage")
+            return
+        reply("220 smtp.test")
+        authenticated = False
+        for line in self.rfile:
+            if line.startswith(b"EHLO "):
+                reply("250-smtp.test")
+                reply("250 AUTH PLAIN")
+            elif line.startswith(b"AUTH PLAIN "):
+                authenticated = (
+                    base64.b64decode(line.split()[2]) == b"\0test\0" + password.encode()
+                )
+                reply("235 ok" if authenticated else "535 denied")
+            elif line.startswith(b"QUIT"):
+                if mode == "accepted":
+                    received.put("accepted")
+                    self.rfile.read(1)
+                    return
+                reply("221 bye")
+                return
+            elif not authenticated:
+                reply("530 denied")
+            elif line.startswith(b"DATA"):
+                if mode == "leased":
+                    received.put("leased")
+                    self.rfile.read(1)
+                    return
+                reply("354 go")
+                lines = []
+                for part in self.rfile:
+                    if part == b".\r\n":
+                        break
+                    lines.append(part)
+                else:
+                    return
+                raw = b"".join(lines)
+                msg = email.message_from_bytes(raw, policy=email.policy.default)
+                assert msg["To"] == "alex@one.test"
+                if msg["Subject"] == "Passkey replaced":
+                    assert "Account recovered" in msg.get_content()
+                    proof = "notice"
+                else:
+                    proof = re.search(r"[0-9a-f]{64}", msg.get_content()).group()
+                received.put((msg["Message-ID"], proof))
+                reply(
+                    {"retry": "451 busy", "reject": "550 denied"}.get(
+                        mode, "250 accepted"
+                    )
+                )
+            else:
+                reply("250 ok")
+
+
+class Proxy(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        conn = http.client.HTTPConnection(HOST, self.server.app_port, timeout=5)
+        conn.request(
+            self.command,
+            self.path,
+            self.rfile.read(int(self.headers.get("content-length", 0))),
+            dict(self.headers),
+        )
+        res = conn.getresponse()
+        self.send_response(res.status)
+        for key, value in res.getheaders():
+            if key.lower() not in ("connection", "transfer-encoding"):
+                self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(res.read())
+        conn.close()
+
+    do_POST = do_GET
+
+
+def docker(*args, env=None, stdin=None, fail=False):
+    result = subprocess.run(
+        ["docker", *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        input=stdin,
+        env={**os.environ, **(env or {})},
+    )
+    if bool(result.returncode) != fail:
+        raise RuntimeError("unexpected Docker command result: " + args[0])
+    return result.stdout + result.stderr if args[0] == "logs" else result.stdout.strip()
+
+
+def wait_for(check):
+    for _ in range(100):
+        if check():
+            return
+        time.sleep(0.15)
+    raise RuntimeError("condition timed out")
+
+
+def drill(stack):
+    image = sys.argv[1]
+    work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+    ca = work / "ca.pem"
+
+    def openssl(*args):
+        subprocess.run(["openssl", *args], cwd=work, check=True, capture_output=True)
+
+    openssl(
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-subj",
+        "/CN=Test CA",
+        "-keyout",
+        "ca.key",
+        "-out",
+        "ca.pem",
+        "-days",
+        "1",
+    )
+    openssl(
+        "req",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-subj",
+        "/CN=smtp.test",
+        "-keyout",
+        "server.key",
+        "-out",
+        "server.csr",
+    )
+    (work / "san").write_text("subjectAltName=DNS:smtp.test,DNS:one.test\n")
+    openssl(
+        "x509",
+        "-req",
+        "-in",
+        "server.csr",
+        "-CA",
+        "ca.pem",
+        "-CAkey",
+        "ca.key",
+        "-extfile",
+        "san",
+        "-out",
+        "server.pem",
+        "-days",
+        "1",
+    )
+    ca.chmod(0o644)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(work / "server.pem", work / "server.key")
+    with socket.socket() as sock:
+        sock.bind((HOST, 0))
+        port = sock.getsockname()[1]
+    proxy = http.server.ThreadingHTTPServer((HOST, 0), Proxy)
+    proxy.app_port = port
+    smtp = socketserver.ThreadingTCPServer((HOST, 0), Receiver)
+    smtp.daemon_threads = True
+    for server in (proxy, smtp):
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        stack.callback(server.server_close)
+        stack.callback(server.shutdown)
+
+    db = docker(
+        "run",
+        "-d",
+        "--user",
+        "postgres",
+        "-p",
+        "127.0.0.1::5432",
+        "--tmpfs",
+        "/tmp:mode=1777,size=512m",
+        "-e",
+        "PGDATA=/tmp/primary",
+        "-e",
+        "PGHOST=/tmp",
+        "postgres:19",
+        "sleep",
+        "600",
+    )
+    stack.callback(docker, "rm", "-fv", db)
+    docker(
+        "exec",
+        db,
+        "bash",
+        "-ec",
+        """initdb --no-locale --encoding=UTF8 --auth-local=trust --auth-host=reject >/dev/null
+echo "host postgres fedis_migrator,fedis_runtime,operator all scram-sha-256" >> "$PGDATA/pg_hba.conf"
+pg_ctl -o "-k /tmp -h 0.0.0.0" -l /tmp/server.log -w start""",
+    )
+    address = docker("port", db, "5432")
+
+    def sql(statement):
+        return docker(
+            "exec",
+            "-i",
+            db,
+            "psql",
+            "-XqAt",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "postgres",
+            stdin=statement,
+        )
+
+    roles = {
+        role: secrets.token_hex(24)
+        for role in ["fedis_migrator", "fedis_runtime", "operator"]
+    }
+    sql(
+        "CREATE ROLE fedis_operator NOLOGIN;"
+        + "".join(
+            f"CREATE ROLE {role} LOGIN PASSWORD '{secret}';"
+            for role, secret in roles.items()
+        )
+        + "GRANT fedis_operator TO operator; CREATE SCHEMA fedis AUTHORIZATION fedis_migrator;"
+    )
+    config = {
+        "FEDIS_MAIL_KEY": secrets.token_hex(32),
+        "FEDIS_SMTP_FROM": "sender@one.test",
+        "FEDIS_SMTP_HOST": "smtp.test",
+        "FEDIS_SMTP_PORT": str(smtp.server_address[1]),
+        "FEDIS_SMTP_USER": "test",
+        "FEDIS_SMTP_PASSWORD": password,
+        "FEDIS_SMTP_CA": "/ca.pem",
+        "FEDIS_LISTEN_ADDR": f"{HOST}:{port}",
+    }
+    services = []
+
+    def run(*args, role="operator", fail=False):
+        env = {
+            "FEDIS_DOMAIN": "one.test",
+            "DATABASE_URL": f"postgres://{role}:{roles[role]}@{address}/postgres",
+        }
+        flags = ["--rm", "--log-driver=none"]
+        if args[0] in ("serve", "worker"):
+            env.update(config)
+            flags = [
+                "-d",
+                "--add-host",
+                "smtp.test:127.0.0.1",
+                "-v",
+                f"{ca}:/ca.pem:ro",
+            ]
+        return docker(
+            "run",
+            *flags,
+            "--network",
+            "host",
+            *(arg for name in env for arg in ("-e", name)),
+            image,
+            *args,
+            env=env,
+            fail=fail,
+        )
+
+    run("migrate", role="fedis_migrator")
+
+    def service(name):
+        container = run(name, role="fedis_runtime")
+        services.append(container)
+        stack.callback(docker, "rm", "-fv", container)
+        if name == "serve":
+
+            def ready():
+                with socket.socket() as sock:
+                    return sock.connect_ex((HOST, port)) == 0
+
+            wait_for(ready)
+        return container
+
+    create = ("admin", "create", "--username", "alex", "--email", "alex@one.test")
+    run(*create, role="fedis_runtime", fail=True)
+    handoff = run(*create).splitlines()[-1]
+    run(*create, fail=True)
+    assert "pending\talex\ttrue" in run("admin", "list")
+    print("Operator checks passed", flush=True)
+    web = service("serve")
+    playwright = stack.enter_context(sync_playwright())
+    browser = playwright.chromium.launch(
+        executable_path="/usr/bin/chromium",
+        args=[
+            "--no-proxy-server",
+            f"--host-resolver-rules=MAP one.test:443 127.0.0.1:{proxy.server_port}",
+        ],
+    )
+    stack.callback(browser.close)
+    page = browser.new_page(ignore_https_errors=True)
+    cdp = page.context.new_cdp_session(page)
+    cdp.send("WebAuthn.enable")
+    authenticator = cdp.send(
+        "WebAuthn.addVirtualAuthenticator",
+        {
+            "options": {
+                "protocol": "ctap2",
+                "transport": "internal",
+                "hasResidentKey": True,
+                "hasUserVerification": True,
+                "isUserVerified": True,
+                "automaticPresenceSimulation": True,
+            }
+        },
+    )
+    page.goto("https://one.test/enroll")
+    page.fill("#email", "alex@one.test")
+    page.fill("#handoff", handoff)
+
+    def send(status=204):
+        with page.expect_response("**/passkeys") as req:
+            page.click("#send")
+        assert req.value.status == status
+
+    count = "SELECT count(*) FROM fedis.mail_outbox"
+    if "--crash" in sys.argv:
+        # Leave time to kill after HTTP commit before any worker can claim.
+        sql(
+            "ALTER TABLE fedis.jobs ALTER COLUMN run_at SET DEFAULT clock_timestamp()+interval '2 seconds'"
+        )
+        stages.put("leased")
+        send()
+        docker("kill", web)
+        assert sql(count) == "1"
+        print("Restarting after commit", flush=True)
+        worker = service("worker")
+        assert received.get(timeout=75) == "leased"
+        docker("kill", worker)
+        assert sql(count) == "1"
+        # More stale handoffs than one batch. No HTTP traffic during the next lease wait.
+        sql("""INSERT INTO fedis.users(email,handoff_digest,handoff_expires_at)
+            SELECT n||'@one.test',sha256('expired'),now() FROM generate_series(1,80) n""")
+        print("Restarting during lease", flush=True)
+        stages.put("accepted")
+        web = service("serve")
+        first = received.get(timeout=75)
+        assert received.get(timeout=5) == "accepted"
+        docker("kill", web)
+        assert sql(count) == "1"
+        assert sql("SELECT count(handoff_digest) FROM fedis.users WHERE id>1") == "0"
+        print("Restarting after SMTP acceptance", flush=True)
+        stages.put("ok")
+        service("worker")
+        web = service("serve")
+    else:
+        sql("ALTER TABLE fedis.mail_outbox ADD CONSTRAINT unavailable CHECK (false)")
+        send(503)
+        sql("ALTER TABLE fedis.mail_outbox DROP CONSTRAINT unavailable")
+        assert sql("SELECT mail_digest IS NULL FROM fedis.users") == "t"
+        assert sql("SELECT count(*) FROM fedis.jobs WHERE kind='mail'") == "0"
+
+        stages.put("reject")
+        send()
+        old = received.get(timeout=10)
+        wait_for(lambda: sql(count) == "0")
+        assert sql("SELECT mail_digest IS NOT NULL FROM fedis.users WHERE id=1") == "t"
+        stages.put("outage")
+        send()
+        assert received.get(timeout=10) == "outage"
+        wait_for(
+            lambda: sql("SELECT run_at>now() FROM fedis.jobs WHERE kind='mail'") == "t"
+        )
+        handoff = run("admin", "reissue", "1").splitlines()[-1]
+        assert sql(count) == "0"
+        send()  # Superseded handoff
+        assert sql(count) == "0"
+        page.fill("#handoff", handoff)
+        page.fill("#confirmation", old[1])
+        with page.expect_response("**/passkeys") as req:
+            page.click("#register")
+        assert req.value.status == 403
+        stages.put("retry")
+        stages.put("ok")
+        send()
+        first = received.get(timeout=10)
+        service("worker")
+    assert sql(count) == "1"
+
+    def private():
+        dump = docker("exec", db, "pg_dump", "--data-only", "postgres")
+        logs = "".join(docker("logs", container) for container in services)
+        for value in (handoff, first[1], password, config["FEDIS_MAIL_KEY"]):
+            assert value not in dump + logs and value.encode().hex() not in dump
+
+    private()
+    assert received.get(timeout=75) == first
+    wait_for(lambda: sql(count) == "0")
+    assert sql("SELECT count(*) FROM fedis.jobs WHERE kind='mail'") == "0"
+    assert sql("SELECT mail_digest IS NOT NULL FROM fedis.users WHERE id=1") == "t"
+    print("Delivery recovery passed", flush=True)
+    page.fill("#confirmation", first[1])
+    page.click("#register")
+    expect(page.locator("#status")).to_contain_text("Passkey created")
+    assert (
+        sql("SELECT count(*) FROM fedis.browser_sessions WHERE user_id IS NOT NULL")
+        == "0"
+    )
+    page.click("#login")
+    expect(page.locator("#status")).to_contain_text("Signed in")
+    page.fill("#user", "1")
+    page.click("#inspect")
+    expect(page.locator("#result")).to_contain_text("instance_admin")
+    run("admin", "revoke", "1")
+    page.click("#inspect")
+    expect(page.locator("#status")).to_contain_text("unavailable")
+    run("admin", "grant", "1")
+    page.click("#inspect")
+    expect(page.locator("#status")).to_contain_text("unavailable")
+    page.click("#logout")
+    page.click("#login")
+    expect(page.locator("#status")).to_contain_text("Signed in")
+    page.fill("#user", "1")
+    page.click("#inspect")
+    expect(page.locator("#result")).to_contain_text("instance_admin")
+    if "--crash" not in sys.argv:
+        code = page.evaluate(
+            "async () => (await post({action:'codes'}, '/recovery')).codes[0]"
+        )
+        page.click("#logout")
+        expect(page.locator("#send")).to_be_visible()
+        stages.put("ok")
+        page.evaluate("() => post({action:'link',email:'alex@one.test'}, '/recovery')")
+        link = received.get(timeout=10)[1]
+        wait_for(lambda: sql(count) == "0")
+        # Simulate loss of the original authenticator.
+        cdp.send("WebAuthn.clearCredentials", authenticator)
+        stages.put("ok")
+        page.evaluate(
+            """async ([link,code]) => {
+            await post({action:'redeem',email:'alex@one.test',link,code}, '/recovery');
+            const registration=await post({action:'replace'});
+            const key=await navigator.credentials.create({
+                publicKey:PublicKeyCredential.parseCreationOptionsFromJSON(registration.publicKey)});
+            const confirm=await post({action:'finish',credential:key.toJSON()});
+            const assertion=await navigator.credentials.get({
+                publicKey:PublicKeyCredential.parseRequestOptionsFromJSON(confirm.publicKey)});
+            await post({action:'finish',credential:assertion.toJSON()});
+        }""",
+            [link, code],
+        )
+        assert received.get(timeout=10)[1] == "notice"
+        wait_for(lambda: sql(count) == "0")
+        print("Recovery and replacement notice passed", flush=True)
+    run("admin", "disable", "1")
+    assert "disabled" in run("admin", "list")
+    assert (
+        sql("SELECT count(*) FROM fedis.browser_sessions WHERE user_id IS NOT NULL")
+        == "0"
+    )
+    if "--crash" not in sys.argv:
+        sql("""INSERT INTO fedis.appeals(decision,account_id,action,deadline,retain_until)
+            SELECT 11,account_id,'disable',now()+interval '20 days',now()+interval '30 days'
+            FROM fedis.provisioning_history WHERE user_id=1;
+            INSERT INTO fedis.decision_inbox VALUES(1,11,NULL);""")
+        stages.put("ok")
+        page.evaluate("() => post({action:'link',email:'alex@one.test'}, '/appeals')")
+        appeal = received.get(timeout=10)[1]
+        wait_for(lambda: sql(count) == "0")
+        assert (
+            page.evaluate(
+                "async proof => (await post({action:'inbox',proof}, '/appeals'))[0].id",
+                appeal,
+            )
+            == "11"
+        )
+        print("Disabled account appeal passed", flush=True)
+    private()
+    print("Chromium enrollment, fresh login, audit, revocation and disablement passed")
+
+
+if __name__ == "__main__":
+    with ExitStack() as stack:
+        drill(stack)

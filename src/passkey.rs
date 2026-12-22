@@ -73,14 +73,14 @@ impl Attempts {
 #[derive(Clone)]
 pub(super) struct Service {
     rp: Webauthn,
-    mail: LocalMail,
+    mail: crate::mail::Mail,
     issuance: Attempts,
     starts: Attempts,
     assertions: Attempts,
 }
 
 impl Service {
-    pub(super) fn new(domain: &str, mail: LocalMail) -> io::Result<Self> {
+    pub(super) fn new(domain: &str, mail: crate::mail::Mail) -> io::Result<Self> {
         let invalid = || io::Error::other("invalid relying party");
         let origin = Url::parse(&format!("https://{domain}")).map_err(|_| invalid())?;
         let rp = WebauthnBuilder::new(domain, &origin)
@@ -158,10 +158,10 @@ pub(super) async fn handle(
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(|_| DENIED)?;
-            tx.commit().await.map_err(|_| UNAVAILABLE)?;
-            if deliver {
-                service.mail.deliver(email, proof);
-            }
+            service
+                .mail
+                .commit(tx, "enroll", email, proof, Some(&digest), deliver)
+                .await?;
             return Ok(DONE.into_response());
         }
         Request::Register {

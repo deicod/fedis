@@ -93,7 +93,7 @@ processes. Membership records and unrelated users' grants survive.
 
 **Deferred.** No password-only enrollment, standalone password reset,
 mail-only recovery, recovery address changes, staff bypass or public
-account creation in M3. Production mail, identity checks for users without
+account creation in M3. Identity checks for users without
 recovery proofs, reactivation and succession for a locked sole owner remain
 open product decisions.
 
@@ -156,7 +156,8 @@ origin's port 443 to a private ephemeral loopback TLS listener.
 
 Use `serve_with_mail` with a private `LocalMail` per isolated test. Only
 the harness can call `take(email)`. The ordinary server has no mailbox
-reader. No mail leaves the process. Provision the [pending owner](accounts.md#provisioning-synthetic-profiles)
+reader. It uses [encrypted queued SMTP](administration.md#mail-delivery) when
+configured. Provision the [pending owner](accounts.md#provisioning-synthetic-profiles)
 through the operator. To replace a lost or expired handoff call
 `database::accounts::reissue` with the operator connection and pending user ID.
 
@@ -169,6 +170,8 @@ form value from `GET /session`. Use a JSON `action` field.
    synthetic mailbox. Each proof lasts 15 minutes. Replacing either cancels
    pending enrollment. Replacing the handoff also cancels the confirmation.
 2. Send `register` with the same fields and `confirmation` from that mailbox.
+   This reserves the confirmation for a single ceremony. Request a new
+   confirmation after a failed or cancelled registration.
    Use the returned `publicKey` options for WebAuthn creation. Send `finish`
    with the JSON `credential` from the authenticator. Verified registration
    activates the user, consumes both proofs and ends the session atomically.
@@ -193,7 +196,8 @@ authenticator handle. Anonymous assertion starts have no login to limit.
 
 `tests/session/passkey.rs` exercises both HTTPS cookie jars with a software
 authenticator. The test adapter supplies resident credential discovery.
-Hardware authenticators and production mail have not been tested.
+The [release drill](administration.md#release-drill) adds Chromium and
+isolated SMTP. Physical authenticators and public relays remain untested.
 
 ### M3-09 passwords
 
@@ -312,7 +316,8 @@ revocation across profiles and a pending notice together. A failed
 verification consumes the challenge. A still-valid reservation can restart
 with `replace`. After commit the harness receives the notice via
 `LocalMail::take`. The pending flag is acknowledged against the new handle.
-The local test service has no background retry after a process interruption.
+The local test service has no background retry. In production the
+[mail job](jobs.md#mail-delivery) takes over the notice inside the replacement transaction.
 
 ## Mastodon 5 client contract
 

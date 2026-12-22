@@ -246,8 +246,14 @@ async fn exercise_passkeys(
         204,
     );
     let start = json!({"action":"register","email":email,"handoff":alex.handoff,"confirmation":mail.take(email).unwrap()});
-    let (_, unverified) = Device::register(clients.post(0, start.clone(), 200), false);
+    let (_, unverified) = Device::register(clients.post(0, start, 200), false);
     clients.finish(0, &unverified, 403);
+    clients.post(
+        0,
+        json!({"action":"mail","email":email,"handoff":alex.handoff}),
+        204,
+    );
+    let start = json!({"action":"register","email":email,"handoff":alex.handoff,"confirmation":mail.take(email).unwrap()});
     let (mut owner, response) = Device::register(clients.post(0, start.clone(), 200), true);
     clients.finish(1, &response, 403);
     clients.finish(0, &response, 204);
@@ -297,7 +303,8 @@ async fn exercise_passkeys(
         "action":"register", "email":"jo@fedis.test",
         "handoff":jo.handoff, "confirmation":mail.take("jo@fedis.test").unwrap()
     });
-    let (mut member, response) = Device::register(clients.post(1, start, 200), true);
+    let (mut member, response) = Device::register(clients.post(1, start.clone(), 200), true);
+    clients.post(1, start, 403);
     clients.finish(1, &response, 204);
     member.login(&mut clients, 1);
     let add_member_key = json!({"action":"register","email":"jo@fedis.test"});

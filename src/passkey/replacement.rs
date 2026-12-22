@@ -49,10 +49,10 @@ pub(super) struct Notice {
 
 impl Notice {
     pub(super) async fn deliver(self, instance: &Instance) {
-        instance.passkeys.mail.deliver(
-            self.email,
-            "Account recovered. A new passkey replaced your previous sign-in methods.".into(),
-        );
+        let crate::mail::Mail::Test(mail) = &instance.passkeys.mail else {
+            return;
+        };
+        mail.deliver(self.email, crate::mail::NOTICE.into());
         // A failed acknowledgement leaves the notice pending. Never report a
         // committed reset as failed or clear a later replacement's notice.
         let _ = sqlx::query("SELECT fedis.ack_recovery_notice($1)")
@@ -107,15 +107,19 @@ pub(super) async fn finish(
             }
             verify_assertion(service, &response, auth, &mut key)?;
             let handle = handle.to_string();
-            let email = sqlx::query_scalar("SELECT fedis.replace_passkey($1,$2,$3,$4,$5)")
+            let email: String = sqlx::query_scalar("SELECT fedis.replace_passkey($1,$2,$3,$4,$5)")
                 .bind(digest)
                 .bind(user)
                 .bind(&handle)
                 .bind(id)
                 .bind(serialized(&key)?)
-                .fetch_one(db)
+                .fetch_one(&mut *db)
                 .await
                 .map_err(|_| DENIED)?;
+            service
+                .mail
+                .stage(db, "notice", &email, &handle, None)
+                .await?;
             Ok((session::clear(DONE), Some(Notice { email, handle })))
         }
     }

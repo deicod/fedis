@@ -9,9 +9,11 @@ mod authorize;
 pub mod config;
 pub mod database;
 pub mod domain_policy;
+mod enroll;
 mod incoming;
 mod jobs;
 pub mod live;
+mod mail;
 #[cfg(unix)]
 pub mod media;
 #[cfg(unix)]
@@ -145,7 +147,9 @@ pub async fn serve(
     domain: String,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
-    serve_with_mail(listener, pool, domain, LocalMail::default(), shutdown).await
+    let mail = mail::Mail::configured().map_err(io::Error::other)?;
+    let key = totp::parse_key(std::env::var("FEDIS_TOTP_KEY").ok());
+    serve_configured(listener, pool, domain, mail, key, shutdown).await
 }
 
 pub use passkey::LocalMail;
@@ -168,6 +172,17 @@ pub async fn serve_with_factors(
     pool: sqlx::PgPool,
     domain: String,
     mail: LocalMail,
+    key: Option<[u8; 32]>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> io::Result<()> {
+    serve_configured(listener, pool, domain, mail.into(), key, shutdown).await
+}
+
+async fn serve_configured(
+    listener: TcpListener,
+    pool: sqlx::PgPool,
+    domain: String,
+    mail: mail::Mail,
     key: Option<[u8; 32]>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
@@ -286,6 +301,12 @@ pub async fn serve_with_factors(
                 .post(authorize::decide)
                 .head(reject)
                 .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route("/enroll", get(enroll::page).head(reject))
+        .route("/enroll.js", get(enroll::script).head(reject))
+        .route(
+            "/admin/appointment",
+            axum::routing::post(enroll::inspect).layer(axum::extract::DefaultBodyLimit::max(256)),
         )
         .route("/session", get(session::show).head(reject))
         .route(

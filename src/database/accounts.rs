@@ -8,7 +8,7 @@ pub struct Provisioned {
     pub handoff: String,
 }
 
-/// Provision a synthetic login on a dedicated operator connection.
+/// Provision a pending login on a dedicated operator connection.
 /// PostgreSQL performs reservation, creation and audit in one statement.
 pub async fn provision(
     operator: &mut PgConnection,

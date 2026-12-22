@@ -1230,3 +1230,91 @@ async fn search_records() -> Result<(), sqlx::Error> {
     ).execute(&mut admin).await?;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn mail_expiry_and_invalidation() -> Result<(), sqlx::Error> {
+    let (_cluster, mut admin, pool) = setup().await?;
+    sqlx::raw_sql(
+        "SELECT fedis.provision_owner('a@one.test','alex',sha256('handoff'));
+         SELECT fedis.start_session(sha256('session'));
+         INSERT INTO fedis.users(email,handoff_digest,handoff_expires_at,recovery_link,recovery_deadline)
+            SELECT n||'@one.test',sha256('old'),now(),sha256('old'),now() FROM generate_series(1,70) n;
+         INSERT INTO fedis.appeal_keys SELECT id,sha256(id::text::bytea),now() FROM fedis.users WHERE id>1;
+         INSERT INTO fedis.appeal_keys VALUES(1,sha256('active'),now()+interval '10 minutes');"
+    ).execute(&mut admin).await?;
+    let issue = async || {
+        let mut tx = pool.begin().await?;
+        sqlx::raw_sql(
+            "SELECT fedis.send_confirmation(sha256('session'),'a@one.test',sha256('handoff'),sha256('code'));
+             SELECT fedis.queue_mail('a@one.test','enroll',sha256('code'),sha256('session'),repeat('x',40)::bytea)"
+        ).execute(&mut *tx).await?;
+        tx.commit().await
+    };
+    issue().await?;
+    let claim_one = async || {
+        claim(&pool, "one.test", "mail", 1)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+    };
+    let prepare = async |job: &Lease| {
+        sqlx::query("SELECT * FROM fedis.prepare_mail($1,$2)")
+            .bind(job.id)
+            .bind(job.generation)
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+            .is_some()
+    };
+    let job = claim_one().await;
+    assert!(claim(&pool, "one.test", "mail", 1).await?.is_empty());
+    assert!(prepare(&job).await);
+    // Each batch should leave the live confirmation, appeal and provisioning history alone.
+    for expected in [6, 0] {
+        crate::mail::cleanup(&pool, "one.test").await?;
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT count(handoff_digest),count(recovery_link),
+                    (SELECT count(*) FROM fedis.appeal_keys WHERE user_id>1)
+             FROM fedis.users WHERE id>1",
+        )
+        .fetch_one(&mut admin)
+        .await?;
+        assert_eq!(counts, (expected, expected, expected));
+        assert!(prepare(&job).await);
+    }
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM fedis.appeal_keys WHERE user_id=1)
+            AND EXISTS(SELECT FROM fedis.provisioning_history WHERE user_id=1)"
+        )
+        .fetch_one(&mut admin)
+        .await?
+    );
+    sqlx::query("UPDATE fedis.users SET mail_until=now() WHERE id=1")
+        .execute(&mut admin)
+        .await?;
+    assert!(!prepare(&job).await);
+    issue().await?;
+    let job = claim_one().await;
+    sqlx::query("SELECT fedis.logout(sha256('session'))")
+        .execute(&pool)
+        .await?;
+    assert!(!prepare(&job).await);
+    sqlx::query("SELECT fedis.start_session(sha256('session'))")
+        .execute(&pool)
+        .await?;
+    issue().await?;
+    let job = claim_one().await;
+    sqlx::query("SELECT fedis.reissue_handoff(1,sha256('new'))")
+        .execute(&mut admin)
+        .await?;
+    assert!(!prepare(&job).await);
+    assert!(sqlx::query_scalar::<_,bool>(
+        "SELECT NOT EXISTS(SELECT FROM fedis.jobs WHERE kind='mail')
+            AND NOT EXISTS(SELECT FROM fedis.mail_outbox)
+            AND (SELECT mail_digest IS NULL AND handoff_digest=sha256('new') FROM fedis.users WHERE id=1)"
+    ).fetch_one(&mut admin).await?);
+    Ok(())
+}

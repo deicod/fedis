@@ -23,6 +23,7 @@ the ID refers to.
 | --- | --- | --- |
 | Home | Post event | Insert a batch of [home entries](timelines.md#from-publication-to-a-home-page) |
 | Notifications | Source event | Create a batch of eligible [notifications](notifications.md#from-an-event-to-the-inbox) |
+| Mail | Pending message | Send one [account message](#mail-delivery) |
 | Web Push | Pending send | Attempt delivery to one [subscription revision](notifications.md#web-push) |
 | Media | Upload version | Produce one set of [renditions](media.md#from-upload-to-post) |
 | Media fetch | Remote source ID | Fill a [remote cache entry](media.md#remote-cache) |
@@ -184,3 +185,36 @@ may limit throughput there. Measure the age of the oldest ready job of
 each kind, backlog per origin, retry rates, lease expiries,
 WAL volume and [vacuum activity](https://www.postgresql.org/docs/19/routine-vacuuming.html)
 before increasing per-origin concurrency or setting queue and retry budgets.
+
+## Mail delivery
+
+[Migration 0104](../migrations/0104_mail.sql) links each private outbox
+row to a single job. The HTTP handler commits the digest or passkey change,
+outbox and job together. The job carries an opaque reference. Only the
+random proof is encrypted with XChaCha20-Poly1305 under the external
+[mail key](administration.md#mail-delivery). Authentication binds the
+purpose, recipient and digest. Notices have fixed text and authenticate
+the replacement handle digest. The random nonce supplies a stable
+Message-ID. No verification path decrypts a message.
+
+Both worker modes check lease ownership, remaining lifetime, live proof
+or replacement handle, and any bound anonymous session before submitting
+mail outside the transaction. Delivery ends at the original deadline, at
+most 15 minutes, including for notices. Enrollment also expires with the
+handoff. Each attempt has at most six seconds. Network failures, timeouts
+and transient replies retry after 5, 10, 20, 40, 80, 160 and 320 seconds
+while valid. Eight leased attempts include crashes. A process killed after
+acceptance may send the same message twice after the one-minute lease
+expires. The same proof, Message-ID and original deadline apply. There
+is no additional use or extension.
+
+Acceptance, permanent failure, retry exhaustion or invalidation deletes
+the job and cascades to its ciphertext. Verification digests survive
+delivery until use, replacement or expiry. Each worker checks for expired
+records at startup and every ten seconds as capacity permits, including
+without SMTP configured. Each indexed pass takes up to 64 per category
+with locked rows skipped. It clears handoffs, confirmations, recovery
+links, appeal keys, expired ceremonies and recovery interactions and
+deletes overdue mail jobs. Backlogs drain over successive passes.
+No terminal mail history is retained. Account and staff audit history
+is independent. Database backups and WAL follow their own retention.

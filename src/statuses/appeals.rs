@@ -53,15 +53,20 @@ pub(crate) async fn handle(
             let email = email.to_ascii_lowercase();
             service.appeals.admit(&email).map_err(error)?;
             let proof = database::applications::random_value().map_err(|_| busy())?;
+            let mut tx = sqlx::Connection::begin(&mut *db)
+                .await
+                .map_err(|_| busy())?;
             let deliver: bool = sqlx::query_scalar("SELECT fedis.appeal_link($1,$2)")
                 .bind(&email)
                 .bind(session::digest(&proof))
-                .fetch_one(&mut *db)
+                .fetch_one(&mut *tx)
                 .await
                 .map_err(|_| busy())?;
-            if deliver {
-                service.mail.deliver_appeal(&email, proof);
-            }
+            service
+                .mail
+                .commit(tx, "appeal", email, proof, None, deliver)
+                .await
+                .map_err(error)?;
             Ok(StatusCode::NO_CONTENT.into_response())
         }
         Request::Inbox { proof, before } => {

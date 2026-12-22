@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fedis · Passkeys</title>
+<style>
+  :root { font: 105%/1.5 system-ui, sans-serif; color: #17362f; background: #f4f7f5 }
+  main { max-width: 29rem; margin: 5vh auto; padding: 1.2rem }
+  h1 { font-size: 1.7rem; line-height: 1.2 }
+  label, input { display: block; width: 100%; box-sizing: border-box }
+  label { font-weight: 600; margin-top: 1rem }
+  input, button { margin: .35rem 0; font: inherit; border: 1px solid #61827a; border-radius: .45rem; padding: .6rem .8rem }
+  button { color: white; background: #006451; cursor: pointer }
+  button:disabled { opacity: .6 }
+  section { border-top: 1px solid #bdd0ca; margin-top: 1.4rem; padding-top: 1rem }
+  #status { font-weight: 600 }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere }
+</style>
+<script defer src="/enroll.js"></script>
+<main>
+  <strong>Fedis</strong>
+  <h1>Set up your passkey</h1>
+  <p id="status" role="status">Use the private handoff from your operator within 15 minutes.</p>
+  <div id="setup">
+    <label for="email">Email address</label>
+    <input id="email" type="email" autocomplete="email" maxlength="254" required>
+    <label for="handoff">Operator handoff</label>
+    <input id="handoff" type="password" autocomplete="off" maxlength="64" required>
+    <button id="send">Send confirmation</button>
+    <div id="verify" hidden>
+      <label for="confirmation">Email confirmation</label>
+      <input id="confirmation" type="password" autocomplete="one-time-code" maxlength="64" required>
+      <button id="register">Create passkey</button>
+    </div>
+  </div>
+  <section>
+    <button id="login">Sign in with a passkey</button>
+    <button id="logout" hidden>Sign out</button>
+  </section>
+  <section id="audit" hidden>
+    <strong>Staff audit</strong>
+    <label for="user">User ID</label>
+    <input id="user" inputmode="numeric" pattern="[1-9][0-9]*" required>
+    <button id="inspect">View latest staff appointment</button>
+    <pre id="result"></pre>
+  </section>
+  <noscript>Enable JavaScript to use passkeys.</noscript>
+</main>
+</html>

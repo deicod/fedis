@@ -103,3 +103,37 @@ fn serve_rejects_invalid_listen_address_before_connecting() {
         );
     }
 }
+
+#[test]
+fn admin_requires_a_single_action_and_never_echoes_arguments() {
+    for args in [
+        &["admin"][..],
+        &["admin", "list", "unexpected"],
+        &["admin", "create", "--username", "synthetic-secret"],
+        &["admin", "grant", "0"],
+        &["admin", "disable", "-1"],
+        &["admin", "revoke", "synthetic-secret"],
+        &["admin", "reissue", "1", "synthetic-secret"],
+    ] {
+        let message = failure(run(args, &[]));
+        assert!(message.contains("Usage"));
+        assert!(!message.contains("synthetic-secret"));
+    }
+    for args in [
+        &["admin", "list"][..],
+        &["admin", "grant", "1"],
+        &["admin", "revoke", "1"],
+        &["admin", "disable", "1"],
+        &["admin", "reissue", "1"],
+        &[
+            "admin",
+            "create",
+            "--email",
+            "a@one.test",
+            "--username",
+            "alex",
+        ],
+    ] {
+        assert!(failure(run(args, &[])).contains("FEDIS_DOMAIN"));
+    }
+}
