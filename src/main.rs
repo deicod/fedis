@@ -1,6 +1,6 @@
 use fedis::{config, database};
 
-use std::{env, ffi::OsString, process::ExitCode, time::Duration};
+use std::{env, ffi::OsString, net::SocketAddr, process::ExitCode, time::Duration};
 
 const USAGE: &str = "Usage: fedis <migrate|serve|worker|--help|--version>";
 enum Command {
@@ -26,7 +26,11 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, &'static s
     }
 }
 
-async fn serve(pool: sqlx::PgPool, domain: String, worker_only: bool) -> Result<(), &'static str> {
+async fn serve(
+    pool: sqlx::PgPool,
+    domain: String,
+    address: Option<SocketAddr>,
+) -> Result<(), &'static str> {
     // Register before publishing the listener so even an immediate SIGTERM drains.
     #[cfg(unix)]
     let terminate = {
@@ -37,19 +41,19 @@ async fn serve(pool: sqlx::PgPool, domain: String, worker_only: bool) -> Result<
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
 
-    let listener = if worker_only {
-        None
-    } else {
+    let listener = if let Some(address) = address {
         Some(
-            tokio::net::TcpListener::bind("127.0.0.1:8080")
+            tokio::net::TcpListener::bind(address)
                 .await
-                .map_err(|_| "could not bind 127.0.0.1:8080")?,
+                .map_err(|_| "could not bind HTTP listener")?,
         )
+    } else {
+        None
     };
     let (stop, mut shutdown) = tokio::sync::watch::channel(false);
     let worker = fedis::run_worker(pool.clone(), domain.clone(), shutdown.clone());
     let http_pool = pool.clone();
-    let monitor = fedis::observe::monitor(pool.clone(), domain.clone(), worker_only);
+    let monitor = fedis::observe::monitor(pool.clone(), domain.clone(), address.is_none());
     let server = async move {
         if let Some(listener) = listener {
             fedis::serve(listener, http_pool, domain, async move {
@@ -85,7 +89,7 @@ fn run() -> Result<(), &'static str> {
     let command = parse(env::args_os().skip(1))?;
     match command {
         Command::Help => println!(
-            "{USAGE}\n\nmigrate, serve and worker require FEDIS_DOMAIN and DATABASE_URL.\nmigrate initializes the database and binds the domain. serve checks the database and serves /health and /ready on 127.0.0.1:8080. serve also runs background jobs. worker runs only background jobs."
+            "{USAGE}\n\nmigrate, serve and worker require FEDIS_DOMAIN and DATABASE_URL.\nmigrate initializes the database and binds the domain. serve checks the database and serves /health and /ready on FEDIS_LISTEN_ADDR (default 127.0.0.1:8080). serve also runs background jobs. worker runs only background jobs."
         ),
         Command::Version => println!("fedis {}", fedis::VERSION),
         Command::Migrate | Command::Serve | Command::Worker => {
@@ -96,6 +100,9 @@ fn run() -> Result<(), &'static str> {
             if env::var_os("PGHOSTADDR").is_some() {
                 return Err("unset PGHOSTADDR before connecting");
             }
+            let address = matches!(command, Command::Serve)
+                .then(config::listen_addr)
+                .transpose()?;
             let options = url.parse().map_err(|_| "invalid DATABASE_URL")?;
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -111,7 +118,7 @@ fn run() -> Result<(), &'static str> {
                 tokio::time::timeout(Duration::from_secs(3), database::check(&pool, domain))
                     .await
                     .map_err(|_| "PostgreSQL startup check timed out")??;
-                serve(pool, domain.to_owned(), matches!(command, Command::Worker)).await
+                serve(pool, domain.to_owned(), address).await
             });
             // A blocking resolver task can outlive a cancelled database connection.
             runtime.shutdown_background();

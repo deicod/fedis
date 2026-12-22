@@ -36,6 +36,41 @@ Run `fedis serve` as `fedis_runtime` with the same domain on 127.0.0.1:8080.
   credentials. The initial parser accepts a single TCP host and database
   without query parameters or fragments.
 
+## Container image
+
+The [container workflow](.github/workflows/container.yml) builds and tests
+a Linux AMD64 image on pull requests to `main`. Pushes to `main` publish
+the tested image to `ghcr.io/deicod/fedis` as `latest` and `sha-<full commit>`.
+Pushing a version tag such as `v0.1.0` publishes that exact tag only.
+The image includes the migrations and runs as UID and GID 65532.
+
+Build and test locally with Docker on Linux AMD64. The test starts its
+own disposable PostgreSQL 19 database.
+
+```sh
+docker build -t fedis:local .
+tests/container.sh fedis:local
+```
+
+For deployment, [provision the database](docs/operations.md#releases-and-shutdown)
+on a trusted Docker network called `fedis`. Prepare two private environment
+files outside the checkout. Each contains the same `FEDIS_DOMAIN` and a
+`DATABASE_URL` using the database's network hostname and the corresponding
+login (`fedis_migrator` or `fedis_runtime`).
+
+```sh
+image=ghcr.io/deicod/fedis:latest
+docker pull "$image"
+docker run --rm --network fedis --env-file /etc/fedis/migrator.env "$image" migrate
+docker run --rm --network fedis --env-file /etc/fedis/runtime.env \
+  -p 127.0.0.1:8080:8080 "$image"
+```
+
+The default command is `serve`. Append `worker` and omit the port mapping
+to run only background jobs. The image sets `FEDIS_LISTEN_ADDR=0.0.0.0:8080`
+inside the container. Other containers on the same network can reach it.
+Keep plain HTTP behind a TLS proxy and avoid host networking.
+
 ## Rehearse local startup
 
 Use Linux with a local Docker daemon, the `postgres:19` image and free

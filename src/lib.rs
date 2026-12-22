@@ -138,7 +138,7 @@ async fn oauth_metadata(State(instance): State<Instance>) -> Discovery {
     })))
 }
 
-/// Serve the instance API on a pre-bound loopback listener.
+/// Serve the instance API on loopback or the explicitly configured FEDIS_LISTEN_ADDR.
 pub async fn serve(
     listener: TcpListener,
     pool: sqlx::PgPool,
@@ -171,10 +171,11 @@ pub async fn serve_with_factors(
     key: Option<[u8; 32]>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
-    if !listener.local_addr()?.ip().is_loopback() {
+    let local = listener.local_addr()?;
+    if !local.ip().is_loopback() && config::listen_addr() != Ok(local) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "expected a loopback listener",
+            "expected loopback or the configured HTTP listener",
         ));
     }
 
