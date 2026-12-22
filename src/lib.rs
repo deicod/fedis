@@ -1,6 +1,7 @@
 pub mod config;
 pub mod database;
 mod passkey;
+mod password;
 mod registration;
 pub mod session;
 mod team;
@@ -25,6 +26,7 @@ struct Instance {
     pool: sqlx::PgPool,
     domain: String,
     passkeys: passkey::Service,
+    passwords: password::Service,
     registrations: registration::Limit,
     sessions: registration::Limit,
 }
@@ -105,6 +107,10 @@ pub async fn serve_with_mail(
     let instance = get(discovery).head(reject).fallback(reject);
     let app = Router::new()
         .route(
+            "/password",
+            axum::routing::post(password::handle).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/passkeys",
             axum::routing::post(passkey::handle)
                 .layer(axum::extract::DefaultBodyLimit::max(32 * 1024)),
@@ -146,12 +152,16 @@ pub async fn serve_with_mail(
         )
         .with_state(Instance {
             pool,
+            passwords: Default::default(),
             passkeys: passkey::Service::new(&domain, mail)?,
             domain,
             registrations: Default::default(),
             sessions: Default::default(),
         });
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
 }

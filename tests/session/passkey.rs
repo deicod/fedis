@@ -16,6 +16,7 @@ impl Browsers {
         let token = self.token(jar);
         let path = match data["action"].as_str().unwrap() {
             "inbox" | "invite" | "accept" | "change" => "/team",
+            "stage" | "verify" => "/password",
             _ => "/passkeys",
         };
         let (_, body, _) = self.send(json!([jar, null, data, ORIGIN, path, token]), status);
@@ -244,6 +245,7 @@ async fn exercise_passkeys(
         .unwrap();
     clients.finish(0, &assertion, 403);
     owner.login(&mut clients, 0);
+    password_checks(&mut clients, &mut admin, email).await;
     let add = json!({"action":"register","email":email});
     let (_, extra) = Device::register(clients.post(0, add.clone(), 200), true);
     clients.finish(0, &extra, 204);
@@ -275,6 +277,11 @@ async fn exercise_passkeys(
     let invite = json!({"action":"invite","profile":profile,"recipient":jo.user_id.to_string(),"role":"editor"});
     clients.post(1, invite.clone(), 403);
     sqlx::query("UPDATE fedis.browser_sessions SET authenticated_at=clock_timestamp()-interval '5 minutes' WHERE user_id=$1").bind(alex.user_id).execute(&mut admin).await.unwrap();
+    clients.post(
+        0,
+        json!({"action":"stage","password":"fresh proof required"}),
+        403,
+    );
     clients.post(0, invite.clone(), 403);
     owner.login(&mut clients, 0);
     let issued = clients.post(0, invite, 200);
@@ -296,4 +303,62 @@ async fn exercise_passkeys(
             .unwrap(),
         0
     );
+    // Thirteen attempts from this proxy so far. Distinct logins share its limit.
+    for i in 13..=30 {
+        clients.post(
+            1,
+            json!({"action":"verify","email":format!("other{i}@fedis.test"),"password":"short"}),
+            if i < 30 { 403 } else { 429 },
+        );
+    }
+}
+
+async fn password_checks(clients: &mut Browsers, admin: &mut PgConnection, email: &str) {
+    let stage = json!({"action":"stage","password":"a café by the sea "});
+    clients.post(1, stage.clone(), 403);
+    clients.post(0, stage, 204);
+    let verify = json!({"action":"verify","email":email.to_uppercase(),"password":"a cafe\u{301} by the sea "});
+    let failure = clients.post(1, verify.clone(), 403);
+    assert_eq!(failure, Value::Null);
+    // Only the disposable database owner can simulate confirmed enrollment here.
+    sqlx::query("UPDATE fedis.users SET active_password=staged_password, staged_password=NULL WHERE email=$1").bind(email).execute(&mut *admin).await.unwrap();
+    sqlx::query("INSERT INTO fedis.users(email,state,active_password) SELECT 'off@fedis.test','disabled',active_password FROM fedis.users WHERE email=$1").bind(email).execute(&mut *admin).await.unwrap();
+    for target in ["missing@fedis.test", "off@fedis.test"] {
+        let mut attempt = verify.clone();
+        attempt["email"] = json!(target);
+        assert_eq!(clients.post(1, attempt, 403), failure);
+    }
+    let mut wrong = verify.clone();
+    wrong["password"] = json!("a café by the sea");
+    assert_eq!(clients.post(1, wrong, 403), failure);
+    clients.post(1, verify.clone(), 202);
+    assert!(
+        clients
+            .send(json!([1, null, null, null]), 200)
+            .1
+            .contains("Signed out")
+    );
+    clients.post(1, json!({"action":"inbox"}), 403);
+    assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM fedis.browser_sessions WHERE pending_user=(SELECT id FROM fedis.users WHERE email=$1) AND pending_until BETWEEN now() AND now()+interval '5 minutes' AND user_id IS NULL)").bind(email).fetch_one(&mut *admin).await.unwrap());
+    sqlx::query("UPDATE fedis.users SET active_password=NULL WHERE email=$1")
+        .bind(email)
+        .execute(&mut *admin)
+        .await
+        .unwrap();
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM fedis.browser_sessions WHERE pending_user IS NOT NULL)"
+        )
+        .fetch_one(&mut *admin)
+        .await
+        .unwrap()
+    );
+    for _ in 0..4 {
+        clients.post(
+            1,
+            json!({"action":"verify","email":email,"password":"short"}),
+            403,
+        );
+    }
+    clients.post(1, verify, 429);
 }

@@ -30,7 +30,8 @@ connected. An app requesting `write` can never override a team restriction.
 Keep public signup closed. App registration creates no user. Use the
 [team role defaults](accounts.md#role-defaults) only after authentication.
 The [passkey and team endpoints](#m3-08-passkeys) implement part of this table.
-Password, recovery and grant workflows remain planned.
+Password [staging and verification](#m3-09-passwords) stop before second-factor
+enrollment. Recovery and grant workflows remain planned.
 
 | Transition | Required proof | Result and invalidation |
 | --- | --- | --- |
@@ -191,6 +192,31 @@ authenticator handle. Anonymous assertion starts have no login to limit.
 `tests/session/passkey.rs` exercises both HTTPS cookie jars with a software
 authenticator. The test adapter supplies resident credential discovery.
 Hardware authenticators and production mail have not been tested.
+
+### M3-09 passwords
+
+Use protected JSON `POST /password` with the session cookie, origin and CSRF
+header used for passkeys. The `stage` action takes `password` and returns
+204 only after checking fresh passkey authentication before and after the
+hash. It writes only `staged_password`. No endpoint promotes it yet.
+M3-10 or M3-10a must confirm a second factor before promotion and clear
+the active hash when the last second factor goes away.
+
+From a signed-out session, `verify` takes `email` and `password`. Incorrect,
+disabled, staged-only and missing credentials return 403. A match against
+`active_password` returns 202 and sets only `pending_user` and `pending_until`
+on that anonymous session for at most five minutes. Check both fields and
+session validity under lock at second-factor completion. Rotation clears
+the proof, as do changes to user state, email or the active hash.
+
+The isolated server uses the local `passwords` common-password list plus
+a few well-known examples. This static list has no live breach feed.
+Only the Argon2id profile above with a 16-byte salt is accepted. Two
+blocking jobs per server reserve at most 38 MiB of Argon2 work memory
+in total. Saturation returns 503. Each server admits 30 attempts per
+socket peer IP and eight per lowercased login per fixed minute window
+(429 on exhaustion). All clients behind the loopback proxy share its IP.
+Measure and revisit these local limits before scaling out.
 
 ## Mastodon 5 client contract
 
