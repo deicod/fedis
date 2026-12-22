@@ -201,6 +201,16 @@ it. Preserve the [response fields](https://github.com/mastodon/mastodon/blob/v5.
 Treat endpoints as secrets. Protect endpoint URLs and subscription keys at
 rest, redact logs and keep private VAPID keys outside PostgreSQL.
 
+M8-12 accepts JSON or URL-encoded forms with explicit `standard=true`.
+Configure `FEDIS_PUSH_KEY` with a dedicated random 32-byte key encoded as
+hex and `FEDIS_VAPID_PUBLIC_KEY` with the uncompressed P-256 public point
+encoded as base64url. Keep both stable across restarts. The server seals
+the endpoint and client keys together with XChaCha20-Poly1305 bound to
+the grant digest. Missing or invalid configuration leaves cancellation
+available. Registration screens DNS without sending to the provider.
+The subscription ID is its revision. Preference updates replace the
+settings without changing that revision. Delivery remains for M8-13.
+
 1. Validate HTTPS endpoints at registration and again on every send under
    the [outbound policy](federation.md#request-signatures-and-remote-fetches).
    Never follow redirects. Validate `p256dh` and `auth` with a maintained
