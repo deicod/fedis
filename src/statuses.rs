@@ -288,7 +288,7 @@ pub(super) async fn decide_quote(
         .into_response())
 }
 
-fn status_id(raw: &str) -> Option<i64> {
+pub(crate) fn status_id(raw: &str) -> Option<i64> {
     raw.parse::<i64>()
         .ok()
         .filter(|n| *n > 0 && n.to_string() == raw)
@@ -442,7 +442,7 @@ pub(super) async fn history(
     axum::extract::Path(raw): axum::extract::Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    let filter = StatusFilter::parse(query.as_deref().unwrap_or_default())
+    let filter = StatusFilter::parse(query.as_deref().unwrap_or_default(), false)
         .ok_or_else(|| error(StatusCode::BAD_REQUEST))?;
     read(instance, raw, headers, Read::History(filter.quotes)).await
 }
@@ -581,7 +581,7 @@ pub(super) async fn tag(
     if name.contains('\0') || name.len() > 1024 {
         return Err(error(StatusCode::BAD_REQUEST));
     }
-    feed(instance, headers, query, None, Some(name)).await
+    feed(instance, headers, query, None, Some(name), None).await
 }
 
 pub(super) fn tag_follow(adding: bool) -> axum::routing::MethodRouter<Instance> {
@@ -635,17 +635,26 @@ pub(super) async fn public(
     axum::extract::RawQuery(query): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    feed(instance, headers, query, None, None).await
+    feed(instance, headers, query, None, None, None).await
 }
 
 pub(super) async fn account(
+    axum::Extension(service): axum::Extension<Option<std::sync::Arc<crate::incoming::Service>>>,
     State(instance): State<Instance>,
     axum::extract::Path(raw): axum::extract::Path<String>,
     axum::extract::RawQuery(query): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
     let target = status_id(&raw).ok_or_else(|| error(StatusCode::NOT_FOUND))?;
-    feed(instance, headers, query, Some(target), None).await
+    feed(
+        instance,
+        headers,
+        query,
+        Some(target),
+        None,
+        service.as_deref(),
+    )
+    .await
 }
 
 fn origin_filter(query: &str) -> Option<Option<&'static str>> {
@@ -677,17 +686,24 @@ fn origin_filter(query: &str) -> Option<Option<&'static str>> {
 struct StatusFilter {
     exclude: bool,
     quotes: bool,
+    replies: bool,
+    media: bool,
+    pinned: bool,
     seen: std::collections::HashSet<String>,
 }
 
 impl StatusFilter {
-    fn parse(query: &str) -> Option<Self> {
+    fn parse(query: &str, profile: bool) -> Option<Self> {
         let mut reblogs = None;
         let mut quotes = None;
+        let (mut replies, mut media, mut pinned) = (None, None, None);
         for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
             let exclude = match key.as_ref() {
                 "exclude_reblogs" => &mut reblogs,
                 "exclude_quotes" => &mut quotes,
+                "exclude_replies" if profile => &mut replies,
+                "only_media" if profile => &mut media,
+                "pinned" if profile => &mut pinned,
                 _ => continue,
             };
             if exclude.is_some() {
@@ -702,6 +718,9 @@ impl StatusFilter {
         Some(Self {
             exclude: reblogs.unwrap_or_default(),
             quotes: quotes.unwrap_or_default(),
+            media: media.unwrap_or_default(),
+            replies: replies.unwrap_or_default(),
+            pinned: pinned.unwrap_or_default(),
             ..Self::default()
         })
     }
@@ -713,6 +732,12 @@ impl StatusFilter {
     ) -> Result<Vec<(crate::pagination::Cursor, Option<Value>)>, sqlx::Error> {
         let mut items = render_batch(rows, authenticated)?;
         for (_, item) in &mut items {
+            if item.as_ref().is_some_and(|v| {
+                (self.replies && !v["in_reply_to_id"].is_null())
+                    || (self.media && v["media_attachments"].as_array().is_none_or(Vec::is_empty))
+            }) {
+                *item = None;
+            }
             if self.quotes
                 && item
                     .as_ref()
@@ -736,6 +761,7 @@ async fn feed(
     query: Option<String>,
     target: Option<i64>,
     hashtag: Option<String>,
+    service: Option<&crate::incoming::Service>,
 ) -> Result<Response, Response> {
     use crate::pagination::{Cursor, Request};
     let digest = if headers.contains_key(header::AUTHORIZATION) {
@@ -751,9 +777,19 @@ async fn feed(
     let invalid = || error(StatusCode::BAD_REQUEST);
     let request = Request::parse(query).ok_or_else(invalid)?;
     let origin = origin_filter(query).ok_or_else(invalid)?;
-    let mut filter = StatusFilter::parse(query).ok_or_else(invalid)?;
+    let mut filter = StatusFilter::parse(query, target.is_some()).ok_or_else(invalid)?;
     let exclude_boosts = filter.exclude;
     let exclude_quotes = filter.quotes;
+    let media = filter.media;
+    let replies = filter.replies;
+    if let (Some(id), Some(service), Some(token)) = (target, service, &digest)
+        && !filter.pinned
+        && origin != Some("local")
+        && !url::form_urlencoded::parse(query.as_bytes())
+            .any(|(k, _)| matches!(k.as_ref(), "max_id" | "min_id" | "since_id"))
+    {
+        crate::profiles::recent(&instance, service, id, token).await;
+    }
     let kind = origin.map(str::to_owned);
     let tag = hashtag.clone();
     let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
@@ -775,6 +811,10 @@ async fn feed(
         }
         request
             .page(async move |scan| {
+                // No pins are stored. Never duplicate the regular page as pinned.
+                if target.is_some() && filter.pinned {
+                    return Ok::<_, sqlx::Error>(vec![]);
+                }
                 let rows = sqlx::query("SELECT * FROM fedis.feed_page($1,$2,$3,$4,$5,$6,$7,$8)")
                     .bind(digest.as_ref().map(|d| d.as_slice()))
                     .bind(scan.above.map_or(0, Cursor::get))
@@ -791,9 +831,20 @@ async fn feed(
             .await
             .map_err(|_| unavailable())
     };
-    let page = tokio::time::timeout(Duration::from_secs(3), load)
+    let mut page = tokio::time::timeout(Duration::from_secs(3), load)
         .await
         .map_err(|_| unavailable())??;
+    if target.is_some()
+        && let Some(first) = page.items.first()
+    {
+        let mut author = first["account"].clone();
+        crate::profiles::decorate(&instance, std::slice::from_mut(&mut author)).await;
+        for post in &mut page.items {
+            if post["account"]["id"] == author["id"] {
+                post["account"] = author.clone();
+            }
+        }
+    }
     let path = target.map_or_else(
         || "timelines/public".to_owned(),
         |id| format!("accounts/{id}/statuses"),
@@ -820,6 +871,11 @@ async fn feed(
         endpoint
             .query_pairs_mut()
             .append_pair("exclude_reblogs", "true");
+    }
+    for (enabled, key) in [(media, "only_media"), (replies, "exclude_replies")] {
+        if enabled {
+            endpoint.query_pairs_mut().append_pair(key, "true");
+        }
     }
     page_response(page, endpoint, false)
 }
@@ -849,7 +905,7 @@ pub(super) async fn personal(
             });
         }
     }
-    let mut filter = StatusFilter::parse(query.as_deref().unwrap_or_default())
+    let mut filter = StatusFilter::parse(query.as_deref().unwrap_or_default(), false)
         .ok_or_else(|| error(StatusCode::BAD_REQUEST))?;
     let exclude_boosts = filter.exclude;
     let exclude_quotes = filter.quotes;

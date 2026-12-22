@@ -1808,3 +1808,196 @@ async fn profile_updates() -> Result<(), sqlx::Error> {
     assert!(peer.wait().unwrap().success());
     Ok(())
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19 and cargo build --locked"]
+async fn remote_profile() -> Result<(), sqlx::Error> {
+    use crate::{Instance, LocalMail, profiles, statuses};
+    use axum::{
+        Extension,
+        extract::{Path, RawQuery, State},
+        http::HeaderMap,
+    };
+    use serde_json::Value;
+    let _guard = TEST_SIGNER.lock().await;
+    let (_cluster, mut admin, pool) = local_database().await;
+    owner(&mut admin).await?;
+    sqlx::query("UPDATE fedis.user_tokens SET token_digest=sha256(repeat('b',64)::bytea)")
+        .execute(&mut admin)
+        .await?;
+    let id: i64 = sqlx::query_scalar(
+        "SELECT fedis.cache_actor($1,'Bob','peer.test','key','pem',$1 || '/inbox',NULL)",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await?;
+    let Fixture { transport, log } = Fixture::start().await;
+    let put = |target: &str, media, doc| {
+        log.documents
+            .lock()
+            .unwrap()
+            .insert(target.to_owned(), (media, doc));
+    };
+    let domain = "local.test".to_owned();
+    let (_, service) = crate::incoming::build(
+        pool.clone(),
+        domain.clone(),
+        [1; 32].into(),
+        true,
+        transport,
+    );
+    let instance = Instance {
+        shutdown: tokio::sync::watch::channel(()).1,
+        live: Default::default(),
+        pool: pool.clone(),
+        passwords: Default::default(),
+        recovery: crate::recovery::Service::new(LocalMail::default().into()),
+        totp: crate::totp::Service::new(None),
+        passkeys: crate::passkey::Service::new(&domain, LocalMail::default().into()).unwrap(),
+        domain,
+        registrations: Default::default(),
+        sessions: Default::default(),
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", "b".repeat(64)).parse().unwrap(),
+    );
+    let show = || {
+        profiles::show(
+            State(instance.clone()),
+            Extension(service.clone()),
+            Path(id.to_string()),
+            headers.clone(),
+        )
+    };
+    let body = async |r: axum::response::Response| -> Value {
+        serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap()
+    };
+    let lookup = "/api/v1/accounts/lookup?acct=bob";
+    let mut doc = json!({"uri":"https://peer.test/users/imposter","id":"123","username":"Bob","acct":"bob",
+        "url":"https://peer.test/@bob","display_name":"Bob Smith","note":"<p>About <img src='x'>Bob</p>",
+        "avatar":"https://next.test/picture","header":"https://next.test/icon","source":{"note":"private"},
+        "created_at":"2020-05-01T00:00:00.000Z","followers_count":123,"following_count":45,"statuses_count":6});
+    put(lookup, "application/json", doc.clone());
+    assert_eq!(body(show().await.unwrap()).await["avatar"], "");
+    doc["uri"] = json!(ACTOR);
+    put(lookup, "application/json", doc);
+    sqlx::query("UPDATE fedis.remote_profiles SET next_lookup=NULL")
+        .execute(&mut admin)
+        .await?;
+    let profile = body(show().await.unwrap()).await;
+    assert_eq!(profile["display_name"], "Bob Smith", "{profile}");
+    assert_eq!(profile["note"], "<p>About Bob</p>");
+    assert_eq!(profile["id"], id.to_string());
+    assert_eq!(profile["created_at"], "2020-05-01T00:00:00.000Z");
+    assert_eq!(profile["followers_count"], 123);
+    assert!(profile.get("source").is_none());
+    assert_eq!(
+        profile["avatar"],
+        format!("https://local.test/api/v1/accounts/{id}/images/avatar")
+    );
+    let image = profiles::image(
+        State(instance.clone()),
+        Extension(service.clone()),
+        Path((id.to_string(), "avatar".into())),
+        HeaderMap::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(image.headers()[header::CONTENT_TYPE], "image/png");
+    let public = "https://www.w3.org/ns/activitystreams#Public";
+    let note = |n: i32, to: &str| {
+        json!({"id":format!("{ACTOR}/statuses/{n}/activity"),"type":"Create","actor":ACTOR,
+        "to":[to],"cc":[format!("{ACTOR}/followers")],"object":{"type":"Note","attributedTo":ACTOR,
+        "id":format!("{ACTOR}/statuses/{n}"),"to":[to],"cc":[format!("{ACTOR}/followers")],
+        "published":"2026-01-01T00:00:00Z","content":"<p>Hello <img src='bad'>world</p>","sensitive":false}})
+    };
+    let mut wrong = note(2, public);
+    wrong["object"]["attributedTo"] = json!("https://peer.test/users/other");
+    let mut foreign = note(3, public);
+    foreign["object"]["id"] = json!("https://next.test/untrusted");
+    let mut unlisted = note(4, &format!("{ACTOR}/followers"));
+    unlisted["cc"] = json!([public]);
+    unlisted["object"]["cc"] = json!([public]);
+    let ap = "application/activity+json";
+    put(
+        "/users/bob",
+        ap,
+        json!({"id":ACTOR,"type":"Person","outbox":format!("{ACTOR}/outbox")}),
+    );
+    put(
+        "/users/bob/outbox?page=true",
+        ap,
+        json!({
+        "id":format!("{ACTOR}/outbox?page=true"),"type":"OrderedCollectionPage","partOf":format!("{ACTOR}/outbox"),
+        "orderedItems":[wrong,foreign,unlisted,note(5,"https://peer.test/followers"),note(6,public),note(1,public),note(1,public)]}),
+    );
+    sqlx::query("INSERT INTO fedis.deleted_notes(author,uri) VALUES($1,$2)")
+        .bind(id)
+        .bind(format!("{ACTOR}/statuses/6"))
+        .execute(&mut admin)
+        .await?;
+    let timeline = async |query: &str, auth: bool| {
+        body(
+            statuses::account(
+                Extension(service.clone()),
+                State(instance.clone()),
+                Path(id.to_string()),
+                RawQuery(Some(query.to_owned())),
+                if auth {
+                    headers.clone()
+                } else {
+                    HeaderMap::new()
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .await
+    };
+    assert_eq!(timeline("pinned=true", true).await, json!([]));
+    assert_eq!(timeline("exclude_replies=true", false).await, json!([]));
+    assert_eq!(timeline("max_id=1", true).await, json!([]));
+    assert_eq!(log.requests.lock().unwrap().len(), 3);
+    let result = timeline("exclude_replies=true&limit=20", true).await;
+    assert_eq!(result.as_array().unwrap().len(), 1, "{result}");
+    assert_eq!(result[0]["uri"], format!("{ACTOR}/statuses/1"));
+    assert_eq!(result[0]["content"], "<p>Hello world</p>");
+    assert_eq!(result[0]["account"]["display_name"], "Bob Smith");
+    assert_eq!(timeline("only_media=true", true).await, json!([]));
+    assert_eq!(timeline("pinned=true", true).await, json!([]));
+    assert_eq!(timeline("", true).await, result);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.posts")
+            .fetch_one(&mut admin)
+            .await?,
+        1
+    );
+    for sql in [
+        "SELECT count(*) FROM fedis.inbox",
+        "SELECT count(*) FROM fedis.live_changes",
+        "SELECT count(*) FROM fedis.jobs WHERE kind='remote_alert'",
+    ] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(sql)
+                .fetch_one(&mut admin)
+                .await?,
+            0
+        );
+    }
+    let requests = log.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert!(
+        requests
+            .iter()
+            .all(|r| !r.headers().contains_key(header::AUTHORIZATION))
+    );
+    assert!(
+        requests[3..]
+            .iter()
+            .all(|r| r.headers().contains_key("signature"))
+    );
+    Ok(())
+}

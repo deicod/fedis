@@ -113,6 +113,7 @@ pub struct Transport {
     formats: HashMap<Origin, SignatureFormat>,
     tls: TlsConnector,
     deadline: Duration,
+    response_limit: usize,
     #[cfg(test)]
     route: Option<Arc<dyn Fn(SocketAddr) -> SocketAddr + Send + Sync>>,
 }
@@ -144,6 +145,7 @@ impl Transport {
                 webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
             )),
             deadline: Duration::from_secs(10),
+            response_limit: MAX_BODY,
             #[cfg(test)]
             route: None,
         }
@@ -197,6 +199,66 @@ impl Transport {
         self.policy
             .try_read()
             .is_ok_and(|policy| policy.check(actor, actor, Operation::Federation).is_ok())
+    }
+
+    /// Public profile data must come from the verified actor origin.
+    /// No redirects, cookies, user token or local signing credentials.
+    pub(crate) async fn public_profile(
+        &self,
+        actor: &Url,
+        name: &str,
+    ) -> Option<serde_json::Value> {
+        let mut url = actor.join("/api/v1/accounts/lookup").ok()?;
+        url.query_pairs_mut().append_pair("acct", name);
+        let response = timeout(
+            self.deadline,
+            self.attempt(
+                actor,
+                Operation::Federation,
+                &url,
+                &Request::Get {
+                    accept: HeaderValue::from_static("application/json"),
+                },
+                SignatureFormat::Cavage,
+                &|| async { Ok(()) },
+            ),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let mut types = response.headers().get_all(header::CONTENT_TYPE).iter();
+        let mime = types.next()?.to_str().ok()?.parse::<mime::Mime>().ok()?;
+        if response.status() != 200
+            || mime.essence_str() != "application/json"
+            || types.next().is_some()
+        {
+            return None;
+        }
+        self.check(actor, &url, Operation::Federation).await.ok()?;
+        serde_json::from_slice(response.body()).ok()
+    }
+
+    // Mastodon headers can exceed the normal 1 MiB response limit.
+    // Keep the larger allowance confined to screened profile images.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) async fn profile_image(
+        &self,
+        actor: &Url,
+        src: &Url,
+    ) -> Result<Response<Bytes>, Error> {
+        Self {
+            response_limit: 2 * MAX_BODY,
+            ..self.clone()
+        }
+        .send(
+            actor,
+            Operation::Media,
+            src,
+            Request::Get {
+                accept: HeaderValue::from_static("image/png, image/jpeg"),
+            },
+        )
+        .await
     }
 
     pub async fn send(
@@ -420,7 +482,7 @@ impl Transport {
                 .send_request(outgoing)
                 .await
                 .map_err(|_| Error::Http)?;
-            receive(response).await
+            receive(response, self.response_limit).await
         };
         // Drive the connection inline. Cancellation drops the socket as well.
         tokio::pin!(exchange);
@@ -429,7 +491,7 @@ impl Transport {
             _ = connection => exchange.await?,
         };
         if !response.status().is_redirection() {
-            decode(&mut response, slot).await?;
+            decode(&mut response, slot, self.response_limit).await?;
         }
         Ok(response)
     }
@@ -547,13 +609,16 @@ async fn build(
         .map_err(|_| Error::Signing)
 }
 
-async fn receive(response: Response<hyper::body::Incoming>) -> Result<Response<Bytes>, Error> {
+async fn receive(
+    response: Response<hyper::body::Incoming>,
+    limit: usize,
+) -> Result<Response<Bytes>, Error> {
     let (parts, mut body) = response.into_parts();
     let mut bytes = Vec::new();
     if !parts.status.is_redirection() {
         while let Some(frame) = body.frame().await {
             if let Ok(chunk) = frame.map_err(|_| Error::Http)?.into_data() {
-                if chunk.len() > MAX_BODY - bytes.len() {
+                if chunk.len() > limit - bytes.len() {
                     return Err(Error::TooLarge);
                 }
                 bytes.extend_from_slice(&chunk);
@@ -563,7 +628,7 @@ async fn receive(response: Response<hyper::body::Incoming>) -> Result<Response<B
     Ok(Response::from_parts(parts, bytes.into()))
 }
 
-async fn decode(response: &mut Response<Bytes>, slot: Slot) -> Result<(), Error> {
+async fn decode(response: &mut Response<Bytes>, slot: Slot, limit: usize) -> Result<(), Error> {
     let mut encodings = response.headers().get_all(header::CONTENT_ENCODING).iter();
     let Some(encoding) = encodings.next() else {
         return Ok(());
@@ -584,10 +649,10 @@ async fn decode(response: &mut Response<Bytes>, slot: Slot) -> Result<(), Error>
         let mut output = Vec::new();
         decoder
             .by_ref()
-            .take(MAX_BODY as u64 + 1)
+            .take(limit as u64 + 1)
             .read_to_end(&mut output)
             .map_err(|_| Error::Encoding)?;
-        if output.len() > MAX_BODY {
+        if output.len() > limit {
             return Err(Error::TooLarge);
         }
         if !decoder.into_inner().is_empty() {

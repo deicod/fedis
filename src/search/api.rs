@@ -258,7 +258,7 @@ pub(crate) fn route(
                         executor: &executor,
                     };
                     let hit = resolver
-                        .fetch(&digest, &p.term, false, p.following)
+                        .fetch_profile(&digest, &p.term, false, p.following, &instance, &service)
                         .await
                         .map_err(|_| error(BUSY))?;
                     rows = json!({"collections":[],"accounts":[],"statuses":[],"hashtags":[]});
@@ -270,6 +270,9 @@ pub(crate) fn route(
                             rows["statuses"] = json!([hit["status"]]);
                         }
                     }
+                }
+                if let Some(accounts) = rows["accounts"].as_array_mut() {
+                    crate::profiles::decorate(&instance, accounts).await;
                 }
                 Ok::<Response, Response>(
                     ([(header::CACHE_CONTROL, "no-store")], Json(rows)).into_response(),

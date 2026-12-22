@@ -895,7 +895,7 @@ fn metadata() -> serde_json::Value {
             "token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"],
             "code_challenge_methods_supported":["S256"],
             "prompt_values_supported":["login"],
-            "scopes_supported":["read","read:accounts","read:statuses","read:search","read:notifications","write:notifications","profile","write:statuses","write:follows","write:blocks","write:media","write:reports","write","follow"]
+            "scopes_supported":["read","read:accounts","read:follows","read:statuses","read:search","read:notifications","write:notifications","profile","write:statuses","write:follows","write:blocks","write:media","write:reports","write","follow"]
         })
     );
     data
@@ -1544,7 +1544,7 @@ async fn local_accounts() -> (Cluster, Server, sqlx::PgConnection, [i64; 3]) {
     let _server = serving(&cluster.address(5432), "one.test");
     register(
         "application/json",
-        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read read:accounts read:statuses read:search read:notifications write:notifications write follow write:follows write:blocks write:media write:reports write:statuses"}"#,
+        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read read:accounts read:follows read:statuses read:search read:notifications write:notifications write follow write:follows write:blocks write:media write:reports write:statuses"}"#,
         200,
     );
     let mut ids = vec![];
@@ -8084,5 +8084,64 @@ async fn shared_abuse_limits() -> Result<(), sqlx::Error> {
     }
     assert!(remote("busy.test", 80).await? > 0);
     assert_eq!(remote("quiet.test", 1).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn android_profile() -> Result<(), sqlx::Error> {
+    use serde_json::json;
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, _]) = local_accounts().await;
+    grant(&mut admin, alice, 1, "read").await;
+    grant(&mut admin, bob, 2, "write").await;
+    let id: i64 = sqlx::query_scalar("SELECT fedis.cache_actor('https://peer.test/users/bob','Bob','peer.test','k','p','i',NULL)")
+        .fetch_one(&mut admin).await?;
+    let path = format!("/api/v1/accounts/{id}");
+    let card = feed(&path, 1, 200).1;
+    assert_search_account(&card);
+    assert_eq!(card["acct"], "bob@peer.test");
+    assert_eq!(feed(&format!("{path}/featured_tags"), 1, 200).1, json!([]));
+    let rel = format!("/api/v1/accounts/relationships?id%5B%5D={id}&with_suspended=true");
+    let familiar = format!("/api/v1/accounts/familiar_followers?id%5B%5D={id}");
+    feed(&familiar, 0, 401);
+    assert_eq!(
+        feed(&familiar, 1, 200).1,
+        json!([{"id":id.to_string(),"accounts":[]}])
+    );
+    feed(&rel, 0, 401);
+    feed(&rel, 2, 403);
+    grant(&mut admin, alice, 3, "read:follows").await;
+    assert_eq!(feed(&rel, 3, 200).1, feed(&rel, 1, 200).1);
+    let status = feed(&rel, 1, 200).1;
+    assert_eq!(status[0]["id"], id.to_string());
+    assert_eq!(status[0]["following"], false);
+    assert_eq!(status[0]["requested"], false);
+    sqlx::query("INSERT INTO fedis.local_follows(follower,followed,active) VALUES($1,$2,false),($2,$1,true)")
+        .bind(alice).bind(id).execute(&mut admin).await?;
+    let status = feed(&rel, 1, 200).1;
+    assert_eq!(status[0]["requested"], true);
+    assert_eq!(status[0]["followed_by"], true);
+    sqlx::query("UPDATE fedis.local_follows SET active=true WHERE follower=$1 AND followed=$2")
+        .bind(alice)
+        .bind(id)
+        .execute(&mut admin)
+        .await?;
+    assert_eq!(feed(&rel, 1, 200).1[0]["following"], true);
+    sqlx::query("INSERT INTO fedis.local_blocks VALUES($1,$2)")
+        .bind(alice)
+        .bind(id)
+        .execute(&mut admin)
+        .await?;
+    assert_eq!(feed(&rel, 1, 200).1[0]["blocking"], true);
+    feed(&path, 1, 404);
+    feed(&format!("{path}/featured_tags"), 1, 404);
+    feed(&format!("{path}/statuses?pinned=true"), 1, 404);
+    feed(&path, 0, 200);
+    sqlx::query("UPDATE fedis.accounts SET suspended=true WHERE id=$1")
+        .bind(id)
+        .execute(&mut admin)
+        .await?;
+    feed(&path, 0, 404);
     Ok(())
 }

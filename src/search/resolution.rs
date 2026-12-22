@@ -34,6 +34,36 @@ impl Resolver<'_> {
         self.fetch(digest, term, false, false).await
     }
 
+    // After any optional network refresh, repeat the visibility and grant
+    // checks. A block or revocation during the lookup must win.
+    pub(super) async fn fetch_profile(
+        &self,
+        digest: &[u8],
+        term: &str,
+        accounts_only: bool,
+        following: bool,
+        instance: &crate::Instance,
+        service: &crate::incoming::Service,
+    ) -> Result<Option<Value>, Error> {
+        let hit = self.fetch(digest, term, accounts_only, following).await?;
+        let Some(account) = hit.as_ref().and_then(|v| v.get("account")) else {
+            return Ok(hit);
+        };
+        crate::profiles::refresh(instance, service, account).await;
+        let target = account["id"]
+            .as_str()
+            .and_then(crate::statuses::status_id)
+            .ok_or(Error::Unavailable)?;
+        self.result(
+            digest,
+            Some(target),
+            account["uri"].as_str(),
+            accounts_only,
+            following,
+        )
+        .await
+    }
+
     // The v1 route already holds a search slot.
     pub(super) async fn fetch(
         &self,
@@ -111,11 +141,30 @@ impl Resolver<'_> {
         } else {
             None
         };
+        self.result(
+            digest,
+            target,
+            url.as_ref().map(|u| u.as_str()),
+            accounts_only,
+            following,
+        )
+        .await
+    }
+
+    async fn result(
+        &self,
+        digest: &[u8],
+        target: Option<i64>,
+        uri: Option<&str>,
+        accounts_only: bool,
+        following: bool,
+    ) -> Result<Option<Value>, Error> {
+        let pool = &self.executor.pool;
         let result: Option<String> =
             sqlx::query_scalar("SELECT fedis.resolved_search($1,$2,$3,$4,$5)")
                 .bind(digest)
                 .bind(target)
-                .bind(url.as_ref().map(|u| u.as_str()))
+                .bind(uri)
                 .bind(accounts_only)
                 .bind(following)
                 .fetch_one(pool)
