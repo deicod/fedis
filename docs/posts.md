@@ -338,6 +338,19 @@ and a poll. Allow one poll per post and one ballot per voting account per
 poll. Validate the selected choices against the mode and expiry. Changing
 options or single/multiple choice mode [resets votes](https://docs.joinmastodon.org/methods/statuses/#edit).
 
+For local media, send up to four distinct string IDs in JSON `media_ids`
+with nonempty status text. Creation also accepts repeated `media_ids[]`
+form fields. Images and `gifv` can mix. Audio and video each stand alone.
+Supply optional JSON `media_attributes` entries for listed IDs, for example
+`{"id":"7","description":"Sunrise","focus":"0,0.5"}`. Use the same limits
+as draft uploads. Explicit attachment lists require status write access
+and the uploading membership's `upload_media` permission for new files.
+On edit, omit the list to preserve attachments or send `[]` to remove them.
+A file stays bound to its original post for history. Each revision records
+the ordered IDs, file versions, descriptions and focus in `post_media`.
+Status and history reads return `media_attachments` under the post's access
+checks. File serving awaits M7-16.
+
 For local polls, send a JSON `poll` object with 2–4 distinct `options` (up
 to 100 characters each), `expires_in` (1–2,592,000 seconds) and optional
 `multiple` and `hide_totals` booleans. A text-only edit preserves the poll.

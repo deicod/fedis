@@ -5033,3 +5033,129 @@ async fn manage_drafts() {
     request("DELETE", &free, 1, b"", 200);
     request("GET", &free, 1, b"", 404);
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn post_media_revisions() {
+    use status_http::{mutate, read};
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, _]) = local_accounts().await;
+    // Permission changes revoke tokens. Exercise a fresh status grant while denied.
+    sqlx::query("INSERT INTO fedis.membership_permissions SELECT id,'upload_media',false FROM fedis.account_memberships WHERE account_id=$1").bind(alice).execute(&mut admin).await.unwrap();
+    grant(&mut admin, alice, 3, "write:statuses").await;
+    assert!(
+        post_with_headers(
+            "/api/v1/statuses",
+            "application/json",
+            r#"{"status":"one","visibility":"public","media_ids":["1"]}"#,
+            &format!("Authorization: Bearer {:064x}\r\n", 3)
+        )
+        .starts_with("HTTP/1.1 403 ")
+    );
+    sqlx::query("DELETE FROM fedis.membership_permissions WHERE permission='upload_media'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    grant(&mut admin, alice, 1, "write").await;
+    grant(&mut admin, bob, 2, "write").await;
+    sqlx::query("UPDATE fedis.user_tokens SET scopes=ARRAY['read','write']")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO fedis.media(account_id,uploader,kind,state,description,focus_x,focus_y)
+        SELECT account_id,id,k,'ready','original',0,1 FROM fedis.account_memberships
+        CROSS JOIN unnest(ARRAY['image','gifv','video','audio','image','image']) WITH ORDINALITY t(k,n)
+        WHERE account_id=$1 ORDER BY n").bind(alice).execute(&mut admin).await.unwrap();
+    sqlx::query("INSERT INTO fedis.media_files(object_key,media_id,version,rendition,byte_count,content_type)
+        SELECT 'd'||lpad(id::text,64,'0'),id,version,'full',10,'image/png' FROM fedis.media").execute(&mut admin).await.unwrap();
+    let create = |key: u8, ids: &str| {
+        let response = post_with_headers(
+            "/api/v1/statuses",
+            "application/json",
+            &format!(r#"{{"status":"one","visibility":"public","media_ids":[{ids}]}}"#),
+            &format!("Authorization: Bearer {key:064x}\r\n"),
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 200 ") || response.starts_with("HTTP/1.1 422 "),
+            "{response}"
+        );
+        serde_json::from_str::<serde_json::Value>(response.split_once("\r\n\r\n").unwrap().1)
+            .unwrap()
+    };
+    for bad in [
+        r#""1","3""#,
+        r#""4","1""#,
+        r#""1","1""#,
+        r#""1","2","3","4","5""#,
+        r#""1","99""#,
+    ] {
+        assert!(create(1, bad)["error"].is_string());
+    }
+    assert!(create(2, r#""1""#)["error"].is_string());
+    let claim = || create(1, r#""1""#);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(claim);
+        (claim(), a.join().unwrap())
+    });
+    assert_ne!(a["id"].is_string(), b["id"].is_string());
+    let first = if a["id"].is_string() { a } else { b };
+    let id = first["id"].as_str().unwrap();
+    assert_eq!(first["media_attachments"][0]["id"], "1");
+    mutate(
+        "PUT",
+        id,
+        1,
+        r#"{"status":"two","media_ids":["2","1"]}"#,
+        &[200],
+    );
+    mutate(
+        "PUT",
+        id,
+        1,
+        r#"{"status":"three","media_ids":["1","2"],"media_attributes":[{"id":"1","description":"new","focus":"1,-1"}]}"#,
+        &[200],
+    );
+    mutate("PUT", id, 1, "status=four", &[200]);
+    let history = read(&format!("{id}/history"), 0, 200);
+    assert_eq!(history[1]["media_attachments"][0]["type"], "gifv");
+    assert_eq!(
+        history[1]["media_attachments"][1]["description"],
+        "original"
+    );
+    assert_eq!(history[1]["media_attachments"][1]["meta"]["focus"]["y"], 1);
+    assert_eq!(history[2]["media_attachments"][0]["description"], "new");
+    assert_eq!(history[2]["media_attachments"][0]["meta"]["focus"]["y"], -1);
+    assert_eq!(
+        history[2]["media_attachments"],
+        history[3]["media_attachments"]
+    );
+    assert_eq!(
+        history[3]["media_attachments"],
+        read(id, 0, 200)["media_attachments"]
+    );
+    mutate(
+        "PUT",
+        id,
+        1,
+        r#"{"status":"remove","media_ids":[]}"#,
+        &[200],
+    );
+    assert_eq!(read(id, 0, 200)["media_attachments"], serde_json::json!([]));
+    assert!(create(1, r#""2""#)["error"].is_string());
+    let plain = create(1, "");
+    let id = plain["id"].as_str().unwrap();
+    let edit = |body: &str| mutate("PUT", id, 1, body, &[200, 422])["id"].is_string();
+    std::thread::scope(|s| {
+        let file = s.spawn(|| edit(r#"{"status":"file","media_ids":["3"]}"#));
+        let poll = edit(r#"{"status":"poll","poll":{"options":["a","b"],"expires_in":600}}"#);
+        assert_ne!(poll, file.join().unwrap());
+        assert_eq!(create(1, r#""3""#)["id"].is_string(), poll);
+    });
+    assert_eq!(
+        read(&format!("{id}/history"), 0, 200)
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}

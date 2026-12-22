@@ -408,13 +408,13 @@ fn pending_response(id: i64, draft: &Draft) -> Response {
         .into_response()
 }
 
-fn description(text: &str) -> Result<String, Status> {
+pub(crate) fn description(text: &str) -> Result<String, Status> {
     if text.contains('\0') || text.chars().count() > crate::media::DESCRIPTION_LIMIT {
         return Err(INVALID);
     }
     Ok(text.to_owned())
 }
-fn focus(text: &str) -> Result<(f64, f64), Status> {
+pub(crate) fn focus(text: &str) -> Result<(f64, f64), Status> {
     if text.len() > 128 {
         return Err(INVALID);
     }

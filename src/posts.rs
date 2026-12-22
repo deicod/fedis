@@ -43,6 +43,7 @@ pub fn can_read(author_id: i64, audience: Audience, reader: Option<Reader>) -> b
 }
 
 pub(crate) struct Publication {
+    pub attachments: Option<String>,
     pub poll: Option<String>,
     pub quoted: Option<i64>,
     pub policy: String,
@@ -61,13 +62,13 @@ pub(crate) async fn publish(
     key: Option<&str>,
     post: Publication,
 ) -> Result<serde_json::Value, sqlx::Error> {
-    let with_poll = post.poll.is_some();
+    let expanded = post.poll.is_some() || post.attachments.is_some();
     let mut tx = instance.pool.begin().await?;
     crate::database::check_session(&mut tx, &instance.domain)
         .await
         .map_err(|e| sqlx::Error::Protocol(e.into()))?;
     let id: i64 = sqlx::query_scalar(
-        "SELECT fedis.publish($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::text::jsonb)",
+        "SELECT fedis.publish($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::text::jsonb,$13::text::jsonb)",
     )
     .bind(digest.as_slice())
     .bind(key)
@@ -86,11 +87,11 @@ pub(crate) async fn publish(
     .bind(post.parent)
     .bind(post.quoted)
     .bind(post.policy)
-    .bind(post.poll)
+    .bind(post.poll).bind(post.attachments)
     .fetch_one(&mut *tx)
     .await?;
     let mut result = serde_json::json!({"id":id.to_string()});
-    if with_poll
+    if expanded
         && let Some(row) = sqlx::query("SELECT * FROM fedis.status_lookup($1,$2)")
             .bind(id)
             .bind(digest.as_slice())
