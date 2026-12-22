@@ -100,7 +100,7 @@ async fn oauth_metadata(State(instance): State<Instance>) -> Discovery {
         "code_challenge_methods_supported": ["S256"],
         "prompt_values_supported": ["login"],
         // Only advertise scopes backed by protected resources.
-        "scopes_supported": ["read", "read:accounts", "profile", "write:follows", "write", "follow"]
+        "scopes_supported": ["read", "read:accounts", "profile", "write:follows","write:blocks", "write", "follow"]
     })))
 }
 
@@ -216,11 +216,27 @@ pub async fn serve_with_factors(
         )
         .route(
             "/api/v1/accounts/{id}/follow",
-            axum::routing::post(verification::follow),
+            verification::relationship("follow"),
+        )
+        .route(
+            "/api/v1/accounts/{id}/unfollow",
+            verification::relationship("unfollow"),
+        )
+        .route(
+            "/api/v1/accounts/{id}/block",
+            verification::relationship("block"),
         )
         .route(
             "/api/v1/follow_requests/{id}/authorize",
-            axum::routing::post(verification::approve),
+            verification::relationship("authorize"),
+        )
+        .route(
+            "/api/v1/follow_requests/{id}/reject",
+            verification::relationship("reject"),
+        )
+        .route(
+            "/api/v1/follow_requests/{id}",
+            verification::relationship("pending"),
         )
         .route(
             "/oauth/userinfo",

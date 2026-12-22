@@ -163,27 +163,25 @@ pub(super) async fn userinfo(
     ).into_response())
 }
 
-pub(super) async fn follow(
-    State(instance): State<Instance>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> Result<Response, Response> {
-    relationship(instance, headers, id, false).await
+pub(super) fn relationship(op: &'static str) -> axum::routing::MethodRouter<Instance> {
+    let handler =
+        move |State(instance): State<Instance>,
+              Path(id): Path<String>,
+              axum::extract::RawQuery(query): axum::extract::RawQuery,
+              headers: HeaderMap| { change_relationship(instance, headers, id, op, query) };
+    if op == "pending" {
+        axum::routing::get(handler)
+    } else {
+        axum::routing::post(handler)
+    }
 }
 
-pub(super) async fn approve(
-    State(instance): State<Instance>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> Result<Response, Response> {
-    relationship(instance, headers, id, true).await
-}
-
-async fn relationship(
+async fn change_relationship(
     instance: Instance,
     headers: HeaderMap,
     id: String,
-    approve: bool,
+    op: &str,
+    query: Option<String>,
 ) -> Result<Response, Response> {
     let cache = [(header::CACHE_CONTROL, "no-store")];
     let error = |status, message: &str| {
@@ -191,19 +189,48 @@ async fn relationship(
     };
     let missing = || error(StatusCode::NOT_FOUND, "Record not found");
     let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE, "server_error");
-    let actor = profile(&instance, headers, &["write", "write:follows", "follow"]).await?;
+    let scope = if op == "block" {
+        "write:blocks"
+    } else {
+        "write:follows"
+    };
+    let actor = profile(&instance, headers, &["write", scope, "follow"]).await?;
     let peer = id.parse::<i64>().map_err(|_| missing())?;
+    let mut expected = None;
+    for (name, value) in
+        url::form_urlencoded::parse(query.as_deref().unwrap_or_default().as_bytes())
+    {
+        if name == "request_id" {
+            if expected.is_some() {
+                return Err(error(StatusCode::BAD_REQUEST, "Duplicate request_id"));
+            }
+            expected = Some(
+                value
+                    .parse::<i64>()
+                    .map_err(|_| error(StatusCode::BAD_REQUEST, "Invalid request_id"))?,
+            );
+        }
+    }
     let change = async {
         let mut conn = instance.pool.acquire().await.map_err(|_| unavailable())?;
         database::check_session(&mut conn, &instance.domain)
             .await
             .map_err(|_| unavailable())?;
-        sqlx::query_as::<_, (Option<bool>, Option<bool>)>(
-            "SELECT outgoing, incoming FROM fedis.local_follow($1,$2,$3)",
-        )
+        sqlx::query_as::<
+            _,
+            (
+                Option<bool>,
+                Option<bool>,
+                bool,
+                bool,
+                Option<i64>,
+                Option<i64>,
+            ),
+        >("SELECT * FROM fedis.local_relationship($1,$2,$3,$4)")
         .bind(actor.digest.as_slice())
         .bind(peer)
-        .bind(approve)
+        .bind(op)
+        .bind(expected)
         .fetch_optional(&mut *conn)
         .await
         .map_err(|e| {
@@ -214,17 +241,20 @@ async fn relationship(
             }
         })
     };
-    let (outgoing, incoming) = tokio::time::timeout(Duration::from_secs(3), change)
-        .await
-        .map_err(|_| unavailable())??
-        .ok_or_else(missing)?;
+    let (outgoing, incoming, blocking, blocked_by, outgoing_id, incoming_id) =
+        tokio::time::timeout(Duration::from_secs(3), change)
+            .await
+            .map_err(|_| unavailable())??
+            .ok_or_else(missing)?;
     Ok((
         cache,
         Json(json!({
             "id": peer.to_string(), "following": outgoing == Some(true),
             "requested": outgoing == Some(false), "showing_reblogs": outgoing.is_some(),
             "followed_by": incoming == Some(true), "requested_by": incoming == Some(false),
-            "notifying":false,"languages":null,"blocking":false,"blocked_by":false,
+            "notifying":false,"languages":null,"blocking":blocking,"blocked_by":blocked_by,
+            "request_id":outgoing_id.filter(|_| outgoing == Some(false)).map(|n| n.to_string()),
+            "requested_by_id":incoming_id.filter(|_| incoming == Some(false)).map(|n| n.to_string()),
             "muting":false,"muting_notifications":false,"muting_expires_at":null,
             "domain_blocking":false,"endorsed":false,"note":""
         })),

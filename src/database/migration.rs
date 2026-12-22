@@ -206,6 +206,15 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0024_local_follows.sql")),
             false,
         ),
+        Migration::new(
+            25,
+            "relationship withdrawal".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!(
+                "../../migrations/0025_relationship_withdrawal.sql"
+            )),
+            false,
+        ),
     ]
 }
 
@@ -334,6 +343,8 @@ mod tests {
                 ("client_enrollment_history".into(), "fedis_migrator".into()),
                 ("disablement_history".into(), "fedis_migrator".into()),
                 ("instance".into(), "fedis_migrator".into()),
+                ("local_blocks".into(), "fedis_migrator".into()),
+                ("local_follow_versions".into(), "fedis_migrator".into()),
                 ("local_follows".into(), "fedis_migrator".into()),
                 ("membership_history".into(), "fedis_migrator".into()),
                 ("membership_permissions".into(), "fedis_migrator".into()),
@@ -380,7 +391,8 @@ mod tests {
                 (21, true),
                 (22, true),
                 (23, true),
-                (24, true)
+                (24, true),
+                (25, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -396,6 +408,8 @@ mod tests {
             "DELETE FROM fedis._sqlx_migrations",
             "SELECT * FROM fedis.reserve_account_id('https://one.test/a', 1)",
             "DELETE FROM fedis.account_ids",
+            "DELETE FROM fedis.local_blocks",
+            "DELETE FROM fedis.local_follow_versions",
             "UPDATE fedis.local_follows SET active = true",
             "UPDATE fedis.accounts SET locked = false",
             "SELECT token_digest FROM fedis.app_tokens",

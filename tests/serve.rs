@@ -814,7 +814,7 @@ fn metadata() -> serde_json::Value {
             "token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"],
             "code_challenge_methods_supported":["S256"],
             "prompt_values_supported":["login"],
-            "scopes_supported":["read","read:accounts","profile","write:follows","write","follow"]
+            "scopes_supported":["read","read:accounts","profile","write:follows","write:blocks","write","follow"]
         })
     );
     data
@@ -1402,7 +1402,7 @@ async fn local_follows() {
     let _server = serving(&cluster.address(5432), "one.test");
     register(
         "application/json",
-        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read write follow write:follows"}"#,
+        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read write follow write:follows write:blocks"}"#,
         200,
     );
     let mut ids = vec![];
@@ -1491,9 +1491,72 @@ async fn local_follows() {
     let reciprocal = send(&unlocked, 1, 200);
     assert_eq!(reciprocal["following"], true);
     assert_eq!(reciprocal["followed_by"], true);
+    let reject = format!("/api/v1/follow_requests/{bob}/reject");
+    let withdraw = format!("/api/v1/accounts/{alice}/unfollow");
+    let block = format!("/api/v1/accounts/{bob}/block");
+    send(&reject, 1, 404);
+    assert_eq!(send(&withdraw, 2, 200)["following"], false);
+    assert_eq!(send(&withdraw, 2, 200)["followed_by"], true);
+    let request = send(&follow, 2, 200);
+    assert_eq!(request["request_id"], "2");
+    send(&approve, 1, 404);
+    send(&reject, 1, 404);
+    send(&format!("{reject}?request_id=2"), 1, 200);
+    send(&format!("{approve}?request_id=2"), 1, 404);
+    assert_eq!(send(&follow, 2, 200)["request_id"], "3");
+    send(&format!("{approve}?request_id=2"), 1, 404);
+    send(&format!("{reject}?request_id=2"), 1, 404);
+    send(&format!("{approve}?request_id=3&request_id=2"), 1, 400);
+
+    let mut socket = TcpStream::connect(HTTP).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    write!(socket,"GET /api/v1/follow_requests/{bob} HTTP/1.1\r\nHost: one.test\r\nAuthorization: Bearer {:064x}\r\nConnection: close\r\n\r\n",1).unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 "));
+    assert!(response.contains(r#""requested_by_id":"3""#));
+
+    let race = |generation, path: &str, key| {
+        std::thread::scope(|s| {
+            let competing = s.spawn(|| send(path, key, 200));
+            let result = post_with_headers(
+                &format!("{approve}?request_id={generation}"),
+                "application/json",
+                "{}",
+                &format!("Authorization: Bearer {:064x}\r\n", 1),
+            );
+            assert!(
+                result.starts_with("HTTP/1.1 200 ") || result.starts_with("HTTP/1.1 404 "),
+                "{result}"
+            );
+            competing.join().unwrap()
+        })
+    };
+    assert_eq!(race(3, &withdraw, 2)["requested"], false);
+    assert_eq!(states().fetch_all(&mut admin).await.unwrap(), [true]);
+    assert_eq!(send(&follow, 2, 200)["request_id"], "4");
+    send(&format!("{approve}?request_id=3"), 1, 404);
+    send(&format!("{approve}?request_id=4"), 1, 200);
+    send(&withdraw, 2, 200);
+    assert_eq!(send(&follow, 2, 200)["request_id"], "5");
+    grant(&mut admin, alice, 6, "write:blocks").await;
+    send(&unlocked, 6, 403);
+    send(&format!("/api/v1/accounts/{alice}/block"), 2, 403);
+    assert_eq!(race(5, &block, 6)["blocking"], true);
+    assert!(states().fetch_all(&mut admin).await.unwrap().is_empty());
+    assert_eq!(send(&block, 6, 200)["following"], false);
+    assert_eq!(send(&withdraw, 2, 200)["blocked_by"], true);
+    send(&format!("{approve}?request_id=5"), 1, 404);
+    send(&follow, 2, 404);
+    send(&unlocked, 1, 404);
+
     sqlx::query("INSERT INTO fedis.membership_permissions SELECT id,'manage_follows',false FROM fedis.account_memberships WHERE account_id=$1").bind(alice).execute(&mut admin).await.unwrap();
     send(&approve, 1, 401);
     grant(&mut admin, alice, 5, "write").await;
     send(&approve, 5, 403);
     send(&unlocked, 5, 403);
+    send(&block, 5, 200);
+    sqlx::query("INSERT INTO fedis.membership_permissions SELECT id,'manage_blocks',false FROM fedis.account_memberships WHERE account_id=$1").bind(alice).execute(&mut admin).await.unwrap();
+    grant(&mut admin, alice, 7, "write:blocks").await;
+    send(&block, 7, 403);
 }
