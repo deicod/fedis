@@ -302,7 +302,11 @@ async fn upload(
     let status = match result {
         Err(status) => status,
         Ok((id, previous)) => {
-            if let Some(key) = previous.and_then(|s| Key::parse(&s)) {
+            // Durable previews must pass the backup and evidence checks.
+            if let Some(key) = previous
+                .filter(|s| s.starts_with('s'))
+                .and_then(|s| Key::parse(&s))
+            {
                 let _ = tokio::task::spawn_blocking(move || store.delete(&key)).await;
             }
             return Ok((

@@ -275,3 +275,42 @@ pub(crate) fn limits() -> serde_json::Value {
         "video_size_limit":UPLOAD_LIMIT,"video_frame_rate_limit":FPS,"video_matrix_limit":VIDEO_PIXELS,"video_duration_limit":VIDEO_MS/1000,"video_frame_limit":FRAMES
     })
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Store {
+    /// Keep a cursor between batches. Wait well beyond transfer and lease
+    /// deadlines before checking an object against the database.
+    pub(crate) fn scan(
+        &self,
+        cursor: Option<fs::Dir>,
+    ) -> io::Result<(Option<fs::Dir>, Vec<String>)> {
+        let mut dir = match cursor {
+            Some(dir) => dir,
+            None => fs::Dir::read_from(&self.0)?,
+        };
+        let mut keys = Vec::new();
+        let cutoff = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_secs() as i64
+            - 86400;
+        for _ in 0..64 {
+            let Some(entry) = dir.next() else {
+                return Ok((None, keys));
+            };
+            let Some(key) = entry?.file_name().to_str().ok().and_then(Key::parse) else {
+                continue;
+            };
+            let stat = match fs::statat(&self.0, key.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                Err(rustix::io::Errno::NOENT) => continue,
+                other => other?,
+            };
+            if fs::FileType::from_raw_mode(stat.st_mode) == fs::FileType::RegularFile
+                && stat.st_mtime < cutoff
+            {
+                keys.push(key.0);
+            }
+        }
+        Ok((Some(dir), keys))
+    }
+}
