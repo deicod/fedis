@@ -912,7 +912,8 @@ async fn live_readers() -> Result<(), sqlx::Error> {
     };
     let batch = |id| {
         Update::Batch(vec![Change {
-            post_id: id,
+            target: id,
+            recipient_id: None,
             version: 1,
             event: "create".into(),
             previous_audience: None,

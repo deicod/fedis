@@ -20,6 +20,7 @@ const WAIT: Duration = Duration::from_secs(3);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Channel {
     Home,
+    Notifications,
     List(i64),
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -29,10 +30,16 @@ pub struct Connection(u64);
 struct Ticket {
     channel: Channel,
     generation: u64,
-    post: i64,
+    target: i64,
     revision: i64,
     original: Option<i64>,
     event: &'static str,
+}
+
+impl Ticket {
+    fn alert(self) -> bool {
+        matches!(self.event, "notification" | "notifications_merged")
+    }
 }
 
 pub struct Delivery {
@@ -44,6 +51,8 @@ pub struct Delivery {
 struct Client {
     grant: Grant,
     member: i64,
+    viewer: i64,
+    alerts: bool,
     channels: watch::Sender<Channels>,
     queue: mpsc::Sender<Ticket>,
     // Include a write in progress so a concurrent delete queues behind
@@ -85,6 +94,21 @@ struct Store {
     domain: String,
 }
 impl Store {
+    async fn identity(&self, grant: Grant) -> Result<(i64, i64, bool), Error> {
+        timeout(WAIT, async {
+            let mut conn = self.pool.acquire().await?;
+            crate::database::check_session(&mut conn, &self.domain)
+                .await
+                .map_err(|e| Error::Protocol(e.into()))?;
+            sqlx::query_as("SELECT member,viewer,alerts FROM fedis.live_identity($1)")
+                .bind(grant.as_slice())
+                .fetch_one(&mut *conn)
+                .await
+        })
+        .await
+        .map_err(|_| Error::PoolTimedOut)?
+    }
+
     async fn view(
         &self,
         grant: Grant,
@@ -96,16 +120,39 @@ impl Store {
             crate::database::check_session(&mut conn, &self.domain)
                 .await
                 .map_err(|e| Error::Protocol(e.into()))?;
-            sqlx::query("SELECT *, (payload::jsonb->'reblog'->>'id')::bigint AS original FROM fedis.live_view($1,$2,$3,$4)")
+            if channel == Channel::Notifications || ticket.is_some_and(Ticket::alert) {
+                // Use the same snapshot for verification and rendering as REST.
+                let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+                sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                    .execute(&mut *tx)
+                    .await?;
+                let row = sqlx::query(
+                    "SELECT payload, payload IS NOT NULL AS eligible, NULL::bigint AS original
+                     FROM fedis.live_alert($1,$2,$3,$4)",
+                )
                 .bind(grant.as_slice())
-                .bind(match channel {
-                    Channel::Home => None,
-                    Channel::List(id) => Some(id),
-                })
-                .bind(ticket.map(|t| t.post))
-                .bind(ticket.map(|t| t.revision))
-                .fetch_one(&mut *conn)
-                .await
+                .bind(channel == Channel::Home)
+                .bind(ticket.map(|t| t.target))
+                .bind(ticket.is_some_and(|t| t.event == "notifications_merged"))
+                .fetch_one(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                return Ok(row);
+            }
+            sqlx::query(
+                "SELECT *, author IS NOT NULL AS eligible,
+                    (payload::jsonb->'reblog'->>'id')::bigint AS original
+                 FROM fedis.live_view($1,$2,$3,$4)",
+            )
+            .bind(grant.as_slice())
+            .bind(match channel {
+                Channel::Home | Channel::Notifications => None,
+                Channel::List(id) => Some(id),
+            })
+            .bind(ticket.map(|t| t.target))
+            .bind(ticket.map(|t| t.revision))
+            .fetch_one(&mut *conn)
+            .await
         })
         .await
         .map_err(|_| Error::PoolTimedOut)?
@@ -144,11 +191,7 @@ impl Router {
     }
 
     pub async fn connect(&self, grant: Grant) -> Result<(Connection, Writer), Error> {
-        let member = self
-            .store
-            .view(grant, Channel::Home, None)
-            .await?
-            .try_get("member")?;
+        let (member, viewer, alerts) = self.store.identity(grant).await?;
         let sequence = self
             .sequence
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -161,6 +204,8 @@ impl Router {
             Client {
                 grant,
                 member,
+                viewer,
+                alerts,
                 channels,
                 queue,
                 writing: None,
@@ -244,7 +289,7 @@ impl Router {
         for (&id, client) in &self.registry.lock().unwrap().clients {
             for (&channel, &generation) in client.channels.borrow().iter() {
                 groups
-                    .entry((client.grant, channel))
+                    .entry((client.grant, channel, client.viewer, client.alerts))
                     .or_insert_with(Vec::new)
                     .push((id, generation));
             }
@@ -254,13 +299,24 @@ impl Router {
                 "create" => "update",
                 "edit" => "status.update",
                 "delete" => "delete",
+                "notification" => "notification",
+                "notifications_merged" => "notifications_merged",
                 _ => continue,
             };
-            for (&(grant, channel), clients) in &groups {
+            for (&(grant, channel, viewer, alerts), clients) in &groups {
+                match change.recipient_id {
+                    Some(account)
+                        if !alerts || viewer != account || matches!(channel, Channel::List(_)) =>
+                    {
+                        continue;
+                    }
+                    None if channel == Channel::Notifications => continue,
+                    _ => (),
+                }
                 let mut ticket = Ticket {
                     channel,
                     generation: 0,
-                    post: change.post_id,
+                    target: change.target,
                     revision: change.version,
                     original: None,
                     event,
@@ -271,7 +327,7 @@ impl Router {
                     .await
                     .and_then(|row| {
                         ticket.original = row.try_get("original")?;
-                        row.try_get::<Option<i64>, _>("author")
+                        row.try_get::<bool, _>("eligible")
                     });
                 if event == "delete" {
                     // A wrapper can reach a subscription independently of the
@@ -287,7 +343,7 @@ impl Router {
                             .chain(client.writing.iter())
                             .any(|prior| {
                                 prior.generation == generation
-                                    && prior.original == Some(change.post_id)
+                                    && prior.original == Some(change.target)
                                     && client.queue.try_send(Ticket { event, ..*prior }).is_err()
                             })
                         {
@@ -295,7 +351,7 @@ impl Router {
                         }
                     }
                 }
-                if matches!(view, Ok(None)) {
+                if matches!(view, Ok(false)) {
                     continue;
                 }
                 let mut registry = self.registry.lock().unwrap();
@@ -304,10 +360,10 @@ impl Router {
                     let Some(client) = registry.clients.get(&id) else {
                         continue;
                     };
-                    let key = (generation, ticket.post);
+                    let key = (generation, ticket.target);
                     if view.is_ok()
                         && event == "delete"
-                        && client.writing.map(|t| (t.generation, t.post)) != Some(key)
+                        && client.writing.map(|t| (t.generation, t.target)) != Some(key)
                         && !client.receipts.contains_key(&key)
                     {
                         continue;
@@ -334,7 +390,7 @@ impl Writer {
         let Some(client) = registry.clients.get_mut(&self.id) else {
             return false;
         };
-        let key = (t.generation, t.post);
+        let key = (t.generation, t.target);
         client.writing = None;
         if !self.active(t) {
             return false;
@@ -342,7 +398,9 @@ impl Writer {
         if t.event == "delete" {
             return client.receipts.contains_key(&key);
         }
-        client.writing = Some(t);
+        if !t.alert() {
+            client.writing = Some(t);
+        }
         true
     }
 
@@ -355,12 +413,12 @@ impl Writer {
             return false;
         };
         if t.event == "delete" {
-            client.receipts.remove(&(t.generation, t.post));
+            client.receipts.remove(&(t.generation, t.target));
         }
         if let Some(sent) = client.writing.take()
             && self.active(t)
         {
-            client.receipts.insert((sent.generation, sent.post), sent);
+            client.receipts.insert((sent.generation, sent.target), sent);
         }
         client.receipts.len() < MAX_RECEIPTS
     }
@@ -379,7 +437,7 @@ impl Writer {
                     continue
                 }
                 _ = poll.tick() => {
-                    if self.store.view(self.grant, Channel::Home, None).await.is_err() { return }
+                    if self.store.identity(self.grant).await.is_err() { return }
                     continue
                 }
                 item = self.queue.recv() => match item {
@@ -393,14 +451,16 @@ impl Writer {
             let Ok(row) = self.store.view(self.grant, t.channel, Some(t)).await else {
                 return;
             };
-            if !self.active(t) || row.get::<Option<i64>, _>("author").is_none() {
+            if !self.active(t) || !row.get::<bool, _>("eligible") {
                 continue;
             }
-            let payload = if row.get::<bool, _>("removed") {
+            let payload = if t.alert() {
+                row.get::<String, _>("payload")
+            } else if row.get::<bool, _>("removed") {
                 if t.event != "delete" {
                     continue;
                 }
-                t.post.to_string()
+                t.target.to_string()
             } else {
                 if t.event == "delete" {
                     continue;
@@ -431,7 +491,7 @@ impl Writer {
                         _ = poll.tick() => {
                             let row = self.store.view(self.grant, t.channel, Some(t))
                                 .await.map_err(|_| ())?;
-                            if row.get::<Option<i64>, _>("author").is_none() { return Err(()) }
+                            if !row.get::<bool, _>("eligible") { return Err(()) }
                         }
                         result = &mut write => return result,
                     }
