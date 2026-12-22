@@ -4,6 +4,7 @@ use chrono_tz::Tz;
 use sqlx::{Connection, PgPool, Postgres, QueryBuilder};
 use std::time::Duration;
 use tokio::sync::Semaphore;
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -51,6 +52,10 @@ fn handle(value: &str, domain: &str) -> Result<String, Error> {
         .unwrap_or(value)
         .to_ascii_lowercase();
     let (name, host) = value.split_once('@').unwrap_or((&value, domain));
+    if host != domain {
+        crate::outbound::discovery::account(&value, domain).map_err(|_| Invalid)?;
+        return Ok(value);
+    }
     if name.is_empty()
         || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
         || !crate::config::canonical_host(host)
@@ -75,19 +80,7 @@ fn filter(key: &str, value: &str, me: &str, domain: &str, zone: Tz) -> Result<Pr
             Predicate::Property(value)
         }
         "is" if matches!(v, "reply" | "sensitive" | "quote") => Predicate::Property(value),
-        "language" => {
-            let mut parts = v.split('-');
-            let lang = parts.next().ok_or(Invalid)?;
-            if !(2..=3).contains(&lang.len())
-                || !lang.bytes().all(|b| b.is_ascii_alphabetic())
-                || parts.any(|p| {
-                    !(2..=8).contains(&p.len()) || !p.bytes().all(|b| b.is_ascii_alphanumeric())
-                })
-            {
-                return Err(Invalid);
-            }
-            Predicate::Language(value)
-        }
+        "language" if crate::statuses::valid_language(v) => Predicate::Language(value),
         op @ ("before" | "after" | "during") => {
             let date = v.parse::<NaiveDate>().map_err(|_| Invalid)?;
             if v.len() != 10
@@ -154,13 +147,14 @@ impl Search {
                     return Err(Invalid);
                 }
                 if let Some(tag) = word.strip_prefix('#') {
+                    let tag: String = tag.nfkc().collect();
                     if tag.chars().count() > 100
                         || !tag.chars().any(char::is_alphabetic)
                         || !tag.chars().all(|c| c.is_alphanumeric() || c == '_')
                     {
                         return Err(Invalid);
                     }
-                    Predicate::Tag(tag.into())
+                    Predicate::Tag(tag)
                 } else if word.starts_with("https://")
                     || word.starts_with("http://")
                     || (word.starts_with(':') && word.ends_with(':') && word.len() > 2)

@@ -34,6 +34,17 @@ fn positive_and_scope_rules() {
 }
 
 #[test]
+fn existing_author_tag_and_language_forms() {
+    let search =
+        parse("#cafe\u{301} from:@Alice.Smith-Jr@remote.test language:en-x-private").unwrap();
+    assert!(matches!(&search.clauses[0].1, Predicate::Tag(tag) if tag=="café"));
+    assert!(
+        matches!(&search.clauses[1].1, Predicate::Author(name) if name=="alice.smith-jr@remote.test")
+    );
+    assert!(matches!(&search.clauses[2].1, Predicate::Language(lang) if lang=="en-x-private"));
+}
+
+#[test]
 fn malformed_and_private() {
     for q in [
         "has:",
@@ -45,6 +56,7 @@ fn malformed_and_private() {
         "after:1",
         "from:@",
         "from:x@@y",
+        "from:alice.smith@local.test",
         "language:en-",
         "unknown:secret",
         "-",

@@ -69,7 +69,7 @@ pub(crate) fn activity(media: &mime::Mime) -> bool {
                 .is_some_and(|p| p.as_str() == PROFILE))
 }
 
-fn account<'a>(address: &'a str, local: &str) -> Result<(&'a str, &'a str), Error> {
+pub(crate) fn account<'a>(address: &'a str, local: &str) -> Result<(&'a str, &'a str), Error> {
     let (name, host) = address.split_once('@').ok_or(Error::Invalid)?;
     if !(1..=64).contains(&name.len())
         || !name
