@@ -892,5 +892,32 @@ async fn signed_delivery() -> Result<(), sqlx::Error> {
         assert_eq!(deliver().await?, Some(true));
         assert_eq!(fixture.log.requests.lock().unwrap().len(), 2);
     }
+    sqlx::query("DELETE FROM fedis.local_follows")
+        .execute(&mut admin)
+        .await?;
+    let request = serde_json::json!({"type":"Follow","id":"https://peer.test/bob#1",
+        "actor":"https://peer.test/bob","object":"https://local.test/users/alice"});
+    let receipt: i64 = sqlx::query_scalar(
+        "INSERT INTO fedis.inbox(sender,key_id,target,body)
+        VALUES('https://peer.test/bob','key','https://local.test/inbox',$1) RETURNING id",
+    )
+    .bind(request.to_string().as_bytes())
+    .fetch_one(&mut admin)
+    .await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT fedis.record_follow($1)")
+            .bind(receipt)
+            .fetch_one(&pool)
+            .await?
+    );
+    assert_eq!(deliver().await?, Some(true));
+    let requests = fixture.log.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    let reply = &requests[2];
+    assert_eq!(reply.uri().path(), "/bob/inbox");
+    assert!(reply.headers().contains_key("signature"));
+    let doc: serde_json::Value = serde_json::from_slice(reply.body()).unwrap();
+    assert_eq!(doc["type"], "Accept");
+    assert_eq!(doc["object"], request);
     Ok(())
 }

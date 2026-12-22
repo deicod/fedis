@@ -258,6 +258,19 @@ The Follow identifies the recipient even at a shared inbox. A personal inbox
 must also match that recipient. Applied decisions share the activity ID
 registry with Creates.
 
+Migration 0043 adds `fedis.record_follow(work_id)` for verified inbox
+receipts in the same lease transaction. A Follow names a local actor by URI.
+A locked profile uses the [existing decision endpoints](accounts.md#individual-permissions).
+An unlocked profile accepts immediately. Each decision queues a stable reply
+embedding the original Follow ID, actor and target. The delivery worker signs
+each HTTP attempt as the local actor and checks the current generation,
+relationship, blocks and personal inbox before sending.
+
+An Undo can identify the Follow by URI or embed its matching fields. It
+withdraws only the sender's matching generation. An early Undo records the
+sender and reference without claiming the Follow URI. A personal inbox or
+embedded target limits that cancellation to the named local account.
+
 ## Sending a post
 
 Save the activity ID, version and audience with the post. Expand eligible
