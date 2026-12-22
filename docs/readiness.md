@@ -1,0 +1,101 @@
+# Fedis release readiness
+
+**Hold both deployment profiles.** At the [M9-18 baseline](https://github.com/deicod/fedis/commit/5b1e1a8f160d8aebb4a322e29d1d0a07822d60bf),
+the [deployment workload](README.md#deployment-and-scale) still needs a
+many-destination run and the [recovery objectives](operations.md#recovery-objectives)
+need representative infrastructure. This report summarizes historical
+runs at the revisions in each linked result. It authorizes no release.
+Repeat [critical comparisons](compatibility.md#comparing-results) on the
+candidate before advertising any capability.
+
+## Capacity and recovery by profile
+
+[Two local feed runs at `ce64cb4`](roadmap.md#m6-13-feed-burst) used one
+writer, 18 private posts, 1,024 local follows, 32 home requests and four
+WebSockets including two delayed readers. The table gives runs 1 and 2.
+RSS excludes PostgreSQL. Drain covers only the home and expand queues.
+
+| Profile approximation | Home p95 (ms) | Slow socket p95 (ms) | Peak RSS (MiB) | Drain (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Small, combined | 49 / 36 | 706 / 851 | 19.3 / 19.6 | 535 / 647 |
+| Large, split on one host | 66 / 42 | 924 / 956 | 37.1 / 37.2 | 679 / 707 |
+
+Both [layouts](roadmap.md#m6-13-feed-burst) used one four-slot worker.
+Split doubled the pool budget and had higher live p95 in both runs.
+All 18 notification jobs remained pending. Slow sockets tell us nothing
+about delivery delay to healthy peers during a [remote burst](tasks/m9.md#m9-19).
+
+**Small host.** The earlier [discovery baseline](roadmap.md#m1-resource-baseline)
+at `8648a11` recorded 4.9 and 5.2 MiB peak idle Fedis RSS and 27,140 and
+27,271 requests/s at 32 loopback clients with zero errors. Recheck idle
+cost with current roles. The [provisional targets](operations.md#recovery-objectives)
+allow 15 minutes of loss and four hours to reopen. The PostgreSQL 19.0
+[backup drill](operations.md#recovery-set-drill) restored through
+`0/04000390` on one Docker host. Missing WAL stopped replay and a missing
+key or held object blocked verification. [Replacement-host recovery](tasks/m9.md#m9-20)
+must time safe reopening, including later access changes.
+
+**Large instance.** The [target](operations.md#recovery-objectives) is zero
+lost acknowledged writes and 15 minutes to recover a primary. The
+[PostgreSQL 19.0 outage](tasks/m9.md#m9-16) lost none through `0/050BC6A0`,
+took 2.57 s from fencing to first completion and another 2.37 s to drain
+eight jobs. [Standby loss blocked acknowledgement](operations.md#primary-outage-drill).
+First completion on shared hardware leaves [service recovery across
+failure domains](tasks/m9.md#m9-21) unmeasured.
+
+**Both profiles.** The [release drill](tasks/m9.md#m9-14) preserved revoked
+membership through overlapping writers and rejected mismatched histories.
+Binary rollback required a worker compatible with the expanded schema.
+The [rollback drill](tasks/m9.md#m9-17) kept two incomplete histories paused.
+Verified records allowed removal of stale access and suppression of the
+obsolete Create. All three restores recorded zero sends under SQL probes.
+[Audit replay](tasks/m9.md#m9-12) detected a gap and preserved six events
+across restore. Independent immutable storage remains untested. Keep
+traffic fenced whenever [later history is unbounded](operations.md#reopening-after-a-rollback).
+
+## Security evidence
+
+The linked PostgreSQL 19 results name the passing tests and their limits.
+
+- [WebSocket subscriptions](tasks/m6.md#m6-11) disconnected on revocation.
+  [Media reads](tasks/m7.md#m7-16) covered ranges, revocation and deletion.
+  Requiring proof can [leave anonymous peers without files](compatibility.md#intentional-security-differences).
+- [Outbound reports](tasks/m9.md#m9-05) distinguish queueing from acceptance
+  and [limit evidence by destination](compatibility.md#intentional-security-differences).
+  [Inbound Flags](tasks/m9.md#m9-06) rechecked policy and deduplicated
+  signed direct reports. Collections and restricted evidence were excluded.
+- [Appeals](tasks/m9.md#m9-09) used separate local proof. Production mail
+  and automatic evidence expiry remain open. [Domain tests](tasks/m9.md#m9-10)
+  covered delivery and cache cleanup. [Stronger parent restrictions](compatibility.md#intentional-security-differences)
+  prevail. [Shared limits](tasks/m9.md#m9-11) covered address-only mentions,
+  with provisional windows and approximate counts.
+
+## Client and peer boundaries
+
+The [reference](README.md#reference-release) is Mastodon v5.0.4. Its API
+level 12 is not a Fedis support claim. [C01–C08](compatibility.md#first-compatibility-matrix)
+record partial metadata, different app enrollment, matched revocation
+after enrollment and matched private lookup, edit history and access loss
+with [partial responses](compatibility.md#partial-response-support-in-c05c08).
+
+- [Browser probe 1](compatibility.md#c09-browser-authorization) used
+  Playwright 1.66.1 and Chromium 159.0.8154.112 with simulated Fedis
+  authentication. S256 worked on both. Only Fedis rejected omitted PKCE
+  [by design](compatibility.md#intentional-security-differences).
+- [Search](compatibility.md#m8-06-status-search) matched for `Häuser`.
+  Fedis missed both `Hauser` hits and returned only B for `東京` where
+  the reference returned B then A.
+- [Push fixtures](compatibility.md#m8-15-notification-client-fixtures)
+  intentionally omit credentials. Web v5.0.4 registration returned 404
+  and the simulated worker fell back to generic text. iOS `6891b7d`
+  registered but required a missing token to decode. Android `4f503d6`
+  received 422. Forcing standard mode silently broadened `followed` to
+  `all`. Treat that path as unsupported and [test policy handling](tasks/m9.md#m9-22)
+  before [device checks](tasks/m9.md#m9-23).
+- [Private exchange](compatibility.md#m5-21-live-peer-exchange) matched
+  Create replay, Update and Delete in both directions and layouts. The
+  unrelated reader saw 404 at each probe. [Reaction cycles](compatibility.md#m7-05a-reaction-cycles)
+  and [ballots](compatibility.md#m7-08a-ballot-exchange) passed both ways.
+  [Quote approval and revocation](compatibility.md#m7-06-quote-authorization)
+  covered Fedis as requester only. Test dispatch leaves [ordinary worker
+  processing](tasks/m9.md#m9-24) to verify.

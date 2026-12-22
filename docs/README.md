@@ -111,7 +111,8 @@ so the results can be reproduced.
 
 The [compatibility matrix](compatibility.md) starts with eight
 cases observed on Mastodon v5.0.4. The [reference test](experiments/mastodon.sh)
-exercises a running instance with synthetic accounts. Fedis results are pending.
+exercises a running instance with synthetic accounts.
+See the [release readiness report](readiness.md) for measured results and remaining gaps.
 
 | Surface | What to verify |
 | --- | --- |
