@@ -142,25 +142,40 @@ publish = { token: alice, form: { visibility: 'private', status: 'first version'
 post = api('POST', '/api/v1/statuses', **publish)
 id = post.fetch('id')
 raise unless id.match?(/\A[0-9]+\z/) && post.fetch('visibility') == 'private'
-raise unless api('POST', '/api/v1/statuses', **publish).fetch('id') == id
+identity = %w[id uri url created_at visibility]
+original = post.fetch_values(*identity)
+raise unless post.fetch('edited_at').nil?
+raise unless api('POST', '/api/v1/statuses', **publish).fetch_values(*identity) == original
+puts "Publish fields #{post.keys.sort.join(' ')}"
 path = "/api/v1/statuses/#{id}"
 [bob, carol, nil].each { |viewer| api('GET', path, token: viewer, expected: 404) }
-api('POST', "/api/v1/follow_requests/#{bob_id}/authorize", token: alice)
-raise unless api('GET', path, token: bob).fetch('content').include?('first version')
+approved = api('POST', "/api/v1/follow_requests/#{bob_id}/authorize", token: alice)
+raise unless approved.fetch('followed_by') && !approved.fetch('requested_by')
+before = api('GET', path, token: bob)
+raise unless before.fetch_values(*identity) == original && before.fetch('content') == '<p>first version</p>'
+puts "Lookup fields #{before.keys.sort.join(' ')}"
 api('GET', path, token: carol, expected: 404)
 puts 'Private publish retried with same ID, pending follower denied, approved follower admitted'
 
 edit = api('PUT', path, token: alice, form: { status: 'second version' })
-raise unless edit.fetch('id') == id && edit.fetch('visibility') == 'private'
-raise unless api('GET', path, token: bob).fetch('content').include?('second version')
+after = api('GET', path, token: bob)
+[edit, after].each do |status|
+  raise unless status.fetch_values(*identity) == original && status.fetch('content') == '<p>second version</p>'
+  raise unless status.fetch('edited_at').is_a?(String)
+end
+puts "Edit fields #{edit.keys.sort.join(' ')}"
 history = api('GET', "#{path}/history", token: bob)
 raise unless history.size == 2 && history.first.fetch('content').include?('first version')
 raise unless history.last.fetch('content').include?('second version')
 api('GET', "#{path}/history", token: carol, expected: 404)
-api('POST', "/api/v1/accounts/#{alice_id}/unfollow", token: bob)
+puts "History item fields #{history.first.keys.sort.join(' ')}"
+withdrawn = api('POST', "/api/v1/accounts/#{alice_id}/unfollow", token: bob)
+raise if withdrawn.fetch('following') || withdrawn.fetch('requested')
 api('GET', path, token: bob, expected: 404)
 api('GET', "#{path}/history", token: bob, expected: 404)
-raise unless api('DELETE', path, token: alice).fetch('id') == id
+deleted = api('DELETE', path, token: alice)
+raise unless deleted.fetch('id') == id
+puts "Delete fields #{deleted.keys.sort.join(' ')}"
 api('GET', path, token: alice, expected: 404)
 api('GET', "#{path}/history", token: alice, expected: 404)
 puts 'Two revisions, history private, access lost on unfollow, author gets 404 after delete'

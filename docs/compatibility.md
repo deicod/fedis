@@ -32,39 +32,67 @@ Bob's request is pending.
 
 ### C05 and C06 local status lookup
 
-Run `cargo test --locked --test serve status_visibility -- --ignored`
-at `621bce3` with Docker and port 8080 free. The local HTTP/1.1 socket
-client in [serve.rs](../tests/serve.rs) queries Fedis 0.1.0 with PostgreSQL
-19 and synthetic user grants. Compared with the [Mastodon v5.0.4 assertions](experiments/mastodon.sh),
-the private retry returned the same decimal string ID. Fedis returns only
-the ID on publish, so check visibility on lookup. Pending Bob, Carol and
-anonymous readers received 404. After approval Bob received the original
-ID, private visibility and first version while Carol still received 404.
-The [status representation](posts.md#reading-local-statuses) is partial.
+At `f0fc34d`, run `bash docs/experiments/mastodon.sh actors` and
+`cargo test --locked --test serve local_post_compatibility -- --ignored --nocapture`
+with Docker and port 8080 free. [Mastodon v5.0.4](experiments/mastodon.sh)
+used Ruby 4.0.10 Net::HTTP 0.9.1. [Fedis 0.1.0](../tests/serve.rs)
+used the HTTP/1.1 socket client built with Rust 1.100.1. Both runs used
+local HTTP, separate PostgreSQL 19 databases and independent synthetic
+accounts with user tokens. No remote delivery was tested.
+
+Fedis repeated C05–C08 after a graceful server restart with the original
+database and grants. Alice still received 404 for the deleted post and
+history. A fresh key produced a different post ID. Both passes gave the
+following results against the same reference run. All 404 responses had
+a JSON error string and contained neither version.
+
+**C05 matched for retry and access.** Bob's follow returned 200 with
+`requested=true` and `following=false`. Alice published followers-only
+text and retried with the same key. Both responses returned 200 and
+the same decimal string ID within each system. Pending Bob, unrelated
+Carol and an anonymous reader each got 404 on lookup.
+
+**C06 matched for access.** Approval returned 200 with `followed_by=true`
+and `requested_by=false`. Bob's GET returned 200 with the original ID,
+`private` visibility and `<p>first version</p>`. Carol still received 404.
+
+**Intentional security difference.** On the second Fedis pass Alice
+included `?request_id=2` on approval. Fedis requires the generation for
+a replacement request to prevent stale decisions. Clients that always
+send the simple first-approval URL can receive 404 on later requests.
 
 ### C07 local text edits
 
-Run `cargo test --locked --test serve status_visibility -- --ignored`
-at `e787f57` with Docker and port 8080 free. The local HTTP/1.1 socket
-client in [serve.rs](../tests/serve.rs) used synthetic grants against
-Fedis 0.1.0 and PostgreSQL 19. As in the
-[Mastodon v5.0.4 assertions](experiments/mastodon.sh), Alice's PUT kept
-the decimal string ID and private visibility. Bob read the updated post
-and both versions oldest first. Carol received 404 for history. Fedis
-also preserved the URI, URL and publication time and denied Carol's PUT.
-The [edit and history responses](posts.md#editing-local-text-and-reading-history)
-are partial. A fresh paired run remains for M4-13.
+**C07 matched for identity, order and access.** In the [paired runs](#c05-and-c06-local-status-lookup),
+Alice's PUT and Bob's GET returned 200 with `<p>second version</p>`.
+ID, URI, URL, creation time and private visibility stayed stable within
+each system. The edit time changed from null to a string. Bob's history
+returned 200 with two items, first version then second. Carol got 404.
 
 ### C08 local deletion
 
-Run `cargo test --locked --test serve status_visibility -- --ignored`
-at `53ff86e` with Docker and port 8080 free. Using synthetic accounts on
-Fedis 0.1.0 and PostgreSQL 19, the [HTTP test](../tests/serve.rs) observed
-404 for Bob's status and history requests immediately after unfollow.
-Alice still read both, received the original ID on DELETE and then got
-404 for both reads. This matches the [Mastodon v5.0.4 assertions](experiments/mastodon.sh).
-The [deletion response](posts.md#deleting-local-text) contains only the ID.
-M4-13 covers the fresh paired run.
+**C08 matched for access and ID.** In the [paired runs](#c05-and-c06-local-status-lookup),
+unfollow returned 200 with both following and requested false. Bob got
+404 for the post and history immediately. Alice's DELETE returned 200
+with the same ID. Both reads then returned 404 for Alice.
+
+### Partial response support in C05–C08
+
+The clients above print field names for comparison. These differences
+limit client compatibility even though the access checks matched.
+
+- **C05 and C08.** Fedis returns only `id` on publish, retry and delete.
+  Mastodon returned a status on publish and included `text` on deletion.
+- **C06.** The [Fedis lookup](posts.md#reading-local-statuses) has 13
+  top-level fields for Bob. Its account summary is limited to ID and
+  username. Mastodon also returned fields such as `application`,
+  `media_attachments`, `mentions`, `tags`, `poll` and interaction counts.
+- **C07.** The [Fedis edit](posts.md#editing-local-text-and-reading-history)
+  returns only `id`, `uri`, `url`, `created_at`, `edited_at`, `content`
+  and `visibility`. Mastodon returned a status. History items shared
+  `account`, `content`, `created_at`, `sensitive` and `spoiler_text`.
+  Fedis also included `language`. Only Mastodon included `emojis` and
+  `media_attachments`.
 
 ### C01 partial comparison
 
