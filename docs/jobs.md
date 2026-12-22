@@ -29,6 +29,13 @@ the ID refers to.
 | Federation expansion | Activity | Resolve a batch of recipients and record pending sends |
 | Federation delivery | Destination origin | Attempt one eligible send |
 
+In M4, `fedis.post_events` records one ID per post and version, without
+copying content. After writing the post, call `posts::store::record_event`
+and pass its ID to `jobs::enqueue` in the same transaction. Roll back on
+any error. The private SQL helpers in [migration 0027](../migrations/0027_jobs.sql)
+let an authorized publish function perform the same writes. Enqueue leaves
+an existing pending job's schedule, lease and generation unchanged.
+
 Save batch progress and its effects together. On retry, enforce uniqueness
 in the feature tables as well. A completed job row will have been removed.
 For example, inserting the same `(account_id, post_id)` twice must leave

@@ -95,6 +95,17 @@ pub(super) async fn insert(
     .ok_or(Error::Exhausted)
 }
 
+/// Record the current version in the same transaction as the post mutation.
+pub(super) async fn record_event(
+    tx: &mut Transaction<'_, Postgres>,
+    post: &PostId,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT fedis.record_post_event($1)")
+        .bind(post.0)
+        .fetch_one(&mut **tx)
+        .await
+}
+
 #[test]
 fn plain_text_only() {
     assert_eq!(render(" \n\t\u{2003}"), Err(Error::Invalid));
@@ -112,12 +123,8 @@ fn plain_text_only() {
 use crate::support;
 
 #[cfg(all(test, unix))]
-#[tokio::test]
-#[ignore = "requires local Docker with postgres:19"]
-async fn local_posts() {
+async fn post_database() -> (support::Cluster, sqlx::PgConnection) {
     use crate::database::{connect, migrate};
-    use sqlx::{Connection, Row};
-    use std::time::Duration;
     let cluster = support::Cluster::start(19);
     let mut admin = connect(&cluster.primary()).await.unwrap();
     sqlx::raw_sql(
@@ -141,6 +148,16 @@ async fn local_posts() {
     .execute(&mut db)
     .await
     .unwrap();
+    (cluster, db)
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
+async fn local_posts() {
+    use sqlx::{Connection, Row};
+    use std::time::Duration;
+    let (_cluster, mut db) = post_database().await;
     let mut post = TextPost {
         author_id: 65536,
         source: " <b> & @bob\r\n☃ ",
@@ -224,5 +241,59 @@ async fn local_posts() {
             .await
             .unwrap(),
         16
+    );
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
+async fn transactional_enqueue() {
+    use crate::jobs::enqueue;
+    use sqlx::Connection;
+
+    let (_cluster, mut db) = post_database().await;
+    let post = TextPost {
+        author_id: 65536,
+        source: "first version",
+        warning: "",
+        sensitive: false,
+        language: None,
+        audience: Audience::Followers,
+        recipients: &[],
+    };
+    let mut tx = db.begin().await.unwrap();
+    let first = insert(&mut tx, &post, SystemTime::now()).await.unwrap();
+    let event = record_event(&mut tx, &first).await.unwrap();
+    enqueue(&mut tx, "home", event).await.unwrap();
+    enqueue(&mut tx, "home", event).await.unwrap();
+    enqueue(&mut tx, "notifications", event).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = db.begin().await.unwrap();
+    let second = insert(&mut tx, &post, SystemTime::now()).await.unwrap();
+    let other = record_event(&mut tx, &second).await.unwrap();
+    enqueue(&mut tx, "home", other).await.unwrap();
+    tx.rollback().await.unwrap();
+
+    let mut tx = db.begin().await.unwrap();
+    let second = insert(&mut tx, &post, SystemTime::now()).await.unwrap();
+    let other = record_event(&mut tx, &second).await.unwrap();
+    let error = enqueue(&mut tx, "", other).await.unwrap_err();
+    assert!(error.as_database_error().unwrap().is_check_violation());
+    tx.rollback().await.unwrap();
+
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64, i64)>("SELECT id, post_id, version FROM fedis.post_events")
+            .fetch_all(&mut db)
+            .await
+            .unwrap(),
+        [(event, first.0, 1)]
+    );
+    assert_eq!(
+        sqlx::query_as::<_, (String, i64, bool)>(
+            "SELECT kind, work_id, generation = 0 AND lease_until IS NULL AND run_at <= clock_timestamp()
+             FROM fedis.jobs ORDER BY kind"
+        ).fetch_all(&mut db).await.unwrap(),
+        [("home".into(), event, true), ("notifications".into(), event, true)]
     );
 }
