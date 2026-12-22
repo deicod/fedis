@@ -136,6 +136,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0014_passwords.sql")),
             false,
         ),
+        Migration::new(
+            15,
+            "totp".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0015_totp.sql")),
+            false,
+        ),
     ]
 }
 
@@ -294,7 +301,8 @@ mod tests {
                 (11, true),
                 (12, true),
                 (13, true),
-                (14, true)
+                (14, true),
+                (15, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -314,6 +322,7 @@ mod tests {
             "DELETE FROM fedis.app_tokens",
             "SELECT digest FROM fedis.browser_sessions",
             "DELETE FROM fedis.browser_sessions",
+            "SELECT totp, staged_totp FROM fedis.users",
             "SELECT active_password, staged_password FROM fedis.users",
             "SELECT passkey FROM fedis.passkeys",
             "SELECT session_digest FROM fedis.passkey_challenges",

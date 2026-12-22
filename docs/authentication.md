@@ -30,8 +30,8 @@ connected. An app requesting `write` can never override a team restriction.
 Keep public signup closed. App registration creates no user. Use the
 [team role defaults](accounts.md#role-defaults) only after authentication.
 The [passkey and team endpoints](#m3-08-passkeys) implement part of this table.
-Password [staging and verification](#m3-09-passwords) stop before second-factor
-enrollment. Recovery and grant workflows remain planned.
+Password [staging and verification](#m3-09-passwords) support
+[authenticator apps](#m3-10-authenticator-apps). Recovery and grant workflows remain planned.
 
 | Transition | Required proof | Result and invalidation |
 | --- | --- | --- |
@@ -198,9 +198,9 @@ Hardware authenticators and production mail have not been tested.
 Use protected JSON `POST /password` with the session cookie, origin and CSRF
 header used for passkeys. The `stage` action takes `password` and returns
 204 only after checking fresh passkey authentication before and after the
-hash. It writes only `staged_password`. No endpoint promotes it yet.
-M3-10 or M3-10a must confirm a second factor before promotion and clear
-the active hash when the last second factor goes away.
+hash. It writes only `staged_password`. Only authenticator app confirmation
+promotes it so far. Future removal of the last second factor must clear
+the active hash.
 
 From a signed-out session, `verify` takes `email` and `password`. Incorrect,
 disabled, staged-only and missing credentials return 403. A match against
@@ -217,6 +217,31 @@ in total. Saturation returns 503. Each server admits 30 attempts per
 socket peer IP and eight per lowercased login per fixed minute window
 (429 on exhaustion). All clients behind the loopback proxy share its IP.
 Measure and revisit these local limits before scaling out.
+
+### M3-10 authenticator apps
+
+Set `FEDIS_TOTP_KEY` to 32 random bytes encoded as 64 hex digits. Keep
+the same private key outside PostgreSQL across restarts and processes.
+Missing or malformed configuration disables only `POST /totp` (503).
+The server encrypts each seed with XChaCha20-Poly1305, a random nonce
+and the user ID as associated data. There is no key rotation tool yet.
+
+Use the same protected JSON requests as for passwords.
+
+1. After staging a password, send `{"action":"enroll"}` to `/totp`.
+   Enter the returned Base32 `secret` in the authenticator using SHA-1,
+   six digits and a 30-second period. Restarting replaces the staged seed.
+2. Send `{"action":"confirm","code":"…"}` with the six-digit string.
+   Both steps require the same fresh passkey session as staging. Confirmation
+   activates the password and seed together, replacing any previous pair.
+   It consumes this period and clears pending password challenges.
+3. After password verification returns 202, send
+   `{"action":"complete","code":"…"}` with a new code. Only the current
+   PostgreSQL time step is valid. Success returns 204 and rotates the cookie.
+   A failed code leaves the challenge pending until its original deadline.
+
+The endpoint allows 30 requests per peer IP and eight per identified user
+per fixed minute on each server. Synchronize clocks before testing.
 
 ## Mastodon 5 client contract
 

@@ -16,6 +16,7 @@ impl Browsers {
         let token = self.token(jar);
         let path = match data["action"].as_str().unwrap() {
             "inbox" | "invite" | "accept" | "change" => "/team",
+            "enroll" | "confirm" | "complete" => "/totp",
             "stage" | "verify" => "/password",
             _ => "/passkeys",
         };
@@ -133,17 +134,19 @@ async fn verified_passkeys() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let mail = LocalMail::default();
-    tokio::spawn(fedis::serve_with_mail(
+    tokio::spawn(fedis::serve_with_factors(
         listener,
         pool,
         "fedis.test".into(),
         mail.clone(),
+        Some([42; 32]),
         std::future::pending(),
     ));
     let handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         handle.block_on(exercise_passkeys(
             Browsers::start(port),
+            port,
             mail,
             operator,
             admin,
@@ -155,6 +158,7 @@ async fn verified_passkeys() {
 
 async fn exercise_passkeys(
     mut clients: Browsers,
+    port: u16,
     mail: LocalMail,
     mut operator: PgConnection,
     mut admin: PgConnection,
@@ -245,7 +249,7 @@ async fn exercise_passkeys(
         .unwrap();
     clients.finish(0, &assertion, 403);
     owner.login(&mut clients, 0);
-    password_checks(&mut clients, &mut admin, email).await;
+    password_checks(port, &mut clients, &mut admin, email).await;
     let add = json!({"action":"register","email":email});
     let (_, extra) = Device::register(clients.post(0, add.clone(), 200), true);
     clients.finish(0, &extra, 204);
@@ -282,6 +286,7 @@ async fn exercise_passkeys(
         json!({"action":"stage","password":"fresh proof required"}),
         403,
     );
+    clients.post(0, json!({"action":"enroll"}), 403);
     clients.post(0, invite.clone(), 403);
     owner.login(&mut clients, 0);
     let issued = clients.post(0, invite, 200);
@@ -313,15 +318,35 @@ async fn exercise_passkeys(
     }
 }
 
-async fn password_checks(clients: &mut Browsers, admin: &mut PgConnection, email: &str) {
+async fn password_checks(port: u16, clients: &mut Browsers, admin: &mut PgConnection, email: &str) {
     let stage = json!({"action":"stage","password":"a café by the sea "});
     clients.post(1, stage.clone(), 403);
     clients.post(0, stage, 204);
     let verify = json!({"action":"verify","email":email.to_uppercase(),"password":"a cafe\u{301} by the sea "});
     let failure = clients.post(1, verify.clone(), 403);
     assert_eq!(failure, Value::Null);
-    // Only the disposable database owner can simulate confirmed enrollment here.
-    sqlx::query("UPDATE fedis.users SET active_password=staged_password, staged_password=NULL WHERE email=$1").bind(email).execute(&mut *admin).await.unwrap();
+    clients.post(1, json!({"action":"enroll"}), 403);
+    let response = clients.post(0, json!({"action":"enroll"}), 200);
+    let seed = totp_rs::Secret::Encoded(response["secret"].as_str().unwrap().into())
+        .to_bytes()
+        .unwrap();
+    let app = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 0, 30, seed).unwrap();
+    clients.post(0, json!({"action":"confirm","code":"invalid"}), 403);
+    sqlx::query("UPDATE fedis.browser_sessions SET authenticated_at=now()-interval '5 minutes' WHERE user_id IS NOT NULL").execute(&mut *admin).await.unwrap();
+    clients.post(0, json!({"action":"enroll"}), 403);
+    clients.post(
+        0,
+        json!({"action":"confirm","code":current_code(&app)}),
+        403,
+    );
+    sqlx::query(
+        "UPDATE fedis.browser_sessions SET authenticated_at=now() WHERE user_id IS NOT NULL",
+    )
+    .execute(&mut *admin)
+    .await
+    .unwrap();
+    let proof = current_code(&app);
+    clients.post(0, json!({"action":"confirm","code":proof}), 204);
     sqlx::query("INSERT INTO fedis.users(email,state,active_password) SELECT 'off@fedis.test','disabled',active_password FROM fedis.users WHERE email=$1").bind(email).execute(&mut *admin).await.unwrap();
     for target in ["missing@fedis.test", "off@fedis.test"] {
         let mut attempt = verify.clone();
@@ -340,6 +365,47 @@ async fn password_checks(clients: &mut Browsers, admin: &mut PgConnection, email
     );
     clients.post(1, json!({"action":"inbox"}), 403);
     assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM fedis.browser_sessions WHERE pending_user=(SELECT id FROM fedis.users WHERE email=$1) AND pending_until BETWEEN now() AND now()+interval '5 minutes' AND user_id IS NULL)").bind(email).fetch_one(&mut *admin).await.unwrap());
+    clients.post(1, json!({"action":"complete","code":proof}), 403);
+    sqlx::query(
+        "UPDATE fedis.browser_sessions SET pending_until=now() WHERE pending_user IS NOT NULL",
+    )
+    .execute(&mut *admin)
+    .await
+    .unwrap();
+    // Simulate a later authenticator period without waiting for the clock.
+    sqlx::query("UPDATE fedis.users SET totp_step=totp_step-1 WHERE email=$1")
+        .bind(email)
+        .execute(&mut *admin)
+        .await
+        .unwrap();
+    clients.post(
+        1,
+        json!({"action":"complete","code":current_code(&app)}),
+        403,
+    );
+    let mut left = Browsers::start(port);
+    let mut right = Browsers::start(port);
+    for browser in [&mut left, &mut right] {
+        browser.post(0, verify.clone(), 202);
+    }
+    let code = current_code(&app);
+    let barrier = std::sync::Barrier::new(2);
+    let race = |browser: &mut Browsers| {
+        let before = browser.token(0);
+        barrier.wait();
+        let (status, set, _, _) = browser
+            .request(json!([0,null,{"action":"complete","code":code},ORIGIN,"/totp",before]));
+        assert_eq!(set.is_some(), status == 204);
+        assert_eq!(browser.token(0) != before, status == 204);
+        status
+    };
+    let mut statuses = std::thread::scope(|scope| {
+        let a = scope.spawn(|| race(&mut left));
+        [race(&mut right), a.join().unwrap()]
+    });
+    statuses.sort();
+    assert_eq!(statuses, [204, 403]);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM fedis.browser_sessions WHERE method='password_totp' AND pending_user IS NULL").fetch_one(&mut *admin).await.unwrap(),1);
     sqlx::query("UPDATE fedis.users SET active_password=NULL WHERE email=$1")
         .bind(email)
         .execute(&mut *admin)
@@ -353,7 +419,7 @@ async fn password_checks(clients: &mut Browsers, admin: &mut PgConnection, email
         .await
         .unwrap()
     );
-    for _ in 0..4 {
+    for _ in 0..2 {
         clients.post(
             1,
             json!({"action":"verify","email":email,"password":"short"}),
@@ -361,4 +427,17 @@ async fn password_checks(clients: &mut Browsers, admin: &mut PgConnection, email
         );
     }
     clients.post(1, verify, 429);
+}
+
+fn current_code(app: &totp_rs::TOTP) -> String {
+    loop {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        if now % 30 < 27 {
+            return app.generate(now);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
 }
