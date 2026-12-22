@@ -222,6 +222,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0026_text_posts.sql")),
             false,
         ),
+        Migration::new(
+            27,
+            "jobs".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0027_jobs.sql")),
+            false,
+        ),
     ]
 }
 
@@ -348,6 +355,7 @@ mod tests {
                 ("client_enrollment_history".into(), "fedis_migrator".into()),
                 ("disablement_history".into(), "fedis_migrator".into()),
                 ("instance".into(), "fedis_migrator".into()),
+                ("jobs".into(), "fedis_migrator".into()),
                 ("local_blocks".into(), "fedis_migrator".into()),
                 ("local_follow_versions".into(), "fedis_migrator".into()),
                 ("local_follows".into(), "fedis_migrator".into()),
@@ -358,6 +366,7 @@ mod tests {
                 ("passkey_challenges".into(), "fedis_migrator".into()),
                 ("passkeys".into(), "fedis_migrator".into()),
                 ("pending_authorizations".into(), "fedis_migrator".into()),
+                ("post_events".into(), "fedis_migrator".into()),
                 ("post_recipients".into(), "fedis_migrator".into()),
                 ("posts".into(), "fedis_migrator".into()),
                 ("provisioning_history".into(), "fedis_migrator".into()),
@@ -400,7 +409,8 @@ mod tests {
                 (23, true),
                 (24, true),
                 (25, true),
-                (26, true)
+                (26, true),
+                (27, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -416,6 +426,10 @@ mod tests {
             "DELETE FROM fedis._sqlx_migrations",
             "SELECT * FROM fedis.reserve_account_id('https://one.test/a', 1)",
             "DELETE FROM fedis.account_ids",
+            "DELETE FROM fedis.jobs",
+            "DELETE FROM fedis.post_events",
+            "SELECT fedis.record_post_event(65536)",
+            "SELECT fedis.enqueue('home', 1)",
             "DELETE FROM fedis.local_blocks",
             "DELETE FROM fedis.local_follow_versions",
             "UPDATE fedis.local_follows SET active = true",
