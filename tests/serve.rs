@@ -5620,6 +5620,13 @@ async fn directory_search() -> Result<(), sqlx::Error> {
     lookup("bob", 1, 403);
     search("bob", 0, 401);
     search("bob", 1, 403);
+    search("bob@peer.test&resolve=true", 0, 401);
+    search("bob@peer.test&resolve=true", 1, 403);
+    search("bob&resolve=invalid", 3, 400);
+    assert_eq!(
+        search("bob@peer.test&resolve=false", 4, 200)[0]["username"],
+        "Bob"
+    );
     search("bob&offset=1001", 3, 400);
     search("bob&limit=0", 3, 400);
     assert_eq!(search("BOB&limit=1", 4, 200)[0]["username"], "bob");

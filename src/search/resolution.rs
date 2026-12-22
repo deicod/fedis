@@ -1,0 +1,139 @@
+use super::{Error, Executor};
+use crate::{
+    actors::Signer,
+    domain_policy::Severity,
+    outbound::{Request, Transport, discovery},
+};
+use serde_json::Value;
+use std::time::Duration;
+
+pub struct Resolver<'a> {
+    pub transport: &'a Transport,
+    pub signer: &'a Signer,
+    pub executor: &'a Executor,
+}
+
+pub(super) fn candidate(term: &str, local: &str) -> bool {
+    let handle = term.strip_prefix('@').unwrap_or(term).to_ascii_lowercase();
+    discovery::account(&handle, local).is_ok_and(|(_, h)| h.contains('.'))
+        || discovery::endpoint(term).is_ok_and(|url| url.domain() != Some(local))
+}
+
+impl Resolver<'_> {
+    /// Resolve a single combined-search result. No slot or I/O when disabled.
+    pub async fn search(
+        &self,
+        digest: &[u8],
+        term: &str,
+        enabled: bool,
+    ) -> Result<Option<Value>, Error> {
+        if !enabled {
+            return Ok(None);
+        }
+        let _slot = self.executor.slots.try_acquire().map_err(|_| Error::Busy)?;
+        self.fetch(digest, term, false, false).await
+    }
+
+    // The v1 route already holds a search slot.
+    pub(super) async fn fetch(
+        &self,
+        digest: &[u8],
+        term: &str,
+        accounts_only: bool,
+        following: bool,
+    ) -> Result<Option<Value>, Error> {
+        tokio::time::timeout(
+            Duration::from_secs(12),
+            self.lookup(digest, term, accounts_only, following),
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?
+    }
+
+    async fn lookup(
+        &self,
+        digest: &[u8],
+        term: &str,
+        accounts_only: bool,
+        following: bool,
+    ) -> Result<Option<Value>, Error> {
+        let pool = &self.executor.pool;
+        let local: Option<String> = sqlx::query_scalar(
+            "SELECT domain FROM fedis.instance CROSS JOIN fedis.verify_token($1) v
+             WHERE singleton AND v.account_id IS NOT NULL AND v.scopes && ARRAY['read',$2::text]",
+        )
+        .bind(digest)
+        .bind(if accounts_only {
+            "read:accounts"
+        } else {
+            "read:search"
+        })
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        let Some(local) = local else { return Ok(None) };
+        if term.len() > 1024 || !candidate(term, &local) {
+            return Ok(None);
+        }
+        let url = discovery::endpoint(term).ok();
+        let mut handle = Some(term.strip_prefix('@').unwrap_or(term).to_ascii_lowercase());
+        if let Some(url) = &url {
+            let Ok(doc) = discovery::read::<Value>(
+                self.transport,
+                url,
+                Request::SignedGet {
+                    signer: self.signer.clone(),
+                },
+            )
+            .await
+            else {
+                return Ok(None);
+            };
+            if doc["id"].as_str() != Some(term) {
+                return Ok(None);
+            }
+            handle = match doc["type"].as_str() {
+                Some("Note" | "Question") if !accounts_only => None,
+                _ => {
+                    let Some(name) = doc["preferredUsername"].as_str() else {
+                        return Ok(None);
+                    };
+                    Some(format!("{name}@{}", url.domain().unwrap()).to_ascii_lowercase())
+                }
+            };
+        }
+        let target = if let Some(address) = handle {
+            let Ok(id) = discovery::resolve(pool, self.transport, &address, self.signer).await
+            else {
+                return Ok(None);
+            };
+            Some(id)
+        } else {
+            None
+        };
+        let result: Option<String> =
+            sqlx::query_scalar("SELECT fedis.resolved_search($1,$2,$3,$4,$5)")
+                .bind(digest)
+                .bind(target)
+                .bind(url.as_ref().map(|u| u.as_str()))
+                .bind(accounts_only)
+                .bind(following)
+                .fetch_one(pool)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+        let Some(json) = result else { return Ok(None) };
+        let value: Value = serde_json::from_str(&json).map_err(|_| Error::Unavailable)?;
+        let policy = self.transport.policy.try_read().map_err(|_| Error::Busy)?;
+        let permitted = |object: &Value| {
+            object["uri"]
+                .as_str()
+                .and_then(|u| discovery::endpoint(u).ok())
+                .and_then(|uri| policy.evaluate(&uri).ok())
+                .is_some_and(|rule| rule.severity == Severity::Noop)
+        };
+        // status_batch embeds one shallow quote. Evaluate both under the same policy.
+        let outer = value.get("account").unwrap_or(&value["status"]);
+        let quoted = &outer["quote"]["quoted_status"];
+        Ok((permitted(outer) && (quoted.is_null() || permitted(quoted))).then_some(value))
+    }
+}

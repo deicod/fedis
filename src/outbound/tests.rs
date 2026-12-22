@@ -658,6 +658,134 @@ async fn remote_identity() {
         .execute(&mut admin)
         .await
         .unwrap();
+    incoming::owner(&mut admin).await.unwrap();
+    let executor = crate::search::Executor::new(pool.clone());
+    let resolver = crate::search::Resolver {
+        transport,
+        signer: &signer,
+        executor: &executor,
+    };
+    let digest = &[b'b'; 32];
+    let search = |term| resolver.search(digest, term, true);
+    let count = || fixture.log.requests.lock().unwrap().len();
+    let before = count();
+    assert!(
+        resolver
+            .search(digest, first, false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        resolver
+            .search(&[0; 32], first, true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for term in [
+        "jo@pe",
+        "jo@local.test",
+        "https://127.0.0.1/",
+        "http://peer.test/",
+    ] {
+        assert!(search(term).await.unwrap().is_none());
+    }
+    assert_eq!(count(), before);
+    assert!(search("https://peer.test/missing").await.unwrap().is_none());
+    assert!(transport.active.lock().unwrap().is_empty());
+    for term in ["@JO@peer.test", first] {
+        assert_eq!(
+            search(term).await.unwrap().unwrap()["account"]["id"],
+            old.to_string()
+        );
+    }
+    let post = "https://peer.test/post";
+    put(
+        "/post",
+        ap,
+        json!({"type":"Note","id":post,"content":"untrusted"}),
+    );
+    assert!(search(post).await.unwrap().is_none());
+    sqlx::query("UPDATE fedis.posts SET audience='unlisted' WHERE id=65536")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(
+        search(post).await.unwrap().unwrap()["status"]["content"],
+        "private"
+    );
+    sqlx::raw_sql(
+        "INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
+                      source_text,content_html,audience)
+         SELECT 65537,id,'https://local.test/quoted','https://local.test/quoted',
+                now(),now(),'quoted','quoted','public' FROM fedis.accounts WHERE username='alice';
+         INSERT INTO fedis.post_quotes VALUES
+            (65536,'https://local.test/quoted',65537,'https://local.test/auth','accepted')",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        search(post).await.unwrap().unwrap()["status"]["quote"]["quoted_status"]["content"],
+        "quoted"
+    );
+    for severity in [Severity::Silence, Severity::Suspend] {
+        transport
+            .policy
+            .write()
+            .unwrap()
+            .set(
+                "local.test",
+                Some(Restrictions {
+                    severity,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        assert!(search(post).await.unwrap().is_none());
+    }
+    transport
+        .policy
+        .write()
+        .unwrap()
+        .set("local.test", None)
+        .unwrap();
+    assert!(search(post).await.unwrap().is_some());
+    transport
+        .policy
+        .write()
+        .unwrap()
+        .set(
+            "peer.test",
+            Some(Restrictions {
+                severity: Severity::Suspend,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    let before = count();
+    assert!(search(post).await.unwrap().is_none());
+    assert_eq!(count(), before);
+    transport
+        .policy
+        .write()
+        .unwrap()
+        .set("peer.test", None)
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO fedis.search_mutes SELECT id,$1 FROM fedis.accounts WHERE username='alice'",
+    )
+    .bind(old)
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    assert!(search(post).await.unwrap().is_none());
+    assert!(search(first).await.unwrap().is_none());
+    sqlx::query("UPDATE fedis.posts SET audience='direct' WHERE id=65536")
+        .execute(&mut admin)
+        .await
+        .unwrap();
     put(alias, jrd, record(second));
     put(canonical, jrd, record(second));
     let mut new_doc = actor(second);

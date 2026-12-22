@@ -121,7 +121,7 @@ impl Read<'_> {
     async fn download(&self, source: &Source) -> Result<Files, Status> {
         let request = match &source.reader {
             Some(actor) => outbound::Request::SignedGet {
-                signer: self.federation.sign_media_as(actor).await?,
+                signer: self.federation.load_signer(actor).await?,
             },
             None => outbound::Request::Get {
                 accept: header::HeaderValue::from_static("*/*"),

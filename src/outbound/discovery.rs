@@ -99,7 +99,7 @@ pub(crate) fn endpoint(raw: &str) -> Result<Url, Error> {
     Ok(u)
 }
 
-async fn read<T: DeserializeOwned>(
+pub(crate) async fn read<T: DeserializeOwned>(
     transport: &Transport,
     url: &Url,
     request: Request,
