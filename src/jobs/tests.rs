@@ -184,3 +184,112 @@ async fn bounded_restart_and_drain() -> Result<(), sqlx::Error> {
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn concurrent_create_receipts() -> Result<(), sqlx::Error> {
+    use serde_json::json;
+    let (_cluster, mut admin, pool) = setup().await?;
+    sqlx::raw_sql(
+        "SELECT fedis.provision_owner(n || '@one.test',n,repeat('x',32)::bytea)
+         FROM unnest(ARRAY['alice','bob','carol']) n;
+         UPDATE fedis.users SET state='active',handoff_digest=NULL,handoff_expires_at=NULL;",
+    )
+    .execute(&mut admin)
+    .await?;
+    let author = "https://peer.test/users/jo";
+    let doc = json!({
+        "id":"https://peer.test/notes/1#create","actor":author,"type":"Create",
+        "object":{"type":"Note","attributedTo":author,"id":"https://peer.test/notes/1",
+                  "content":"@carol", "to":["https://one.test/users/alice"]}
+    });
+    let deliver = async |sender: &str, path: &str, body: &serde_json::Value| {
+        let ok: bool = sqlx::query_scalar("SELECT fedis.accept_inbox($1,$2,$3,$4)")
+            .bind(sender)
+            .bind(format!("{sender}#key"))
+            .bind(format!("https://one.test{path}/inbox"))
+            .bind(body.to_string().into_bytes())
+            .fetch_one(&pool)
+            .await?;
+        assert!(ok);
+        Ok::<_, sqlx::Error>(())
+    };
+    for path in ["", "/users/alice", "/users/bob", "/users/bob", ""] {
+        deliver(author, path, &doc).await?;
+    }
+    let mut tasks = tokio::task::JoinSet::new();
+    for lease in claim(&pool, "one.test", "inbox", 8).await? {
+        let pool = pool.clone();
+        tasks.spawn(async move {
+            lease
+                .finish(&pool, "one.test", async |tx| {
+                    let recorded: bool = sqlx::query_scalar("SELECT fedis.record_create($1)")
+                        .bind(lease.work_id)
+                        .fetch_one(&mut **tx)
+                        .await?;
+                    assert!(recorded);
+                    Ok(None)
+                })
+                .await
+        });
+    }
+    assert_eq!(tasks.len(), 5);
+    while let Some(done) = tasks.join_next().await {
+        assert!(done.unwrap()?);
+    }
+
+    let mut changed = doc.clone();
+    changed["object"]["content"] = json!("tampered");
+    let mut reassigned = doc.clone();
+    reassigned["object"]["id"] = json!("https://peer.test/notes/2");
+    let mut envelope = doc.clone();
+    envelope["extra"] = json!(true);
+    let mut foreign = doc.clone();
+    foreign["id"] = json!("https://peer.test/notes/3#create");
+    foreign["object"]["id"] = json!("https://one.test/notes/3");
+    let mut expanded = doc.clone();
+    expanded["id"] = json!("https://peer.test/notes/4#create");
+    expanded["object"]["id"] = json!("https://peer.test/notes/4");
+    expanded["cc"] = json!("https://www.w3.org/ns/activitystreams#Public");
+    for (sender, body) in [
+        (author, &expanded),
+        ("https://peer.test/users/relay", &doc),
+        (author, &changed),
+        (author, &reassigned),
+        (author, &envelope),
+        (author, &foreign),
+    ] {
+        deliver(sender, "/users/carol", body).await?;
+        let lease = claim(&pool, "one.test", "inbox", 1).await?.pop().unwrap();
+        assert!(
+            lease
+                .finish(&pool, "one.test", async |tx| {
+                    let recorded: bool = sqlx::query_scalar("SELECT fedis.record_create($1)")
+                        .bind(lease.work_id)
+                        .fetch_one(&mut **tx)
+                        .await?;
+                    assert!(!recorded);
+                    Ok(None)
+                })
+                .await?
+        );
+    }
+    let rows: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT username,silent FROM fedis.incoming_recipients r
+         JOIN fedis.accounts a ON a.id=r.recipient ORDER BY username",
+    )
+    .fetch_all(&mut admin)
+    .await?;
+    assert_eq!(rows, [("alice".into(), false), ("bob".into(), true)]);
+    let notes: Vec<String> = sqlx::query_scalar("SELECT audience FROM fedis.incoming_notes")
+        .fetch_all(&mut admin)
+        .await?;
+    assert_eq!(notes, ["limited"]);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.incoming_activities")
+            .fetch_one(&mut admin)
+            .await?,
+        1
+    );
+    Ok(())
+}
