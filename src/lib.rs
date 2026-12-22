@@ -1,3 +1,8 @@
+#[cfg(all(test, unix))]
+#[path = "../tests/support/mod.rs"]
+#[allow(dead_code)]
+mod support;
+
 mod authorize;
 pub mod config;
 pub mod database;

@@ -1,3 +1,7 @@
+// M4-09 will call this from the authorized publish transaction.
+#[allow(dead_code)]
+mod store;
+
 /// Stored audience of a live post. Deletion markers have no audience.
 #[derive(Clone, Copy, Debug)]
 pub enum Audience {

@@ -215,6 +215,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             )),
             false,
         ),
+        Migration::new(
+            26,
+            "text posts".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0026_text_posts.sql")),
+            false,
+        ),
     ]
 }
 
@@ -279,9 +286,7 @@ async fn apply_locked(
 }
 
 #[cfg(all(test, unix))]
-#[path = "../../tests/support/mod.rs"]
-#[allow(dead_code)]
-mod support;
+use crate::support;
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -353,6 +358,8 @@ mod tests {
                 ("passkey_challenges".into(), "fedis_migrator".into()),
                 ("passkeys".into(), "fedis_migrator".into()),
                 ("pending_authorizations".into(), "fedis_migrator".into()),
+                ("post_recipients".into(), "fedis_migrator".into()),
+                ("posts".into(), "fedis_migrator".into()),
                 ("provisioning_history".into(), "fedis_migrator".into()),
                 ("recovery_interactions".into(), "fedis_migrator".into()),
                 ("team_invitations".into(), "fedis_migrator".into()),
@@ -392,7 +399,8 @@ mod tests {
                 (22, true),
                 (23, true),
                 (24, true),
-                (25, true)
+                (25, true),
+                (26, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
