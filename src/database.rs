@@ -100,8 +100,12 @@ async fn check_role(
         }
     }
 
-    // Read history and binding in one snapshot, even during a release.
-    let expected = migration::migrations();
+    // Hash the embedded SQL once. Recomputing every checksum for concurrent
+    // discovery probes blocks the single-threaded server's readiness timer.
+    static EXPECTED: std::sync::LazyLock<Vec<sqlx::migrate::Migration>> =
+        std::sync::LazyLock::new(migration::migrations);
+    // Read live history and binding in one snapshot, even during a release.
+    let expected = &*EXPECTED;
     let versions: Vec<_> = expected.iter().map(|m| m.version).collect();
     let checksums: Vec<_> = expected.iter().map(|m| m.checksum.as_ref()).collect();
     let (runtime, compatible, stored): (bool, bool, Option<String>) = sqlx::query_as(

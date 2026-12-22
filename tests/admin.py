@@ -1,10 +1,13 @@
 """Linux release-image drill. Run with uv run --with playwright tests/admin.py IMAGE [--crash]."""
 
 import base64
+import contextlib
 import email
 import email.policy
+import hashlib
 import http.client
 import http.server
+import json
 import os
 import queue
 import re
@@ -19,11 +22,13 @@ import threading
 import time
 from contextlib import ExitStack
 from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
 HOST = "127.0.0.1"
 received = queue.Queue()
+redirects = queue.Queue()
 stages = queue.Queue()
 password = secrets.token_hex(16)
 
@@ -101,10 +106,25 @@ class Proxy(http.server.BaseHTTPRequestHandler):
             dict(self.headers),
         )
         res = conn.getresponse()
+        # Capture the app handoff before desktop Chromium tries to launch it.
+        if res.status == 303 and self.path.startswith("/oauth/consent/"):
+            redirects.put(
+                (
+                    res.getheader("Location"),
+                    self.headers.get("Origin"),
+                    self.headers.get("Referer"),
+                )
+            )
+            self.send_response(204)
+            self.end_headers()
+            conn.close()
+            return
         self.send_response(res.status)
         for key, value in res.getheaders():
             if key.lower() not in ("connection", "transfer-encoding"):
                 self.send_header(key, value)
+        # A reverse proxy can append this even when Fedis set a policy.
+        self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
         self.wfile.write(res.read())
         conn.close()
@@ -132,6 +152,118 @@ def wait_for(check):
             return
         time.sleep(0.15)
     raise RuntimeError("condition timed out")
+
+
+def android_login(page, port):
+    """Replay the Android 4f503d6 requests around a real browser ceremony."""
+    callback = "org.joinmastodon.android-auth://callback"
+    scopes = "read write follow push"
+    account_path = "/api/v1/accounts/verify_credentials?allow_nonfunctional=true"
+
+    def api(path, body=None, token=None, status=200):
+        headers = {"Host": "one.test", "User-Agent": "MastodonAndroid/2.13.8"}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(body)
+        with contextlib.closing(
+            http.client.HTTPConnection(HOST, port, timeout=5)
+        ) as conn:
+            conn.request("GET" if body is None else "POST", path, body, headers)
+            response = conn.getresponse()
+            assert response.status == status, (path.split("?")[0], response.status)
+            return json.load(response)
+
+    instance = api("/api/v2/instance")
+    assert instance["api_versions"]["mastodon"] == 3
+    assert isinstance(instance["description"], str)
+    app = api(
+        "/api/v1/apps",
+        {
+            "client_name": "Mastodon for Android",
+            "redirect_uris": callback,
+            "scopes": scopes,
+            "website": "https://app.joinmastodon.org/android",
+        },
+    )
+    assert app["redirect_uris"] == [callback]
+    verifier = secrets.token_urlsafe(32)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+    params = {
+        "response_type": "code",
+        "client_id": app["client_id"],
+        "redirect_uri": callback,
+        "scope": scopes,
+    }
+    authorize = "/oauth/authorize?"
+    api(authorize + urlencode(params), status=400)
+    params.update(
+        code_challenge=challenge.decode().rstrip("="), code_challenge_method="S256"
+    )
+    for change in (
+        {"redirect_uri": callback + "/"},
+        {"code_challenge_method": "plain"},
+    ):
+        api(authorize + urlencode(params | change), status=400)
+
+    page.goto("https://one.test" + authorize + urlencode(params))
+    page.click("#login")
+    expect(page.get_by_text("Mastodon for Android")).to_be_visible()
+    expect(page.get_by_text(callback)).to_be_visible()
+    page.get_by_label("@alex").check()
+    page.get_by_role("button", name="Approve").click()
+    location, origin, referrer = redirects.get(timeout=5)
+    assert origin == "https://one.test"
+    assert referrer == "https://one.test/"
+    assert location.startswith(callback + "?code=")
+    code = parse_qs(urlsplit(location).query)["code"][0]
+    client = {"client_id": app["client_id"], "client_secret": app["client_secret"]}
+    grant = dict(
+        client,
+        grant_type="authorization_code",
+        code=code,
+        redirect_uri=callback,
+        code_verifier=verifier,
+    )
+    for change in ({"code_verifier": "z" * 43}, {"redirect_uri": callback + "/"}):
+        assert (
+            api("/oauth/token", grant | change, status=400)["error"] == "invalid_grant"
+        )
+    api(
+        "/oauth/token",
+        {k: v for k, v in grant.items() if k != "code_verifier"},
+        status=400,
+    )
+    result = api("/oauth/token", grant)
+    assert result["scope"] == scopes
+    token = result["access_token"]
+    account = api(account_path, token=token)
+    assert account["acct"] == "alex"
+    for field in (
+        "id",
+        "username",
+        "url",
+        "display_name",
+        "note",
+        "avatar",
+        "header",
+        "created_at",
+    ):
+        assert isinstance(account[field], str)
+    api("/oauth/revoke", dict(client, token=token))
+    api(account_path, token=token, status=401)
+    page.goto("https://one.test/enroll")
+    assert (
+        page.evaluate("""async () => (await fetch("/logout", {
+        method:"POST", headers:{"Content-Type":"application/x-www-form-urlencoded"},
+        body:"csrf=" + await session()
+    })).status""")
+        == 204
+    )
+    print(
+        "Android OAuth, passkey, credential account and revocation passed", flush=True
+    )
 
 
 def drill(stack):
@@ -434,6 +566,8 @@ pg_ctl -o "-k /tmp -h 0.0.0.0" -l /tmp/server.log -w start""",
         sql("SELECT count(*) FROM fedis.browser_sessions WHERE user_id IS NOT NULL")
         == "0"
     )
+    if "--crash" not in sys.argv:
+        android_login(page, port)
     page.click("#login")
     expect(page.locator("#status")).to_contain_text("Signed in")
     page.fill("#user", "1")
@@ -446,6 +580,7 @@ pg_ctl -o "-k /tmp -h 0.0.0.0" -l /tmp/server.log -w start""",
     page.click("#inspect")
     expect(page.locator("#status")).to_contain_text("unavailable")
     page.click("#logout")
+    expect(page.locator("#send")).to_be_visible()
     page.click("#login")
     expect(page.locator("#status")).to_contain_text("Signed in")
     page.fill("#user", "1")

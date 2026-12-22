@@ -62,7 +62,14 @@ fn form(body: &[u8]) -> Option<Value> {
     Some(fields)
 }
 
+pub(super) const ANDROID_CALLBACK: &str = "org.joinmastodon.android-auth://callback";
+
 fn valid_uri(raw: &str, callback: bool) -> bool {
+    // This private scheme uses an authority. Accept only the literal app URI,
+    // with no path, parameters or alternate spelling. It conveys no trust.
+    if callback && raw == ANDROID_CALLBACK {
+        return true;
+    }
     if callback && raw == "urn:ietf:wg:oauth:2.0:oob" {
         return true;
     }
@@ -275,6 +282,7 @@ mod tests {
         for callback in [
             "https://client.test/Case?x=%2F",
             "org.example.app:/callback",
+            ANDROID_CALLBACK,
             "http://127.0.0.1:8000",
             "http://[::1]:8080/cb",
         ] {
@@ -283,6 +291,14 @@ mod tests {
         for callback in [
             "",
             "/relative",
+            "org.example.app://callback",
+            "org.joinmastodon.android-auth://callback/",
+            "org.joinmastodon.android-auth://callback?x=1",
+            "org.joinmastodon.android-auth://callback#fragment",
+            "org.joinmastodon.android-auth://callback@other.test",
+            "org.joinmastodon.android-auth://callback:443",
+            "org.joinmastodon.android-auth://CALLBACK",
+            "org.joinmastodon.android-auth://callback.other.test",
             "http://remote.test",
             "http://127.1",
             "http://[2001:db8::1]:8080",

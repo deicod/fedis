@@ -11,9 +11,9 @@ use std::time::Duration;
 
 pub(super) struct Profile {
     pub(super) digest: [u8; 32],
-    id: i64,
     username: String,
     actor_uri: String,
+    details: Option<String>,
     pub(super) scopes: Vec<String>,
 }
 
@@ -35,7 +35,11 @@ pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     .then_some(value)
 }
 
-async fn authenticate(instance: &Instance, headers: HeaderMap) -> Result<Identity, Response> {
+async fn authenticate(
+    instance: &Instance,
+    headers: HeaderMap,
+    with_account: bool,
+) -> Result<Identity, Response> {
     let unauthorized = || {
         (
             StatusCode::UNAUTHORIZED,
@@ -53,20 +57,26 @@ async fn authenticate(instance: &Instance, headers: HeaderMap) -> Result<Identit
         database::check_session(&mut conn, &instance.domain)
             .await
             .map_err(|_| ())?;
-        sqlx::query_as("SELECT id, name, website, account_id, username, actor_uri, scopes FROM fedis.verify_token($1)")
+        let query = if with_account {
+            "SELECT id, name, website, account_id, username, actor_uri, scopes, details FROM fedis.verify_account($1)"
+        } else {
+            "SELECT id, name, website, account_id, username, actor_uri, scopes, NULL::text FROM fedis.verify_token($1)"
+        };
+        sqlx::query_as(query)
             .bind(digest.as_slice())
             .fetch_optional(&mut *conn)
             .await
             .map_err(|_| ())
     };
     match tokio::time::timeout(Duration::from_secs(3), lookup).await {
-        Ok(Ok(Some((id, name, website, account, username, actor_uri, scopes)))) => {
+        Ok(Ok(Some((id, name, website, account, username, actor_uri, scopes, details)))) => {
+            let account: Option<i64> = account;
             let profile = match (account, username, actor_uri, scopes) {
-                (Some(id), Some(username), Some(actor_uri), Some(scopes)) => Some(Profile {
+                (Some(_), Some(username), Some(actor_uri), Some(scopes)) => Some(Profile {
                     digest,
-                    id,
                     username,
                     actor_uri,
+                    details,
                     scopes,
                 }),
                 (None, None, None, None) => None,
@@ -93,7 +103,7 @@ pub(super) async fn app(
     State(instance): State<Instance>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    let app = authenticate(&instance, headers).await?;
+    let app = authenticate(&instance, headers, false).await?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(json!({"id":app.id.to_string(),"name":app.name,"website":app.website})),
@@ -106,7 +116,10 @@ pub(super) async fn profile(
     headers: HeaderMap,
     accepted: &[&str],
 ) -> Result<Profile, Response> {
-    let identity = authenticate(instance, headers).await?;
+    checked_profile(authenticate(instance, headers, false).await?, accepted)
+}
+
+fn checked_profile(identity: Identity, accepted: &[&str]) -> Result<Profile, Response> {
     let Some(profile) = identity.profile else {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -140,13 +153,17 @@ pub(super) async fn account(
     State(instance): State<Instance>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    let p = profile(&instance, headers, &["profile", "read", "read:accounts"]).await?;
+    let identity = authenticate(&instance, headers, true).await?;
+    let p = checked_profile(identity, &["profile", "read", "read:accounts"])?;
+    let details = p
+        .details
+        .ok_or_else(|| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
     Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(
-            json!({"id":p.id.to_string(),"username":p.username,"acct":p.username,
-            "uri":p.actor_uri,"url":format!("https://{}/@{}", instance.domain,p.username)}),
-        ),
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_TYPE, "application/json"),
+        ],
+        details,
     )
         .into_response())
 }

@@ -937,6 +937,22 @@ async fn authorization_tabs() {
         .unwrap();
     let server = serving(&cluster.address(5432), "one.test");
     let data = metadata();
+    for (agent, expected) in [
+        ("MastodonAndroid/2.13.8", serde_json::json!({"mastodon":3})),
+        ("OtherMastodonAndroid/1", serde_json::json!({})),
+    ] {
+        let mut socket = TcpStream::connect(HTTP).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(socket, "GET /api/v2/instance HTTP/1.1\r\nHost: one.test\r\nUser-Agent: {agent}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("vary: User-Agent"));
+        assert!(headers.contains("cache-control: no-store"));
+        let instance: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(instance["api_versions"], expected);
+        assert!(instance["description"].is_string());
+    }
     // Route the configured HTTPS origin to our isolated loopback listener.
     let path = |key: &str| {
         data[key]
@@ -1120,6 +1136,16 @@ async fn authorization_tabs() {
         .next()
         .unwrap();
     let approval = format!("csrf={csrf}&membership={member}&decision=approve");
+    for origin in ["", "Origin: null\r\n", "Origin: https://other.test\r\n"] {
+        let response = post_with_headers(
+            &format!("/oauth/consent/{first}"),
+            "application/x-www-form-urlencoded",
+            &approval,
+            &format!("Cookie: {live}\r\n{origin}"),
+        );
+        assert!(response.starts_with("HTTP/1.1 403"));
+        assert!(!response.contains("location:"));
+    }
     for (handle, body) in [
         (first, approval.replace(csrf, "bad")),
         (first, format!("{approval}&scope=write")),
@@ -1300,16 +1326,31 @@ async fn authorization_tabs() {
             .fetch_one(&mut admin)
             .await
             .unwrap();
-    sqlx::query("UPDATE fedis.accounts SET username='sam2' WHERE id=$1")
+    sqlx::query("UPDATE fedis.accounts SET username='sam2', display_name='Sam', bio='<sam & co>' WHERE id=$1")
         .bind(sam)
         .execute(&mut admin)
         .await
         .unwrap();
+    let identity = verify("GET", account, token, 200);
+    assert_eq!(identity["id"], sam.to_string());
+    assert_eq!(identity["acct"], "sam2");
+    assert_eq!(identity["username"], "sam2");
+    assert_eq!(identity["uri"], "https://one.test/users/sam");
+    assert_eq!(identity["url"], "https://one.test/@sam2");
+    assert_eq!(identity["display_name"], "Sam");
+    assert_eq!(identity["note"], "&lt;sam &amp; co&gt;");
+    assert_eq!(identity["source"]["note"], "<sam & co>");
+    for key in ["avatar", "avatar_static", "header", "header_static"] {
+        assert!(identity[key].is_string());
+    }
+    let created = time::OffsetDateTime::parse(
+        identity["created_at"].as_str().unwrap(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
     assert_eq!(
-        verify("GET", account, token, 200),
-        serde_json::json!({
-            "id":sam.to_string(),"acct":"sam2","username":"sam2","uri":"https://one.test/users/sam","url":"https://one.test/@sam2"
-        })
+        created.unix_timestamp_nanos() / 1_000_000,
+        i128::from(sam >> 16)
     );
     for method in ["GET", "POST"] {
         assert_eq!(

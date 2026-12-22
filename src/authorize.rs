@@ -67,6 +67,9 @@ fn parse(query: &str) -> Result<Request, &'static str> {
         _ => return Err(INVALID),
     };
     let callback = get("redirect_uri").ok_or(INVALID)?.to_owned();
+    if callback == registration::ANDROID_CALLBACK && challenge.is_none() {
+        return Err(INVALID);
+    }
     if let Some((_, query)) = callback.split_once('?')
         && url::form_urlencoded::parse(query.as_bytes())
             .any(|(key, _)| matches!(key.as_ref(), "code" | "state" | "error"))
@@ -184,7 +187,7 @@ fn page(body: String) -> Response {
             (CACHE_CONTROL, "no-store"),
         ],
         Html(format!(
-            "<!doctype html><meta charset=utf-8><title>Authorize application</title>{body}"
+            r#"<!doctype html><meta charset=utf-8><meta name="viewport" content="width=device-width, initial-scale=1"><title>Authorize application</title>{body}"#
         )),
     )
         .into_response()
@@ -274,9 +277,16 @@ async fn consent(
         .map_err(|_| UNAVAILABLE)?
         .ok_or(DENIED)?;
     if login {
-        return Ok(page(
-            "<p>Sign in again in this browser, then reload this page to continue.</p>".into(),
-        ));
+        // Only this static page needs JavaScript. Keep consent and the
+        // out-of-band code page script-free, including untrusted app text.
+        return Ok((
+            [
+                (CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),
+                (CACHE_CONTROL, "no-store"),
+                (REFERRER_POLICY, "no-referrer"),
+            ],
+            Html(include_str!("oauth_login.html")),
+        ).into_response());
     }
     // Roll back the provisional code unless this login can act as staff.
     if approve == Some(true) && scopes.iter().any(|scope| scope.starts_with("admin:")) {
@@ -307,8 +317,11 @@ async fn consent(
             ));
         }
         let csrf = session::csrf(&id);
+        // A proxy may append no-referrer, causing a native form POST to
+        // send Origin: null. Keep the origin without disclosing the handle.
         page(format!(
-            r#"<h1>Authorize <bdi>{}</bdi>?</h1>
+            r#"<meta name="referrer" content="strict-origin">
+<h1>Authorize <bdi>{}</bdi>?</h1>
 <p>Callback <bdi>{}</bdi></p><p>Requested scopes {}</p>
 <form method="post"><input type="hidden" name="csrf" value="{csrf}">
 <fieldset><legend>Choose a profile</legend>{options}</fieldset>
