@@ -14,7 +14,7 @@ pub(super) struct Profile {
     id: i64,
     username: String,
     actor_uri: String,
-    scopes: Vec<String>,
+    pub(super) scopes: Vec<String>,
 }
 
 struct Identity {

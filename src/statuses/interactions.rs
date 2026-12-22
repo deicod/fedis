@@ -1,0 +1,111 @@
+use super::*;
+use crate::pagination::{Cursor, Request};
+use axum::{
+    extract::{Path, RawQuery},
+    routing::{MethodRouter, get, post},
+};
+
+pub(crate) fn change(kind: &'static str, adding: bool) -> MethodRouter<Instance> {
+    post(
+        move |State(instance): State<Instance>, Path(raw): Path<String>, headers: HeaderMap| async move {
+            let profile = verification::profile(&instance, headers, &["write"]).await?;
+            let forbidden = || error(StatusCode::FORBIDDEN);
+            if !profile
+                .scopes
+                .iter()
+                .any(|s| matches!(s.as_str(), "read" | "read:statuses"))
+            {
+                return Err(forbidden());
+            }
+            let missing = || error(StatusCode::NOT_FOUND);
+            let id = status_id(&raw).ok_or_else(missing)?;
+            let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
+            let update = async {
+                let mut tx = instance.pool.begin().await.map_err(|_| unavailable())?;
+                crate::database::check_session(&mut tx, &instance.domain)
+                    .await
+                    .map_err(|_| unavailable())?;
+                let digest = profile.digest.as_slice();
+                match sqlx::query_scalar::<_, Option<bool>>(
+                    "SELECT fedis.change_interaction($1,$2,$3,$4)",
+                )
+                .bind(digest)
+                .bind(id)
+                .bind(kind)
+                .bind(adding)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| unavailable())?
+                {
+                    None => return Err(forbidden()),
+                    Some(false) => return Err(missing()),
+                    Some(true) => {}
+                }
+                let row = sqlx::query("SELECT * FROM fedis.status_lookup($1,$2)")
+                    .bind(id)
+                    .bind(digest)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|_| unavailable())?
+                    .ok_or_else(missing)?;
+                let status = render(&row, true, false)
+                    .map_err(|_| unavailable())?
+                    .ok_or_else(missing)?;
+                tx.commit().await.map_err(|_| unavailable())?;
+                Ok(([(header::CACHE_CONTROL, "no-store")], Json(status)).into_response())
+            };
+            tokio::time::timeout(Duration::from_secs(3), update)
+                .await
+                .map_err(|_| unavailable())?
+        },
+    )
+}
+
+pub(crate) fn saved(kind: &'static str) -> MethodRouter<Instance> {
+    get(
+        move |State(instance): State<Instance>, RawQuery(query): RawQuery, headers: HeaderMap| {
+            saved_page(instance, query, headers, kind)
+        },
+    )
+}
+
+async fn saved_page(
+    instance: Instance,
+    query: Option<String>,
+    headers: HeaderMap,
+    kind: &'static str,
+) -> Result<Response, Response> {
+    let profile = verification::profile(&instance, headers, &["read"]).await?;
+    let request = Request::parse(query.as_deref().unwrap_or_default())
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST))?;
+    let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
+    let endpoint = url::Url::parse(&format!("https://{}/api/v1/{kind}s", instance.domain))
+        .map_err(|_| unavailable())?;
+    let kind = kind.to_owned();
+    let load = async {
+        let mut conn = instance.pool.acquire().await.map_err(|_| ())?;
+        crate::database::check_session(&mut conn, &instance.domain)
+            .await
+            .map_err(|_| ())?;
+        request
+            .page(async move |scan| {
+                let rows = sqlx::query("SELECT * FROM fedis.saved_page($1,$2,$3,$4,$5,$6)")
+                    .bind(profile.digest.as_slice())
+                    .bind(scan.above.map_or(0, Cursor::get))
+                    .bind(scan.below.map(Cursor::get))
+                    .bind(scan.ascending)
+                    .bind(scan.limit as i32)
+                    .bind(&kind)
+                    .fetch_all(&mut *conn)
+                    .await?;
+                render_batch(&rows, true)
+            })
+            .await
+            .map_err(|_| ())
+    };
+    let page = tokio::time::timeout(Duration::from_secs(3), load)
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())?;
+    page_response(page, endpoint, false)
+}
