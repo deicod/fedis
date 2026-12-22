@@ -2726,9 +2726,22 @@ async fn mixed_home() {
 }
 
 fn home(query: &str, key: u8, code: u16) -> (String, serde_json::Value) {
+    feed(&format!("/api/v1/timelines/home{query}"), key, code)
+}
+
+fn feed(path: &str, key: u8, code: u16) -> (String, serde_json::Value) {
     let mut socket = TcpStream::connect(HTTP).unwrap();
     socket.set_read_timeout(Some(LIMIT)).unwrap();
-    write!(socket,"GET /api/v1/timelines/home{query} HTTP/1.1\r\nHost: one.test\r\nAuthorization: Bearer {key:064x}\r\nConnection: close\r\n\r\n").unwrap();
+    let auth = if key == 0 {
+        String::new()
+    } else {
+        format!("Authorization: Bearer {key:064x}\r\n")
+    };
+    write!(
+        socket,
+        "GET {path} HTTP/1.1\r\nHost: one.test\r\n{auth}Connection: close\r\n\r\n"
+    )
+    .unwrap();
     let mut response = String::new();
     socket.read_to_string(&mut response).unwrap();
     assert!(
@@ -2850,4 +2863,83 @@ async fn switching_home() {
             .unwrap(),
         256
     );
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn public_and_profile_feeds() {
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
+    grant(&mut admin, alice, 1, "read:statuses").await;
+    grant(&mut admin, bob, 2, "write").await;
+    grant(&mut admin, carol, 3, "read").await;
+    sqlx::raw_sql(
+        "INSERT INTO fedis.account_ids VALUES (75000,'https://peer.test/actor');
+        INSERT INTO fedis.accounts(id,kind,username) VALUES(75000,'remote','peer')",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO fedis.local_follows(follower,followed,active) VALUES($1,$2,true),($1,75000,true)")
+        .bind(alice).bind(bob).execute(&mut admin).await.unwrap();
+    sqlx::query("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,content_html,audience,source_text)
+        SELECT n, CASE WHEN n%2=0 THEN $1::bigint ELSE 75000 END,'https://test/'||n,'url',now(),now(),'text',
+        CASE WHEN n<=80002 THEN 'public' WHEN n<=80004 THEN 'unlisted' ELSE 'followers' END,
+        CASE WHEN n%2=0 THEN 'text' END FROM generate_series(80001,80024) n").bind(bob).execute(&mut admin).await.unwrap();
+    let ids = |path: &str, key| {
+        feed(path, key, 200)
+            .1
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap().parse::<i32>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let public = "/api/v1/timelines/public";
+    for key in [0, 1] {
+        assert_eq!(ids(public, key), [80002, 80001]);
+        assert_eq!(ids(&format!("{public}?local=true"), key), [80002]);
+        assert_eq!(ids(&format!("{public}?remote=1"), key), [80001]);
+    }
+    feed(&format!("{public}?local=yes"), 0, 400);
+    feed(&format!("{public}?remote=0&remote=1"), 0, 400);
+    feed(public, 9, 401);
+    feed(public, 2, 403);
+    feed(&format!("{public}?local=true&remote=true"), 0, 400);
+    let filtered = format!("{public}?remote=true&limit=1");
+    let headers = feed(&filtered, 0, 200).0;
+    assert!(headers.contains(&format!("https://one.test{filtered}&max_id=80001")));
+    assert!(headers.contains(&format!("https://one.test{filtered}&min_id=80001")));
+    for (author, last) in [(bob, 80024), (75000, 80023)] {
+        let path = format!("/api/v1/accounts/{author}/statuses");
+        assert_eq!(ids(&format!("{path}?limit=1"), 0), [last - 20]);
+        assert_eq!(ids(&path, 3), [last - 20, last - 22]);
+        assert_eq!(
+            ids(&format!("{path}?min_id={}&limit=1", last - 4), 1),
+            [last - 2]
+        );
+        assert_eq!(ids(&path, 0), [last - 20, last - 22]);
+        assert_eq!(ids(&format!("{path}?limit=1"), 1), [last]);
+        assert_eq!(ids(&format!("{path}?max_id={last}&limit=1"), 1), [last - 2]);
+        assert!(
+            feed(&path, 1, 200)
+                .0
+                .contains(&format!("https://one.test{path}?limit=20&min_id={last}"))
+        );
+    }
+    sqlx::query("INSERT INTO fedis.local_blocks(blocker,blocked) VALUES($1,$2)")
+        .bind(bob)
+        .bind(alice)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(ids(public, 1), [80001]);
+    feed(&format!("/api/v1/accounts/{bob}/statuses"), 1, 404);
+    sqlx::query("UPDATE fedis.accounts SET suspended=true WHERE id=75000")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(ids(public, 0), [80002]);
+    feed("/api/v1/accounts/75000/statuses", 0, 404);
+    feed("/api/v1/accounts/1/statuses", 0, 404);
 }

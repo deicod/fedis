@@ -169,6 +169,20 @@ keeps 800 items. Fedis uses that figure only for the experiment.
   architecture](streaming.md) describes how to bound buffers and recover after
   a disconnect.
 
+### Public and profile reads
+
+`GET /api/v1/timelines/public` lists public posts from both origins. Use
+`local=true` for the local timeline or `remote=true` for remote authors.
+Both flags accept `1`, `0`, `true` and `false`. Repeated flags and two
+enabled flags return 400. Pagination links retain the active filter.
+
+`GET /api/v1/accounts/{id}/statuses` also includes unlisted posts and
+followers-only posts the reader can access. Direct and limited posts
+stay off profiles. Missing, suspended and blocked profiles return 404.
+Both feeds allow anonymous reads. A supplied token requires `read` or
+`read:statuses`. Migration 0051 filters before the SQL limit, then
+`status_batch` and `posts::can_read` check access as for individual reads.
+
 ## PostgreSQL 19 experiment
 
 Run the [SQL script](experiments/timelines.sql) in a disposable, empty
