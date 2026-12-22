@@ -22,6 +22,92 @@ once. Leave the local composition source empty. Derive origin from the author.
 Keep viewer-specific data such as quote previews and favourite flags out of
 the stored HTML.
 
+## Local text posts in M4
+
+**Decision.** Use the following subset of the proposal. This example shows
+Alice's active `posts` row after the [first allocation](identifiers.md#worked-allocation).
+
+```text
+id            115816896921600001
+author_id     111677748019200001
+object_uri    https://one.test/users/alice/statuses/115816896921600001
+url           https://one.test/users/alice/statuses/115816896921600001
+published_at  2026-01-01T00:00:00Z
+received_at   2026-01-01T00:00:00Z
+edited_at     null
+deleted_at    null
+version       1
+source_text   first version
+content_html  <p>first version</p>
+spoiler_text  ""
+sensitive     false
+language      null
+audience      followers
+```
+
+Use the acting local account's permanent `fedis.account_ids` entry for
+`author_id` and actor URI. Here the actor is `https://one.test/users/alice`,
+reserved as `https://{domain}/users/{handle}` at creation in
+[`0008_accounts.sql`](../migrations/0008_accounts.sql). Append
+`/statuses/{decimal_id}` to that stored URI once. Use the result for REST
+`uri` and `url` even after a username change. Assign both initial times
+from the same server instant. Preserve them and the identity fields throughout
+the active lifetime of the post.
+
+Require nonblank plain text and explicit visibility. Preserve the source.
+Escape HTML metacharacters in text, convert line breaks to `<br>` and
+wrap in `<p>`. For example, `a < b` renders as `<p>a &lt; b</p>`.
+Store a plain warning, boolean sensitivity and optional language tag with
+the defaults shown above. Reject rich fields. Use the audience table below,
+mapping local `private` to `followers`. Store explicit recipients separately
+with a unique account per post. The example has none. Do not infer recipients
+from text or expose `limited` as a local visibility input.
+
+### Version and deletion records
+
+Lock the live row and recheck authority on each mutation. In one transaction
+per edit, archive the current content fields (source, HTML, warning,
+sensitivity and language) and their start time (`edited_at` or initially
+`published_at`) under `post_revisions(post_id, version)` as a composite
+primary key. Replace content, advance the version and set `edited_at`.
+Keep audience and recipients fixed. Record the event and pending work in
+the same transaction. Read history by increasing version, including the
+current row last even if timestamps tie. Recheck current access for history.
+
+At 00:01 UTC that day Alice changes just the text. The archive key is
+`(115816896921600001, 1)` with the original content above starting at
+00:00. Version 2 has source `second version`, HTML `<p>second version</p>`
+and `edited_at = 2026-01-01T00:01:00Z`.
+
+At 00:02 deletion leaves only this permanent marker in the same row.
+
+```text
+id          115816896921600001
+author_id   111677748019200001
+object_uri  https://one.test/users/alice/statuses/115816896921600001
+version     3
+deleted_at  2026-01-01T00:02:00Z
+```
+
+Clear all other fields to null, remove revisions and recipients, invalidate
+pending publish and edit work and enqueue removal atomically. Keep event
+references by ID and version without copying bodies. Workers must check
+the marker before applying stale work. No edit, retry or new publish can
+restore the post. Physical expiry of deleted data in backups and retention
+of remote replay markers remain open. M4 has no remote ingestion or delivery.
+
+### Expected local checks
+
+These are [compatibility targets](compatibility.md#first-compatibility-matrix)
+for the example, pending execution against Fedis.
+
+| Case | Expected result |
+| --- | --- |
+| C05 | Alice publishes with `private` and retries key `repeat` within one hour. Both responses return `"115816896921600001"` and one post and event commit. Pending Bob, Carol and anonymous readers get 404. |
+| C06 | Alice approves Bob. Bob reads `first version` on the existing post. Carol still gets 404. |
+| C07 | Alice edits, keeping the ID, URI and `private` visibility. Bob reads `second version` and history shows first then second. Carol gets 404 for history. |
+| C08 | Bob unfollows and immediately gets 404 for both reads. Alice deletes and receives the same ID. Her own lookup and history now return 404. |
+
 ## Who can read a post
 
 The author can read their own active post. The table gives the initial
@@ -76,8 +162,8 @@ update the current row in one transaction. Preserve text, warning, sensitivity,
 media order and descriptions, poll choices and the quote reference. Build
 [history](https://docs.joinmastodon.org/methods/statuses/#history) oldest first,
 ending with the current version. An unedited post needs no revision row.
-Deletion hides the post, its history and dependent boosts. The retention
-period for content and the minimal record needed to prevent replay remain open.
+Deletion hides the post, its history and dependent boosts. For local text
+use the [M4 deletion rule](#version-and-deletion-records).
 
 Keep [uploads](media.md#from-upload-to-post) in `media` and attachment order
 in `post_media`. Verify ownership and processing state before attaching.

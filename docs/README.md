@@ -146,7 +146,6 @@ git clone --depth 1 --branch v5.0.4 https://github.com/mastodon/mastodon.git .re
 
 ## Open questions
 
-- How should we handle [ID collisions and deleted IDs](identifiers.md#open-implementation-questions)?
 - Which queue sizes, retry limits and per-origin concurrency can we sustain?
 - How long should we keep [activity receipts and deletion markers](federation.md#who-can-change-what)?
 - What workloads, hardware budgets and latency targets should we use for each profile?
