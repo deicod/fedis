@@ -123,17 +123,17 @@ impl Resolver<'_> {
                 .map_err(|_| Error::Unavailable)?;
         let Some(json) = result else { return Ok(None) };
         let value: Value = serde_json::from_str(&json).map_err(|_| Error::Unavailable)?;
-        let Some(uri) = value["account"]["uri"]
-            .as_str()
-            .or_else(|| value["status"]["uri"].as_str())
-            .and_then(|u| discovery::endpoint(u).ok())
-        else {
-            return Ok(None);
-        };
         let policy = self.transport.policy.try_read().map_err(|_| Error::Busy)?;
-        Ok(policy
-            .evaluate(&uri)
-            .is_ok_and(|r| r.severity == Severity::Noop)
-            .then_some(value))
+        let permitted = |object: &Value| {
+            object["uri"]
+                .as_str()
+                .and_then(|u| discovery::endpoint(u).ok())
+                .and_then(|uri| policy.evaluate(&uri).ok())
+                .is_some_and(|rule| rule.severity == Severity::Noop)
+        };
+        // status_batch embeds one shallow quote. Evaluate both under the same policy.
+        let outer = value.get("account").unwrap_or(&value["status"]);
+        let quoted = &outer["quote"]["quoted_status"];
+        Ok((permitted(outer) && (quoted.is_null() || permitted(quoted))).then_some(value))
     }
 }

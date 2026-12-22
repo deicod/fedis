@@ -715,6 +715,43 @@ async fn remote_identity() {
         search(post).await.unwrap().unwrap()["status"]["content"],
         "private"
     );
+    sqlx::raw_sql(
+        "INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
+                      source_text,content_html,audience)
+         SELECT 65537,id,'https://local.test/quoted','https://local.test/quoted',
+                now(),now(),'quoted','quoted','public' FROM fedis.accounts WHERE username='alice';
+         INSERT INTO fedis.post_quotes VALUES
+            (65536,'https://local.test/quoted',65537,'https://local.test/auth','accepted')",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        search(post).await.unwrap().unwrap()["status"]["quote"]["quoted_status"]["content"],
+        "quoted"
+    );
+    for severity in [Severity::Silence, Severity::Suspend] {
+        transport
+            .policy
+            .write()
+            .unwrap()
+            .set(
+                "local.test",
+                Some(Restrictions {
+                    severity,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        assert!(search(post).await.unwrap().is_none());
+    }
+    transport
+        .policy
+        .write()
+        .unwrap()
+        .set("local.test", None)
+        .unwrap();
+    assert!(search(post).await.unwrap().is_some());
     transport
         .policy
         .write()
