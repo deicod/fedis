@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json"] }
+base64 = "0.22"
 getrandom = "0.4"
 hex = "0.4"
 percent-encoding = "2"

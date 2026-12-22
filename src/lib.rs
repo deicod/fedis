@@ -1,6 +1,7 @@
 pub mod config;
 pub mod database;
 mod registration;
+mod token;
 
 use axum::{
     Json, Router,
@@ -90,6 +91,11 @@ pub async fn serve(
         .route(
             "/api/v1/apps",
             axum::routing::post(registration::register)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/oauth/token",
+            axum::routing::post(token::issue)
                 .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
         )
         .with_state(Instance {

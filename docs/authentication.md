@@ -149,10 +149,18 @@ same transaction. Supply no credentials to these functions.
 Runtime can read the application state but cannot change enrollment.
 
 Withdrawal increments `fedis.oauth_applications.grant_generation`.
-M2-05 must serialize issuance with withdrawal and bind each app token to
-the current generation of a confidential client. M2-06 must reject tokens
-for public clients or a mismatched generation, even after re-enrollment.
-Token issuance and verification are pending.
+For `POST /oauth/token`, submit a URL-encoded form up to 16 KiB with
+`grant_type=client_credentials`. Use HTTP Basic or include both `client_id`
+and `client_secret` in the form. The space-separated `scope` defaults to
+`read` and every requested scope must be registered. A successful response
+includes a fresh bearer, the granted scope and the creation time in Unix
+seconds. There is no user binding or refresh token.
+
+`fedis.issue_app_token` locks the application row against withdrawal and
+checks enrollment and scopes before inserting the SHA-256 digest of the
+random bearer, application ID, current generation, scopes and timestamp
+in `fedis.app_tokens`. Verification in M2-06 must reject tokens for public
+clients or a mismatched generation, even after re-enrollment.
 
 **Test walkthrough**
 

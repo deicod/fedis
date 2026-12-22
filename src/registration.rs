@@ -150,6 +150,15 @@ fn validate(input: &Value) -> Option<Application<'_>> {
         Some(v) => v.as_str()?,
         None => "read",
     };
+    Some(Application {
+        name,
+        website,
+        callbacks,
+        scopes: scopes(requested)?,
+    })
+}
+
+pub(super) fn scopes(requested: &str) -> Option<Vec<String>> {
     let mut scopes = vec![];
     for scope in requested.split(' ') {
         if !matches!(scope, "read" | "write" | "profile" | "follow" | "push") {
@@ -159,12 +168,7 @@ fn validate(input: &Value) -> Option<Application<'_>> {
             scopes.push(scope.to_owned());
         }
     }
-    Some(Application {
-        name,
-        website,
-        callbacks,
-        scopes,
-    })
+    Some(scopes)
 }
 
 type Error = (StatusCode, Json<Value>);
