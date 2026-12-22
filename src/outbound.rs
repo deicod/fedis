@@ -66,39 +66,48 @@ pub enum SignatureFormat {
     Rfc9421,
 }
 
-type Active = Arc<Mutex<HashSet<(String, u16)>>>;
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SlotKind {
+    Regular,
+    SenderKey,
+}
+
+type Reservation = (String, u16, SlotKind);
+type Active = Arc<Mutex<HashSet<Reservation>>>;
 type Resolver = dyn Fn(&str) -> io::Result<Vec<IpAddr>> + Send + Sync;
 
 struct Slot {
     active: Active,
-    origin: (String, u16),
+    reservation: Reservation,
 }
 
 impl Slot {
-    fn reserve(active: &Active, host: &str, port: u16) -> Result<Self, Error> {
-        let origin = (host.to_owned(), port);
+    fn reserve(active: &Active, host: &str, port: u16, kind: SlotKind) -> Result<Self, Error> {
+        let reservation = (host.to_owned(), port, kind);
         let mut slots = active.lock().unwrap();
-        if slots.len() >= MAX_ACTIVE || !slots.insert(origin.clone()) {
+        if slots.len() >= MAX_ACTIVE || !slots.insert(reservation.clone()) {
             return Err(Error::Busy);
         }
         Ok(Self {
             active: active.clone(),
-            origin,
+            reservation,
         })
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.active.lock().unwrap().remove(&self.origin);
+        self.active.lock().unwrap().remove(&self.reservation);
     }
 }
 
-/// Share one instance across workers so a slow origin holds at most one slot.
+/// Share admission across workers. An origin can hold one regular slot
+/// and one sender key lookup, both counted against MAX_ACTIVE.
 #[derive(Clone)]
 pub struct Transport {
     database: Option<sqlx::PgPool>,
     active: Active,
+    slot_kind: SlotKind,
     pub(crate) policy: Arc<RwLock<Policy>>,
     resolve: Arc<Resolver>,
     formats: HashMap<Origin, SignatureFormat>,
@@ -120,6 +129,7 @@ impl Transport {
     pub fn new(policy: Arc<RwLock<Policy>>) -> Self {
         Self {
             active: Active::default(),
+            slot_kind: SlotKind::Regular,
             database: None,
             policy,
             // Absolute names avoid local search domains.
@@ -283,7 +293,7 @@ impl Transport {
             return Err(Error::Denied);
         }
         ServerName::try_from(host.to_owned()).map_err(|_| Error::Denied)?;
-        let slot = Slot::reserve(&self.active, host, port)?;
+        let slot = Slot::reserve(&self.active, host, port, self.slot_kind)?;
         timeout(self.deadline, self.resolve_public(slot))
             .await
             .map_err(|_| Error::Timeout)??;
@@ -294,7 +304,7 @@ impl Transport {
         // Keep the reservation in blocking work, even if its caller times out.
         let resolve = self.resolve.clone();
         let (slot, addresses) = spawn_blocking(move || {
-            let answers = resolve(&slot.origin.0);
+            let answers = resolve(&slot.reservation.0);
             (slot, answers)
         })
         .await
@@ -374,7 +384,7 @@ impl Transport {
             return Err(Error::InvalidRequest);
         }
         let name = ServerName::try_from(host.to_owned()).map_err(|_| Error::Denied)?;
-        let slot = Slot::reserve(&self.active, host, port)?;
+        let slot = Slot::reserve(&self.active, host, port, self.slot_kind)?;
         let mut outgoing = outgoing.await?;
         let (slot, first) = self.resolve_public(slot).await?;
         self.check(actor, url, operation).await?;

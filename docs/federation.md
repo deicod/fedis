@@ -26,8 +26,12 @@ and visibility. PostgreSQL holds accepted work and delivery progress.
 
 For local discovery, `GET /.well-known/webfinger` accepts a single
 `resource=acct:<handle>@<stored-domain>` using the [canonical handle](accounts.md#provisioning-synthetic-profiles).
-The handle must uniquely identify an unsuspended local account with at
-least one active member. Serve only the subject and an
+A user handle must uniquely identify an unsuspended local account with at
+least one active member. When actor routes are enabled on a dotted domain,
+`acct:<stored-domain>@<stored-domain>` identifies the instance Application
+at `https://<stored-domain>/actor`. This lets a peer confirm the signing
+identity during the first profile lookup. WebFinger checks actor eligibility
+without generating a key. Serve only the subject and an
 `application/activity+json` self link from the reserved actor URI.
 Unknown, inactive and nonlocal handles return an empty 404 without
 contacting a peer. Renaming a handle changes the subject but preserves
@@ -177,8 +181,12 @@ redirect on reads. Never automatically redirect a signed inbox POST.
 Bound response bytes after decompression, concurrent requests and time per
 origin. Reserve capacity for healthy peers.
 
-Share one `outbound::Transport` across workers. It admits 16 requests,
-one per HTTPS origin, and returns `Busy` instead of queuing. A 10-second
+Share one `outbound::Transport` across workers. It admits 16 requests in
+total and returns `Busy` instead of queuing. Each HTTPS origin can have
+one regular request and one signed sender key lookup in flight. A peer
+may request our actor before answering a profile lookup. Verifying that
+request can require fetching the peer's key from the same origin. Both
+requests count toward the shared limit. A 10-second
 deadline covers resolution through body decoding, including up to three
 redirects for unsigned reads. Blocking DNS or decoding keeps its slot
 until it finishes even if the caller times out. Signed reads, [media

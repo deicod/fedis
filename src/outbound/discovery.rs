@@ -276,7 +276,13 @@ pub(crate) async fn sender_key(
     url: &Url,
     signer: crate::actors::Signer,
 ) -> Result<(String, String), Error> {
-    let actor: Actor = read(transport, url, Request::SignedGet { signer }).await?;
+    // A peer may need our public key before it can answer our pending
+    // request. Only the signed verification fetch may use this second slot.
+    let verification = Transport {
+        slot_kind: super::SlotKind::SenderKey,
+        ..transport.clone()
+    };
+    let actor: Actor = read(&verification, url, Request::SignedGet { signer }).await?;
     if actor.suspended {
         return Err(Error::Invalid);
     }
