@@ -1,3 +1,4 @@
+pub(super) mod appeals;
 pub(super) mod decisions;
 pub(super) mod interactions;
 pub(super) mod lists;

@@ -7332,6 +7332,43 @@ async fn freeze_login() -> Result<(), sqlx::Error> {
             AND e.target_user_id=$1 AND f.user_id=$1 AND f.actor_id=e.actor_user_id
             AND f.id::text=$3 AND f.reason='private' AND e.new_state->>'type'='disable')")
         .bind(person).bind(carol).bind(decision["id"].as_str().unwrap()).fetch_one(&mut db).await?);
+    // A login freeze belongs only to the affected human, even on a shared account.
+    let item = decision["id"].as_str().unwrap().parse::<i64>().unwrap();
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT fedis.appeal_link('bob@one.test',$1)")
+            .bind(digest(6).as_slice())
+            .fetch_one(&mut db)
+            .await?
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT fedis.appeal_link('alice@one.test',$1)")
+            .bind(digest(7).as_slice())
+            .fetch_one(&mut db)
+            .await?
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT fedis.submit_appeal($1,$2,'review')")
+            .bind(digest(7).as_slice())
+            .bind(item)
+            .fetch_one(&mut db)
+            .await?
+    );
+    let approve = |key: u8| {
+        post_with_headers(
+            &format!("/api/v1/admin/appeals/{item}"),
+            "application/json",
+            r#"{"action":"approve"}"#,
+            &format!("Authorization: Bearer {key:064x}\r\n"),
+        )
+    };
+    assert!(approve(4).starts_with("HTTP/1.1 404"));
+    sqlx::query("SELECT fedis.set_staff(user_id,id,ARRAY['review_appeal','review_appeal'],ARRAY[$1::text,$2::text]) FROM fedis.account_memberships WHERE account_id=$3").bind(alice.to_string()).bind(bob.to_string()).bind(carol).execute(&mut db).await?;
+    grant(&mut db, carol, 8, "admin:write").await;
+    let response = approve(8);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(sqlx::query_scalar::<_,bool>("SELECT state='active' AND NOT EXISTS (SELECT FROM fedis.browser_sessions WHERE user_id=$1) FROM fedis.users WHERE id=$1").bind(person).fetch_one(&mut db).await?);
+    read(id, 2, 401);
+    read(id, 5, 401);
     Ok(())
 }
 
@@ -7468,5 +7505,161 @@ async fn suspend_profile() -> Result<(), sqlx::Error> {
         .fetch_one(&mut db)
         .await?
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn appeal_review() -> Result<(), sqlx::Error> {
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use status_http::send;
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, server, mut db, [alice, bob, carol]) = local_accounts().await;
+    drop(server);
+    let pool = sqlx::PgPool::connect_with(cluster.primary().username("fedis_runtime")).await?;
+    let mail = fedis::LocalMail::default();
+    let listener = tokio::net::TcpListener::bind(HTTP).await.unwrap();
+    let server = tokio::spawn(fedis::serve_with_mail(
+        listener,
+        pool.clone(),
+        "one.test".into(),
+        mail.clone(),
+        std::future::pending(),
+    ));
+    sqlx::query("UPDATE fedis.oauth_applications SET scopes=scopes||ARRAY['admin:write']")
+        .execute(&mut db)
+        .await?;
+    sqlx::query("SELECT fedis.set_staff(user_id,id,ARRAY['moderate_account','review_appeal'],ARRAY[$1::text,$1]) FROM fedis.account_memberships WHERE account_id=$2").bind(alice.to_string()).bind(carol).execute(&mut db).await?;
+    grant(&mut db, carol, 4, "admin:write").await;
+    grant(&mut db, alice, 1, "write").await;
+    let deleted = send(
+        "/api/v1/statuses",
+        1,
+        "status=removed&visibility=public",
+        "removed",
+    );
+    status_http::mutate("DELETE", deleted["id"].as_str().unwrap(), 1, "", &[200]);
+    sqlx::query("INSERT INTO fedis.local_follows(follower,followed,active) VALUES($1,$2,true)")
+        .bind(bob)
+        .bind(alice)
+        .execute(&mut db)
+        .await?;
+    let report:i64=sqlx::query_scalar("INSERT INTO fedis.reports(reporter,membership_id,target,comment,category,rules,resolved_at,hold_until)
+        SELECT $1,id,$2,'confidential','violation','[{\"id\":42}]',now()-interval '31 days',now()-interval '1 day' FROM fedis.account_memberships WHERE account_id=$1 RETURNING id")
+        .bind(bob).bind(alice).fetch_one(&mut db).await?;
+    sqlx::query("INSERT INTO fedis.report_posts VALUES($1,42,1,true,'{}')")
+        .bind(report)
+        .execute(&mut db)
+        .await?;
+    sqlx::query("INSERT INTO fedis.report_media VALUES($1,42,1,77,1,NULL)")
+        .bind(report)
+        .execute(&mut db)
+        .await?;
+    let path = format!("/api/v1/admin/accounts/{alice}/action");
+    let other = send(&path, 4, "type=suspend", "other");
+    let decision = send(
+        &path,
+        4,
+        &format!("type=suspend&report_id={report}&text=private"),
+        "appealed",
+    );
+    let id = decision["id"].as_str().unwrap();
+    let item = id.parse::<i64>().unwrap();
+    sqlx::query("DELETE FROM fedis.local_follows WHERE follower=$1 AND followed=$2")
+        .bind(bob)
+        .bind(alice)
+        .execute(&mut db)
+        .await?;
+    let request = |body: Value, code: u16| {
+        let response = post("/appeals", "application/json", &body.to_string());
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {code} ")),
+            "{response}"
+        );
+        response.split_once("\r\n\r\n").unwrap().1.to_owned()
+    };
+    request(json!({"action":"link","email":"alice@one.test"}), 204);
+    let proof = mail.take_appeal("alice@one.test").unwrap();
+    let inbox = request(json!({"action":"inbox","proof":proof}), 200);
+    assert!(
+        !inbox.contains("private")
+            && !inbox.contains("reporter")
+            && !inbox.contains("confidential")
+    );
+    let notices: Value = serde_json::from_str(&inbox).unwrap();
+    assert_eq!(notices[0]["id"], id);
+    assert_eq!(notices[0]["rules"][0]["id"], 42);
+    assert_eq!(notices[0]["reason"], "violation");
+    let submit = |key: &str, id: &Value, status| {
+        request(
+            json!({"action":"submit","proof":key,"id":id,"message":"please review"}),
+            status,
+        )
+    };
+    submit("bad", &decision["id"], 404);
+    assert!(sqlx::query_scalar::<_,bool>("SELECT a.deadline=e.occurred_at+interval '20 days' AND a.retain_until=e.occurred_at+interval '30 days' FROM fedis.appeals a JOIN fedis.audit_events e ON e.new_state->>'decision'=a.decision::text WHERE a.decision=$1").bind(item).fetch_one(&mut db).await?);
+    sqlx::query("UPDATE fedis.appeals SET deadline=now() WHERE decision<>$1")
+        .bind(item)
+        .execute(&mut db)
+        .await?;
+    submit(&proof, &other["id"], 404);
+    submit(&proof, &decision["id"], 204);
+    submit(&proof, &decision["id"], 404);
+    sqlx::query("UPDATE fedis.appeals SET retain_until=now()")
+        .execute(&mut db)
+        .await?;
+    let expire = "SELECT fedis.expire_evidence($1)";
+    assert!(
+        !sqlx::query_scalar::<_, bool>(expire)
+            .bind(report)
+            .fetch_one(&mut db)
+            .await?
+    );
+    let review = |action: &str| {
+        post_with_headers(
+            &format!("/api/v1/admin/appeals/{id}"),
+            "application/json",
+            &json!({"action":action}).to_string(),
+            &format!("Authorization: Bearer {:064x}\r\n", 4),
+        )
+    };
+    let read = review("read_appeal");
+    assert!(read.contains("please review"), "{read}");
+    let mut tx = pool.begin().await?;
+    let digest = Sha256::digest(format!("{:064x}", 4));
+    let result: String = sqlx::query_scalar("SELECT fedis.review_appeal($1,$2,'approve')")
+        .bind(digest.as_slice())
+        .bind(item)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert!(result.contains("true"));
+    let (cleanup, duplicate, second, commit) = tokio::join!(
+        sqlx::query_scalar::<_, bool>(expire)
+            .bind(report)
+            .fetch_one(&mut db),
+        sqlx::query_scalar::<_, bool>("SELECT fedis.submit_appeal($1,$2,'again')")
+            .bind(Sha256::digest(&proof).to_vec())
+            .bind(item)
+            .fetch_one(&pool),
+        sqlx::query_scalar::<_, Option<String>>("SELECT fedis.review_appeal($1,$2,'reject')")
+            .bind(digest.as_slice())
+            .bind(item)
+            .fetch_one(&pool),
+        async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tx.commit().await
+        }
+    );
+    commit?;
+    assert!(cleanup?);
+    assert!(!duplicate?);
+    assert_eq!(second?, None);
+    assert!(sqlx::query_scalar::<_,bool>("SELECT suspended AND NOT EXISTS(SELECT FROM fedis.report_media)
+        AND NOT EXISTS(SELECT FROM fedis.user_tokens t JOIN fedis.account_memberships m ON m.id=t.membership_id WHERE m.account_id=$1)
+        AND (SELECT reversed_at IS NOT NULL FROM fedis.account_decisions WHERE id=$2)
+        AND NOT EXISTS(SELECT FROM fedis.local_follows) AND NOT EXISTS (SELECT FROM fedis.posts WHERE deleted_at IS NULL OR source_text IS NOT NULL)
+        FROM fedis.accounts WHERE id=$1").bind(alice).bind(item).fetch_one(&mut db).await?);
+    server.abort();
     Ok(())
 }

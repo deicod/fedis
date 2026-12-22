@@ -346,6 +346,16 @@ pub async fn serve_with_factors(
             get(oauth_metadata).head(reject).fallback(reject),
         )
         .route(
+            "/appeals",
+            axum::routing::post(statuses::appeals::handle)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/v1/admin/appeals/{id}",
+            axum::routing::post(statuses::appeals::review)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
             "/api/v1/admin/accounts/{id}/action",
             axum::routing::post(statuses::decisions::apply)
                 .layer(axum::extract::DefaultBodyLimit::max(36 * 1024)),

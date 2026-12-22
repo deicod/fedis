@@ -734,6 +734,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0098_profile_suspension.sql")),
             false,
         ),
+        Migration::new(
+            99,
+            "appeals".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0099_appeals.sql")),
+            false,
+        ),
     ]
 }
 
@@ -909,11 +916,14 @@ mod tests {
                 ("actor_updates".into(), "fedis_migrator".into()),
                 ("announce_routes".into(), "fedis_migrator".into()),
                 ("app_tokens".into(), "fedis_migrator".into()),
+                ("appeal_keys".into(), "fedis_migrator".into()),
+                ("appeals".into(), "fedis_migrator".into()),
                 ("audit_events".into(), "fedis_migrator".into()),
                 ("authorization_codes".into(), "fedis_migrator".into()),
                 ("ballots".into(), "fedis_migrator".into()),
                 ("browser_sessions".into(), "fedis_migrator".into()),
                 ("client_enrollment_history".into(), "fedis_migrator".into()),
+                ("decision_inbox".into(), "fedis_migrator".into()),
                 ("deleted_notes".into(), "fedis_migrator".into()),
                 ("deliveries".into(), "fedis_migrator".into()),
                 ("delivery_origins".into(), "fedis_migrator".into()),
@@ -1107,7 +1117,8 @@ mod tests {
                 (95, true),
                 (96, true),
                 (97, true),
-                (98, true)
+                (98, true),
+                (99, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")

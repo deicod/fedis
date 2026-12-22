@@ -37,6 +37,13 @@ impl LocalMail {
         }
         messages.push_back((email, proof, Instant::now()));
     }
+    // A public appeal link request must not replace a recovery proof.
+    pub(super) fn deliver_appeal(&self, email: &str, proof: String) {
+        self.deliver(format!("appeal:{email}"), proof);
+    }
+    pub fn take_appeal(&self, email: &str) -> Option<String> {
+        self.take(&format!("appeal:{email}"))
+    }
     /// Private to the local harness. No reader is mounted on the HTTP service.
     pub fn take(&self, email: &str) -> Option<String> {
         let mut messages = self.0.lock().unwrap();
