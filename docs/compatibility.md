@@ -285,7 +285,8 @@ instance has its own database, Redis, Puma and Sidekiq. Both use a shared
 loopback-only Docker namespace. Only the test containers trust the temporary
 HTTPS certificates. Mastodon allows the two proxy addresses in this fixture.
 The check verifies test mail, loopback isolation, delivery queues and mutual
-account resolution. It stops before the follow and post exchange.
+account resolution. The [Ruby client](experiments/mastodon-pair.rb) then
+exercises the REST API over HTTPS using disposable user credentials.
 
 Exit or Ctrl-C removes the containers and volumes. After a hard interruption,
 set `label` to the complete `fedis.pair=...` value printed at startup and run
@@ -303,6 +304,27 @@ set `label` to the complete `fedis.pair=...` value printed at startup and run
 4. Repeat delivery after a lost acknowledgement. Expect a single visible
    post with the same object URI. Edit and delete it. Check the remote
    copy and both viewers again after processing finishes.
+
+#### M5-02 reference observations
+
+On the Fedis `e1cb5c2` base with the M5-02 fixture, both peers ran
+Mastodon v5.0.4. The bundled Ruby 4.0 Net::HTTP client observed Bob’s
+pending request on Alice’s server after 0.169 s and the approved
+relationship on Bob’s server after 0.339 s. Alice then published a new
+followers-only post. Bob remained a follower throughout.
+
+| Event on author.test | First observation on reader.test | Bob’s home, lookup and history | Carol’s home, lookup and history |
+| --- | --- | --- | --- |
+| Create | URI in Bob’s home after 0.727 s | One private post, 200, 200 with one version | Absent, 404, 404 |
+| Edit | New content on Bob’s lookup after 0.356 s | One updated post with stable reader ID, URI and private visibility, 200, 200 with both versions oldest first | Absent, 404, 404 |
+| Delete | Reader status row gone after 0.255 s | Absent, 404, 404 | Absent, 404, 404 |
+
+These are single-run elapsed times from the start of each API action.
+They include request and polling costs (200 ms between attempts, 30 s
+deadline). The client checked both viewers after each observed post
+change, using the original reader ID for lookup and history. These
+snapshots cannot rule out transient exposure. Lost acknowledgement
+replay and both Fedis directions remain untested.
 
 ## Intentional security differences
 

@@ -118,3 +118,12 @@ RUBY
 }
 resolve author bob@reader.test
 resolve reader alice@author.test
+
+# Pass Alice's disposable credential only through stdin to the test client.
+docker exec -i "$run-reader" sh -c 'cat > /tmp/baseline.rb' < "$(dirname "$0")/mastodon-pair.rb"
+docker exec "$run-author" bash -ec 'source /tmp/keys; bundle exec rails runner "
+    user = Account.find_by!(username: :alice, domain: nil).user
+    app = Doorkeeper::Application.find_by!(superapp: true)
+    puts Doorkeeper::AccessToken.create!(application: app, resource_owner_id: user.id,
+                                         scopes: %q[read write]).token
+"' | docker exec -i "$run-reader" bash -ec 'source /tmp/keys; bundle exec rails runner /tmp/baseline.rb'
