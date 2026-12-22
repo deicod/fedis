@@ -123,7 +123,8 @@ OAuth metadata have been tested. Advertise only verified API levels.
       No credentials appear in output.
 - [x] The three routes satisfy the table over a real socket. A changed
       `Host` cannot change the domain. Unimplemented OAuth routes return
-      `404`. No response advertises streaming, signup or federation.
+      `404`. M1 advertised no streaming, signup or federation. [M6-12](tasks/m6.md#m6-12)
+      added the streaming URL.
 - [x] Stop PostgreSQL under load. Liveness remains responsive, readiness
       fails and the connection count stays bounded. Restore the same
       database without data loss and recheck identity and schema before

@@ -42,7 +42,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone)]
 struct Instance {
-    live: live::websocket::Service,
+    shutdown: tokio::sync::watch::Receiver<()>,
+    live: live::transport::Service,
     pool: sqlx::PgPool,
     domain: String,
     passkeys: passkey::Service,
@@ -95,7 +96,7 @@ async fn discovery(State(instance): State<Instance>) -> Discovery {
         "title": instance.domain,
         "version": VERSION,
         "registrations": {"enabled": false, "oauth": false},
-        "configuration": {},
+        "configuration": {"urls": {"streaming": format!("wss://{}", instance.domain)}},
         "api_versions": {}
     })))
 }
@@ -167,10 +168,15 @@ pub async fn serve_with_factors(
     let ready = get(readiness).head(reject).fallback(reject);
     let instance = get(discovery).head(reject).fallback(reject);
     let federation = incoming::routes(pool.clone(), domain.clone())?;
+    let (stop, stopping) = tokio::sync::watch::channel(());
     let app = Router::new()
         .route(
+            "/api/v1/streaming/{stream}",
+            get(live::transport::events).head(reject),
+        )
+        .route(
             "/api/v1/streaming",
-            get(live::websocket::upgrade).head(reject),
+            get(live::transport::upgrade).head(reject),
         )
         .route(
             "/recovery",
@@ -319,6 +325,7 @@ pub async fn serve_with_factors(
                 .fallback(reject),
         )
         .with_state(Instance {
+            shutdown: stopping,
             live: Default::default(),
             pool,
             passwords: Default::default(),
@@ -334,6 +341,10 @@ pub async fn serve_with_factors(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown)
+    .with_graceful_shutdown(async move {
+        shutdown.await;
+        // End long-lived HTTP responses before waiting for requests to drain.
+        drop(stop);
+    })
     .await
 }

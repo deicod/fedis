@@ -2,18 +2,24 @@ use super::{Channel, Connection, Delivery, POLL, Reader, Router, Writer};
 use crate::Instance;
 use axum::{
     extract::{
-        RawQuery, State,
+        Path, RawQuery, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, StatusCode, header},
-    response::Response,
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Weak};
-use tokio::{sync::OnceCell, task::JoinSet};
+use tokio::{
+    sync::{OnceCell, mpsc, oneshot},
+    task::JoinSet,
+};
 
 #[derive(Clone, Default)]
 pub(crate) struct Service(Arc<OnceCell<Running>>);
@@ -68,9 +74,13 @@ fn channel(stream: &str, list: Option<&str>) -> Option<Channel> {
     }
 }
 
-fn parameters(headers: &HeaderMap, query: &str) -> Result<([u8; 32], Option<Channel>), StatusCode> {
+fn parameters(
+    headers: &HeaderMap,
+    query: &str,
+    path: Option<&str>,
+) -> Result<([u8; 32], Option<Channel>), StatusCode> {
     let bad = StatusCode::BAD_REQUEST;
-    let mut stream = None;
+    let mut stream = path.map(std::borrow::Cow::Borrowed);
     let mut list = None;
     let mut token = None;
     for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
@@ -90,6 +100,9 @@ fn parameters(headers: &HeaderMap, query: &str) -> Result<([u8; 32], Option<Chan
         _ => return Err(bad),
     };
     let protocol = headers.contains_key(header::SEC_WEBSOCKET_PROTOCOL);
+    if protocol && path.is_some() {
+        return Err(bad);
+    }
     if headers.contains_key(header::AUTHORIZATION) {
         if token.is_some() || protocol {
             return Err(bad);
@@ -116,22 +129,12 @@ fn parameters(headers: &HeaderMap, query: &str) -> Result<([u8; 32], Option<Chan
     Ok((Sha256::digest(token.as_bytes()).into(), initial))
 }
 
-pub(crate) async fn upgrade(
-    State(instance): State<Instance>,
-    RawQuery(query): RawQuery,
-    headers: HeaderMap,
-    ws: WebSocketUpgrade,
-) -> Result<Response, StatusCode> {
-    let (digest, initial) = parameters(&headers, query.as_deref().unwrap_or_default())?;
-    let ws = if let Some(protocol) = headers.get(header::SEC_WEBSOCKET_PROTOCOL) {
-        ws.protocols([protocol
-            .to_str()
-            .map_err(|_| StatusCode::BAD_REQUEST)?
-            .to_owned()])
-    } else {
-        ws
-    };
-    let router = instance.live.router(&instance).await?;
+async fn connect(
+    instance: &Instance,
+    digest: [u8; 32],
+    initial: Option<Channel>,
+) -> Result<(Weak<Router>, Connection, Writer), StatusCode> {
+    let router = instance.live.router(instance).await?;
     let (id, writer) = router
         .connect(digest)
         .await
@@ -142,7 +145,73 @@ pub(crate) async fn upgrade(
             .await
             .map_err(|_| StatusCode::FORBIDDEN)?;
     }
-    let weak = Arc::downgrade(&router);
+    Ok((Arc::downgrade(&router), id, writer))
+}
+
+pub(crate) async fn events(
+    State(instance): State<Instance>,
+    Path(stream): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let (digest, initial) = parameters(
+        &headers,
+        query.as_deref().unwrap_or_default(),
+        Some(&stream),
+    )?;
+    let (_, _, writer) = connect(&instance, digest, initial).await?;
+    let (tx, rx) = mpsc::channel(1);
+    let monitor = tx.clone();
+    let mut shutdown = instance.shutdown;
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = shutdown.changed() => (),
+            _ = monitor.closed() => (),
+            _ = writer.run(async move |d| write_event(&tx,d).await) => (),
+        }
+    });
+    Ok(Sse::new(body(rx))
+        .keep_alive(KeepAlive::default().text("heartbeat"))
+        .into_response())
+}
+
+type Pending = (Event, oneshot::Sender<()>);
+
+async fn write_event(tx: &mpsc::Sender<Pending>, d: Delivery) -> Result<(), ()> {
+    let (ack, accepted) = oneshot::channel();
+    let event = Event::default().event(d.event).data(d.payload);
+    tx.send((event, ack)).await.map_err(|_| ())?;
+    accepted.await.map_err(|_| ())
+}
+
+// Keep the writer's timeout and authorization checks running until Hyper
+// actually polls the body. Never yield an event whose write was canceled.
+fn body(
+    rx: mpsc::Receiver<Pending>,
+) -> impl futures_util::Stream<Item = Result<Event, std::convert::Infallible>> {
+    futures_util::stream::unfold(rx, |mut rx| async move {
+        let (event, ack) = rx.recv().await?;
+        ack.send(()).ok()?;
+        Some((Ok(event), rx))
+    })
+}
+
+pub(crate) async fn upgrade(
+    State(instance): State<Instance>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Result<Response, StatusCode> {
+    let (digest, initial) = parameters(&headers, query.as_deref().unwrap_or_default(), None)?;
+    let ws = if let Some(protocol) = headers.get(header::SEC_WEBSOCKET_PROTOCOL) {
+        ws.protocols([protocol
+            .to_str()
+            .map_err(|_| StatusCode::BAD_REQUEST)?
+            .to_owned()])
+    } else {
+        ws
+    };
+    let (weak, id, writer) = connect(&instance, digest, initial).await?;
     Ok(ws
         .read_buffer_size(4096)
         .max_frame_size(4096)
@@ -203,4 +272,23 @@ async fn session(socket: WebSocket, router: Weak<Router>, id: Connection, writer
         }
     };
     tokio::select! { _ = send => (), _ = receive => () }
+}
+
+#[tokio::test]
+async fn stalled_body_discards_canceled_delivery() {
+    let (tx, rx) = mpsc::channel(1);
+    let mut stream = Box::pin(body(rx));
+    {
+        let delivery = Delivery {
+            channel: Channel::Home,
+            event: "delete",
+            payload: "42".into(),
+        };
+        let mut write = Box::pin(write_event(&tx, delivery));
+        assert!(futures_util::poll!(&mut write).is_pending());
+        assert_eq!(tx.capacity(), 0);
+        // The writer cancels this future at its deadline or on revocation.
+    }
+    drop(tx);
+    assert!(stream.next().await.is_none());
 }
