@@ -3752,3 +3752,202 @@ async fn saved_statuses() {
         assert_eq!(feed(path, 1, 200).1, serde_json::json!([]));
     }
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn boost_statuses() {
+    use sha2::{Digest, Sha256};
+    use status_http::{mutate, read, send};
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
+    defer_home(&mut admin).await;
+    for (account, key) in [(alice, 1), (bob, 2), (carol, 3)] {
+        grant(&mut admin, account, key, "write").await;
+    }
+    sqlx::query(
+        "UPDATE fedis.user_tokens SET scopes=ARRAY['read','write'] WHERE scopes=ARRAY['write']",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let publish = |visibility: &str| {
+        send(
+            "/api/v1/statuses",
+            3,
+            &format!("status=original&visibility={visibility}"),
+            visibility,
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let action =
+        |id: &str, op: &str, key, code| mutate("POST", &format!("{id}/{op}"), key, "", &[code]);
+    action(&publish("private"), "reblog", 3, 404);
+    let unlisted = publish("unlisted");
+    assert_eq!(
+        action(&unlisted, "reblog", 2, 200)["visibility"],
+        "unlisted"
+    );
+    mutate(
+        "POST",
+        &format!("{unlisted}/reblog"),
+        1,
+        "visibility=private",
+        &[422],
+    );
+    let id = publish("public");
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| action(&id, "reblog", 1, 200));
+        }
+    });
+    let first = action(&id, "reblog", 1, 200);
+    let a = first["id"].as_str().unwrap();
+    assert_ne!(a, id);
+    assert_eq!(first["content"], "");
+    assert_eq!(first["reblog"], read(&id, 1, 200));
+    assert_eq!(first["reblog"]["reblogged"], true);
+    assert_eq!(first["reblog"]["reblogs_count"], 1);
+    mutate("PUT", a, 1, "status=edited", &[404]);
+    mutate("DELETE", a, 1, "", &[404]);
+    let second = action(a, "reblog", 2, 200);
+    let b = second["id"].as_str().unwrap();
+    assert_eq!(second["reblog"]["id"], id);
+    assert_eq!(second["reblog"]["reblogs_count"], 2);
+    let public = "/api/v1/timelines/public";
+    let page = feed(public, 0, 200).1;
+    assert_eq!(page.as_array().unwrap().len(), 2);
+    assert_eq!(page[0]["id"], b);
+    let (headers, filtered) = feed(&format!("{public}?exclude_reblogs=1&limit=1"), 0, 200);
+    assert!(headers.contains("exclude_reblogs=true"));
+    assert_eq!(filtered[0]["id"], id);
+    feed(&format!("{public}?exclude_reblogs=yes"), 0, 400);
+    assert_eq!(
+        feed("/api/v1/timelines/home?exclude_reblogs=true", 1, 200).1,
+        serde_json::json!([])
+    );
+    assert_eq!(action(a, "unreblog", 1, 200)["reblogged"], false);
+    read(a, 0, 404);
+    assert_eq!(action(&id, "unreblog", 1, 200)["reblogs_count"], 1);
+    let again = action(b, "reblog", 1, 200);
+    let c = again["id"].as_str().unwrap();
+    assert_ne!(c, a);
+    mutate("PUT", &id, 3, "status=updated", &[200]);
+    assert_eq!(read(c, 0, 200)["reblog"]["content"], "<p>updated</p>");
+    let live = async |db: &mut sqlx::PgConnection| {
+        sqlx::query_scalar::<_, Option<String>>("SELECT payload FROM fedis.live_view($1,NULL,$2,1)")
+            .bind(Sha256::digest(format!("{:064x}", 1)).as_slice())
+            .bind(c.parse::<i64>().unwrap())
+            .fetch_one(db)
+            .await
+            .unwrap()
+    };
+    assert!(live(&mut admin).await.unwrap().contains("updated"));
+    send(&format!("/api/v1/accounts/{alice}/block"), 3, "", "block");
+    read(c, 1, 404);
+    read(b, 1, 404);
+    read(c, 3, 404);
+    read(c, 2, 200);
+    assert!(live(&mut admin).await.is_none());
+    mutate("DELETE", &id, 3, "", &[200]);
+    for wrapper in [b, c] {
+        read(wrapper, 0, 404);
+        read(&format!("{wrapper}/history"), 2, 404);
+    }
+    assert_eq!(feed(public, 0, 200).1, serde_json::json!([]));
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn boost_delivery() {
+    use fedis::live::{Change, Channel, Router, Update};
+    use sha2::{Digest, Sha256};
+    use sqlx::Connection;
+    use status_http::{mutate, send};
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
+    defer_home(&mut admin).await;
+    for (account, key) in [(alice, 1), (bob, 2), (carol, 3)] {
+        grant(&mut admin, account, key, "write").await;
+    }
+    grant(&mut admin, alice, 4, "read").await;
+    send(&format!("/api/v1/accounts/{bob}/follow"), 1, "", "follow");
+    sqlx::query(
+        "UPDATE fedis.user_tokens SET scopes=ARRAY['read','write'] WHERE scopes=ARRAY['write']",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let original = send(
+        "/api/v1/statuses",
+        3,
+        "status=original&visibility=public",
+        "original",
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let wrapper = mutate("POST", &format!("{original}/reblog"), 2, "", &[200])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let post = wrapper.parse::<i64>().unwrap();
+    let mut tx = admin.begin().await.unwrap();
+    sqlx::query("UPDATE fedis.jobs j SET run_at=now() FROM fedis.post_events e WHERE j.kind='home' AND j.work_id=e.id AND e.post_id=$1")
+        .bind(post).execute(&mut *tx).await.unwrap();
+    sqlx::query("SELECT fedis.prepare_home(job_id,generation) FROM fedis.claim_jobs('home',1)")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM fedis.home_entries WHERE account_id=$1 AND post_id=$2)"
+        )
+        .bind(alice)
+        .bind(post)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+    );
+    tx.rollback().await.unwrap();
+    let pool = sqlx::PgPool::connect_with(cluster.primary().username("fedis_runtime"))
+        .await
+        .unwrap();
+    let router = Router::new(pool, "one.test".into());
+    let (id, writer) = router
+        .connect(Sha256::digest(format!("{:064x}", 4)).into())
+        .await
+        .unwrap();
+    router.subscribe(id, Channel::Home).await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    tokio::spawn(writer.run(async move |d| tx.send(d).await.map_err(|_| ())));
+    let change = |post_id, version, event: &str| {
+        Update::Batch(vec![Change {
+            post_id,
+            version,
+            event: event.into(),
+            previous_audience: None,
+            previous_recipients: None,
+        }])
+    };
+    router.route(change(post, 1, "create")).await;
+    let update = tokio::time::timeout(LIMIT, rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&update.payload).unwrap()["id"],
+        wrapper
+    );
+    mutate("DELETE", &original, 3, "", &[200]);
+    router
+        .route(change(original.parse().unwrap(), 2, "delete"))
+        .await;
+    let delete = tokio::time::timeout(LIMIT, rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(delete.event, "delete");
+    assert_eq!(delete.payload, wrapper);
+}

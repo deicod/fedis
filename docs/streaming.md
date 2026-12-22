@@ -119,7 +119,11 @@ after three seconds writing. Disconnect on queue overflow, failed access
 checks or after recording 4,096 distinct delivered subscription/post pairs.
 An invisible post is skipped. A deletion requires a current tombstone,
 a successful write of that post on the same subscription and no current
-block. A new subscription has no delivery history, even on the same socket.
+block. A boost receipt also records the original ID. Deleting the original
+queues removal of each delivered wrapper on that subscription, even if
+the subscription never received the original. The writer verifies the
+wrapper or original tombstone before sending the wrapper ID.
+A new subscription has no delivery history, even on the same socket.
 Refresh REST views on reconnect. These limits are initial bounds pending
 load tests.
 

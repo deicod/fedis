@@ -99,8 +99,8 @@ reader facts with the post in one snapshot. Keep its visibility filter in
 sync with `posts::can_read`, which runs before HTTP serialization. The M4
 response includes ID, URI, URL, account ID and username, publication and
 edit times, HTML, warning, sensitivity, language and API visibility. Current statuses
-also include `favourites_count`. Authenticated readers receive `reblogged`
-(false until boosts exist) and, with interaction permission, the account's
+also include `favourites_count`, `reblogs_count` and `reblog`. Authenticated
+readers with interaction permission receive the account's `reblogged`,
 `favourited` and `bookmarked` flags. Omit composition source and silent recipients.
 
 ### Editing local text and reading history
@@ -223,6 +223,21 @@ streaming, notifications and [search results](search.md#what-a-reader-can-find).
   boost with a new ID.
 - **Favourite.** Enforce uniqueness on `(account_id, post_id)`. Use a separate
   favourite ID for pagination. Count interactions separately from post edits.
+
+### Boosts in M7-03
+
+Use an empty `POST /api/v1/statuses/{id}/reblog` or `/unreblog` with
+the same scopes and interaction permission as favourites. Creation also
+requires publication permission for the original's audience. Only public
+and unlisted statuses qualify. Wrappers inherit that audience. Reject
+options to avoid widening a requested visibility. Boosts stay local and
+never enter Note delivery.
+
+Creation returns the live wrapper. Its `reblog` contains the current
+original, with its own interaction flags. Undo returns the original.
+Count live boosts visible to the reader. A block or suspension on either
+author hides the wrapper. Target deletion hides wrappers on reads and
+live updates without synchronously rewriting an unbounded set of rows.
 
 ### Favourites and bookmarks in M7-02
 

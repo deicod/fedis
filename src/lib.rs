@@ -173,6 +173,8 @@ pub async fn serve_with_factors(
     let app = Router::new()
         .route("/api/v1/favourites", saved("favourite").head(reject))
         .route("/api/v1/bookmarks", saved("bookmark").head(reject))
+        .route("/api/v1/statuses/{id}/reblog", change("reblog", true))
+        .route("/api/v1/statuses/{id}/unreblog", change("reblog", false))
         .route("/api/v1/statuses/{id}/favourite", change("favourite", true))
         .route(
             "/api/v1/statuses/{id}/unfavourite",

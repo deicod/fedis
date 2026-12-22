@@ -150,6 +150,14 @@ that regeneration has more follows to process or the reader lock was
 busy. Indexed fallback still fills the page under the M6-03 scan budget.
 Normal reads return 200. Frequent posts can keep readers on fallback.
 
+## Boost filters in M7-03
+
+On home, list, public, tag and profile pages, `exclude_reblogs=true`
+removes wrappers and persists in pagination links. Otherwise keep the
+first authorized boost per original in scan order across the bounded
+batches of a single page. The original remains independently eligible.
+Another page can show a different boost. Cursor bounds use wrapper IDs.
+
 ## Other timelines and Mastodon compatibility
 
 Mastodon v5.0.4 [batches distribution](https://github.com/mastodon/mastodon/blob/v5.0.4/app/services/fan_out_on_write_service.rb#L101-L117)

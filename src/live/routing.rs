@@ -31,6 +31,7 @@ struct Ticket {
     generation: u64,
     post: i64,
     revision: i64,
+    original: Option<i64>,
     event: &'static str,
 }
 
@@ -47,8 +48,8 @@ struct Client {
     queue: mpsc::Sender<Ticket>,
     // Include a write in progress so a concurrent delete queues behind
     // it. The writer still requires successful delivery before disclosure.
-    writing: Option<(u64, i64)>,
-    receipts: HashSet<(u64, i64)>,
+    writing: Option<Ticket>,
+    receipts: HashMap<(u64, i64), Ticket>,
 }
 
 #[derive(Default)]
@@ -95,7 +96,7 @@ impl Store {
             crate::database::check_session(&mut conn, &self.domain)
                 .await
                 .map_err(|e| Error::Protocol(e.into()))?;
-            sqlx::query("SELECT * FROM fedis.live_view($1,$2,$3,$4)")
+            sqlx::query("SELECT *, (payload::jsonb->'reblog'->>'id')::bigint AS original FROM fedis.live_view($1,$2,$3,$4)")
                 .bind(grant.as_slice())
                 .bind(match channel {
                     Channel::Home => None,
@@ -163,7 +164,7 @@ impl Router {
                 channels,
                 queue,
                 writing: None,
-                receipts: HashSet::new(),
+                receipts: HashMap::new(),
             },
         );
         registry.members.entry(member).or_default().insert(id);
@@ -212,7 +213,9 @@ impl Router {
         if let Some(client) = self.registry.lock().unwrap().clients.get_mut(&id) {
             client.channels.send_modify(|map| {
                 if let Some(old) = map.remove(&channel) {
-                    client.receipts.retain(|(generation, _)| *generation != old);
+                    client
+                        .receipts
+                        .retain(|(generation, _), _| *generation != old);
                 }
             });
         }
@@ -259,13 +262,39 @@ impl Router {
                     generation: 0,
                     post: change.post_id,
                     revision: change.version,
+                    original: None,
                     event,
                 };
                 let view = self
                     .store
                     .view(grant, channel, Some(ticket))
                     .await
-                    .and_then(|row| row.try_get::<Option<i64>, _>("author"));
+                    .and_then(|row| {
+                        ticket.original = row.try_get("original")?;
+                        row.try_get::<Option<i64>, _>("author")
+                    });
+                if event == "delete" {
+                    // A wrapper can reach a subscription independently of the
+                    // original. Only queue IDs this subscription has seen.
+                    let mut registry = self.registry.lock().unwrap();
+                    for &(id, generation) in clients {
+                        let Some(client) = registry.clients.get(&id) else {
+                            continue;
+                        };
+                        if client
+                            .receipts
+                            .values()
+                            .chain(client.writing.iter())
+                            .any(|prior| {
+                                prior.generation == generation
+                                    && prior.original == Some(change.post_id)
+                                    && client.queue.try_send(Ticket { event, ..*prior }).is_err()
+                            })
+                        {
+                            registry.close(id);
+                        }
+                    }
+                }
                 if matches!(view, Ok(None)) {
                     continue;
                 }
@@ -278,8 +307,8 @@ impl Router {
                     let key = (generation, ticket.post);
                     if view.is_ok()
                         && event == "delete"
-                        && client.writing != Some(key)
-                        && !client.receipts.contains(&key)
+                        && client.writing.map(|t| (t.generation, t.post)) != Some(key)
+                        && !client.receipts.contains_key(&key)
                     {
                         continue;
                     }
@@ -311,9 +340,9 @@ impl Writer {
             return false;
         }
         if t.event == "delete" {
-            return client.receipts.remove(&key);
+            return client.receipts.contains_key(&key);
         }
-        client.writing = Some(key);
+        client.writing = Some(t);
         true
     }
 
@@ -325,10 +354,13 @@ impl Writer {
         let Some(client) = registry.clients.get_mut(&self.id) else {
             return false;
         };
-        if let Some(key) = client.writing.take()
+        if t.event == "delete" {
+            client.receipts.remove(&(t.generation, t.post));
+        }
+        if let Some(sent) = client.writing.take()
             && self.active(t)
         {
-            client.receipts.insert(key);
+            client.receipts.insert((sent.generation, sent.post), sent);
         }
         client.receipts.len() < MAX_RECEIPTS
     }
