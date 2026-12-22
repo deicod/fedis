@@ -310,7 +310,6 @@ async fn lookup(
     crate::database::check_session(&mut conn, &instance.domain)
         .await
         .map_err(|e| sqlx::Error::Protocol(e.into()))?;
-    use sqlx::Row;
     let Some(row) = sqlx::query(if history {
         "SELECT * FROM fedis.status_history($1,$2)"
     } else {
@@ -323,6 +322,15 @@ async fn lookup(
     else {
         return Ok(None);
     };
+    render(&row, digest.is_some(), history)
+}
+
+fn render(
+    row: &sqlx::postgres::PgRow,
+    authenticated: bool,
+    history: bool,
+) -> Result<Option<Value>, sqlx::Error> {
+    use sqlx::Row;
     let author = row.try_get("author")?;
     let audience = match row.try_get::<&str, _>("audience_name")? {
         "public" => Audience::Public,
@@ -343,7 +351,7 @@ async fn lookup(
         }),
         None => None,
     };
-    if digest.is_some() != reader.is_some() || !posts::can_read(author, audience, reader) {
+    if authenticated != reader.is_some() || !posts::can_read(author, audience, reader) {
         return Ok(None);
     }
     let mut status: Value = serde_json::from_str(row.try_get("payload")?)
@@ -363,6 +371,67 @@ async fn lookup(
         status["reblogged"] = json!(false);
     }
     Ok(Some(status))
+}
+
+pub(super) async fn home(
+    State(instance): State<Instance>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    use crate::pagination::{Cursor, Request};
+    use sqlx::Row;
+    let profile = verification::profile(&instance, headers, &["read", "read:statuses"]).await?;
+    let request = Request::parse(query.as_deref().unwrap_or_default())
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST))?;
+    let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
+    let load = async {
+        let mut conn = instance.pool.acquire().await.map_err(|_| ())?;
+        crate::database::check_session(&mut conn, &instance.domain)
+            .await
+            .map_err(|_| ())?;
+        request
+            .page(async move |scan| {
+                let rows = sqlx::query("SELECT * FROM fedis.home_page($1,$2,$3,$4,$5)")
+                    .bind(profile.digest.as_slice())
+                    .bind(scan.above.map_or(0, Cursor::get))
+                    .bind(scan.below.map(Cursor::get))
+                    .bind(scan.ascending)
+                    .bind(scan.limit as i32)
+                    .fetch_all(&mut *conn)
+                    .await?;
+                rows.iter()
+                    .map(|row| {
+                        let id = Cursor::new(row.try_get("candidate")?)
+                            .ok_or(sqlx::Error::RowNotFound)?;
+                        let item = if row.try_get::<Option<i64>, _>("author")?.is_some() {
+                            render(row, true, false)?
+                        } else {
+                            None
+                        };
+                        Ok::<_, sqlx::Error>((id, item))
+                    })
+                    .collect()
+            })
+            .await
+            .map_err(|_| ())
+    };
+    let page = tokio::time::timeout(Duration::from_secs(3), load)
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())?;
+    let endpoint = url::Url::parse(&format!(
+        "https://{}/api/v1/timelines/home",
+        instance.domain
+    ))
+    .map_err(|_| unavailable())?;
+    let link = page.link(&endpoint);
+    let mut response = ([(header::CACHE_CONTROL, "no-store")], Json(page.items)).into_response();
+    if let Some(link) = link {
+        response
+            .headers_mut()
+            .insert(header::LINK, link.parse().map_err(|_| unavailable())?);
+    }
+    Ok(response)
 }
 
 #[cfg(test)]

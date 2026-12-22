@@ -73,6 +73,26 @@ the publication snapshot and post ID. Deletions remove up to 64 entries
 per transaction. These local candidates still require read-time permission
 checks. Remote ingestion and cold-reader reconstruction need separate work.
 
+### Reading the home page in M6-03
+
+`GET /api/v1/timelines/home` requires a user token with `read` or
+`read:statuses`. Until M6-04 tracks coverage, every active follow uses
+the on-demand path alongside prepared IDs. This includes posts from
+before the follow if still readable. Each scan reads up to the requested
+limit per author (including self) through the live post index. Database
+work therefore scales with the number of follows. A union removes overlap
+before the batch limit. Only current follows and self qualify, even
+when a stale entry points to a public or explicitly addressed post.
+
+Counting SQL statements issued by the application, authentication costs
+three queries and checking the page connection costs two. Each scan adds
+one `fedis.home_page` query, including authorization and hydration in
+the same snapshot. A single batch costs six queries total. The
+`mixed_home` test's two-item page skips two candidates before filling
+in the second batch (seven queries). Eight batches cost thirteen queries.
+An empty cursor range skips scanning. Heavy filtering can exhaust the
+budget and leave a short or empty page.
+
 ## Choosing and changing the path
 
 Estimate the number of eligible local entries per post and the author's
