@@ -71,6 +71,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0005_verify_app_token.sql")),
             false,
         ),
+        Migration::new(
+            6,
+            "revoke app token".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0006_revoke_app_token.sql")),
+            false,
+        ),
     ]
 }
 
@@ -203,7 +210,14 @@ mod tests {
                 .unwrap();
         assert_eq!(
             history,
-            [(1, true), (2, true), (3, true), (4, true), (5, true)]
+            [
+                (1, true),
+                (2, true),
+                (3, true),
+                (4, true),
+                (5, true),
+                (6, true)
+            ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
             .fetch_one(&mut runtime)

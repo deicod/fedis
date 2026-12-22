@@ -23,7 +23,7 @@ Bob's request is pending.
 | --- | --- | --- | --- |
 | C01 | Read [instance information](https://docs.joinmastodon.org/methods/instance/) and [OAuth metadata](https://docs.joinmastodon.org/methods/oauth/#authorization-server-metadata) | Both return JSON and `200`. The instance reports API level `12`. OAuth advertises app registration and `S256`. | Pending |
 | C02 | [Register an app](https://docs.joinmastodon.org/methods/apps/#create) and request a `read` token with `client_credentials` | App verification returns `200` and the same app ID without client credentials. Account verification returns `422`. | Intentional enrollment difference. Verification matches after enrollment. |
-| C03 | [Revoke](https://docs.joinmastodon.org/methods/oauth/#revoke) the app token twice | Each revocation returns `200` and `{}`. App verification returns `401` after each attempt. | Pending |
+| C03 | [Revoke](https://docs.joinmastodon.org/methods/oauth/#revoke) the app token twice | Each revocation returns `200` and `{}`. App verification returns `401` after each attempt. | Matched after enrollment. |
 | C04 | Resolve Alice with [WebFinger](https://docs.joinmastodon.org/spec/webfinger/) and fetch the advertised actor without a signature | WebFinger returns `200` in both runs. With `AUTHORIZED_FETCH=actors` the actor request returns `401`. With `none` it returns `200`, the same actor URI and `manuallyApprovesFollowers=true`. | Pending |
 | C05 | [Publish](https://docs.joinmastodon.org/methods/statuses/#create) with `visibility=private` and repeat with the same `Idempotency-Key` | Both responses identify the same status by its decimal string ID. Before approval, Bob, Carol and anonymous readers receive `404` on direct lookup. | Pending |
 | C06 | Alice [approves Bob](https://docs.joinmastodon.org/methods/follow_requests/) | Bob can read the existing post. Carol still receives `404`. | Pending |
@@ -58,6 +58,15 @@ returns a `read` bearer. App verification returns `200`, the same string ID,
 name and null website without client credentials. Account verification
 returns `422`. These match the reference assertions. M2-08 will repeat
 the lifecycle against both systems.
+
+### C03 app revocation
+
+Repeat the C02 loopback test above at `7124dfc`. The same HTTP/1.1 client
+submits the enrolled app's form credentials and a fresh `read` token twice
+to `POST /oauth/revoke`. Both calls return `200` and `{}`, and app verification
+returns `401` after each, matching the Mastodon v5.0.4 assertions. Fedis
+also returns `401` after a server restart while a second token still works.
+A different enrolled client's request leaves the original token valid.
 
 ### Reproduce the reference results
 

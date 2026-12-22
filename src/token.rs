@@ -15,10 +15,20 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
-struct Grant {
+enum Endpoint {
+    Issue,
+    Revoke,
+}
+
+enum Action {
+    Issue(Vec<String>),
+    Revoke(String),
+}
+
+struct Request {
     id: String,
     secret: String,
-    scopes: Vec<String>,
+    action: Action,
 }
 
 const INVALID: &str = "invalid_request";
@@ -26,7 +36,7 @@ const CLIENT: &str = "invalid_client";
 const SCOPE: &str = "invalid_scope";
 const SERVER: &str = "server_error";
 
-fn parse(headers: &HeaderMap, body: &[u8]) -> Result<Grant, &'static str> {
+fn parse(endpoint: Endpoint, headers: &HeaderMap, body: &[u8]) -> Result<Request, &'static str> {
     let mut media = headers.get_all(header::CONTENT_TYPE).iter();
     let content_type = media.next().and_then(|v| v.to_str().ok()).ok_or(INVALID)?;
     if media.next().is_some()
@@ -43,19 +53,23 @@ fn parse(headers: &HeaderMap, body: &[u8]) -> Result<Grant, &'static str> {
     let mut id = None;
     let mut secret = None;
     let mut scope = None;
+    let mut token = None;
     for (name, value) in url::form_urlencoded::parse(body) {
         let field = match name.as_ref() {
             "client_id" => &mut id,
             "client_secret" => &mut secret,
             "grant_type" => &mut grant,
             "scope" => &mut scope,
+            "token" if matches!(endpoint, Endpoint::Revoke) => &mut token,
             _ => continue,
         };
         if field.replace(value.into_owned()).is_some() {
             return Err(INVALID);
         }
     }
-    if grant.as_deref().ok_or(INVALID)? != "client_credentials" {
+    if matches!(endpoint, Endpoint::Issue)
+        && grant.as_deref().ok_or(INVALID)? != "client_credentials"
+    {
         return Err("unsupported_grant_type");
     }
     let mut auth = headers.get_all(header::AUTHORIZATION).iter();
@@ -94,25 +108,43 @@ fn parse(headers: &HeaderMap, body: &[u8]) -> Result<Grant, &'static str> {
     {
         return Err(CLIENT);
     }
-    let scopes = registration::scopes(scope.as_deref().unwrap_or("read")).ok_or(SCOPE)?;
-    Ok(Grant { id, secret, scopes })
+    let action = match endpoint {
+        Endpoint::Issue => {
+            Action::Issue(registration::scopes(scope.as_deref().unwrap_or("read")).ok_or(SCOPE)?)
+        }
+        Endpoint::Revoke => Action::Revoke(token.filter(|t| !t.is_empty()).ok_or(INVALID)?),
+    };
+    Ok(Request { id, secret, action })
 }
 
-async fn exchange(instance: Instance, grant: Grant) -> Result<Value, &'static str> {
+async fn execute(instance: Instance, request: Request) -> Result<Value, &'static str> {
+    let Request { id, secret, action } = request;
     let mut conn = instance.pool.acquire().await.map_err(|_| SERVER)?;
     database::check_session(&mut conn, &instance.domain)
         .await
         .map_err(|_| SERVER)?;
-    if !applications::verify_secret(&mut conn, &grant.id, &grant.secret)
+    if !applications::verify_secret(&mut conn, &id, &secret)
         .await
         .map_err(|_| SERVER)?
     {
         return Err(CLIENT);
     }
+    let scopes = match action {
+        Action::Issue(scopes) => scopes,
+        Action::Revoke(token) => {
+            sqlx::query("SELECT fedis.revoke_app_token($1, $2)")
+                .bind(id)
+                .bind(Sha256::digest(token.as_bytes()).as_slice())
+                .execute(&mut *conn)
+                .await
+                .map_err(|_| SERVER)?;
+            return Ok(json!({}));
+        }
+    };
     let bearer = applications::random_value().map_err(|_| SERVER)?;
     let issued: Option<i64> = sqlx::query_scalar("SELECT fedis.issue_app_token($1, $2, $3)")
-        .bind(grant.id)
-        .bind(&grant.scopes)
+        .bind(id)
+        .bind(&scopes)
         .bind(Sha256::digest(bearer.as_bytes()).as_slice())
         .fetch_one(&mut *conn)
         .await
@@ -122,7 +154,7 @@ async fn exchange(instance: Instance, grant: Grant) -> Result<Value, &'static st
         return Err(SCOPE);
     }
     Ok(
-        json!({"access_token":bearer, "token_type":"Bearer", "scope":grant.scopes.join(" "), "created_at":created_at}),
+        json!({"access_token":bearer, "token_type":"Bearer", "scope":scopes.join(" "), "created_at":created_at}),
     )
 }
 
@@ -131,9 +163,26 @@ pub(super) async fn issue(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
+    handle(instance, Endpoint::Issue, headers, body).await
+}
+
+pub(super) async fn revoke(
+    State(instance): State<Instance>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    handle(instance, Endpoint::Revoke, headers, body).await
+}
+
+async fn handle(
+    instance: Instance,
+    endpoint: Endpoint,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
     let result = async {
-        let grant = parse(&headers, &body.map_err(|_| INVALID)?)?;
-        tokio::time::timeout(Duration::from_secs(3), exchange(instance, grant))
+        let request = parse(endpoint, &headers, &body.map_err(|_| INVALID)?)?;
+        tokio::time::timeout(Duration::from_secs(3), execute(instance, request))
             .await
             .map_err(|_| SERVER)?
     }
