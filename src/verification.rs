@@ -9,8 +9,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
-struct Profile {
-    digest: [u8; 32],
+pub(super) struct Profile {
+    pub(super) digest: [u8; 32],
     id: i64,
     username: String,
     actor_uri: String,
@@ -101,7 +101,7 @@ pub(super) async fn app(
         .into_response())
 }
 
-async fn profile(
+pub(super) async fn profile(
     instance: &Instance,
     headers: HeaderMap,
     accepted: &[&str],

@@ -2,7 +2,7 @@ use sqlx::{Connection, PgPool, Postgres, Transaction};
 
 /// Schedule work once while pending. The caller commits the work record and
 /// job together, or rolls back both on any error.
-#[allow(dead_code)] // M4-09 will enqueue during publication.
+#[cfg(test)]
 pub(crate) async fn enqueue(
     tx: &mut Transaction<'_, Postgres>,
     kind: &str,
