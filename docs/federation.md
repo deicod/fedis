@@ -326,7 +326,11 @@ suppress a delayed Undo after a newer Like was attempted. Send a local
 Announce to the original remote author and eligible remote followers
 using [post expansion](#sending-a-post). Recheck the author and visibility
 of the original separately at delivery. On withdrawal, use the Delete
-destination walk to send an Undo embedding the Announce.
+destination walk to send an Undo embedding the Announce. For each
+actor, original and inbox, hold a new Announce until every preceding
+withdrawal reaches a terminal delivery outcome. This also covers an Undo
+still awaiting expansion. Other ready deliveries to that inbox can proceed.
+As with other activities, exhausted retries leave remote state uncertain.
 
 ## Sending a post
 

@@ -385,3 +385,102 @@ LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_tem
 $$;
 REVOKE ALL ON FUNCTION fedis.delivery_target(bigint,bigint,bigint) FROM PUBLIC, fedis_operator;
 GRANT EXECUTE ON FUNCTION fedis.delivery_target(bigint,bigint,bigint) TO fedis_runtime;
+
+-- Track each Announce from expansion until its withdrawal is terminal.
+-- A reboost can expand before the preceding Undo has even been queued.
+-- The event ID orders generations under change_boost's actor/target lock.
+CREATE TABLE fedis.announce_routes (
+    delivery bigint PRIMARY KEY REFERENCES fedis.deliveries,
+    actor bigint NOT NULL,
+    original bigint NOT NULL,
+    inbox text COLLATE "C" NOT NULL,
+    event bigint NOT NULL,
+    UNIQUE (actor,original,inbox,event)
+);
+REVOKE ALL ON fedis.announce_routes FROM PUBLIC, fedis_runtime, fedis_operator;
+
+CREATE FUNCTION fedis.track_announce() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    INSERT INTO fedis.announce_routes
+    SELECT NEW.id,p.author_id,p.boost_of_id,NEW.inbox,NEW.event
+    FROM fedis.post_events e JOIN fedis.posts p ON p.id=e.post_id
+    WHERE e.id=NEW.event AND p.boost_of_id IS NOT NULL;
+    RETURN NULL;
+END
+$$;
+CREATE TRIGGER track_announce AFTER INSERT ON fedis.deliveries
+FOR EACH ROW WHEN (NEW.event IS NOT NULL) EXECUTE FUNCTION fedis.track_announce();
+
+CREATE FUNCTION fedis.release_announce() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    DELETE FROM fedis.announce_routes WHERE delivery=NEW.previous;
+    RETURN NULL;
+END
+$$;
+CREATE TRIGGER release_announce AFTER UPDATE OF outcome ON fedis.deliveries
+FOR EACH ROW WHEN (NEW.previous IS NOT NULL AND NEW.outcome<>'pending')
+EXECUTE FUNCTION fedis.release_announce();
+REVOKE ALL ON FUNCTION fedis.track_announce(), fedis.release_announce() FROM PUBLIC;
+
+-- Skip blocked attempts both when claiming and when scheduling the next
+-- wakeup. A pending Undo owns the next retry time. If expansion hasn't
+-- reached this destination yet, inserting the Undo wakes the origin.
+CREATE VIEW fedis.ready_deliveries AS
+    SELECT d.* FROM fedis.deliveries d WHERE d.outcome='pending'
+      AND NOT EXISTS (
+          SELECT FROM fedis.announce_routes current_route
+          JOIN fedis.announce_routes prior USING(actor,original,inbox)
+          WHERE current_route.delivery=d.id AND prior.event<current_route.event);
+REVOKE ALL ON fedis.ready_deliveries FROM PUBLIC, fedis_runtime, fedis_operator;
+
+CREATE OR REPLACE FUNCTION fedis.next_delivery(job bigint, token bigint, peer bigint) RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    wake timestamptz;
+BEGIN
+    UPDATE fedis.delivery_origins SET current_delivery=NULL WHERE id=peer;
+    SELECT greatest(d.due,o.cooldown,clock_timestamp()) INTO wake
+    FROM fedis.delivery_origins o JOIN fedis.ready_deliveries d ON d.origin=o.authority
+    WHERE o.id=peer ORDER BY d.due,d.id LIMIT 1;
+    IF wake IS NULL THEN
+        DELETE FROM fedis.jobs WHERE id=job AND generation=token AND lease_until>clock_timestamp();
+    ELSE
+        UPDATE fedis.jobs SET run_at=wake,lease_until=NULL
+        WHERE id=job AND generation=token AND lease_until>clock_timestamp();
+    END IF;
+    IF NOT FOUND THEN RAISE EXCEPTION 'delivery lease expired'; END IF;
+END
+$$;
+REVOKE ALL ON FUNCTION fedis.next_delivery(bigint,bigint,bigint) FROM PUBLIC;
+
+CREATE OR REPLACE FUNCTION fedis.claim_deliveries(slots integer)
+RETURNS TABLE(job bigint, token bigint, delivery bigint)
+LANGUAGE plpgsql STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    lease record;
+    peer fedis.delivery_origins%ROWTYPE;
+BEGIN
+    FOR lease IN SELECT * FROM fedis.claim_queue_jobs('deliver',slots) LOOP
+        SELECT * INTO STRICT peer FROM fedis.delivery_origins WHERE id=lease.work_id;
+        job := lease.job_id;
+        token := lease.generation;
+        -- A lost worker also consumes an attempt, including the final one.
+        UPDATE fedis.deliveries SET last_error='expired',
+            outcome=CASE WHEN attempts=6 THEN 'exhausted' ELSE 'pending' END
+        WHERE id=peer.current_delivery;
+        SELECT id INTO delivery FROM fedis.ready_deliveries
+        WHERE origin=peer.authority
+            AND due<=statement_timestamp() AND peer.cooldown<=statement_timestamp()
+        ORDER BY due,id LIMIT 1;
+        IF FOUND THEN
+            UPDATE fedis.deliveries SET attempts=attempts+1 WHERE id=delivery;
+            UPDATE fedis.delivery_origins SET current_delivery=delivery WHERE id=peer.id;
+            RETURN NEXT;
+        ELSE
+            PERFORM fedis.next_delivery(job,token,peer.id);
+        END IF;
+    END LOOP;
+END
+$$;

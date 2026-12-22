@@ -4249,21 +4249,72 @@ async fn reaction_deliveries() {
     let undo = deliver(&mut db).await;
     assert_eq!(undo["type"], "Undo");
     assert_eq!(undo["object"]["id"], second["id"]);
+    async fn expanded(db: &mut sqlx::PgConnection, expected: i64) {
+        tokio::time::timeout(LIMIT, async {
+            while sqlx::query_scalar::<_,i64>(
+                "SELECT count(*) FROM fedis.deliveries WHERE event IS NOT NULL OR retirement IS NOT NULL",
+            ).fetch_one(&mut *db).await.unwrap() < expected {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.unwrap();
+    }
+
+    action("reblog");
+    expanded(&mut db, 1).await;
+    let previous = deliver(&mut db).await;
+    assert_eq!(previous["type"], "Announce");
+    action("unreblog");
+    expanded(&mut db, 2).await;
+    // Lose the first withdrawal. Mastodon would ignore a new Announce if
+    // it overtook this retry and the old wrapper still existed there.
+    let (job, token, retirement): (i64, i64, i64) =
+        sqlx::query_as("SELECT * FROM fedis.claim_deliveries(1)")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT fedis.finish_delivery($1,$2,'temporary')")
+            .bind(job)
+            .bind(token)
+            .fetch_one(&mut db)
+            .await
+            .unwrap()
+    );
+    action("reblog");
+    expanded(&mut db, 3).await;
+    action("favourite");
+    assert_eq!(deliver(&mut db).await["type"], "Like");
+    assert!(
+        sqlx::query("SELECT * FROM fedis.claim_deliveries(1)")
+            .fetch_optional(&mut db)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    sqlx::query("UPDATE fedis.deliveries SET due=now() WHERE id=$1")
+        .bind(retirement)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE fedis.jobs SET run_at=now() WHERE kind='deliver'")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let withdrawal = deliver(&mut db).await;
+    assert_eq!(withdrawal["type"], "Undo");
+    assert_eq!(withdrawal["object"]["id"], previous["id"]);
+    let next = deliver(&mut db).await;
+    assert_eq!(next["type"], "Announce");
+    assert_ne!(next["id"], previous["id"]);
+    action("unfavourite");
+    assert_eq!(deliver(&mut db).await["type"], "Undo");
+    action("unreblog");
+    expanded(&mut db, 4).await;
+    assert_eq!(deliver(&mut db).await["object"]["id"], next["id"]);
+
     action("favourite");
     action("reblog");
-    tokio::time::timeout(LIMIT, async {
-        while !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT FROM fedis.deliveries WHERE event IS NOT NULL)",
-        )
-        .fetch_one(&mut db)
-        .await
-        .unwrap()
-        {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap();
+    expanded(&mut db, 5).await;
     sqlx::query("INSERT INTO fedis.local_blocks SELECT $1,account_id FROM fedis.remote_actors")
         .bind(alice)
         .execute(&mut db)
