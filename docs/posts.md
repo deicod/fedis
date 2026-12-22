@@ -116,6 +116,20 @@ warning, sensitivity, language and the current account summary. To bound
 a complete history response, M4 accepts up to 64 versions including the
 original. Further edits return 422 and leave the full history intact.
 
+### Deleting local text
+
+`DELETE /api/v1/statuses/{id}` uses the author's edit permissions for
+the stored audience and returns only the decimal string `id`. Other
+accounts and repeated deletes receive 404. The version limit for edits
+does not prevent deletion. A retry with an unexpired publication key
+for the deleted post receives 403.
+
+Migration 0032 cancels both pending and leased home and notifications
+jobs for earlier versions. A worker holding a cancelled lease can no
+longer commit or schedule a retry through `finish_job`. New jobs in both
+queues reference the deletion version. Future handlers must treat that
+version on a deleted row as removal and ignore older versions.
+
 ### Version and deletion records
 
 Lock the live row and recheck authority on each mutation. In one transaction
