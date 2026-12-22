@@ -123,10 +123,23 @@ OAuth advertises S256 and app registration at the configured origin.
 Fedis uses `one.test` as domain and title. The client follows all five
 discovered endpoints locally, including authorization with S256.
 
+Fedis now returns `description` as an empty string, matching Mastodon's
+[default short description](https://github.com/mastodon/mastodon/blob/v5.0.4/config/settings.yml#L6).
+In a JVM test with Gson and Android stubs, [Mastodon for Android at
+`4f503d6`](https://github.com/mastodon/mastodon-android/blob/4f503d66bb5a67cd34895325ca41b5e5c6eb03dd/mastodon/src/main/java/org/joinmastodon/android/model/Instance.java#L24-L28)
+rejected the missing field and accepted the updated loopback response.
+
+Sign-in remains blocked. On loopback, app registration returned 422 for
+[Android's callback](https://github.com/mastodon/mastodon-android/blob/4f503d66bb5a67cd34895325ca41b5e5c6eb03dd/mastodon/src/main/java/org/joinmastodon/android/api/session/AccountSessionManager.java#L92-L93)
+`org.joinmastodon.android-auth://callback`. With a single slash, registration
+succeeded but authorization returned 400 without PKCE and 200 with S256.
+[Android skips PKCE](authentication.md#client-compatibility) at the current
+advertised API level.
+
 Remaining differences against the v5.0.4 serializers keep C01 partial.
 
 - [Instance](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/rest/instance_serializer.rb)
-  lacks `source_url`, `description`, `usage`, `thumbnail`, `icon`, `languages`,
+  lacks `source_url`, `usage`, `thumbnail`, `icon`, `languages`,
   `wrapstodon`, `contact` and `rules` in Fedis. Registration is closed and
   `registrations.oauth` is false. Fedis omits `approval_required`,
   `reason_required`, `message`, `min_age` and `url`. No `api_versions.mastodon`

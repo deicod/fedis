@@ -116,6 +116,7 @@ fn probe_instance_response(path: &str, status: u16, uploads: bool) -> String {
             200 => serde_json::json!({
                 "domain": "one.test",
                 "title": "one.test",
+                "description": "",
                 "version": env!("CARGO_PKG_VERSION"),
                 "registrations": {"enabled": false, "oauth": false},
                 "configuration": {"urls": {"streaming":"wss://one.test"}},

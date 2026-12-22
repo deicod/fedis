@@ -112,6 +112,7 @@ async fn discovery(
     Ok(Json(json!({
         "domain": instance.domain,
         "title": instance.domain,
+        "description": "",
         "version": VERSION,
         "registrations": {"enabled": false, "oauth": false},
         "configuration":configuration,
