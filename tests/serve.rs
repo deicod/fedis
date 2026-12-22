@@ -125,7 +125,7 @@ fn probe_instance_response(path: &str, status: u16, uploads: bool) -> String {
             _ => panic!("unexpected instance status"),
         };
         if uploads {
-            expected["configuration"]["media_attachments"] = serde_json::json!({"supported_mime_types":["image/jpeg","image/png","audio/wav","video/x-yuv4mpeg","image/gif"],
+            expected["configuration"]["media_attachments"] = serde_json::json!({"description_limit":1500,"supported_mime_types":["image/jpeg","image/png","audio/wav","video/x-yuv4mpeg","image/gif"],
                 "image_size_limit":8388608,"image_matrix_limit":4194304,"image_max_dimension":8192,
                 "audio_size_limit":8388608,"audio_duration_limit":60,
                 "video_size_limit":8388608,"video_frame_rate_limit":25,"video_matrix_limit":262144,"video_duration_limit":10,"video_frame_limit":60});
@@ -4895,4 +4895,141 @@ async fn publish_media() {
             assert_eq!(body["meta"]["small"]["width"], 2);
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn manage_drafts() {
+    use image::ImageEncoder;
+    use std::os::unix::fs::PermissionsExt;
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, server, mut admin, [alice, bob, _]) = local_accounts().await;
+    drop(server);
+    let root = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    grant(&mut admin, alice, 1, "write:media").await;
+    grant(&mut admin, bob, 2, "write").await;
+    let _server = wait_for_server(configured(
+        &cluster.address(5432),
+        "one.test",
+        "serve",
+        &[("FEDIS_MEDIA_ROOT", root.path().to_str().unwrap())],
+    ));
+    let request = |method: &str, path: &str, key: u8, body: &[u8], status: u16| {
+        let mut socket = TcpStream::connect(HTTP).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        let ty = if body.starts_with(b"{") {
+            "application/json"
+        } else {
+            "multipart/form-data; boundary=example"
+        };
+        write!(socket,"{method} {path} HTTP/1.1\r\nHost: one.test\r\nAuthorization: Bearer {key:064x}\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
+        socket.write_all(body).unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{method} {path} {status} {response}"
+        );
+        assert!(response.contains("no-store"));
+        serde_json::from_str::<serde_json::Value>(response.split_once("\r\n\r\n").unwrap().1)
+            .unwrap()
+    };
+    let part = |field: &str, data: &[u8]| {
+        [
+            format!("--example\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\n")
+                .as_bytes(),
+            data,
+            b"\r\n--example--\r\n",
+        ]
+        .concat()
+    };
+    let video = part(
+        "file",
+        b"YUV4MPEG2 W2 H2 F2:1 Ip A1:1 C420jpeg\nFRAME\nabcdefFRAME\nghijkl",
+    );
+    let ready = request("POST", "/api/v1/media", 1, &video, 200);
+    assert_eq!(ready["type"], "video");
+    assert!(ready["url"].is_string());
+    request("POST", "/api/v1/media", 1, &part("file", b"invalid"), 422);
+    sqlx::raw_sql("CREATE FUNCTION fedis.hold_media() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.run_at=now()+interval '1 hour'; RETURN NEW; END $$;
+    CREATE TRIGGER hold_media BEFORE INSERT ON fedis.jobs FOR EACH ROW WHEN (NEW.kind='media') EXECUTE FUNCTION fedis.hold_media()").execute(&mut admin).await.unwrap();
+    let pending = request("POST", "/api/v2/media", 1, &video, 202);
+    assert_eq!(pending["type"], "unknown");
+    assert!(pending["url"].is_null());
+    let start = Instant::now();
+    let fallback = request("POST", "/api/v1/media", 1, &video, 202);
+    assert!(start.elapsed() >= Duration::from_secs(3) && start.elapsed() < LIMIT);
+    assert!(fallback["url"].is_null());
+    let id = pending["id"].as_str().unwrap();
+    let path = format!("/api/v1/media/{id}");
+    request("DELETE", &path, 2, b"", 404);
+    request("PUT", &path, 2, br#"{"description":"unauthorized"}"#, 404);
+    request("PUT", &path, 1, br#"{"focus":"NaN,0"}"#, 422);
+    let meta = request(
+        "PUT",
+        &path,
+        1,
+        br#"{"description":"sky","focus":"-1,0.5"}"#,
+        206,
+    );
+    assert_eq!(meta["meta"]["focus"], serde_json::json!({"x":-1.0,"y":0.5}));
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(&[3; 6], 2, 1, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    request("PUT", &path, 1, &part("thumbnail", b"old"), 206);
+    request("PUT", &path, 1, &part("thumbnail", &png), 206);
+    assert_eq!(
+        fedis::media::Store::open(root.path())
+            .unwrap()
+            .usage()
+            .unwrap()
+            .staging,
+        (png.len() + 2 * b"YUV4MPEG2 W2 H2 F2:1 Ip A1:1 C420jpeg\nFRAME\nabcdefFRAME\nghijkl".len())
+            as u64
+    );
+    request(
+        "DELETE",
+        &format!("/api/v1/media/{}", fallback["id"].as_str().unwrap()),
+        1,
+        b"",
+        200,
+    );
+    sqlx::query("UPDATE fedis.jobs SET run_at=now() WHERE kind='media'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let deadline = Instant::now() + LIMIT;
+    while sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM fedis.jobs WHERE kind='media')")
+        .fetch_one(&mut admin)
+        .await
+        .unwrap()
+    {
+        assert!(Instant::now() < deadline);
+        sleep(Duration::from_millis(10));
+    }
+    let done = request("GET", &path, 1, b"", 200);
+    assert_eq!(done["description"], "sky");
+    assert_eq!(done["meta"]["small"]["height"], 1);
+    assert_eq!(done["url"], format!("https://one.test/media/{id}/3/full"));
+    request("PUT", &path, 1, &part("thumbnail", b"bad"), 422);
+    let changed = request("PUT", &path, 1, &part("thumbnail", &png), 200);
+    assert_eq!(
+        changed["url"],
+        format!("https://one.test/media/{id}/4/full")
+    );
+    sqlx::query("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,content_html,audience,source_text) VALUES(65536,$1,'https://one.test/post','https://one.test/post',now(),now(),'post','public','post')").bind(alice).execute(&mut admin).await.unwrap();
+    sqlx::query("UPDATE fedis.media SET post_id=65536 WHERE id=$1")
+        .bind(id.parse::<i64>().unwrap())
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    request("DELETE", &path, 1, b"", 422);
+    request("PUT", &path, 1, br#"{"focus":"0,0"}"#, 404);
+    let free = format!("/api/v1/media/{}", ready["id"].as_str().unwrap());
+    request("DELETE", &free, 1, b"", 200);
+    request("GET", &free, 1, b"", 404);
 }

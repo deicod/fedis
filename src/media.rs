@@ -8,6 +8,7 @@ use std::{
     path::Path,
 };
 
+pub(crate) const DESCRIPTION_LIMIT: usize = 1500;
 pub(crate) const UPLOAD_LIMIT: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
@@ -268,7 +269,7 @@ const PIXELS: u32 = 4_194_304;
 
 pub(crate) fn limits() -> serde_json::Value {
     serde_json::json!({
-        "supported_mime_types":["image/jpeg","image/png","audio/wav","video/x-yuv4mpeg","image/gif"],
+        "description_limit":DESCRIPTION_LIMIT,"supported_mime_types":["image/jpeg","image/png","audio/wav","video/x-yuv4mpeg","image/gif"],
         "image_size_limit":UPLOAD_LIMIT,"image_matrix_limit":PIXELS,"image_max_dimension":MAX_AXIS,
         "audio_size_limit":UPLOAD_LIMIT,"audio_duration_limit":AUDIO_SECONDS,
         "video_size_limit":UPLOAD_LIMIT,"video_frame_rate_limit":FPS,"video_matrix_limit":VIDEO_PIXELS,"video_duration_limit":VIDEO_MS/1000,"video_frame_limit":FRAMES

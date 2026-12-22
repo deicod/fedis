@@ -183,7 +183,14 @@ pub async fn serve_with_factors(
     let app = Router::new().route("/api/v2/instance", instance);
     #[cfg(unix)]
     let app = app
-        .route("/api/v1/media/{id}", get(uploads::poll).head(reject))
+        .route(
+            "/api/v1/media/{id}",
+            get(uploads::poll)
+                .put(uploads::update)
+                .delete(uploads::delete)
+                .head(reject),
+        )
+        .route("/api/v1/media", axum::routing::post(uploads::create))
         .route("/api/v2/media", axum::routing::post(uploads::create))
         .layer(axum::Extension(uploads::Service::configured()?));
     let app = app

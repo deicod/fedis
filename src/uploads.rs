@@ -1,13 +1,15 @@
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use crate::media::images;
 use crate::{
     Instance, database,
-    media::{Object, Storage, Store},
+    media::{Key, Object, Storage, Store},
     statuses::error,
     verification,
 };
 use axum::{
     Extension, Json,
     body::{Body, Bytes},
-    extract::State,
+    extract::{Path, State},
     http::{HeaderMap, StatusCode as Status, header},
     response::{IntoResponse, Response},
 };
@@ -62,11 +64,129 @@ impl Service {
 pub(super) async fn create(
     State(instance): State<Instance>,
     Extension(service): Extension<Service>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Response> {
     let profile =
         verification::profile(&instance, headers.clone(), &["write", "write:media"]).await?;
+    transfer(
+        instance,
+        service,
+        profile.digest,
+        headers,
+        body,
+        if uri.path() == "/api/v1/media" {
+            Action::Wait
+        } else {
+            Action::Create
+        },
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Create,
+    Wait,
+    Update { id: i64, version: i64, ready: bool },
+}
+
+pub(super) async fn delete(
+    State(instance): State<Instance>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let profile = verification::profile(&instance, headers, &["write", "write:media"]).await?;
+    let id = id.parse::<i64>().map_err(|_| error(Status::NOT_FOUND))?;
+    sqlx::query("SELECT fedis.edit_media($1,$2,true)")
+        .bind(profile.digest.as_slice())
+        .bind(id)
+        .execute(&mut *connection(&instance).await.map_err(error)?)
+        .await
+        .map_err(|e| error(database_error(e)))?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(json!({})),
+    )
+        .into_response())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Metadata {
+    description: Option<String>,
+    focus: Option<String>,
+}
+
+pub(super) async fn update(
+    State(instance): State<Instance>,
+    Extension(service): Extension<Service>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, Response> {
+    let profile =
+        verification::profile(&instance, headers.clone(), &["write", "write:media"]).await?;
+    let id = id.parse::<i64>().map_err(|_| error(Status::NOT_FOUND))?;
+    let digest = profile.digest;
+    let row = lookup(&instance, &digest, id).await?;
+    if row.0 == "failed" {
+        return Err(error(INVALID));
+    }
+    let action = Action::Update {
+        id,
+        version: row.1,
+        ready: row.0 == "ready",
+    };
+    let ty = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .unwrap_or("");
+    if matches!(ty, "application/json" | "application/x-www-form-urlencoded")
+        && headers.get_all(header::CONTENT_TYPE).iter().count() == 1
+    {
+        let _slot = service.slots.try_acquire().map_err(|_| error(BUSY))?;
+        let data = timeout(Duration::from_secs(10), axum::body::to_bytes(body, 32768))
+            .await
+            .map_err(|_| error(Status::REQUEST_TIMEOUT))?
+            .map_err(|_| error(LARGE))?;
+        let meta: Metadata = if ty == "application/json" {
+            serde_json::from_slice(&data).map_err(|_| error(INVALID))?
+        } else {
+            let mut fields = serde_json::Map::new();
+            for (key, value) in url::form_urlencoded::parse(&data) {
+                if fields.insert(key.into_owned(), json!(value)).is_some() {
+                    return Err(error(INVALID));
+                }
+            }
+            serde_json::from_value(fields.into()).map_err(|_| error(INVALID))?
+        };
+        let mut draft = Draft::default();
+        if let Some(text) = meta.description {
+            draft.description = Some(description(&text).map_err(error)?)
+        }
+        if let Some(text) = meta.focus {
+            draft.focus = Some(focus(&text).map_err(error)?)
+        }
+        draft
+            .edit(&instance, &digest, id, row.1, None)
+            .await
+            .map_err(error)?;
+        return response(&instance, &digest, id).await;
+    }
+    transfer(instance, service, digest, headers, body, action).await
+}
+
+async fn transfer(
+    instance: Instance,
+    service: Service,
+    digest: [u8; 32],
+    headers: HeaderMap,
+    body: Body,
+    action: Action,
+) -> Result<Response, Response> {
     let store = service.store.ok_or_else(|| error(BUSY))?;
     let boundary = headers
         .get(header::CONTENT_TYPE)
@@ -80,18 +200,43 @@ pub(super) async fn create(
     // Own cleanup even if the request future is dropped on disconnect.
     tokio::spawn(async move {
         let _slot = slot;
-        upload(instance, store, profile.digest, body, boundary).await
+        let (id, pending) = upload(&instance, store, digest, body, boundary, action)
+            .await
+            .map_err(error)?;
+        let Some(pending) = pending else {
+            return response(&instance, &digest, id).await;
+        };
+        if matches!(action, Action::Wait) {
+            let mut shutdown = instance.shutdown.clone();
+            let wait = async {
+                loop {
+                    tokio::select! {
+                        _=shutdown.changed()=>return Ok(pending_response(id,&pending)),
+                        _=tokio::time::sleep(Duration::from_millis(150))=>{}
+                    }
+                    let result = response(&instance, &digest, id).await?;
+                    if result.status() != Status::PARTIAL_CONTENT {
+                        return Ok(result);
+                    }
+                }
+            };
+            if let Ok(result) = timeout(Duration::from_secs(4), wait).await {
+                return result;
+            }
+        }
+        Ok(pending_response(id, &pending))
     })
     .await
     .map_err(|_| error(BUSY))?
-    .map_err(error)
 }
 
 fn database_error(e: sqlx::Error) -> Status {
-    if e.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501") {
-        Status::FORBIDDEN
-    } else {
-        BUSY
+    match e.as_database_error().and_then(|e| e.code()).as_deref() {
+        Some("42501") => Status::FORBIDDEN,
+        Some("P0002") => Status::NOT_FOUND,
+        Some("22023") => INVALID,
+        Some("40001") => Status::CONFLICT,
+        _ => BUSY,
     }
 }
 
@@ -106,16 +251,17 @@ async fn connection(
 }
 
 async fn upload(
-    instance: Instance,
+    instance: &Instance,
     store: Arc<Store>,
     digest: [u8; 32],
     body: Body,
     boundary: String,
-) -> Result<Response, Status> {
+    action: Action,
+) -> Result<(i64, Option<Draft>), Status> {
     let ticket = timeout(Duration::from_secs(3), async {
         sqlx::query_scalar::<_, Option<String>>("SELECT fedis.reserve_media($1)")
             .bind(digest.as_slice())
-            .fetch_one(&mut *connection(&instance).await?)
+            .fetch_one(&mut *connection(instance).await?)
             .await
             .map_err(database_error)?
             .ok_or(Status::INSUFFICIENT_STORAGE)
@@ -130,58 +276,104 @@ async fn upload(
             deadline: Instant::now() + Duration::from_secs(60),
             shutdown: &mut shutdown,
         };
-        let result = transfer.receive(&writer, body, boundary, &mut draft);
+        let result = transfer.receive(&writer, body, boundary, &mut draft, action);
         (draft, result)
     })
     .await
     .map_err(|_| BUSY)?;
     let result = match received {
-        Ok(()) => timeout(
-            Duration::from_secs(3),
-            draft.commit(&instance, &digest, &ticket),
-        )
+        Ok(()) => timeout(Duration::from_secs(3), async {
+            if let Action::Update { id, version, .. } = action {
+                let previous = draft
+                    .edit(instance, &digest, id, version, Some(&ticket))
+                    .await?;
+                Ok((id, previous))
+            } else {
+                draft
+                    .commit(instance, &digest, &ticket)
+                    .await
+                    .map(|id| (id, None))
+            }
+        })
         .await
         .unwrap_or(Err(BUSY)),
         Err(status) => Err(status),
     };
-    if result.is_err() {
-        // A lost commit acknowledgement must never delete referenced files.
-        let cancelled = timeout(Duration::from_secs(3), async {
-            sqlx::query_scalar::<_, bool>("SELECT fedis.cancel_media($1)")
-                .bind(ticket)
-                .fetch_one(&mut *connection(&instance).await?)
-                .await
-                .map_err(database_error)
-        })
-        .await;
-        if matches!(cancelled, Ok(Ok(true))) {
-            tokio::task::spawn_blocking(move || {
-                for object in [draft.file, draft.thumbnail].into_iter().flatten() {
-                    let _ = store.delete(&object.key);
-                }
-            })
-            .await
-            .map_err(|_| BUSY)?;
+    let status = match result {
+        Err(status) => status,
+        Ok((id, previous)) => {
+            if let Some(key) = previous.and_then(|s| Key::parse(&s)) {
+                let _ = tokio::task::spawn_blocking(move || store.delete(&key)).await;
+            }
+            return Ok((
+                id,
+                (!matches!(action, Action::Update { .. })).then_some(draft),
+            ));
         }
+    };
+    // A lost commit acknowledgement must never delete referenced files.
+    let cancelled = timeout(Duration::from_secs(3), async {
+        sqlx::query_scalar::<_, bool>("SELECT fedis.cancel_media($1)")
+            .bind(ticket)
+            .fetch_one(&mut *connection(instance).await?)
+            .await
+            .map_err(database_error)
+    })
+    .await;
+    if matches!(cancelled, Ok(Ok(true))) {
+        tokio::task::spawn_blocking(move || {
+            for object in [draft.file, draft.thumbnail].into_iter().flatten() {
+                let _ = store.delete(&object.key);
+            }
+        })
+        .await
+        .map_err(|_| BUSY)?;
     }
-    result
+    Err(status)
 }
 
 #[derive(Default)]
 struct Draft {
     file: Option<Object>,
     thumbnail: Option<Object>,
+    dimensions: Option<(i32, i32)>,
     description: Option<String>,
     focus: Option<(f64, f64)>,
 }
 
 impl Draft {
+    async fn edit(
+        &self,
+        instance: &Instance,
+        digest: &[u8],
+        id: i64,
+        version: i64,
+        ticket: Option<&str>,
+    ) -> Result<Option<String>, Status> {
+        let thumb = self.thumbnail.as_ref();
+        sqlx::query_scalar("SELECT fedis.edit_media($1,$2,false,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
+            .bind(digest)
+            .bind(id)
+            .bind(&self.description)
+            .bind(self.focus.map(|p| p.0))
+            .bind(self.focus.map(|p| p.1))
+            .bind(ticket)
+            .bind(thumb.map(|o| o.key.as_str()))
+            .bind(thumb.map(|o| o.bytes as i64))
+            .bind(self.dimensions.map(|d| d.0))
+            .bind(self.dimensions.map(|d| d.1))
+            .bind(version)
+            .fetch_one(&mut *connection(instance).await?)
+            .await
+            .map_err(database_error)
+    }
+
     async fn commit(
         &self,
         instance: &Instance,
         digest: &[u8],
         ticket: &str,
-    ) -> Result<Response, Status> {
+    ) -> Result<i64, Status> {
         let file = self.file.as_ref().ok_or(INVALID)?;
         let thumb = self.thumbnail.as_ref();
         let id: i64 = sqlx::query_scalar("SELECT fedis.accept_media($1,$2,$3,$4,$5,$6,$7,$8,$9)")
@@ -197,19 +389,44 @@ impl Draft {
             .fetch_one(&mut *connection(instance).await?)
             .await
             .map_err(database_error)?;
-        let meta = self.focus.map(|(x, y)| json!({"focus":{"x":x,"y":y}}));
-        let pending = json!({
-            "id": id.to_string(), "type": "unknown", "url": null, "preview_url": null,
-            "remote_url": null, "preview_remote_url": null, "text_url": null,
-            "meta": meta, "description": self.description, "blurhash": null
-        });
-        Ok((
-            Status::ACCEPTED,
-            [(header::CACHE_CONTROL, "private, no-store")],
-            Json(pending),
-        )
-            .into_response())
+        Ok(id)
     }
+}
+
+fn pending_response(id: i64, draft: &Draft) -> Response {
+    let meta = draft.focus.map(|(x, y)| json!({"focus":{"x":x,"y":y}}));
+    let pending = json!({
+        "id": id.to_string(), "type": "unknown", "url": null, "preview_url": null,
+        "remote_url": null, "preview_remote_url": null, "text_url": null,
+        "meta": meta, "description": draft.description, "blurhash": null
+    });
+    (
+        Status::ACCEPTED,
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(pending),
+    )
+        .into_response()
+}
+
+fn description(text: &str) -> Result<String, Status> {
+    if text.contains('\0') || text.chars().count() > crate::media::DESCRIPTION_LIMIT {
+        return Err(INVALID);
+    }
+    Ok(text.to_owned())
+}
+fn focus(text: &str) -> Result<(f64, f64), Status> {
+    if text.len() > 128 {
+        return Err(INVALID);
+    }
+    let (x, y) = text.split_once(',').ok_or(INVALID)?;
+    let coordinate = |s: &str| {
+        s.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| (-1.0..=1.0).contains(v))
+            .ok_or(INVALID)
+    };
+    Ok((coordinate(x)?, coordinate(y)?))
 }
 
 struct Transfer<'a> {
@@ -248,6 +465,7 @@ impl Transfer<'_> {
         body: Body,
         boundary: String,
         draft: &mut Draft,
+        action: Action,
     ) -> Result<(), Status> {
         let limits = SizeLimit::new()
             .for_field("description", 6000)
@@ -272,29 +490,47 @@ impl Transfer<'_> {
                 Some("description") if draft.description.is_none() => {
                     let data = self.wait(field.bytes())?;
                     let text = std::str::from_utf8(&data).map_err(|_| INVALID)?;
-                    if text.contains('\0') || text.chars().count() > 1500 {
-                        return Err(INVALID);
-                    }
-                    draft.description = Some(text.to_owned());
+                    draft.description = Some(description(text)?);
                 }
                 Some("focus") if draft.focus.is_none() => {
                     let data = self.wait(field.bytes())?;
-                    let (x, y) = std::str::from_utf8(&data)
-                        .ok()
-                        .and_then(|s| s.split_once(','))
-                        .ok_or(INVALID)?;
-                    let coordinate = |s: &str| {
-                        s.trim()
-                            .parse::<f64>()
-                            .ok()
-                            .filter(|v| (-1.0..=1.0).contains(v))
-                            .ok_or(INVALID)
-                    };
-                    draft.focus = Some((coordinate(x)?, coordinate(y)?));
+                    draft.focus = Some(focus(std::str::from_utf8(&data).map_err(|_| INVALID)?)?);
+                }
+                Some("thumbnail")
+                    if matches!(action, Action::Update { ready: true, .. })
+                        && draft.thumbnail.is_none() =>
+                {
+                    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+                    return Err(BUSY);
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    {
+                        let data = self.wait(field.bytes())?;
+                        if data.len() > MAX as usize {
+                            return Err(LARGE);
+                        }
+                        let exe = std::env::current_exe().map_err(|_| BUSY)?;
+                        let png = Handle::current()
+                            .block_on(images::normalize(&exe, &data))
+                            .map_err(|e| match e {
+                                images::Failure::Invalid => INVALID,
+                                images::Failure::Unavailable => BUSY,
+                            })?
+                            .preview;
+                        draft.dimensions = Some((png.width as i32, png.height as i32));
+                        draft.thumbnail = Some(
+                            store
+                                .write(Storage::Durable, png.bytes.as_slice(), MAX)
+                                .map_err(|_| BUSY)?,
+                        );
+                    }
                 }
                 name => {
                     let target = match name {
-                        Some("file") if draft.file.is_none() => &mut draft.file,
+                        Some("file")
+                            if !matches!(action, Action::Update { .. }) && draft.file.is_none() =>
+                        {
+                            &mut draft.file
+                        }
                         Some("thumbnail") if draft.thumbnail.is_none() => &mut draft.thumbnail,
                         _ => return Err(INVALID),
                     };
@@ -375,14 +611,22 @@ pub(super) async fn poll(
 ) -> Result<Response, Response> {
     let profile = verification::profile(&instance, headers, &["write", "write:media"]).await?;
     let id = id.parse::<i64>().map_err(|_| error(Status::NOT_FOUND))?;
-    let (state, version, description, x, y, w, h, pw, ph, kind, millis): StatusRow =
-        sqlx::query_as("SELECT * FROM fedis.poll_media($1,$2)")
-            .bind(profile.digest.as_slice())
-            .bind(id)
-            .fetch_optional(&mut *connection(&instance).await.map_err(error)?)
-            .await
-            .map_err(|e| error(database_error(e)))?
-            .ok_or_else(|| error(Status::NOT_FOUND))?;
+    response(&instance, &profile.digest, id).await
+}
+
+async fn lookup(instance: &Instance, digest: &[u8], id: i64) -> Result<StatusRow, Response> {
+    sqlx::query_as("SELECT * FROM fedis.poll_media($1,$2)")
+        .bind(digest)
+        .bind(id)
+        .fetch_optional(&mut *connection(instance).await.map_err(error)?)
+        .await
+        .map_err(|e| error(database_error(e)))?
+        .ok_or_else(|| error(Status::NOT_FOUND))
+}
+
+async fn response(instance: &Instance, digest: &[u8], id: i64) -> Result<Response, Response> {
+    let (state, version, description, x, y, w, h, pw, ph, kind, millis) =
+        lookup(instance, digest, id).await?;
     let mut meta = x
         .zip(y)
         .map(|(x, y)| json!({"focus":{"x":x,"y":y}}))
