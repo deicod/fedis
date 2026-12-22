@@ -178,6 +178,18 @@ and [v1](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/api/v1
 | `PUT /api/v1/media/:id` | Update a draft's description, focus or thumbnail. Keep edits to published attachments in post history. |
 | `DELETE /api/v1/media/:id` | Retire an owned draft. Reject removal of an attached file with `422`. |
 
+Fedis waits up to four seconds after a v1 upload commits, without holding
+a database connection between polls. It returns 200 on readiness, 422 on
+failure, or the same 202 draft as v2 when the deadline expires. PUT accepts
+JSON or form metadata and multipart updates. Multipart requests reserve
+upload capacity. While processing, a new thumbnail advances the input
+version for the existing job. On ready audio and video, the same sandbox
+validates a replacement before the preview changes. Concurrent thumbnail
+changes can return 409. Metadata edits preserve the file version.
+M7-15 must set `media.post_id` while holding the media lock. Attached
+files leave draft reads and edits and reject DELETE. Retirement retains
+file references for M7-18 cleanup.
+
 Serialize [MediaAttachment](https://docs.joinmastodon.org/entities/MediaAttachment/)
 with a string ID and the [v5.0.4 fields](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/rest/media_attachment_serializer.rb#L8-L50).
 Map the verified format to `image`, `gifv`, `audio` or `video`. Treat unverified
