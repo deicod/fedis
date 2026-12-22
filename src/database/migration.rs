@@ -616,6 +616,15 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0082_notifications.sql")),
             false,
         ),
+        Migration::new(
+            83,
+            "notification_requests".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!(
+                "../../migrations/0083_notification_requests.sql"
+            )),
+            false,
+        ),
     ]
 }
 
@@ -827,7 +836,10 @@ mod tests {
                 ("media_reservations".into(), "fedis_migrator".into()),
                 ("membership_history".into(), "fedis_migrator".into()),
                 ("membership_permissions".into(), "fedis_migrator".into()),
+                ("notification_decisions".into(), "fedis_migrator".into()),
+                ("notification_mutes".into(), "fedis_migrator".into()),
                 ("notification_progress".into(), "fedis_migrator".into()),
+                ("notification_suppression".into(), "fedis_migrator".into()),
                 ("notifications".into(), "fedis_migrator".into()),
                 ("oauth_applications".into(), "fedis_migrator".into()),
                 ("outbound_creates".into(), "fedis_migrator".into()),
@@ -952,7 +964,8 @@ mod tests {
                 (79, true),
                 (80, true),
                 (81, true),
-                (82, true)
+                (82, true),
+                (83, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
