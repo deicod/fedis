@@ -1,0 +1,448 @@
+use super::*;
+use crate::domain_policy::{Restrictions, Severity};
+use flate2::{Compression, write::GzEncoder};
+use hyper::{server::conn::http1::Builder, service::service_fn};
+use std::{
+    convert::Infallible,
+    io::Write,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+use tokio::{net::TcpListener, sync::Notify};
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer},
+};
+
+const PUBLIC: &str = "93.184.216.34";
+const V6: &str = "2606:4700:4700::1111";
+
+fn url(target: &str) -> Url {
+    Url::parse(target).unwrap()
+}
+
+fn get() -> Request {
+    Request::Get {
+        accept: HeaderValue::from_static("application/json"),
+    }
+}
+
+#[derive(Default)]
+struct Log {
+    dials: Mutex<Vec<SocketAddr>>,
+    requests: Mutex<Vec<http::Request<Bytes>>>,
+    stalled: Notify,
+}
+
+struct Fixture {
+    transport: Transport,
+    log: Arc<Log>,
+}
+
+impl Fixture {
+    async fn start() -> Self {
+        let cert = rcgen::generate_simple_self_signed(vec!["peer.test".into(), "next.test".into()])
+            .unwrap();
+        let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let server = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key.into())
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap();
+        let log = Arc::new(Log::default());
+        let recorder = log.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let log = recorder.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let service = service_fn(move |request| respond(log.clone(), request));
+                    let _ = Builder::new()
+                        .serve_connection(TokioIo::new(tls), service)
+                        .await;
+                });
+            }
+        });
+        let mut transport = Transport::new(Default::default());
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        transport.tls = connector(roots);
+        transport.resolve = Arc::new(|host| {
+            Ok(vec![
+                match host {
+                    "next.test" => V6,
+                    "private.test" => "169.254.169.254",
+                    _ => PUBLIC,
+                }
+                .parse()
+                .unwrap(),
+            ])
+        });
+        let dials = log.clone();
+        transport.route = Some(Box::new(move |address| {
+            dials.dials.lock().unwrap().push(address);
+            local
+        }));
+        Self { transport, log }
+    }
+
+    async fn send(&self, destination: &str, request: Request) -> Result<Response<Bytes>, Error> {
+        self.transport
+            .send(
+                &url("https://author.test/user"),
+                Operation::Federation,
+                &url(destination),
+                request,
+            )
+            .await
+    }
+}
+
+async fn respond(
+    log: Arc<Log>,
+    request: http::Request<hyper::body::Incoming>,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    let (parts, body) = request.into_parts();
+    let path = parts.uri.path().to_owned();
+    let body = body.collect().await.unwrap().to_bytes();
+    log.requests
+        .lock()
+        .unwrap()
+        .push(http::Request::from_parts(parts, body));
+    let mut response = Response::builder();
+    let body = match path.as_str() {
+        "/redirect" | "/private" | "/downgrade" | "/loop" | "/relative" => {
+            let location = match path.as_str() {
+                "/redirect" => "https://next.test:8443/final?q=one#local",
+                "/private" => "https://private.test/",
+                "/downgrade" => "http://next.test/",
+                "/loop" => "/loop",
+                _ => "/final",
+            };
+            response = response.status(307).header(header::LOCATION, location);
+            Bytes::new()
+        }
+        "/stall" => {
+            log.stalled.notify_one();
+            std::future::pending().await
+        }
+        "/raw" => vec![1; MAX_BODY + 1].into(),
+        "/compressed" | "/exact" => {
+            response = response.header(header::CONTENT_ENCODING, "gzip");
+            let mut writer = GzEncoder::new(Vec::new(), Compression::fast());
+            writer
+                .write_all(&vec![1; MAX_BODY + usize::from(path == "/compressed")])
+                .unwrap();
+            writer.finish().unwrap().into()
+        }
+        "/unknown" => {
+            response = response.header(header::CONTENT_ENCODING, "br");
+            Bytes::new()
+        }
+        _ => Bytes::from_static(b"received"),
+    };
+    Ok(response.body(Full::new(body)).unwrap())
+}
+
+#[tokio::test]
+async fn pins_one_answer_per_hop_and_keeps_target_host() {
+    let fixture = Fixture::start().await;
+    let response = fixture
+        .send("https://peer.test/redirect", get())
+        .await
+        .unwrap();
+    assert_eq!(response.body(), "received");
+    assert_eq!(
+        *fixture.log.dials.lock().unwrap(),
+        [
+            SocketAddr::new(PUBLIC.parse().unwrap(), 443),
+            SocketAddr::new(V6.parse().unwrap(), 8443),
+        ]
+    );
+    {
+        let requests = fixture.log.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].headers()[header::HOST], "peer.test");
+        assert_eq!(requests[1].headers()[header::HOST], "next.test:8443");
+        assert_eq!(requests[1].uri(), "/final?q=one");
+    }
+    assert_eq!(
+        fixture
+            .send("https://wrong.test/", get())
+            .await
+            .unwrap_err(),
+        Error::Tls
+    );
+    assert_eq!(fixture.log.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn rejects_non_public_and_mixed_answers_before_connecting() {
+    let mut fixture = Fixture::start().await;
+    for ip in [
+        "0.1.1.1",
+        "10.0.0.1",
+        "100.100.100.200",
+        "127.1.2.3",
+        "168.63.129.16",
+        "169.254.169.254",
+        "172.31.0.1",
+        "192.0.0.1",
+        "192.0.2.1",
+        "192.88.99.1",
+        "192.168.0.1",
+        "198.19.1.1",
+        "198.51.100.1",
+        "203.0.113.1",
+        "224.1.1.1",
+        "255.255.255.255",
+        "::",
+        "::1",
+        "::ffff:127.0.0.1",
+        "64:ff9b::a00:1",
+        "100::1",
+        "2001::1",
+        "2001:db8::1",
+        "2002:7f00:1::",
+        "3fff::1",
+        "fd00:ec2::254",
+        "fe80::1",
+        "ff02::1",
+    ] {
+        fixture.transport.resolve =
+            Arc::new(move |_| Ok(vec![PUBLIC.parse().unwrap(), ip.parse().unwrap()]));
+        assert_eq!(
+            fixture.send("https://peer.test/", get()).await.unwrap_err(),
+            Error::Denied,
+            "{ip}"
+        );
+    }
+    fixture.transport.resolve = Arc::new(|_| Ok(Vec::new()));
+    assert_eq!(
+        fixture.send("https://peer.test/", get()).await.unwrap_err(),
+        Error::Resolution
+    );
+    assert!(fixture.log.dials.lock().unwrap().is_empty());
+    assert!(fixture.log.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn checks_policy_before_dns_and_after_changes() {
+    let mut fixture = Fixture::start().await;
+    let policy = fixture.transport.policy.clone();
+    let suspend = Restrictions {
+        severity: Severity::Suspend,
+        ..Default::default()
+    };
+    policy
+        .write()
+        .unwrap()
+        .set("next.test", Some(suspend))
+        .unwrap();
+    assert_eq!(
+        fixture
+            .send("https://peer.test/redirect", get())
+            .await
+            .unwrap_err(),
+        Error::Denied
+    );
+    fixture.transport.resolve = Arc::new(|_| panic!("unexpected lookup"));
+    for target in [
+        "http://peer.test",
+        "https://user:pass@peer.test",
+        "https://127.0.0.1",
+        "https://[::1]",
+        "https://sub.next.test",
+    ] {
+        assert_eq!(
+            fixture.send(target, get()).await.unwrap_err(),
+            Error::Denied
+        );
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert(header::HOST, HeaderValue::from_static("other.test"));
+    assert_eq!(
+        fixture
+            .send("https://peer.test/", Request::SignedGet { headers })
+            .await
+            .unwrap_err(),
+        Error::InvalidRequest
+    );
+    fixture.transport.resolve = Arc::new(move |_| {
+        policy
+            .write()
+            .unwrap()
+            .set("author.test", Some(suspend))
+            .unwrap();
+        Ok(vec![PUBLIC.parse().unwrap()])
+    });
+    assert_eq!(
+        fixture.send("https://peer.test/", get()).await.unwrap_err(),
+        Error::Denied
+    );
+    assert_eq!(fixture.log.dials.lock().unwrap().len(), 1);
+    assert_eq!(fixture.log.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn changed_resolution_is_checked_even_for_relative_redirects() {
+    let mut fixture = Fixture::start().await;
+    let count = Arc::new(AtomicUsize::new(0));
+    let queries = count.clone();
+    fixture.transport.resolve = Arc::new(move |host| {
+        assert_eq!(host, "peer.test");
+        let ip = if queries.fetch_add(1, Ordering::SeqCst) == 0 {
+            PUBLIC
+        } else {
+            "127.0.0.1"
+        };
+        Ok(vec![ip.parse().unwrap()])
+    });
+    assert_eq!(
+        fixture
+            .send("https://peer.test/relative", get())
+            .await
+            .unwrap_err(),
+        Error::Denied
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.log.requests.lock().unwrap().len(), 1);
+    assert_eq!(fixture.log.dials.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn rejects_unsafe_redirects_and_never_replays_signatures() {
+    let fixture = Fixture::start().await;
+    for target in ["https://peer.test/private", "https://peer.test/downgrade"] {
+        assert_eq!(
+            fixture.send(target, get()).await.unwrap_err(),
+            Error::Denied
+        );
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert("signature", HeaderValue::from_static("fixture"));
+    let post = Request::Post {
+        headers: headers.clone(),
+        body: Bytes::from_static(b"activity"),
+    };
+    for request in [post, Request::SignedGet { headers }] {
+        assert_eq!(
+            fixture
+                .send("https://peer.test/redirect", request)
+                .await
+                .unwrap_err(),
+            Error::Redirect
+        );
+    }
+    assert_eq!(fixture.log.dials.lock().unwrap().len(), 4);
+    {
+        let requests = fixture.log.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[2].method(), Method::POST);
+        assert_eq!(requests[2].body(), "activity");
+        assert_eq!(requests[2].headers()["signature"], "fixture");
+    }
+    assert_eq!(
+        fixture
+            .send("https://peer.test/loop", get())
+            .await
+            .unwrap_err(),
+        Error::Redirect
+    );
+    assert_eq!(
+        fixture.log.requests.lock().unwrap().len(),
+        4 + MAX_REDIRECTS + 1
+    );
+}
+
+#[tokio::test]
+async fn bounds_both_encoded_and_decoded_bytes() {
+    let fixture = Fixture::start().await;
+    for target in ["https://peer.test/raw", "https://peer.test/compressed"] {
+        assert_eq!(
+            fixture.send(target, get()).await.unwrap_err(),
+            Error::TooLarge
+        );
+    }
+    let exact = fixture
+        .send("https://peer.test/exact", get())
+        .await
+        .unwrap();
+    assert_eq!(exact.body().len(), MAX_BODY);
+    assert!(!exact.headers().contains_key(header::CONTENT_ENCODING));
+    assert_eq!(
+        fixture
+            .send("https://peer.test/unknown", get())
+            .await
+            .unwrap_err(),
+        Error::Encoding
+    );
+}
+
+#[tokio::test]
+async fn slow_peer_leaves_capacity_and_releases_slot_on_timeout() {
+    let mut fixture = Fixture::start().await;
+    fixture.transport.deadline = Duration::from_secs(1);
+    let stalled = fixture.send("https://peer.test/stall", get());
+    let check = async {
+        fixture.log.stalled.notified().await;
+        assert_eq!(
+            fixture
+                .send("https://peer.test.:443/", get())
+                .await
+                .unwrap_err(),
+            Error::Busy
+        );
+        fixture.send("https://next.test/", get()).await.unwrap();
+        let active = &fixture.transport.active;
+        let _slots: Vec<_> = (1..MAX_ACTIVE)
+            .map(|i| Slot::reserve(active, &format!("{i}.test"), 443).unwrap())
+            .collect();
+        assert_eq!(
+            fixture.send("https://next.test/", get()).await.unwrap_err(),
+            Error::Busy
+        );
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(stalled, check)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap_err(), Error::Timeout);
+    fixture.send("https://peer.test/", get()).await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_lookup_holds_capacity_until_blocking_work_finishes() {
+    let mut fixture = Fixture::start().await;
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = Mutex::new(wait);
+    let started = Arc::new(Notify::new());
+    let signal = started.clone();
+    fixture.transport.resolve = Arc::new(move |_| {
+        signal.notify_one();
+        let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        Ok(vec![PUBLIC.parse().unwrap()])
+    });
+    tokio::select! {
+        _ = started.notified() => {}
+        _ = fixture.send("https://peer.test/", get()) => panic!("lookup never started"),
+    }
+    assert_eq!(
+        fixture.send("https://peer.test/", get()).await.unwrap_err(),
+        Error::Busy
+    );
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !fixture.transport.active.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(fixture.log.dials.lock().unwrap().is_empty());
+}
