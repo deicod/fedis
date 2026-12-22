@@ -201,9 +201,7 @@ async fn change(
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires local Docker with postgres:19"]
-async fn serialized_membership_changes() {
+async fn team() -> (Cluster, PgConnection, PgConnection, PgConnection) {
     let cluster = Cluster::start(19);
     let mut admin = connect(&cluster.primary()).await.unwrap();
     sqlx::raw_sql(
@@ -219,8 +217,8 @@ async fn serialized_membership_changes() {
         .await
         .unwrap();
     let options = cluster.primary().username("fedis_runtime");
-    let mut a = connect(&options).await.unwrap();
-    let mut b = connect(&options).await.unwrap();
+    let a = connect(&options).await.unwrap();
+    let b = connect(&options).await.unwrap();
     sqlx::raw_sql(
         "INSERT INTO fedis.account_ids VALUES (65536,'https://one.test/users/team');
          INSERT INTO fedis.accounts VALUES (65536,'local','team');
@@ -234,6 +232,13 @@ async fn serialized_membership_changes() {
             (decode(repeat('03',32),'hex'),2,clock_timestamp());"
     ).execute(&mut admin).await.unwrap();
 
+    (cluster, admin, a, b)
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
+async fn serialized_membership_changes() {
+    let (_cluster, mut admin, mut a, mut b) = team().await;
     assert!(
         sqlx::query("INSERT INTO fedis.owner_proofs VALUES ($1,1,now())")
             .bind(vec![0u8; 32])
@@ -331,4 +336,130 @@ async fn serialized_membership_changes() {
             .unwrap()
     );
     assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS (SELECT FROM fedis.membership_history WHERE membership_id=$1 AND new_role IS NULL AND actor_user_id<>user_id)").bind(removed).fetch_one(&mut admin).await.unwrap());
+}
+
+async fn invite(db: &mut PgConnection, proof: u8, role: &str) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT fedis.invite_member($1,65536,3,$2)")
+        .bind(vec![proof; 32])
+        .bind(role)
+        .fetch_one(db)
+        .await
+}
+
+async fn accept(db: &mut PgConnection, person: i64, id: i64) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT fedis.accept_invitation($1,$2)")
+        .bind(person)
+        .bind(id)
+        .fetch_one(db)
+        .await
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
+async fn single_use_team_invitations() {
+    let (_cluster, mut admin, mut a, mut b) = team().await;
+    sqlx::raw_sql(
+        "INSERT INTO fedis.users(email) VALUES ('c@one.test');
+         INSERT INTO fedis.owner_proofs
+         SELECT decode(repeat('0'||n,32),'hex'),1,clock_timestamp() FROM generate_series(4,8) n;",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    assert!(
+        sqlx::query("SELECT * FROM fedis.team_invitations")
+            .execute(&mut a)
+            .await
+            .is_err()
+    );
+    assert!(invite(&mut a, 1, "editor").await.is_err());
+    sqlx::query("UPDATE fedis.users SET state='active' WHERE id=3")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    for (proof, role) in [(1, "owner"), (2, "editor"), (3, "manager")] {
+        assert!(invite(&mut a, proof, role).await.is_err());
+    }
+
+    let expired = invite(&mut a, 1, "editor").await.unwrap();
+    assert!(sqlx::query_scalar::<_,bool>(
+        "SELECT expires_at BETWEEN now()+interval '23 hours 59 minutes' AND now()+interval '24 hours'
+         FROM fedis.invitation_inbox(3)"
+    ).fetch_one(&mut a).await.unwrap());
+    sqlx::query("UPDATE fedis.team_invitations SET expires_at=now()")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert!(accept(&mut b, 3, expired).await.is_err());
+    assert!(invite(&mut a, 1, "manager").await.is_err());
+    let denied = invite(&mut a, 4, "editor").await.unwrap();
+    sqlx::query("INSERT INTO fedis.membership_permissions VALUES (1,'invite',false)")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert!(invite(&mut a, 5, "editor").await.is_err());
+    sqlx::query("DELETE FROM fedis.membership_permissions WHERE membership_id=1")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert!(accept(&mut b, 3, denied).await.is_err());
+
+    let disabled = invite(&mut a, 5, "editor").await.unwrap();
+    sqlx::query("UPDATE fedis.users SET state='disabled' WHERE id=3")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert!(accept(&mut b, 3, disabled).await.is_err());
+    sqlx::query("UPDATE fedis.users SET state='active' WHERE id=3")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+
+    let revoked = invite(&mut a, 6, "manager").await.unwrap();
+    change(&mut a, 7, 2, "transfer").await.unwrap();
+    assert!(accept(&mut b, 3, revoked).await.is_err());
+    sqlx::query("INSERT INTO fedis.owner_proofs VALUES ($1,2,now())")
+        .bind(vec![9u8; 32])
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let valid = invite(&mut a, 9, "manager").await.unwrap();
+    assert!(accept(&mut b, 1, valid).await.is_err());
+    assert!(
+        sqlx::query("SELECT * FROM fedis.invitation_inbox(1)")
+            .fetch_optional(&mut b)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(profiles(&mut b, 3).await.is_empty());
+
+    let (left, right) = tokio::join!(accept(&mut a, 3, valid), accept(&mut b, 3, valid));
+    assert_ne!(left.is_ok(), right.is_ok());
+    let membership = left.or(right).unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT actor_user_id=2 AND actor_membership_id=2 AND user_id=3
+         AND old_role IS NULL AND new_role='manager'
+         FROM fedis.membership_history WHERE membership_id=$1"
+        )
+        .bind(membership)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap()
+    );
+    assert!(
+        allows(&mut a, 3, membership, 65536, "edit_profile")
+            .await
+            .unwrap()
+    );
+    assert_eq!(profiles(&mut b, 3).await.len(), 1);
+    assert!(accept(&mut b, 3, valid).await.is_err());
+    assert!(
+        sqlx::query("SELECT * FROM fedis.team_invitations")
+            .fetch_optional(&mut admin)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
