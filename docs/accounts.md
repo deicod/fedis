@@ -169,7 +169,22 @@ initiator to manager. An active owner must remain. Owners with explicit
 denials need another owner to change their role, since clearing their own
 exceptions could elevate their access. Each changed membership gets a
 private `membership_history` entry. Role changes discard outstanding proofs
-and overrides. Grant invalidation follows in M3-16.
+and overrides. [Migration 0022](../migrations/0022_revocation.sql) revokes
+that membership's pending codes and user tokens on role and override changes.
+Override edits lock the membership before deleting grants. Removal cascades
+through foreign keys. A request that read its authorization before commit
+may finish. Subsequent requests read the new state on the primary.
+
+### Disabling a login
+
+Call `database::accounts::disable` on a dedicated operator connection at
+Read Committed. `fedis.disable_user(user_id)` locks a pending or active
+login, including a sole owner. It clears sessions, pending proofs, staged
+factors, invitations in both directions, codes and user grants across
+all profiles. It records the database login, user ID, previous state and
+time in private `fedis.disablement_history` in the same transaction.
+Memberships and enrolled factors remain in place. Reactivation and
+succession are outside M3.
 
 ### Team invitations
 

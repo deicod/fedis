@@ -259,18 +259,7 @@ async fn drain_during_request(cluster: &Cluster, server: Server, admin: &mut sql
         .await
         .unwrap();
     let pending = std::thread::spawn(|| probe("/api/v2/instance", 200));
-    let deadline = Instant::now() + LIMIT;
-    while !sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (SELECT FROM pg_stat_activity
-         WHERE usename = 'fedis_runtime' AND wait_event_type = 'Lock')",
-    )
-    .fetch_one(&mut monitor)
-    .await
-    .unwrap()
-    {
-        assert!(Instant::now() < deadline, "request never blocked");
-        sleep(Duration::from_millis(5));
-    }
+    wait_for_runtime_lock(&mut monitor).await;
     let start = server.terminate();
     // The listener must close while the existing request is still in flight.
     while TcpStream::connect(HTTP).is_ok() {
@@ -280,6 +269,21 @@ async fn drain_during_request(cluster: &Cluster, server: Server, admin: &mut sql
     sqlx::query("COMMIT").execute(&mut *admin).await.unwrap();
     pending.join().unwrap();
     server.assert_drained(start, admin).await;
+}
+
+async fn wait_for_runtime_lock(monitor: &mut sqlx::PgConnection) {
+    let deadline = Instant::now() + LIMIT;
+    while !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT FROM pg_stat_activity
+         WHERE usename = 'fedis_runtime' AND wait_event_type = 'Lock')",
+    )
+    .fetch_one(&mut *monitor)
+    .await
+    .unwrap()
+    {
+        assert!(Instant::now() < deadline, "request never blocked");
+        sleep(Duration::from_millis(5));
+    }
 }
 
 async fn provision(cluster: &Cluster) -> sqlx::PgConnection {
@@ -1187,6 +1191,63 @@ async fn authorization_tabs() {
     let pat_grant: serde_json::Value =
         serde_json::from_str(pat_response.split_once("\r\n\r\n").unwrap().1).unwrap();
     let pat_token = pat_grant["access_token"].as_str().unwrap();
+
+    let issue_device = || {
+        let response = send(&exchange(&approve_again()));
+        let grant: serde_json::Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        grant["access_token"].as_str().unwrap().to_owned()
+    };
+    let device = issue_device();
+    for (client, password, expected) in [
+        (&b, other_secret, 200),
+        (&a, secret, 401),
+        (&a, secret, 401),
+    ] {
+        let response = post(
+            "/oauth/revoke",
+            "application/x-www-form-urlencoded",
+            &format!("client_id={client}&client_secret={password}&token={device}"),
+        );
+        assert!(response.starts_with("HTTP/1.1 200"));
+        verify("GET", account, &device, expected);
+        verify("GET", account, token, 200);
+    }
+
+    // A concurrent read may see the pre-commit state. Exchange must wait
+    // for the permission edit and cannot issue a surviving grant.
+    let mut monitor = connect(&cluster.primary()).await.unwrap();
+    let pending = exchange(&approve_again());
+    sqlx::query("BEGIN").execute(&mut admin).await.unwrap();
+    sqlx::query("INSERT INTO fedis.membership_permissions VALUES ($1,'edit_profile',false)")
+        .bind(member)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let waiting = tokio::task::spawn_blocking(move || {
+        post(
+            "/oauth/token",
+            "application/x-www-form-urlencoded",
+            &pending,
+        )
+    });
+    wait_for_runtime_lock(&mut monitor).await;
+    verify("GET", account, token, 200);
+    sqlx::query("COMMIT").execute(&mut admin).await.unwrap();
+    assert!(waiting.await.unwrap().contains("invalid_grant"));
+    verify("GET", account, token, 401);
+    verify("GET", account, pat_token, 200);
+
+    let role_device = issue_device();
+    let before_change = exchange(&approve_again());
+    sqlx::query("UPDATE fedis.account_memberships SET role='manager' WHERE id=$1")
+        .bind(member)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    invalid(&before_change);
+    verify("GET", account, &role_device, 401);
+    let removed_device = issue_device();
     let stale = exchange(&approve_again());
     let (_, removed) = authorize(&format!("{base}{pkce}"), &live, 200);
     let removed = removed["interaction"].as_str().unwrap();
@@ -1197,7 +1258,7 @@ async fn authorization_tabs() {
         .await
         .unwrap();
     invalid(&stale);
-    verify("GET", account, token, 401);
+    verify("GET", account, &removed_device, 401);
     assert!(decide(removed, &approval).starts_with("HTTP/1.1 403"));
     let denied = decide(removed, &format!("csrf={csrf}&decision=deny"));
     assert!(denied.contains("location: https://a.test/end?error=access_denied\r\n"));
@@ -1222,12 +1283,18 @@ async fn authorization_tabs() {
         verify("GET", info, pat_token, 200)["sub"],
         "https://one.test/users/pat"
     );
-    sqlx::query("UPDATE fedis.users SET state='disabled' WHERE id=$1")
+    sqlx::query("SELECT fedis.disable_user($1)")
         .bind(user)
         .execute(&mut admin)
         .await
         .unwrap();
     verify("GET", info, pat_token, 401);
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT NOT EXISTS (SELECT FROM fedis.user_tokens)")
+            .fetch_one(&mut admin)
+            .await
+            .unwrap()
+    );
     let (fresh, _) = authorize(&other, "", 200);
     for _ in 1..16 {
         authorize(&other, &fresh, 200);

@@ -40,3 +40,13 @@ pub async fn reissue(
         .map_err(|_| "handoff unavailable")?;
     Ok(Provisioned { user_id, handoff })
 }
+
+/// Disable a login across all profiles using a dedicated operator connection.
+pub async fn disable(operator: &mut PgConnection, user_id: i64) -> Result<(), &'static str> {
+    sqlx::query("SELECT fedis.disable_user($1)")
+        .bind(user_id)
+        .execute(operator)
+        .await
+        .map_err(|_| "login disablement failed")?;
+    Ok(())
+}

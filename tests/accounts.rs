@@ -2,7 +2,11 @@
 #[allow(dead_code)]
 mod support;
 
-use fedis::database::{accounts::provision, connect, migrate, permissions::allows};
+use fedis::database::{
+    accounts::{disable, provision},
+    connect, migrate,
+    permissions::allows,
+};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use support::Cluster;
@@ -183,6 +187,79 @@ async fn provisioning_and_shared_profiles() {
         !allows(&mut runtime, alex.user_id, first, project, "edit_profile")
             .await
             .unwrap()
+    );
+    // Pending logins can be locked before enrollment too.
+    assert!(disable(&mut runtime, sam.user_id).await.is_err());
+    disable(&mut op, sam.user_id).await.unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT state='disabled' AND handoff_digest IS NULL FROM fedis.users WHERE id=$1"
+        )
+        .bind(sam.user_id)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap()
+    );
+
+    sqlx::raw_sql(
+        "UPDATE fedis.users SET recovery_codes=ARRAY[sha256('code')], staged_password='staged',
+            staged_totp='seed' WHERE email='alex@one.test';
+         INSERT INTO fedis.owner_proofs SELECT sha256('proof'),membership_id,now()
+            FROM fedis.provisioning_history WHERE user_id=(SELECT id FROM fedis.users WHERE email='alex@one.test');
+         INSERT INTO fedis.team_invitations(inviter, recipient, account_id, role, expires_at)
+            SELECT membership_id,(SELECT id FROM fedis.users WHERE email='jo@one.test'),
+                account_id,'editor',now()+interval '1 hour' FROM fedis.provisioning_history
+            WHERE user_id=(SELECT id FROM fedis.users WHERE email='alex@one.test');
+         SELECT fedis.start_session(sha256('login'));
+         SELECT fedis.start_session(sha256('recovery'));"
+    ).execute(&mut admin).await.unwrap();
+
+    let mut login = connect(&cluster.primary().username("fedis_runtime"))
+        .await
+        .unwrap();
+    let issue = "SELECT fedis.send_recovery(sha256('recovery'),'alex@one.test',sha256('link'))";
+    let sign_in =
+        "SELECT owner_id FROM fedis.use_session(sha256('login'),sha256('live'),$1,'passkey')";
+    let (link, session, locked) = tokio::join!(
+        sqlx::query_scalar::<_, bool>(issue).fetch_one(&mut runtime),
+        sqlx::query_scalar::<_, i64>(sign_in)
+            .bind(alex.user_id)
+            .fetch_optional(&mut login),
+        disable(&mut op, alex.user_id)
+    );
+    link.unwrap();
+    session.unwrap();
+    locked.unwrap();
+    assert!(
+        !sqlx::query_scalar::<_, bool>(issue)
+            .fetch_one(&mut runtime)
+            .await
+            .unwrap()
+    );
+    assert!(
+        sqlx::query(sign_in)
+            .bind(alex.user_id)
+            .fetch_optional(&mut login)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(profiles(&mut runtime, alex.user_id).await.is_empty());
+    assert_eq!(profiles(&mut runtime, jo.user_id).await, theirs);
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT h.login='tester' AND h.previous_state='active' AND u.state='disabled'
+            AND cardinality(u.recovery_codes)=0 AND u.recovery_link IS NULL
+            AND u.staged_password IS NULL AND u.staged_totp IS NULL
+            AND NOT EXISTS (SELECT FROM fedis.browser_sessions WHERE user_id=u.id)
+            AND NOT EXISTS (SELECT FROM fedis.owner_proofs)
+            AND NOT EXISTS (SELECT FROM fedis.team_invitations)
+         FROM fedis.disablement_history h JOIN fedis.users u ON u.id=h.user_id WHERE u.id=$1"
+        )
+        .bind(alex.user_id)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap()
     );
 }
 
