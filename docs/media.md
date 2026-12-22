@@ -102,7 +102,23 @@ as PNG. Preserve full dimensions after orientation and fit a preview within
 compare pixels. The parent checks framing, dimensions and chunk types and
 requires successful exit before returning both files (17 MiB total including
 framing). Treat invalid input separately from capacity, sandbox and process
-failures. Storage, lease checks and publication follow in M7-12.
+failures. Use the same private
+`FEDIS_MEDIA_ROOT` for `serve` and `worker`. Only configured x86-64 Linux
+processes claim image work.
+
+After writing both PNGs, migration 0068 checks the leased job, live draft,
+version and source key in the completion transaction. A changed input
+reschedules the job. Storage and processor availability failures retry
+after 30 seconds. Invalid images and normalized files exceeding the local
+quota fail permanently. A committed result releases staged inputs. Cleanup
+after crashes or uncertain commits awaits reconciliation in M7-18.
+Still images use generated previews. Custom audio and video thumbnails
+remain future work.
+
+Poll with the uploading membership's current upload permission and
+`write:media` or `write`. Ready responses use versioned paths
+`/media/{id}/{version}/full` and `/media/{id}/{version}/preview`.
+Serving those files is M7-16.
 
 ## Mastodon client contract
 

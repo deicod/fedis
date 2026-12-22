@@ -37,11 +37,14 @@ pub(super) struct Service {
     slots: Arc<Semaphore>,
 }
 
+pub(crate) fn configured_store() -> io::Result<Option<Arc<Store>>> {
+    std::env::var_os("FEDIS_MEDIA_ROOT")
+        .map(|path| Store::open(path.as_ref()).map(Arc::new))
+        .transpose()
+}
 impl Service {
     pub fn configured() -> io::Result<Self> {
-        let store = std::env::var_os("FEDIS_MEDIA_ROOT")
-            .map(|path| Store::open(path.as_ref()).map(Arc::new))
-            .transpose()?;
+        let store = configured_store()?;
         Ok(Self {
             store,
             slots: Arc::new(Semaphore::new(4)),
@@ -342,4 +345,62 @@ impl Read for FieldReader<'_, '_, '_> {
         out[..count].copy_from_slice(&self.chunk.split_to(count));
         Ok(count)
     }
+}
+
+type StatusRow = (
+    String,
+    i64,
+    Option<String>,
+    Option<f64>,
+    Option<f64>,
+    Option<i32>,
+    Option<i32>,
+    Option<i32>,
+    Option<i32>,
+);
+
+pub(super) async fn poll(
+    State(instance): State<Instance>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let profile = verification::profile(&instance, headers, &["write", "write:media"]).await?;
+    let id = id.parse::<i64>().map_err(|_| error(Status::NOT_FOUND))?;
+    let (state, version, description, x, y, w, h, pw, ph): StatusRow =
+        sqlx::query_as("SELECT * FROM fedis.poll_media($1,$2)")
+            .bind(profile.digest.as_slice())
+            .bind(id)
+            .fetch_optional(&mut *connection(&instance).await.map_err(error)?)
+            .await
+            .map_err(|e| error(database_error(e)))?
+            .ok_or_else(|| error(Status::NOT_FOUND))?;
+    let mut meta = x
+        .zip(y)
+        .map(|(x, y)| json!({"focus":{"x":x,"y":y}}))
+        .unwrap_or_default();
+    let base = format!("https://{}/media/{id}/{version}", instance.domain);
+    let (status, kind, url, preview) = match state.as_str() {
+        "processing" => (Status::PARTIAL_CONTENT, "unknown", None, None),
+        "ready" => {
+            meta["original"] = json!({"width":w,"height":h});
+            meta["small"] = json!({"width":pw,"height":ph});
+            (
+                Status::OK,
+                "image",
+                Some(format!("{base}/full")),
+                Some(format!("{base}/preview")),
+            )
+        }
+        _ => return Err(error(INVALID)),
+    };
+    Ok((
+        status,
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(json!({
+            "id":id.to_string(),"type":kind,"url":url,"preview_url":preview,
+            "remote_url":null,"preview_remote_url":null,"text_url":null,
+            "meta":meta,"description":description,"blurhash":null
+        })),
+    )
+        .into_response())
 }

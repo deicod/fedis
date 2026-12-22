@@ -1,3 +1,5 @@
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod media;
 use sqlx::{Connection, PgPool, Postgres, Transaction};
 
 /// Schedule work once while pending. The caller commits the work record and
@@ -222,7 +224,13 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
     slots: usize,
     handle: impl Fn(i64) -> F,
 ) -> Result<(), &'static str> {
-    let mut queues = ["expand", "home", "worker_test"];
+    let mut queues = Vec::from(["expand", "home", "worker_test"]);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let media_store = crate::uploads::configured_store().map_err(|_| "invalid media root")?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if media_store.is_some() {
+        queues.push("media");
+    }
     let mut active = JoinSet::new();
     let mut delay = 100u64;
     while !*shutdown.borrow() && shutdown.has_changed().is_ok() {
@@ -265,7 +273,18 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
                     let pool = pool.clone();
                     let domain = domain.clone();
                     let work = (kind == "worker_test").then(|| handle(job.work_id));
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    let store = media_store.clone();
                     active.spawn(async move {
+                        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                        if kind == "media"
+                            && let Some(store) = store
+                        {
+                            if media::run(job, &pool, &domain, store).await.is_err() {
+                                eprintln!("media job failed");
+                            }
+                            return;
+                        }
                         if let Some(work) = work {
                             work.await;
                         }
