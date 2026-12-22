@@ -6877,3 +6877,104 @@ async fn local_reports() -> Result<(), sqlx::Error> {
     submit(5, account, 403);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn review_report() -> Result<(), sqlx::Error> {
+    use status_http::{mutate, read, send};
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, [alice, bob, carol]) = local_accounts().await;
+    defer_home(&mut db).await;
+    grant(&mut db, alice, 1, "write").await;
+    grant(&mut db, bob, 2, "write").await;
+    grant(&mut db, carol, 3, "read").await;
+    let post = send(
+        "/api/v1/statuses",
+        1,
+        &format!("status=private&visibility=direct&recipient_ids[]={bob}"),
+        "post",
+    );
+    let id = post["id"].as_str().unwrap();
+    let report = send(
+        "/api/v1/reports",
+        2,
+        &format!("account_id={alice}&status_ids[]={id}&comment=reason"),
+        "case",
+    );
+    let path = format!("/api/v1/admin/reports/{}", report["id"].as_str().unwrap());
+    sqlx::query("UPDATE fedis.oauth_applications SET scopes=scopes||ARRAY['admin:read:reports','admin:write']").execute(&mut db).await?;
+    sqlx::query("SELECT fedis.set_staff(user_id,id,ARRAY['read_report','assign_report','resolve_report'],array_fill($1::text,ARRAY[3]))
+        FROM fedis.account_memberships WHERE account_id IN ($2,$3)").bind(alice.to_string()).bind(bob).bind(carol).execute(&mut db).await?;
+    grant(&mut db, carol, 4, "admin:read:reports").await;
+    grant(&mut db, carol, 5, "admin:write").await;
+    grant(&mut db, bob, 6, "admin:write").await;
+    grant(&mut db, alice, 7, "admin:read:reports").await;
+    let get = |suffix: &str, key: u8, status: u16| {
+        let mut socket = TcpStream::connect(HTTP).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(socket,"GET {path}{suffix} HTTP/1.1\r\nHost: one.test\r\nAuthorization: Bearer {key:064x}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("cache-control: no-store"));
+        serde_json::from_str::<serde_json::Value>(body).unwrap()
+    };
+    let evidence = format!("/evidence/{id}");
+    get(&evidence, 5, 403);
+    get(&evidence, 7, 404);
+    get("/evidence/999999", 4, 404);
+    let case = get("", 4, 200);
+    assert_eq!(case["comment"], "reason");
+    for key in ["reporter", "membership_id", "assigned_to", "evidence"] {
+        assert!(case.get(key).is_none());
+    }
+    read(id, 3, 404);
+    mutate("DELETE", id, 1, "", &[200]);
+    assert_eq!(
+        get(&evidence, 4, 200)["evidence"]["content"],
+        "<p>private</p>"
+    );
+    read(id, 3, 404);
+    let change = |op: &str, key: u8, revision: i32| {
+        let response = post_with_headers(
+            &format!("{path}/{op}"),
+            "application/json",
+            "",
+            &format!("Authorization: Bearer {key:064x}\r\nX-Report-Revision: {revision}\r\n"),
+        );
+        assert!(!response.contains("reason"));
+        response[9..12].parse::<u16>().unwrap()
+    };
+    assert_eq!(change("assign_to_self", 5, 1), 200);
+    assert_eq!(get("", 4, 200)["assigned_to_self"], true);
+    assert_eq!(change("unassign", 5, 2), 200);
+    std::thread::scope(|s| {
+        let first = s.spawn(|| change("resolve", 5, 3));
+        let second = change("resolve", 6, 3);
+        let mut codes = [first.join().unwrap(), second];
+        codes.sort();
+        assert_eq!(codes, [200, 409]);
+    });
+    sqlx::query("UPDATE fedis.accounts SET suspended=true WHERE id=$1")
+        .bind(alice)
+        .execute(&mut db)
+        .await?;
+    sqlx::query("REVOKE INSERT ON fedis.audit_events FROM fedis_migrator")
+        .execute(&mut db)
+        .await?;
+    assert_eq!(change("reopen", 5, 4), 503);
+    get(&evidence, 4, 503);
+    sqlx::query("GRANT INSERT ON fedis.audit_events TO fedis_migrator")
+        .execute(&mut db)
+        .await?;
+    assert_eq!(change("reopen", 5, 4), 200);
+    assert_eq!(change("resolve", 5, 3), 409);
+    assert_eq!(get("", 4, 200)["action_taken"], false);
+    assert!(sqlx::query_scalar::<_,bool>("SELECT suspended AND hold_until='infinity' FROM fedis.accounts a JOIN fedis.reports r ON r.target=a.id").fetch_one(&mut db).await?);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM fedis.audit_events WHERE case_id IS NOT NULL AND action IN ('resolve','reopen','read_evidence')").fetch_one(&mut db).await?,3);
+    Ok(())
+}

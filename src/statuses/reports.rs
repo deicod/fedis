@@ -113,3 +113,101 @@ pub(crate) async fn create(
         .await
         .map_err(|_| unavailable())?
 }
+
+use axum::extract::Path;
+
+pub(crate) async fn show(
+    State(instance): State<Instance>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    review(instance, headers, &id, "read_report", None).await
+}
+
+pub(crate) async fn evidence(
+    State(instance): State<Instance>,
+    Path((id, post)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let post = status_id(&post).ok_or_else(|| error(StatusCode::NOT_FOUND))?;
+    review(instance, headers, &id, "read_evidence", Some(post)).await
+}
+
+pub(crate) async fn change(
+    State(instance): State<Instance>,
+    Path((id, command)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    if !matches!(
+        command.as_str(),
+        "assign_to_self" | "unassign" | "resolve" | "reopen"
+    ) {
+        return Err(error(StatusCode::NOT_FOUND));
+    }
+    review(instance, headers, &id, &command, None).await
+}
+
+async fn review(
+    instance: Instance,
+    headers: HeaderMap,
+    id: &str,
+    command: &str,
+    post: Option<i64>,
+) -> Result<Response, Response> {
+    let id = status_id(id).ok_or_else(|| error(StatusCode::NOT_FOUND))?;
+    let mut revisions = headers.get_all("x-report-revision").iter();
+    let expected = match revisions.next() {
+        Some(value) => Some(
+            value
+                .to_str()
+                .ok()
+                .and_then(status_id)
+                .filter(|_| revisions.next().is_none())
+                .ok_or_else(|| error(StatusCode::BAD_REQUEST))?,
+        ),
+        None => None,
+    };
+    let scopes = if matches!(command, "read_report" | "read_evidence") {
+        ["admin:read", "admin:read:reports"]
+    } else {
+        ["admin:write", "admin:write:reports"]
+    };
+    let profile = verification::profile(&instance, headers, &scopes).await?;
+    let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
+    let operation = async {
+        let mut tx = instance.pool.begin().await.map_err(|_| unavailable())?;
+        crate::database::check_session(&mut tx, &instance.domain)
+            .await
+            .map_err(|_| unavailable())?;
+        let (code, payload): (i32, Option<String>) =
+            sqlx::query_as("SELECT * FROM fedis.review_report($1,$2,$3,$4,$5)")
+                .bind(profile.digest.as_slice())
+                .bind(id)
+                .bind(command)
+                .bind(expected)
+                .bind(post)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| unavailable())?;
+        match code {
+            200 => {
+                let body = payload.ok_or_else(unavailable)?;
+                tx.commit().await.map_err(|_| unavailable())?;
+                Ok((
+                    [
+                        (header::CACHE_CONTROL, "no-store"),
+                        (header::CONTENT_TYPE, "application/json"),
+                    ],
+                    body,
+                )
+                    .into_response())
+            }
+            404 => Err(error(StatusCode::NOT_FOUND)),
+            409 => Err(error(StatusCode::CONFLICT)),
+            _ => Err(unavailable()),
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), operation)
+        .await
+        .map_err(|_| unavailable())?
+}
