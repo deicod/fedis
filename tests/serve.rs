@@ -894,7 +894,7 @@ fn metadata() -> serde_json::Value {
             "token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"],
             "code_challenge_methods_supported":["S256"],
             "prompt_values_supported":["login"],
-            "scopes_supported":["read","read:accounts","read:statuses","profile","write:statuses","write:follows","write:blocks","write:media","write","follow"]
+            "scopes_supported":["read","read:accounts","read:statuses","read:search","profile","write:statuses","write:follows","write:blocks","write:media","write","follow"]
         })
     );
     data
@@ -1479,7 +1479,7 @@ async fn local_accounts() -> (Cluster, Server, sqlx::PgConnection, [i64; 3]) {
     let _server = serving(&cluster.address(5432), "one.test");
     register(
         "application/json",
-        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read read:accounts read:statuses write follow write:follows write:blocks write:media write:statuses"}"#,
+        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read read:accounts read:statuses read:search write follow write:follows write:blocks write:media write:statuses"}"#,
         200,
     );
     let mut ids = vec![];
@@ -5677,5 +5677,111 @@ async fn directory_search() -> Result<(), sqlx::Error> {
     assert_eq!(search("bob&limit=1", 3, 200)[0]["username"], "alice");
     assert!(tags(Some(3), false, 0).await?.is_empty());
     assert_eq!(tags(None, false, 0).await?, ["cafés"]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn combined_search() -> Result<(), sqlx::Error> {
+    use serde_json::json;
+    use status_http::send;
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, _]) = local_accounts().await;
+    grant(&mut admin, bob, 1, "write").await;
+    grant(&mut admin, alice, 2, "read:search").await;
+    grant(&mut admin, alice, 3, "read:accounts").await;
+    grant(&mut admin, bob, 4, "read").await;
+    sqlx::query("UPDATE fedis.accounts SET indexable=true WHERE username='bob'")
+        .execute(&mut admin)
+        .await?;
+    let search = |q: &str, key, code| feed(&format!("/api/v2/search?q={q}"), key, code).1;
+    search("bob&offset=0", 0, 401);
+    search("bob&resolve=true", 0, 401);
+    search("bob", 3, 403);
+    search("bob", 99, 401);
+    search("bob&type=unknown", 2, 400);
+    search("bob&limit=0", 2, 400);
+    search("bob&offset=1001", 2, 400);
+    search("bob&type=statuses&q=bob", 2, 400);
+    feed("/api/v1/accounts/search?q=bob", 2, 403);
+    let mut ids = vec![];
+    for (key, text) in [
+        ("older", "Häuser 東京駅 🌍 foo-bar #Bob"),
+        ("newer", "Häuser 東京 🌍 foo-bar #Bob"),
+    ] {
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("status", text)
+            .append_pair("visibility", "public")
+            .finish();
+        ids.push(send("/api/v1/statuses", 1, &body, key)["id"].clone());
+    }
+    let anon = search("bob", 0, 200);
+    assert_eq!(anon["accounts"][0]["id"], bob.to_string());
+    assert_eq!(anon["hashtags"][0]["name"], "bob");
+    assert_eq!(anon["statuses"], json!([]));
+    let results = |q: &str| {
+        search(q, 2, 200)["statuses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].clone())
+            .collect::<Vec<_>>()
+    };
+    for (query, expected) in [
+        ("Häuser", vec![ids[1].clone(), ids[0].clone()]),
+        ("Haus", vec![]),
+        ("Hauser", vec![]),
+        ("東京", vec![ids[1].clone()]),
+        ("🌍", vec![ids[1].clone(), ids[0].clone()]),
+        ("foo-bar", vec![ids[1].clone(), ids[0].clone()]),
+    ] {
+        let q = url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
+        assert_eq!(results(&q), expected, "{query}");
+    }
+    assert_eq!(
+        results("%23Bob+from:bob+-is:reply+in:public&type=statuses&offset=1"),
+        [ids[0].clone()]
+    );
+    assert_eq!(results("foo-bar&offset=1").len(), 2);
+    assert!(results(&format!("foo-bar&account_id={alice}")).is_empty());
+    assert!(results(&format!("foo-bar&max_id={}", ids[0].as_str().unwrap())).is_empty());
+    assert!(results(&format!("foo-bar&min_id={}", ids[1].as_str().unwrap())).is_empty());
+    assert_eq!(
+        search("from:me+in:library", 4, 200)["statuses"][0]["id"],
+        ids[1]
+    );
+    assert_eq!(
+        search("bob&type=hashtags&exclude_unreviewed=true", 2, 200)["hashtags"],
+        json!([])
+    );
+    sqlx::query("INSERT INTO fedis.search_mutes VALUES ($1,$2)")
+        .bind(alice)
+        .bind(bob)
+        .execute(&mut admin)
+        .await?;
+    assert_eq!(
+        search("bob", 2, 200),
+        json!({"collections":[],"accounts":[],"statuses":[],"hashtags":[]})
+    );
+    status_http::read(ids[0].as_str().unwrap(), 2, 403);
+    sqlx::raw_sql("BEGIN; LOCK TABLE fedis.post_search IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut admin)
+        .await?;
+    let readers = [0, 1]
+        .map(|_| std::thread::spawn(|| feed("/api/v2/search?q=foo-bar&type=statuses", 2, 200)));
+    tokio::time::timeout(std::time::Duration::from_millis(550),async{
+        loop{
+            let waiting:i64=sqlx::query_scalar("SELECT count(DISTINCT pid) FROM pg_locks WHERE relation='fedis.post_search'::regclass AND NOT granted").fetch_one(&mut admin).await.unwrap();
+            if waiting==2{break}
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    search("bob", 2, 503);
+    feed("/api/v1/accounts/search?q=bob", 3, 503);
+    status_http::read(ids[0].as_str().unwrap(), 4, 200);
+    sqlx::query("ROLLBACK").execute(&mut admin).await?;
+    for reader in readers {
+        reader.join().unwrap();
+    }
     Ok(())
 }

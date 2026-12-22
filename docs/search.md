@@ -45,8 +45,7 @@ before applying offset and limit, then hydrate through `status_batch` in
 the same statement. Return no total, vectors or reasons for inclusion.
 
 This database entry point matches plain words or allows an empty library
-query. M8-06 still needs to connect typed predicates, request budgets and
-`read:search` to the API. M8-06 must also apply search mutes and domain rules before paging.
+query. The API uses the separate [typed search function](#combined-search-in-m8-06).
 
 ## Storage and changes
 
@@ -139,8 +138,7 @@ C ordering puts the exact prefix first. A missing `tag_reviews` row means
 unreviewed, hidden with `exclude_unreviewed`. A rejection always hides the
 tag. Reviews currently require database administration. Neither query
 includes suspended authors or accounts blocked in either direction.
-Both use the hashtag feed's Unicode fold. M8-06 connects the combined
-response, including tag serialization.
+Both use the hashtag feed's Unicode fold. The combined response includes tag names and URLs.
 
 ### Explicit resolution in M8-05
 
@@ -155,11 +153,24 @@ Actor URLs must match the actor returned by WebFinger.
 for M8-06. A signed GET can identify a Note or Question by exact object URI.
 Only return an existing local copy through `status_batch`, even outside the
 index. Fetching never imports content or confers recipient rights. Unknown
-posts, collections and HTML aliases are unsupported. Status reads still
-require broad `read` until the search scope is wired through the read policy.
+posts, collections and HTML aliases are unsupported. Migration 0081 allows `read:search` for resolved status reads.
 Migration 0080 checks the active user and scopes again after network I/O.
 Administrators can insert reader and subject IDs into `fedis.search_mutes`
 to suppress directory and resolved hits, including accepted quotes.
+
+### Combined search in M8-06
+
+`src/search/api.rs` shares admission with v1. A local request has two
+seconds including pool acquisition and 750 ms per SQL statement.
+Migration 0081 binds typed clauses as JSON to `fedis.status_search`.
+The first required word or phrase narrows public candidates before union.
+Check all clauses, mutes, domain rules and visibility before pagination.
+Private overloads of `visible_posts` and `status_batch` accept the search
+scope without granting access to general status routes. ID bounds exclude
+the entire boundary millisecond using the upper 47 bits, including for
+late imports. No user time zone is stored yet, so dates use UTC.
+There is no embed index, tag history or collection search. The latter
+two arrays are empty. See [the analyzer comparison](compatibility.md#m8-06-status-search).
 
 ## Parsing and cost limits
 
@@ -206,9 +217,7 @@ live public_entry and library flags, terms, published_at, language,
 lowercase fully qualified author_handle and a text array of properties.
 Use media, image, audio, video, poll, link and embed for `has:`, and
 sensitive, reply and quote for `is:`. Missing properties never match.
-The fixture exercises this contract only. Production integration still
-needs permission-safe access to candidate rows and tag relations without
-granting runtime raw table access.
+The fixture exercises this contract only. The production path uses migration 0081 to keep raw tables private.
 
 ## PostgreSQL 19 experiment
 

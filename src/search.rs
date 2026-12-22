@@ -297,6 +297,7 @@ impl Executor {
     }
 }
 
+pub(crate) mod api;
 pub(crate) mod directory;
 mod resolution;
 pub use resolution::Resolver;
