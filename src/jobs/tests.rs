@@ -333,11 +333,14 @@ async fn expand_creates() -> Result<(), sqlx::Error> {
     let first = next().await?.pop().unwrap();
     assert_eq!(first.work_id, event);
     let mut tx = pool.begin().await?;
-    assert_eq!(expand(&first, &mut tx).await?, Some(0));
+    assert_eq!(process_batch("expand", &first, &mut tx).await?, Some(0));
     tx.rollback().await?;
     assert!(
         first
-            .finish(&pool, "one.test", async |tx| expand(&first, tx).await)
+            .finish(&pool, "one.test", async |tx| process_batch(
+                "expand", &first, tx
+            )
+            .await)
             .await?
     );
     sqlx::raw_sql(
@@ -351,7 +354,10 @@ async fn expand_creates() -> Result<(), sqlx::Error> {
     let finish = async || -> Result<(), sqlx::Error> {
         let job = next().await?.pop().unwrap();
         assert!(
-            job.finish(&pool, "one.test", async |tx| expand(&job, tx).await)
+            job.finish(&pool, "one.test", async |tx| process_batch(
+                "expand", &job, tx
+            )
+            .await)
                 .await?
         );
         Ok(())
@@ -412,7 +418,10 @@ async fn expand_creates() -> Result<(), sqlx::Error> {
     .await?;
     assert!(
         !lease
-            .finish(&pool, "one.test", async |tx| expand(&lease, tx).await)
+            .finish(&pool, "one.test", async |tx| process_batch(
+                "expand", &lease, tx
+            )
+            .await)
             .await?
     );
     assert!(routes().bind(stale).fetch_all(&mut admin).await?.is_empty());
@@ -476,7 +485,10 @@ async fn cancel_content() -> Result<(), sqlx::Error> {
     for _ in 0..2 {
         let job = claim(&pool, "one.test", "expand", 1).await?.pop().unwrap();
         assert!(
-            job.finish(&pool, "one.test", async |tx| expand(&job, tx).await)
+            job.finish(&pool, "one.test", async |tx| process_batch(
+                "expand", &job, tx
+            )
+            .await)
                 .await?
         );
     }
@@ -652,5 +664,105 @@ async fn note_addressing_and_grants() -> Result<(), sqlx::Error> {
             assert_eq!(note.is_some(), allowed);
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn home_batches() -> Result<(), sqlx::Error> {
+    let (_cluster, mut admin, pool) = setup().await?;
+    sqlx::raw_sql(
+        "INSERT INTO fedis.account_ids SELECT n,'https://one.test/'||n FROM generate_series(70000,70070) n;
+         INSERT INTO fedis.accounts(id,kind,username,suspended)
+            SELECT n,'local','user'||n,n=70002 FROM generate_series(70000,70070) n;
+         INSERT INTO fedis.users(email,state) VALUES ('a@one.test','active'),('b@one.test','disabled');
+         INSERT INTO fedis.account_memberships(account_id,user_id,role)
+            SELECT n,CASE WHEN n=70003 THEN 2 ELSE 1 END,'owner' FROM generate_series(70000,70070) n;
+         INSERT INTO fedis.local_blocks VALUES (70000,70004),(70005,70000);
+         INSERT INTO fedis.local_follows(follower,followed,active)
+            SELECT n,70000,n<>70001 FROM generate_series(70001,70070) n;"
+    ).execute(&mut admin).await?;
+    let publish = |ms: i64| {
+        sqlx::query(
+            "SELECT fedis.enqueue('home',fedis.record_post_event(fedis.insert_text_post(
+          70000,$1,'text','text','',false,NULL,'followers','{}','{}')))",
+        )
+        .bind(ms)
+    };
+    publish(200).execute(&mut admin).await?;
+    let next = || claim(&pool, "one.test", "home", 1);
+    let first = next().await?.pop().unwrap();
+    let mut tx = pool.begin().await?;
+    assert_eq!(process_batch("home", &first, &mut tx).await?, Some(0));
+    tx.rollback().await?;
+    let counts = || {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT (SELECT count(*) FROM fedis.home_entries),(SELECT count(*) FROM fedis.home_progress)",
+        )
+    };
+    assert_eq!(counts().fetch_one(&mut admin).await?, (0, 0));
+    assert!(
+        first
+            .finish(&pool, "one.test", async |tx| process_batch(
+                "home", &first, tx
+            )
+            .await)
+            .await?
+    );
+    assert_eq!(counts().fetch_one(&mut admin).await?, (60, 1));
+    let drain = async || {
+        while let Some(job) = next().await?.pop() {
+            assert!(
+                job.finish(&pool, "one.test", async |tx| process_batch(
+                    "home", &job, tx
+                )
+                .await)
+                    .await?
+            );
+        }
+        Ok::<_, sqlx::Error>(())
+    };
+    drain().await?;
+    assert_eq!(counts().fetch_one(&mut admin).await?, (65, 0));
+    // Replay the entire event, then deliver an older post after a newer one.
+    sqlx::query("SELECT fedis.enqueue('home',$1)")
+        .bind(first.work_id)
+        .execute(&mut admin)
+        .await?;
+    publish(100).execute(&mut admin).await?;
+    drain().await?;
+    assert_eq!(counts().fetch_one(&mut admin).await?, (130, 0));
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT bool_and(account_id>=70006) FROM fedis.home_entries")
+            .fetch_one(&mut admin)
+            .await?
+    );
+    sqlx::raw_sql(
+        "INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,source_text,content_html,audience)
+         SELECT n,70000,'https://one.test/'||n,'url',now(),now(),'text','text','public'
+         FROM generate_series(80000,80253) n;
+         INSERT INTO fedis.home_entries SELECT 70006,n FROM generate_series(80000,80253) n;"
+    ).execute(&mut admin).await?;
+    publish(300).execute(&mut admin).await?;
+    drain().await?;
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT count(*),min(post_id) FROM fedis.home_entries WHERE account_id=70006"
+        )
+        .fetch_one(&mut admin)
+        .await?,
+        (256, 80001)
+    );
+    // A tombstone removes the same post from both pages, including readers
+    // who have since unfollowed and would be missed by another follower scan.
+    sqlx::raw_sql(
+        "DELETE FROM fedis.local_follows;
+         UPDATE fedis.posts SET deleted_at=now(),version=2,url=NULL,published_at=NULL,
+            received_at=NULL,source_text=NULL,content_html=NULL,spoiler_text=NULL,
+            sensitive=NULL,audience=NULL WHERE id=(SELECT max(id) FROM fedis.posts);
+         SELECT fedis.enqueue('home',fedis.record_post_event(id)) FROM fedis.posts WHERE deleted_at IS NOT NULL;"
+    ).execute(&mut admin).await?;
+    drain().await?;
+    assert_eq!(counts().fetch_one(&mut admin).await?, (130 + 253, 0));
     Ok(())
 }

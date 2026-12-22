@@ -105,15 +105,20 @@ use tokio::{sync::watch, task::JoinSet};
 
 const SLOTS: usize = 4;
 
-async fn expand(
+async fn process_batch(
+    kind: &str,
     job: &Lease,
     tx: &mut Transaction<'_, Postgres>,
 ) -> Result<Option<u16>, sqlx::Error> {
-    let more: bool = sqlx::query_scalar("SELECT fedis.expand_create($1,$2)")
-        .bind(job.id)
-        .bind(job.generation)
-        .fetch_one(&mut **tx)
-        .await?;
+    let more: bool = sqlx::query_scalar(match kind {
+        "expand" => "SELECT fedis.expand_create($1,$2)",
+        "home" => "SELECT fedis.prepare_home($1,$2)",
+        _ => return Ok(None),
+    })
+    .bind(job.id)
+    .bind(job.generation)
+    .fetch_one(&mut **tx)
+    .await?;
     Ok(more.then_some(0))
 }
 
@@ -191,6 +196,7 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
     slots: usize,
     handle: impl Fn(i64) -> F,
 ) -> Result<(), &'static str> {
+    let mut queues = ["expand", "home", "worker_test"];
     let mut active = JoinSet::new();
     let mut delay = 100u64;
     while !*shutdown.borrow() && shutdown.has_changed().is_ok() {
@@ -208,13 +214,16 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
                 .map_err(|_| "worker task failed")?;
             continue;
         }
-        let (kind, jobs) = match claim(&pool, &domain, "expand", free).await {
-            Ok(jobs) if jobs.is_empty() => (
-                "worker_test",
-                claim(&pool, &domain, "worker_test", free).await,
-            ),
-            result => ("expand", result),
-        };
+        let mut kind = queues[0];
+        let mut jobs = claim(&pool, &domain, kind, free).await;
+        for next in &queues[1..] {
+            if !matches!(&jobs, Ok(batch) if batch.is_empty()) {
+                break;
+            }
+            kind = *next;
+            jobs = claim(&pool, &domain, kind, free).await;
+        }
+        queues.rotate_left(1);
         match jobs {
             Ok(jobs) if !jobs.is_empty() => {
                 delay = 100;
@@ -228,11 +237,7 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
                         }
                         if job
                             .finish(&pool, &domain, async |tx| {
-                                if kind == "expand" {
-                                    expand(&job, tx).await
-                                } else {
-                                    Ok(None)
-                                }
+                                process_batch(kind, &job, tx).await
                             })
                             .await
                             .is_err()
