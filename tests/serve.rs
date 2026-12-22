@@ -550,9 +550,18 @@ async fn app_tokens() {
         .unwrap();
     let mut server = serving(&cluster.address(5432), "one.test");
     let app = register(
-        "application/json",
-        r#"{"client_name":"Example","redirect_uris":"https://example.test/cb","scopes":"read write"}"#,
+        "application/x-www-form-urlencoded",
+        "client_name=Example&redirect_uris=https%3A%2F%2Fclient.test%2Fcallback&scopes=read+write",
         200,
+    );
+    assert!(
+        app.as_object().unwrap().len() == 9
+            && app.get("website") == Some(&serde_json::Value::Null)
+            && app["name"] == "Example"
+            && app["scopes"] == serde_json::json!(["read", "write"])
+            && app["redirect_uri"] == "https://client.test/callback"
+            && app["redirect_uris"] == serde_json::json!(["https://client.test/callback"])
+            && app["client_secret_expires_at"] == 0
     );
     let id = app["client_id"].as_str().unwrap();
     let secret = app["client_secret"].as_str().unwrap();
@@ -577,7 +586,8 @@ async fn app_tokens() {
         }
         value
     };
-    request(&form, "", 401);
+    let read = format!("{form}&scope=read");
+    assert!(request(&read, "", 401)["error"] == "invalid_client");
     let enroll = "SELECT fedis.enroll_client($1)";
     sqlx::query(enroll)
         .bind(id)
@@ -627,6 +637,15 @@ async fn app_tokens() {
             401,
         );
     }
+    let check_token = |token: &serde_json::Value, scope: &str| {
+        assert!(
+            token.as_object().unwrap().len() == 4
+                && token["token_type"] == "Bearer"
+                && token["scope"] == scope
+                && token["created_at"].is_i64()
+        );
+    };
+    let expected_app = serde_json::json!({"id":app["id"], "name":"Example", "website": null});
     let mut sensitive = vec![secret.to_string(), encoded.clone()];
     for (body, headers, scope, generation) in [
         (form.clone(), "", "read", 0_i64),
@@ -641,11 +660,7 @@ async fn app_tokens() {
         let bearer = token["access_token"].as_str().unwrap();
         assert!(bearer.len() == 64 && !sensitive.iter().any(|s| s == bearer));
         sensitive.push(bearer.to_string());
-        assert!(
-            token["token_type"] == "Bearer"
-                && token["scope"] == scope
-                && token["created_at"].is_i64()
-        );
+        check_token(&token, scope);
         let stored: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT FROM fedis.app_tokens t WHERE token_digest=$1
              AND application_id=$2 AND grant_generation=$3 AND scopes=$4)",
@@ -659,13 +674,7 @@ async fn app_tokens() {
         .unwrap();
         assert!(stored);
         let auth = format!("Authorization: Bearer {bearer}\r\n");
-        let verified = verify("apps", &auth, 200);
-        assert!(
-            verified
-                == serde_json::json!({
-                    "id":app["id"], "name":"Example", "website": null
-                })
-        );
+        assert!(verify("apps", &auth, 200) == expected_app);
         verify("accounts", &auth, 422);
         verify("apps", &auth.repeat(2), 401);
         sqlx::query("SELECT fedis.withdraw_client($1)")
@@ -704,10 +713,9 @@ async fn app_tokens() {
         .unwrap();
 
     let issue = || {
-        request(&form, "", 200)["access_token"]
-            .as_str()
-            .unwrap()
-            .to_string()
+        let token = request(&read, "", 200);
+        check_token(&token, "read");
+        token["access_token"].as_str().unwrap().to_string()
     };
     let target = issue();
     let sibling = issue();
@@ -731,7 +739,8 @@ async fn app_tokens() {
     };
     let owner = format!("client_id={id}&client_secret={secret}");
     let payload = format!("{owner}&token={target}");
-    verify("apps", &auth, 200);
+    assert!(verify("apps", &auth, 200) == expected_app);
+    verify("accounts", &auth, 422);
     revoke(&owner, "", 400);
     revoke(&format!("{payload}&token={sibling}"), "", 400);
     revoke(&payload.replace(secret, other_secret), "", 401);

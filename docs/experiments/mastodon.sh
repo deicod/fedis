@@ -83,14 +83,21 @@ raise unless meta.fetch('app_registration_endpoint') == 'https://reference.test/
 raise unless meta.fetch('code_challenge_methods_supported') == ['S256']
 puts 'Mastodon 5.0.4, API level 12, OAuth app registration and S256 advertised'
 
-app = api('POST', '/api/v1/apps', form: { client_name: 'Fedis test', scopes: 'read',
+app = api('POST', '/api/v1/apps', form: { client_name: 'Example', scopes: 'read write',
                                         redirect_uris: 'https://client.test/callback' })
+metadata = { 'id' => app.fetch('id'), 'name' => 'Example', 'website' => nil,
+             'scopes' => %w[read write], 'redirect_uri' => 'https://client.test/callback',
+             'redirect_uris' => ['https://client.test/callback'] }
+raise unless app['id'].is_a?(String) && app['client_secret_expires_at'] == 0
+raise unless app.except('client_id', 'client_secret', 'client_secret_expires_at') == metadata
 auth = { client_id: app.fetch('client_id'), client_secret: app.fetch('client_secret') }
 bearer = api('POST', '/oauth/token', form: auth.merge(grant_type: 'client_credentials', scope: 'read'))
+raise unless bearer.keys.sort == %w[access_token created_at scope token_type]
+raise unless bearer.values_at('token_type', 'scope') == ['Bearer', 'read'] && bearer['created_at'].is_a?(Integer)
 token = bearer.fetch('access_token')
 verify = '/api/v1/apps/verify_credentials'
 info = api('GET', verify, token:)
-raise unless info.fetch('id') == app.fetch('id') && !info.key?('client_secret') && !info.key?('client_id')
+raise unless info == metadata
 api('GET', '/api/v1/accounts/verify_credentials', token:, expected: 422)
 2.times do
   raise unless api('POST', '/oauth/revoke', form: auth.merge(token:)) == {}
