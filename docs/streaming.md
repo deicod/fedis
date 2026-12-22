@@ -96,6 +96,33 @@ merges, including events with no payload.
   receiver](https://docs.rs/tokio/latest/tokio/sync/broadcast/index.html),
   close the affected connection and release its subscriptions.
 
+### Home and list routing in M6-10
+
+Pass each reader update to [`live::Router::route`](../src/live/routing.rs)
+in order. Connect with a user token digest and run each returned writer
+in its own task. Closing the writer unregisters the connection. A gap
+closes every local connection. Use the grant and membership indexes for
+known revocations. Writers also poll PostgreSQL every second for changes
+made by another process, including while idle.
+
+[Migration 0056](../migrations/0056_live_views.sql) checks home eligibility
+without waiting for a home entry. It includes public posts from followed
+tags and excludes authors on exclusive lists. List access requires ownership
+and an active follow. The router checks each distinct grant and channel
+serially. Writers recheck before sending, using the current status projection
+and requiring the event revision to match. Superseded revisions are skipped.
+A write already accepted by a transport cannot be recalled.
+
+Allow 16 subscriptions and 32 fixed-size queued references per connection.
+Encode at most one payload at a time and disconnect above 256 KiB or
+after three seconds writing. Disconnect on queue overflow, failed access
+checks or after recording 4,096 distinct delivered subscription/post pairs.
+An invisible post is skipped. A deletion requires a current tombstone,
+a successful write of that post on the same subscription and no current
+block. A new subscription has no delivery history, even on the same socket.
+Refresh REST views on reconnect. These limits are initial bounds pending
+load tests. The router has no wire transport yet.
+
 ## Recovering from a gap
 
 Commit `LISTEN` before reading the initial log position and accepting clients.

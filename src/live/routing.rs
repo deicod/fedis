@@ -1,0 +1,412 @@
+use super::{POLL, Update};
+use sqlx::{Error, PgPool, Row};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, watch},
+    time::timeout,
+};
+
+type Grant = [u8; 32];
+type Channels = HashMap<Channel, u64>;
+const QUEUE: usize = 32;
+const MAX_CHANNELS: usize = 16;
+const MAX_RECEIPTS: usize = 4096;
+const WAIT: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Channel {
+    Home,
+    List(i64),
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Connection(u64);
+
+#[derive(Clone, Copy)]
+struct Ticket {
+    channel: Channel,
+    generation: u64,
+    post: i64,
+    revision: i64,
+    event: &'static str,
+}
+
+pub struct Delivery {
+    pub channel: Channel,
+    pub event: &'static str,
+    pub payload: String,
+}
+
+struct Client {
+    grant: Grant,
+    member: i64,
+    channels: watch::Sender<Channels>,
+    queue: mpsc::Sender<Ticket>,
+    // Include a write in progress so a concurrent delete queues behind
+    // it. The writer still requires successful delivery before disclosure.
+    writing: Option<(u64, i64)>,
+    receipts: HashSet<(u64, i64)>,
+}
+
+#[derive(Default)]
+struct Registry {
+    clients: HashMap<Connection, Client>,
+    grants: HashMap<Grant, HashSet<Connection>>,
+    members: HashMap<i64, HashSet<Connection>>,
+}
+impl Registry {
+    fn close(&mut self, id: Connection) {
+        if let Some(client) = self.clients.remove(&id) {
+            remove(&mut self.grants, client.grant, id);
+            remove(&mut self.members, client.member, id);
+        }
+    }
+}
+fn remove<K: Eq + std::hash::Hash>(
+    index: &mut HashMap<K, HashSet<Connection>>,
+    key: K,
+    id: Connection,
+) {
+    if let Some(set) = index.get_mut(&key) {
+        set.remove(&id);
+        if set.is_empty() {
+            index.remove(&key);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Store {
+    pool: PgPool,
+    domain: String,
+}
+impl Store {
+    async fn view(
+        &self,
+        grant: Grant,
+        channel: Channel,
+        ticket: Option<Ticket>,
+    ) -> Result<sqlx::postgres::PgRow, Error> {
+        timeout(WAIT, async {
+            let mut conn = self.pool.acquire().await?;
+            crate::database::check_session(&mut conn, &self.domain)
+                .await
+                .map_err(|e| Error::Protocol(e.into()))?;
+            sqlx::query("SELECT * FROM fedis.live_view($1,$2,$3,$4)")
+                .bind(grant.as_slice())
+                .bind(match channel {
+                    Channel::Home => None,
+                    Channel::List(id) => Some(id),
+                })
+                .bind(ticket.map(|t| t.post))
+                .bind(ticket.map(|t| t.revision))
+                .fetch_one(&mut *conn)
+                .await
+        })
+        .await
+        .map_err(|_| Error::PoolTimedOut)?
+    }
+}
+
+pub struct Router {
+    store: Store,
+    registry: Arc<Mutex<Registry>>,
+    sequence: u64,
+}
+
+pub struct Writer {
+    id: Connection,
+    registry: std::sync::Weak<Mutex<Registry>>,
+    store: Store,
+    grant: Grant,
+    channels: watch::Receiver<Channels>,
+    queue: mpsc::Receiver<Ticket>,
+}
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if let Some(registry) = self.registry.upgrade() {
+            registry.lock().unwrap().close(self.id);
+        }
+    }
+}
+
+impl Router {
+    pub fn new(pool: PgPool, domain: String) -> Self {
+        Self {
+            store: Store { pool, domain },
+            registry: Default::default(),
+            sequence: 0,
+        }
+    }
+
+    pub async fn connect(&mut self, grant: Grant) -> Result<(Connection, Writer), Error> {
+        let member = self
+            .store
+            .view(grant, Channel::Home, None)
+            .await?
+            .try_get("member")?;
+        self.sequence += 1;
+        let id = Connection(self.sequence);
+        let (queue, rx) = mpsc::channel(QUEUE);
+        let (channels, subscriptions) = watch::channel(Channels::new());
+        let mut registry = self.registry.lock().unwrap();
+        registry.clients.insert(
+            id,
+            Client {
+                grant,
+                member,
+                channels,
+                queue,
+                writing: None,
+                receipts: HashSet::new(),
+            },
+        );
+        registry.members.entry(member).or_default().insert(id);
+        registry.grants.entry(grant).or_default().insert(id);
+        Ok((
+            id,
+            Writer {
+                id,
+                registry: Arc::downgrade(&self.registry),
+                store: self.store.clone(),
+                grant,
+                channels: subscriptions,
+                queue: rx,
+            },
+        ))
+    }
+
+    pub async fn subscribe(&mut self, id: Connection, channel: Channel) -> Result<(), Error> {
+        let grant = self
+            .registry
+            .lock()
+            .unwrap()
+            .clients
+            .get(&id)
+            .ok_or(Error::RowNotFound)?
+            .grant;
+        self.store.view(grant, channel, None).await?;
+        let registry = self.registry.lock().unwrap();
+        let client = registry.clients.get(&id).ok_or(Error::RowNotFound)?;
+        if client.channels.borrow().contains_key(&channel) {
+            return Ok(());
+        }
+        if client.channels.borrow().len() >= MAX_CHANNELS {
+            return Err(Error::Protocol("subscription limit".into()));
+        }
+        self.sequence += 1;
+        client.channels.send_modify(|map| {
+            map.insert(channel, self.sequence);
+        });
+        Ok(())
+    }
+
+    pub fn unsubscribe(&mut self, id: Connection, channel: Channel) {
+        if let Some(client) = self.registry.lock().unwrap().clients.get_mut(&id) {
+            client.channels.send_modify(|map| {
+                if let Some(old) = map.remove(&channel) {
+                    client.receipts.retain(|(generation, _)| *generation != old);
+                }
+            });
+        }
+    }
+
+    pub fn revoke_grant(&mut self, grant: Grant) {
+        let mut registry = self.registry.lock().unwrap();
+        for id in registry.grants.remove(&grant).unwrap_or_default() {
+            registry.close(id);
+        }
+    }
+    pub fn revoke_membership(&mut self, member: i64) {
+        let mut registry = self.registry.lock().unwrap();
+        for id in registry.members.remove(&member).unwrap_or_default() {
+            registry.close(id);
+        }
+    }
+
+    /// Serialize batches from one Reader. Never await a socket or queue slot.
+    pub async fn route(&mut self, update: Update) {
+        let Update::Batch(changes) = update else {
+            *self.registry.lock().unwrap() = Registry::default();
+            return;
+        };
+        let mut groups = HashMap::new();
+        for (&id, client) in &self.registry.lock().unwrap().clients {
+            for (&channel, &generation) in client.channels.borrow().iter() {
+                groups
+                    .entry((client.grant, channel))
+                    .or_insert_with(Vec::new)
+                    .push((id, generation));
+            }
+        }
+        for change in changes {
+            let event = match change.event.as_str() {
+                "create" => "update",
+                "edit" => "status.update",
+                "delete" => "delete",
+                _ => continue,
+            };
+            for (&(grant, channel), clients) in &groups {
+                let mut ticket = Ticket {
+                    channel,
+                    generation: 0,
+                    post: change.post_id,
+                    revision: change.version,
+                    event,
+                };
+                let view = self
+                    .store
+                    .view(grant, channel, Some(ticket))
+                    .await
+                    .and_then(|row| row.try_get::<Option<i64>, _>("author"));
+                if matches!(view, Ok(None)) {
+                    continue;
+                }
+                let mut registry = self.registry.lock().unwrap();
+                for &(id, generation) in clients {
+                    ticket.generation = generation;
+                    let Some(client) = registry.clients.get(&id) else {
+                        continue;
+                    };
+                    let key = (generation, ticket.post);
+                    if view.is_ok()
+                        && event == "delete"
+                        && client.writing != Some(key)
+                        && !client.receipts.contains(&key)
+                    {
+                        continue;
+                    }
+                    if view.is_err() || client.queue.try_send(ticket).is_err() {
+                        registry.close(id);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Writer {
+    fn active(&self, t: Ticket) -> bool {
+        self.channels.borrow().get(&t.channel) == Some(&t.generation)
+    }
+
+    fn begin(&self, t: Ticket) -> bool {
+        let Some(registry) = self.registry.upgrade() else {
+            return false;
+        };
+        let mut registry = registry.lock().unwrap();
+        let Some(client) = registry.clients.get_mut(&self.id) else {
+            return false;
+        };
+        let key = (t.generation, t.post);
+        client.writing = None;
+        if !self.active(t) {
+            return false;
+        }
+        if t.event == "delete" {
+            return client.receipts.remove(&key);
+        }
+        client.writing = Some(key);
+        true
+    }
+
+    fn finish(&self, t: Ticket) -> bool {
+        let Some(registry) = self.registry.upgrade() else {
+            return false;
+        };
+        let mut registry = registry.lock().unwrap();
+        let Some(client) = registry.clients.get_mut(&self.id) else {
+            return false;
+        };
+        if let Some(key) = client.writing.take()
+            && self.active(t)
+        {
+            client.receipts.insert(key);
+        }
+        client.receipts.len() < MAX_RECEIPTS
+    }
+
+    /// One task per transport. A canceled write must discard the transport.
+    pub async fn run(mut self, mut send: impl AsyncFnMut(Delivery) -> Result<(), ()>) {
+        // Only a successful write on this exact subscription licenses a
+        // later ID-only event. Never silently evict proof and miss a delete.
+        let mut poll = tokio::time::interval_at(tokio::time::Instant::now() + POLL, POLL);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let t = tokio::select! {
+                biased;
+                result = self.channels.changed() => {
+                    if result.is_err() { return }
+                    continue
+                }
+                _ = poll.tick() => {
+                    if self.store.view(self.grant, Channel::Home, None).await.is_err() { return }
+                    continue
+                }
+                item = self.queue.recv() => match item {
+                    Some(t) => t,
+                    None => return,
+                },
+            };
+            if !self.begin(t) {
+                continue;
+            }
+            let Ok(row) = self.store.view(self.grant, t.channel, Some(t)).await else {
+                return;
+            };
+            if !self.active(t) || row.get::<Option<i64>, _>("author").is_none() {
+                continue;
+            }
+            let payload = if row.get::<bool, _>("removed") {
+                if t.event != "delete" {
+                    continue;
+                }
+                t.post.to_string()
+            } else {
+                if t.event == "delete" {
+                    continue;
+                }
+                let Ok(Some(status)) = crate::statuses::render(&row, true, false) else {
+                    return;
+                };
+                status.to_string()
+            };
+            if payload.len() > 256 * 1024 || self.channels.has_changed().is_err() {
+                return;
+            }
+            let write = send(Delivery {
+                channel: t.channel,
+                event: t.event,
+                payload,
+            });
+            tokio::pin!(write);
+            // Keep the deadline running through permission checks. Never
+            // resume a blocked transport after a failed authorization.
+            let writing = async {
+                loop {
+                    tokio::select! {
+                        biased;
+                        result = self.channels.changed() => {
+                            if result.is_err() || !self.active(t) { return Err(()) }
+                        }
+                        _ = poll.tick() => {
+                            let row = self.store.view(self.grant, t.channel, Some(t))
+                                .await.map_err(|_| ())?;
+                            if row.get::<Option<i64>, _>("author").is_none() { return Err(()) }
+                        }
+                        result = &mut write => return result,
+                    }
+                }
+            };
+            if !matches!(timeout(WAIT, writing).await, Ok(Ok(()))) {
+                return;
+            }
+            if !self.finish(t) {
+                return;
+            }
+        }
+    }
+}

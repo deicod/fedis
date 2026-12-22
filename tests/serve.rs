@@ -3094,3 +3094,200 @@ async fn hashtag_feeds() {
         .unwrap()
     );
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn live_routing() {
+    use fedis::live::{
+        Change,
+        Channel::{Home, List},
+        Router, Update, Writer,
+    };
+    use sha2::{Digest, Sha256};
+    use status_http::{mutate, send};
+    use tokio::time::timeout;
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
+    let pool = sqlx::PgPool::connect_with(cluster.primary().username("fedis_runtime"))
+        .await
+        .unwrap();
+    let mut router = Router::new(pool, "one.test".into());
+    let digest = |key: u8| -> [u8; 32] { Sha256::digest(format!("{key:064x}")).into() };
+    for (account, key, scope) in [
+        (alice, 1, "write"),
+        (bob, 2, "write"),
+        (alice, 3, "read"),
+        (alice, 4, "read:statuses"),
+        (carol, 5, "read"),
+        (bob, 6, "read"),
+        (carol, 7, "write"),
+    ] {
+        grant(&mut admin, account, key, scope).await;
+    }
+    for key in [1, 7] {
+        send(&format!("/api/v1/accounts/{bob}/follow"), key, "", "follow");
+    }
+    let list = send("/api/v1/lists", 1, "title=Live", "list");
+    let list = list["id"].as_str().unwrap().parse().unwrap();
+    send(
+        &format!("/api/v1/lists/{list}/accounts"),
+        1,
+        &format!("account_ids[]={bob}"),
+        "add",
+    );
+    assert!(router.connect(digest(1)).await.is_err());
+    let mut writers = vec![];
+    for key in [3, 4, 5, 6, 6] {
+        let (id, writer) = router.connect(digest(key)).await.unwrap();
+        router.subscribe(id, Home).await.unwrap();
+        router.subscribe(id, Home).await.unwrap();
+        if key == 3 {
+            router.subscribe(id, List(list)).await.unwrap();
+        }
+        if key == 5 {
+            assert!(router.subscribe(id, List(list)).await.is_err());
+        }
+        writers.push(writer);
+    }
+    let publish = |name: &str, visibility: &str| {
+        send(
+            "/api/v1/statuses",
+            2,
+            &format!("status={name}&visibility={visibility}"),
+            name,
+        )["id"]
+            .as_str()
+            .unwrap()
+            .parse::<i64>()
+            .unwrap()
+    };
+    let change = |post_id, event: &str| {
+        Update::Batch(vec![Change {
+            post_id,
+            event: event.into(),
+            version: if event == "delete" { 2 } else { 1 },
+            previous_audience: None,
+            previous_recipients: None,
+        }])
+    };
+    let first = publish("first", "private");
+    router.route(change(first, "create")).await;
+    // All five writers have pending work. Commit changes before any drains.
+    sqlx::query("DELETE FROM fedis.user_tokens WHERE token_digest=$1")
+        .bind(digest(4).as_slice())
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO fedis.membership_permissions SELECT id,'read_followers_only',false FROM fedis.account_memberships WHERE account_id=$1").bind(carol).execute(&mut admin).await.unwrap();
+    sqlx::query("INSERT INTO fedis.local_blocks(blocker,blocked) VALUES ($1,$2)")
+        .bind(alice)
+        .bind(bob)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+
+    let slow = writers.pop().unwrap();
+    let (started, mut waiting) = tokio::sync::mpsc::channel(1);
+    let stalled = tokio::spawn(slow.run(async move |_| {
+        started.send(()).await.unwrap();
+        std::future::pending().await
+    }));
+    timeout(LIMIT, waiting.recv()).await.unwrap().unwrap();
+    let collect = |writer: Writer| {
+        let (tx, rx) = tokio::sync::mpsc::channel(10);
+        tokio::spawn(writer.run(async move |d| tx.send(d).await.map_err(|_| ())));
+        rx
+    };
+    let mut healthy = collect(writers.pop().unwrap());
+    assert_eq!(
+        timeout(Duration::from_secs(2), healthy.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .event,
+        "update"
+    );
+    assert!(!stalled.is_finished());
+    for writer in writers.drain(1..) {
+        assert!(
+            timeout(LIMIT, collect(writer).recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let mut blocked = collect(writers.pop().unwrap());
+    // A visible own status acts as a barrier behind both blocked tickets.
+    let own = send("/api/v1/statuses", 1, "status=own&visibility=public", "own");
+    router
+        .route(change(
+            own["id"].as_str().unwrap().parse().unwrap(),
+            "create",
+        ))
+        .await;
+    let received = timeout(LIMIT, blocked.recv()).await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&received.payload).unwrap()["id"],
+        own["id"]
+    );
+    sqlx::query("DELETE FROM fedis.local_blocks")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    mutate("DELETE", &first.to_string(), 2, "", &[200]);
+    router.route(change(first, "delete")).await;
+    let deleted = timeout(LIMIT, healthy.recv()).await.unwrap().unwrap();
+    assert_eq!(
+        (deleted.event, deleted.payload),
+        ("delete", first.to_string())
+    );
+    let next = publish("next", "public");
+    router.route(change(next, "create")).await;
+    let mut channels = std::collections::HashSet::new();
+    for _ in 0..2 {
+        let item = timeout(LIMIT, blocked.recv()).await.unwrap().unwrap();
+        assert_eq!(item.event, "update");
+        channels.insert(item.channel);
+    }
+    assert_eq!(
+        channels,
+        std::collections::HashSet::from([Home, List(list)])
+    );
+    router.revoke_grant(digest(3));
+    assert!(timeout(LIMIT, blocked.recv()).await.unwrap().is_none());
+    timeout(LIMIT, stalled).await.unwrap().unwrap();
+    let member = sqlx::query_scalar("SELECT id FROM fedis.account_memberships WHERE account_id=$1")
+        .bind(bob)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(LIMIT, healthy.recv()).await.unwrap().unwrap().event,
+        "update"
+    );
+    router.revoke_membership(member);
+    assert!(timeout(LIMIT, healthy.recv()).await.unwrap().is_none());
+
+    let (id, overflow) = router.connect(digest(6)).await.unwrap();
+    router.subscribe(id, Home).await.unwrap();
+    for _ in 0..33 {
+        router.route(change(next, "create")).await;
+    }
+    assert!(
+        timeout(LIMIT, collect(overflow).recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let (id, resync) = router.connect(digest(6)).await.unwrap();
+    router.subscribe(id, Home).await.unwrap();
+    router.route(change(next, "create")).await;
+    router.route(Update::ReconnectAndResync).await;
+    assert!(
+        timeout(LIMIT, collect(resync).recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

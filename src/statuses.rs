@@ -326,7 +326,7 @@ async fn lookup(
     render(&row, digest.is_some(), history)
 }
 
-fn render(
+pub(crate) fn render(
     row: &sqlx::postgres::PgRow,
     authenticated: bool,
     history: bool,
