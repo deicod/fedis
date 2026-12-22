@@ -67,6 +67,29 @@ closes the PostgreSQL pool by the ninth second, leaving
 one second for process exit. A drain or pool timeout produces a nonzero
 exit status. Restart the same role on the same schema and domain.
 
+**Rehearsal.** Run `python3 tests/release/run.py` from the root with Cargo,
+Python 3 and local Docker on Unix. The [driver](../tests/release/run.py)
+builds three binaries in a temporary source copy and starts disposable
+PostgreSQL 19. Only the two fixture workers include the [additive
+migration](../tests/release/expand.sql). The first handles unit increments.
+The second also handles a new queue kind carrying a variable increment.
+Both use the normal lease and shutdown paths.
+
+The drill pauses a three-row backfill transaction until both handlers
+contend for the same counter. It disables a user, signals the first worker
+to drain and releases the transaction. A trigger keeps old writes behind
+the saved cursor visible in the new column. Each subsequent batch resumes
+from the cursor in a fresh session. Rollback restarts the first worker
+without reversing DDL. It must leave the new job unclaimed for the second
+worker to finish after restart.
+
+Runtime checks require **exact** migration versions and checksums. Stage
+the expansion with a maintenance window and a rollback build that already
+recognizes the expanded schema. The unmodified binary fails startup after
+expansion. This drill covers synthetic local writes and membership access.
+It does not establish a general rolling schema range or exactly-once peer
+delivery.
+
 **Proposal.** Keep migrations and releases compatible during a rolling upgrade.
 
 1. **Preflight.** Ship the binary with a supported schema range and job
