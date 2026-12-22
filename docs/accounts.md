@@ -93,15 +93,34 @@ action. Missing or inactive memberships deny access. An explicit denial
 can restrict an owner, but an allow cannot give another role owner powers.
 The owner workflow for changing exceptions is still pending.
 
-For local follows, [migration 0024](../migrations/0024_local_follows.sql)
-checks the same `manage_follows` rule inside the write using
-`permission_inputs` while holding the grant and membership locks.
-`POST /api/v1/accounts/:id/follow` creates a pending row for a locked
-profile and an active row otherwise. Profiles default to unlocked.
-`POST /api/v1/follow_requests/:id/authorize` activates only a pending
-request from that ID to the acting profile. Both require a user bearer
-with `write:follows`, `write` or `follow`. Readers must require
-`local_follows.active` for follower access.
+[Migration 0025](../migrations/0025_relationship_withdrawal.sql) checks
+`manage_follows` inside the write using `permission_inputs` while holding
+the grant and membership locks. Follow commands require a user bearer
+with `write:follows`, `write` or `follow`.
+
+- `POST /api/v1/accounts/:id/follow` creates a pending row for a locked
+  profile and an active row otherwise. Profiles default to unlocked.
+  Readers must require `local_follows.active` for follower access.
+- `POST /api/v1/accounts/:id/unfollow` cancels a pending request or removes
+  an active follow. It leaves the reverse direction alone.
+- `POST /api/v1/follow_requests/:id/authorize` activates a pending request
+  from that account. The corresponding `/reject` removes only a pending request.
+
+Fedis assigns a generation per directed account pair. Retries reuse it.
+Withdrawal preserves the counter so that delayed decisions cannot apply to
+a replacement request. The requester sees the decimal string `request_id`
+while pending. The recipient uses `GET /api/v1/follow_requests/:id` with
+the same permission and scopes to see `requested_by_id`, then includes
+that value as `?request_id=2` on authorize or reject. An omitted ID refers
+to generation 1 only. A stale decision returns 404. This extension means
+clients using only the account ID cannot decide replacement requests.
+
+`POST /api/v1/accounts/:id/block` requires `manage_blocks` and a user
+token with `write:blocks`, `write` or `follow`. It records the directional
+block in `local_blocks` and clears both directions of pending and active
+follows. A block in either direction prevents following and approval.
+All operations serialize on the unordered account pair before checking
+current relationships at PostgreSQL read committed isolation.
 
 For example, Jo can edit the project profile while Sam can manage follows
 without reading direct messages.
