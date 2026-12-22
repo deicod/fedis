@@ -1,8 +1,9 @@
 # Fedis release readiness
 
 **Hold both deployment profiles.** At the [M9-18 baseline](https://github.com/deicod/fedis/commit/5b1e1a8f160d8aebb4a322e29d1d0a07822d60bf),
-the [deployment workload](README.md#deployment-and-scale) still needs a
-many-destination run and the [recovery objectives](operations.md#recovery-objectives)
+the [deployment workload](README.md#deployment-and-scale) lacked a
+many-destination run. The [loopback burst](#m9-19-remote-burst) below
+adds that sample. The [recovery objectives](operations.md#recovery-objectives)
 need representative infrastructure. This report summarizes historical
 runs at the revisions in each linked result. It authorizes no release.
 Repeat [critical comparisons](compatibility.md#comparing-results) on the
@@ -22,8 +23,55 @@ RSS excludes PostgreSQL. Drain covers only the home and expand queues.
 
 Both [layouts](roadmap.md#m6-13-feed-burst) used one four-slot worker.
 Split doubled the pool budget and had higher live p95 in both runs.
-All 18 notification jobs remained pending. Slow sockets tell us nothing
-about delivery delay to healthy peers during a [remote burst](tasks/m9.md#m9-19).
+All 18 notification jobs remained pending.
+
+### M9-19 remote burst
+
+Run the [fixture](../tests/serve/remote.rs) twice on Linux with Docker,
+the postgres:19 image, jq, readable `/proc` and loopback port 8080 free.
+The [test process](../src/outbound/tests.rs) keeps the loopback route and
+temporary certificate trust out of release binaries.
+
+```sh
+export FEDIS_TEST_LIB=$(cargo test --release --locked --lib --no-run --message-format=json |
+    jq -r 'select(.executable != null) | .executable')
+cargo test --release --locked --test serve feed_load::remote::burst -- --ignored --nocapture
+```
+
+Measured release tests against server code at `6bfeb27` with rustc
+1.100.1, Linux 7.3.9, Core i9-14900K (24 cores, 32 threads) and 124 GiB
+RAM. Each layout used a fresh PostgreSQL 19.0 container (two CPUs,
+1 GiB, tmpfs). Combined shared one process and eight connections between
+HTTP and the worker. Split used two processes with eight connections
+each. Both ran one worker with two delivery slots and two general slots.
+
+One writer sent 18 sequential private posts of 262–263 ASCII characters.
+One local follower requested 64 home pages with a 40 ms pause after each.
+Each post also went to 12 remote followers on distinct HTTPS origins.
+The fixture routed all connections to a loopback listener. Eleven origins
+returned 202 immediately and one waited 150 ms before each response.
+Healthy delay covers 198 observations from the start of the corresponding
+publish request to receipt of the full activity body. Home latency includes
+a fresh HTTP connection and parsing. Rates cover the write burst only.
+
+| Layout and run | Posts/s | Home p50 / p95 (ms) | Healthy p50 / p95 (s) | Idle / peak RSS (MiB) | Drain (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Combined 1 | 85.1 | 37.5 / 43.5 | 4.18 / 5.28 | 27.3 / 29.6 | 6.58 |
+| Split 1 | 106.4 | 35.3 / 37.1 | 4.22 / 5.31 | 50.5 / 54.8 | 6.61 |
+| Combined 2 | 85.9 | 36.7 / 43.6 | 4.24 / 5.33 | 27.1 / 29.5 | 6.63 |
+| Split 2 | 82.7 | 35.7 / 37.7 | 2.98 / 4.09 | 50.4 / 55.0 | 5.38 |
+
+RSS sums the role processes, excluding PostgreSQL and the load generator
+with its sink. Sampled once after three idle seconds with a warm actor
+key, then about every 10 ms through drain and the last read. Drain runs
+from the final publish response to the first observed empty job table.
+Both layouts drained before the 30 s deadline with zero outstanding jobs,
+HTTP errors or retries. All 216 deliveries per layout per run were marked sent
+on attempt one and matched distinct post and host pairs. The final home
+page contained all 18 posts in order. These single-host samples exclude
+public DNS and WAN latency and cannot establish sustained capacity.
+
+### Recovery evidence
 
 **Small host.** The earlier [discovery baseline](roadmap.md#m1-resource-baseline)
 at `8648a11` recorded 4.9 and 5.2 MiB peak idle Fedis RSS and 27,140 and

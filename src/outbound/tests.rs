@@ -1308,3 +1308,61 @@ async fn domain_delivery_and_cleanup() -> Result<(), sqlx::Error> {
     );
     Ok(())
 }
+
+// Child process for tests/serve/feed_load.rs. Keep the loopback route and
+// disposable trust root confined to a unit test build.
+#[tokio::test]
+#[ignore = "launched by the remote burst test"]
+async fn delivery_role() {
+    use std::env;
+    let Ok(role) = env::var("BURST_ROLE") else {
+        return;
+    };
+    let port: u16 = env::var("BURST_DB").unwrap().parse().unwrap();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&format!(
+            "postgres://fedis_runtime:synthetic-secret@127.0.0.1:{port}/postgres"
+        ))
+        .await
+        .unwrap();
+    let domain = "one.test";
+    if role != "worker" {
+        let listener = TcpListener::bind("127.0.0.1:8080").await.unwrap();
+        tokio::spawn(crate::serve(
+            listener,
+            pool.clone(),
+            domain.into(),
+            std::future::pending(),
+        ));
+    }
+    if role == "http" {
+        std::future::pending::<()>().await;
+    }
+    let key = zeroize::Zeroizing::new([1; 32]);
+    Signer::load(
+        &mut pool.acquire().await.unwrap(),
+        "https://one.test/users/bob",
+        &key,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let sink: u16 = env::var("BURST_SINK").unwrap().parse().unwrap();
+    let mut transport = Transport::with_resolver(Arc::new(|_| Ok(vec![PUBLIC.parse().unwrap()])));
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(
+            std::fs::read(env::var_os("BURST_CERT").unwrap())
+                .unwrap()
+                .into(),
+        )
+        .unwrap();
+    transport.tls = connector(roots);
+    transport.route = Some(Arc::new(move |_| SocketAddr::from(([127, 0, 0, 1], sink))));
+    let (_stop, shutdown) = tokio::sync::watch::channel(false);
+    std::fs::write(env::var_os("BURST_READY").unwrap(), []).unwrap();
+    crate::jobs::run_federation_worker(pool, domain.into(), shutdown, transport, key)
+        .await
+        .unwrap();
+}
