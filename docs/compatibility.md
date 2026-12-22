@@ -490,12 +490,21 @@ The client matched the Create activity ID and Note URI and polled every
 200 ms for up to 90 s. The command exited with a timeout. One matching
 receipt still had a due `inbox` job with no lease and generation zero.
 [Claims](../migrations/0028_job_leases.sql) increment that generation.
-There was no imported post. [run_queues](../src/jobs.rs) omits `inbox`,
-so the worker never claimed the job to call `fedis.import_note`.
+There was no imported post. On that base [run_queues](../src/jobs.rs)
+skipped `inbox`, so the worker never claimed the job to call `fedis.import_note`.
 The post and history probes for Bob and Carol could not run in this
 mode. In a separate `reader` control, manual dispatch imported the
 first Create in 0.402 s. Bob read the post and one revision and Carol
-received 404 for both. [M9-24a](tasks/m9.md#m9-24a) tracks dispatch and those checks.
+received 404 for both.
+
+With [M9-24a](tasks/m9.md#m9-24a) on base `0f88b1c`, the same
+`ordinary-reader` command observed completion after 1.405 s. The
+[probe](experiments/fedis-pair.rb) records receipt IDs and activity
+digests in the disposable database to track job removal after raw
+envelope cleanup. Bob read one private post and a single matching
+history entry. Carol received 404 for both requests. This run covers
+one Create after fixture-assisted follow approval. It excludes home
+timelines, Updates and Deletes.
 
 ### M7-05 reply parent identity
 

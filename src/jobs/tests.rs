@@ -189,6 +189,125 @@ async fn bounded_restart_and_drain() -> Result<(), sqlx::Error> {
 
 #[tokio::test]
 #[ignore = "requires Docker with postgres:19"]
+async fn incoming_note_dispatch() -> Result<(), sqlx::Error> {
+    use serde_json::json;
+    let (_cluster, mut admin, pool) = setup().await?;
+    let author = "https://peer.test/users/jo";
+    sqlx::query("SELECT fedis.cache_actor($1,'jo','peer.test','key','pem',$1 || '/inbox',NULL)")
+        .bind(author)
+        .execute(&pool)
+        .await?;
+    let deliver = async |body: &serde_json::Value| {
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT fedis.accept_inbox($1,'key','https://one.test/inbox',$2)"
+            )
+            .bind(author)
+            .bind(body.to_string().into_bytes())
+            .fetch_one(&pool)
+            .await?
+        );
+        Ok::<_, sqlx::Error>(())
+    };
+    let note = json!({
+        "type":"Create","actor":author,"id":"https://peer.test/create",
+        "object":{"type":"Note","attributedTo":author,"id":"https://peer.test/n",
+                  "content":"first","to":[format!("{author}/followers")]}
+    });
+    // More than a claim page of older jobs, including votes and Questions.
+    let mut update = note.clone();
+    update["type"] = json!("Update");
+    for _ in 0..65 {
+        deliver(&update).await?;
+    }
+    deliver(&json!({"type":"Create","object":{"type":"Note","name":"red","inReplyTo":"poll"}}))
+        .await?;
+    deliver(&json!({"type":"Create","object":{"type":"Question","content":"poll"}})).await?;
+    deliver(&note).await?;
+    let old = claim(&pool, "one.test", "incoming_note", 1)
+        .await?
+        .pop()
+        .unwrap();
+    // Expire after importing. The raw body and the leased job must survive
+    // together, with no visible post until the next successful completion.
+    sqlx::query(
+        "CREATE FUNCTION public.expire_note() RETURNS void LANGUAGE sql SECURITY DEFINER
+         AS $$ UPDATE fedis.jobs SET lease_until=clock_timestamp() WHERE kind='incoming_note' $$",
+    )
+    .execute(&mut admin)
+    .await?;
+    assert!(
+        !old.finish(&pool, "one.test", async |tx| {
+            let result = process_batch("incoming_note", &old, tx).await?;
+            sqlx::query("SELECT public.expire_note()")
+                .execute(&mut **tx)
+                .await?;
+            Ok(result)
+        })
+        .await?
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.posts")
+            .fetch_one(&mut admin)
+            .await?,
+        0
+    );
+    sqlx::query("SELECT public.expire_note()")
+        .execute(&mut admin)
+        .await?;
+    assert!(
+        !old.finish(&pool, "one.test", async |_| panic!("expired"))
+            .await?
+    );
+    deliver(&note).await?;
+    let mut rejected = note.clone();
+    rejected["actor"] = json!("https://peer.test/other");
+    deliver(&rejected).await?;
+
+    let (stop, shutdown) = watch::channel(false);
+    let worker = tokio::spawn(run_queues(
+        pool,
+        "one.test".into(),
+        shutdown,
+        1,
+        None,
+        |_| async {},
+    ));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM fedis.jobs WHERE kind='incoming_note')",
+        )
+        .fetch_one(&mut admin)
+        .await?
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok::<_, sqlx::Error>(())
+    })
+    .await
+    .unwrap()?;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let posts: Vec<(String, i64, String)> =
+        sqlx::query_as("SELECT object_uri,version,audience FROM fedis.posts")
+            .fetch_all(&mut admin)
+            .await?;
+    assert_eq!(
+        posts,
+        [("https://peer.test/n".into(), 1, "followers".into())]
+    );
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE j.generation=0 AND j.lease_until IS NULL)
+         FROM fedis.inbox i LEFT JOIN fedis.jobs j ON j.kind='inbox' AND j.work_id=i.id",
+    )
+    .fetch_one(&mut admin)
+    .await?;
+    assert_eq!(counts, (67, 67));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
 async fn concurrent_create_receipts() -> Result<(), sqlx::Error> {
     use serde_json::json;
     let (_cluster, mut admin, pool) = setup().await?;
@@ -220,7 +339,7 @@ async fn concurrent_create_receipts() -> Result<(), sqlx::Error> {
         deliver(author, path, &doc).await?;
     }
     let mut tasks = tokio::task::JoinSet::new();
-    for lease in claim(&pool, "one.test", "inbox", 8).await? {
+    for lease in claim(&pool, "one.test", "incoming_note", 8).await? {
         let pool = pool.clone();
         tasks.spawn(async move {
             lease
@@ -262,7 +381,10 @@ async fn concurrent_create_receipts() -> Result<(), sqlx::Error> {
         (author, &foreign),
     ] {
         deliver(sender, "/users/carol", body).await?;
-        let lease = claim(&pool, "one.test", "inbox", 1).await?.pop().unwrap();
+        let lease = claim(&pool, "one.test", "incoming_note", 1)
+            .await?
+            .pop()
+            .unwrap();
         assert!(
             lease
                 .finish(&pool, "one.test", async |tx| {
