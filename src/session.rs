@@ -33,7 +33,7 @@ pub(super) fn digest(id: &str) -> Vec<u8> {
 }
 
 // Domain separation keeps the form value distinct from the database lookup key.
-fn csrf(id: &str) -> String {
+pub(super) fn csrf(id: &str) -> String {
     hex::encode(Sha256::digest(format!("csrf:{id}")))
 }
 
@@ -79,7 +79,7 @@ pub async fn current(
         .ok_or(DENIED)
 }
 
-fn single(headers: &HeaderMap, key: HeaderName) -> Result<&str, StatusCode> {
+pub(super) fn single(headers: &HeaderMap, key: HeaderName) -> Result<&str, StatusCode> {
     let mut values = headers.get_all(key).iter();
     let value = values.next().ok_or(DENIED)?;
     if values.next().is_some() {
@@ -165,7 +165,11 @@ pub(super) fn clear(status: StatusCode) -> Response {
         .into_response()
 }
 
-fn protected(headers: &HeaderMap, domain: &str, token: &str) -> Result<String, StatusCode> {
+pub(super) fn protected(
+    headers: &HeaderMap,
+    domain: &str,
+    token: &str,
+) -> Result<String, StatusCode> {
     let id = session_id(headers, domain)?.ok_or(DENIED)?;
     if single(headers, ORIGIN)? != format!("https://{domain}")
         || !bool::from(csrf(&id).as_bytes().ct_eq(token.as_bytes()))

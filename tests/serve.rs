@@ -878,9 +878,16 @@ async fn authorization_tabs() {
     .unwrap()
     .unwrap();
     for (response, client, state, display, scope, callback) in [
-        (first, a, "tab-+&", false, "profile", "https://a.test/end"),
         (
-            second,
+            &first,
+            a.clone(),
+            "tab-+&",
+            false,
+            "profile",
+            "https://a.test/end",
+        ),
+        (
+            &second,
             b.clone(),
             "tab-2",
             true,
@@ -912,6 +919,100 @@ async fn authorization_tabs() {
         .unwrap();
         assert!(valid);
     }
+    let live = format!("__Host-fedis={next}");
+    let show = |handle: &str, cookie: &str| {
+        let mut socket = TcpStream::connect(HTTP).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(socket,"GET /oauth/consent/{handle} HTTP/1.1\r\nHost: one.test\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        response
+    };
+    let decide = |handle: &str, body: &str| {
+        post_with_headers(
+            &format!("/oauth/consent/{handle}"),
+            "application/x-www-form-urlencoded",
+            body,
+            &format!("Cookie: {live}\r\nOrigin: https://one.test\r\n"),
+        )
+    };
+    let first = first["interaction"].as_str().unwrap();
+    let second = second["interaction"].as_str().unwrap();
+    let (_, forced) = authorize(&format!("{base}{pkce}&prompt=login"), &live, 200);
+    let forced = forced["interaction"].as_str().unwrap();
+    let page = show(forced, &live);
+    assert!(
+        page.contains("Sign in again") && !page.contains("membership"),
+        "{page}"
+    );
+    let profile: i64 = sqlx::query_scalar("SELECT fedis.provision_owner('sam@one.test','sam',$1)")
+        .bind(vec![1u8; 32])
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    let member: i64 = sqlx::query_scalar(
+        "INSERT INTO fedis.account_memberships(user_id,account_id,role)
+        SELECT $1,account_id,'editor' FROM fedis.account_memberships WHERE user_id=$2 RETURNING id",
+    )
+    .bind(user)
+    .bind(profile)
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    let page = show(first, &live);
+    assert!(page.contains("@sam") && page.contains("profile"), "{page}");
+    let csrf = page
+        .split_once("name=\"csrf\" value=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    let approval = format!("csrf={csrf}&membership={member}&decision=approve");
+    for (handle, body) in [
+        (first, approval.replace(csrf, "bad")),
+        (first, format!("{approval}&scope=write")),
+        (
+            first,
+            approval.replace(&format!("membership={member}"), "membership=1"),
+        ),
+        (forced, approval.clone()),
+    ] {
+        assert!(decide(handle, &body).starts_with("HTTP/1.1 403"));
+    }
+    let approved = decide(first, &approval);
+    assert!(approved.starts_with("HTTP/1.1 303"), "{approved}");
+    let code = approved
+        .split_once("location: https://a.test/end?code=")
+        .unwrap()
+        .1
+        .split_once("&state=tab-%2B%26\r\n")
+        .unwrap()
+        .0;
+    assert_eq!(code.len(), 64);
+    assert!(decide(first, &approval).starts_with("HTTP/1.1 403"));
+    let denied = decide(second, &format!("csrf={csrf}&decision=deny"));
+    assert!(
+        denied.contains("access_denied")
+            && denied.contains("tab-2")
+            && !denied.contains("location:")
+    );
+    assert!(decide(second, &approval).starts_with("HTTP/1.1 403"));
+    assert!(sqlx::query_scalar::<_,bool>("SELECT count(*)=1 AND bool_and(c.digest=$1 AND c.membership_id=$2 AND a.client_id=$3 AND c.callback='https://a.test/end' AND c.scopes=ARRAY['profile'] AND c.s256=$4 AND c.expires_at BETWEEN clock_timestamp() AND clock_timestamp()+interval '1 minute') FROM fedis.authorization_codes c JOIN fedis.oauth_applications a ON c.application_id=a.id")
+        .bind(Sha256::digest(code).as_slice()).bind(member).bind(&a)
+        .bind(base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, challenge).unwrap())
+        .fetch_one(&mut admin).await.unwrap());
+    let (_, removed) = authorize(&format!("{base}{pkce}"), &live, 200);
+    let removed = removed["interaction"].as_str().unwrap();
+    assert!(show(removed, &live).contains("@sam"));
+    sqlx::query("DELETE FROM fedis.account_memberships WHERE id=$1")
+        .bind(member)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert!(decide(removed, &approval).starts_with("HTTP/1.1 403"));
+    let denied = decide(removed, &format!("csrf={csrf}&decision=deny"));
+    assert!(denied.contains("location: https://a.test/end?error=access_denied\r\n"));
     sqlx::query("SELECT fedis.logout($1)")
         .bind(Sha256::digest(next).as_slice())
         .execute(&mut admin)
