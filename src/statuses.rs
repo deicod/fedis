@@ -18,6 +18,7 @@ use std::time::Duration;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
+    in_reply_to_id: Option<String>,
     status: String,
     visibility: String,
     #[serde(default)]
@@ -45,7 +46,7 @@ fn parse(media: &str, body: &[u8]) -> Option<Publication> {
             match k.as_ref() {
                 "recipient_ids[]" => ids.push(v.into_owned()),
                 "sensitive" => fields["sensitive"] = Value::Bool(v.parse().ok()?),
-                "status" | "visibility" | "language" | "spoiler_text" => {
+                "in_reply_to_id" | "status" | "visibility" | "language" | "spoiler_text" => {
                     fields[k.as_ref()] = Value::String(v.into_owned())
                 }
                 _ => return None,
@@ -91,6 +92,10 @@ fn parse(media: &str, body: &[u8]) -> Option<Publication> {
         _ => return None,
     };
     Some(Publication {
+        parent: match input.in_reply_to_id {
+            Some(raw) => Some(status_id(&raw)?),
+            None => None,
+        },
         source: input.status,
         warning: input.spoiler_text,
         sensitive: input.sensitive,
@@ -255,12 +260,26 @@ async fn mutate(
     }
 }
 
+enum Read {
+    Status,
+    History,
+    Context,
+}
+
+pub(super) async fn context(
+    State(instance): State<Instance>,
+    axum::extract::Path(raw): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    read(instance, raw, headers, Read::Context).await
+}
+
 pub(super) async fn show(
     State(instance): State<Instance>,
     axum::extract::Path(raw): axum::extract::Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    read(instance, raw, headers, false).await
+    read(instance, raw, headers, Read::Status).await
 }
 
 pub(super) async fn history(
@@ -268,14 +287,14 @@ pub(super) async fn history(
     axum::extract::Path(raw): axum::extract::Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    read(instance, raw, headers, true).await
+    read(instance, raw, headers, Read::History).await
 }
 
 async fn read(
     instance: Instance,
     raw: String,
     headers: HeaderMap,
-    history: bool,
+    mode: Read,
 ) -> Result<Response, Response> {
     let digest = if headers.contains_key(header::AUTHORIZATION) {
         Some(
@@ -289,12 +308,7 @@ async fn read(
     let cache = [(header::CACHE_CONTROL, "no-store")];
     let missing = || error(StatusCode::NOT_FOUND);
     let id = status_id(&raw).ok_or_else(missing)?;
-    match tokio::time::timeout(
-        Duration::from_secs(3),
-        lookup(&instance, id, digest, history),
-    )
-    .await
-    {
+    match tokio::time::timeout(Duration::from_secs(3), lookup(&instance, id, digest, mode)).await {
         Ok(Ok(Some(status))) => Ok((cache, Json(status)).into_response()),
         Ok(Ok(None)) => Err(missing()),
         _ => Err(error(StatusCode::SERVICE_UNAVAILABLE)),
@@ -305,12 +319,36 @@ async fn lookup(
     instance: &Instance,
     id: i64,
     digest: Option<[u8; 32]>,
-    history: bool,
+    mode: Read,
 ) -> Result<Option<Value>, sqlx::Error> {
     let mut conn = instance.pool.acquire().await?;
     crate::database::check_session(&mut conn, &instance.domain)
         .await
         .map_err(|e| sqlx::Error::Protocol(e.into()))?;
+    if matches!(mode, Read::Context) {
+        use sqlx::Row;
+        let rows = sqlx::query("SELECT * FROM fedis.thread($1,$2)")
+            .bind(id)
+            .bind(digest.as_ref().map(|d| d.as_slice()))
+            .fetch_all(&mut *conn)
+            .await?;
+        let mut root = false;
+        let mut ancestors = vec![];
+        let mut descendants = vec![];
+        for row in rows {
+            let Some(status) = render(&row, digest.is_some(), false)? else {
+                return Ok(None);
+            };
+            match row.try_get::<&str, _>("direction")? {
+                "root" => root = true,
+                "ancestors" => ancestors.push(status),
+                "descendants" => descendants.push(status),
+                _ => return Ok(None),
+            }
+        }
+        return Ok(root.then(|| json!({"ancestors":ancestors,"descendants":descendants})));
+    }
+    let history = matches!(mode, Read::History);
     let Some(row) = sqlx::query(if history {
         "SELECT * FROM fedis.status_history($1,$2)"
     } else {
@@ -562,6 +600,21 @@ pub(super) async fn personal(
     let list = path
         .map(|axum::extract::Path(raw)| status_id(&raw).ok_or_else(|| error(StatusCode::NOT_FOUND)))
         .transpose()?;
+    let mut exclude = None;
+    for (key, value) in url::form_urlencoded::parse(query.as_deref().unwrap_or_default().as_bytes())
+    {
+        if key == "exclude_replies" && list.is_none() {
+            if exclude.is_some() {
+                return Err(error(StatusCode::BAD_REQUEST));
+            }
+            exclude = Some(match value.as_ref() {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                _ => return Err(error(StatusCode::BAD_REQUEST)),
+            });
+        }
+    }
+    let skip = exclude.unwrap_or(false);
     let request = Request::parse(query.as_deref().unwrap_or_default())
         .ok_or_else(|| error(StatusCode::BAD_REQUEST))?;
     let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
@@ -593,7 +646,7 @@ pub(super) async fn personal(
                 let mut query = sqlx::query(if list.is_some() {
                     "SELECT * FROM fedis.list_page($1,$2,$3,$4,$5,$6)"
                 } else {
-                    "SELECT * FROM fedis.home_page($1,$2,$3,$4,$5)"
+                    "SELECT * FROM fedis.home_page($1,$2,$3,$4,$5,$6)"
                 })
                 .bind(profile.digest.as_slice())
                 .bind(scan.above.map_or(0, Cursor::get))
@@ -602,6 +655,8 @@ pub(super) async fn personal(
                 .bind(scan.limit as i32);
                 if let Some(id) = list {
                     query = query.bind(id);
+                } else {
+                    query = query.bind(skip);
                 }
                 let rows = query.fetch_all(&mut *conn).await?;
                 render_batch(&rows, true)
@@ -614,11 +669,16 @@ pub(super) async fn personal(
         .await
         .map_err(|_| unavailable())??;
     let path = list.map_or_else(|| "home".to_owned(), |id| format!("list/{id}"));
-    let endpoint = url::Url::parse(&format!(
+    let mut endpoint = url::Url::parse(&format!(
         "https://{}/api/v1/timelines/{path}",
         instance.domain
     ))
     .map_err(|_| unavailable())?;
+    if skip {
+        endpoint
+            .query_pairs_mut()
+            .append_pair("exclude_replies", "true");
+    }
     page_response(page, endpoint, partial)
 }
 

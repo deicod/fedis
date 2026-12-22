@@ -3497,3 +3497,150 @@ async fn websocket_and_sse_subscriptions() {
 #[cfg(all(target_os = "linux", not(debug_assertions)))]
 #[path = "serve/feed_load.rs"]
 mod feed_load;
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn reply_context() {
+    use status_http::{mutate, read, send};
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
+    defer_home(&mut admin).await;
+    for (account, key, scope) in [
+        (alice, 1, "write"),
+        (bob, 2, "write"),
+        (carol, 3, "write"),
+        (alice, 4, "read"),
+        (bob, 5, "read"),
+    ] {
+        grant(&mut admin, account, key, scope).await;
+    }
+    sqlx::query(
+        "UPDATE fedis.user_tokens SET scopes=ARRAY['read','write'] WHERE scopes=ARRAY['write']",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    send(&format!("/api/v1/accounts/{bob}/follow"), 1, "", "follow");
+    let list = send("/api/v1/lists", 1, "title=Peers", "list");
+    let id = list["id"].as_str().unwrap();
+    send(
+        &format!("/api/v1/lists/{id}/accounts"),
+        1,
+        &format!("account_ids[]={bob}"),
+        "add",
+    );
+    let path = format!("/api/v1/timelines/list/{id}");
+    let publish = |key, text: &str, options: &str| {
+        send(
+            "/api/v1/statuses",
+            key,
+            &format!("status={text}&visibility={options}"),
+            text,
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let root = publish(3, "root", "public");
+    let child = publish(2, "child", &format!("public&in_reply_to_id={root}"));
+    let leaf = publish(2, "leaf", &format!("public&in_reply_to_id={child}"));
+    let secret = publish(
+        2,
+        "secret",
+        &format!("direct&recipient_ids[]={alice}&in_reply_to_id={child}"),
+    );
+    let visible = publish(2, "visible", &format!("public&in_reply_to_id={secret}"));
+    let context = |id: &str, key| read(&format!("{id}/context"), key, 200);
+    assert_eq!(context(&leaf, 0)["ancestors"][0]["id"], root);
+    assert_eq!(
+        context(&child, 0)["descendants"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(context(&visible, 0)["ancestors"], serde_json::json!([]));
+    assert_eq!(context(&visible, 4)["ancestors"][2]["id"], secret);
+    assert!(read(&visible, 0, 200)["in_reply_to_id"].is_null());
+    read(&format!("{secret}/context"), 0, 404);
+    assert!(
+        post_with_headers(
+            "/api/v1/statuses",
+            "application/json",
+            &format!(r#"{{"status":"bad","visibility":"public","in_reply_to_id":"{secret}"}}"#),
+            &format!("Authorization: Bearer {:064x}\r\n", 3)
+        )
+        .starts_with("HTTP/1.1 422 ")
+    );
+    let page = feed(&path, 4, 200).1;
+    assert!(page.as_array().unwrap().iter().any(|s| s["id"] == leaf));
+    assert!(!page.as_array().unwrap().iter().any(|s| s["id"] == child));
+    assert_eq!(
+        home("?exclude_replies=true", 4, 200).1,
+        serde_json::json!([])
+    );
+    assert!(
+        !home("", 4, 200)
+            .1
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == child)
+    );
+    send(
+        &format!("/api/v1/accounts/{carol}/follow"),
+        1,
+        "",
+        "follow2",
+    );
+    assert!(
+        home("", 4, 200)
+            .1
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == child)
+    );
+    for policy in ["none", "followed"] {
+        let list = send(
+            "/api/v1/lists",
+            1,
+            &format!("title={policy}&replies_policy={policy}"),
+            policy,
+        );
+        let id = list["id"].as_str().unwrap();
+        send(
+            &format!("/api/v1/lists/{id}/accounts"),
+            1,
+            &format!("account_ids[]={bob}"),
+            "add",
+        );
+        let page = feed(&format!("/api/v1/timelines/list/{id}"), 4, 200).1;
+        if policy == "none" {
+            assert_eq!(page, serde_json::json!([]));
+        } else {
+            assert!(page.as_array().unwrap().iter().any(|s| s["id"] == child));
+        }
+    }
+    let mut last = leaf.clone();
+    for depth in 1..=17 {
+        last = publish(
+            2,
+            &format!("reply{depth}"),
+            &format!("public&in_reply_to_id={last}"),
+        );
+    }
+    assert_eq!(context(&last, 0)["ancestors"].as_array().unwrap().len(), 16);
+    assert_eq!(
+        context(&leaf, 0)["descendants"].as_array().unwrap().len(),
+        16
+    );
+    let uri = read(&leaf, 0, 200)["uri"].as_str().unwrap().to_owned();
+    sqlx::query("UPDATE fedis.posts SET reply_to_uri=$1 WHERE id=$2::text::bigint")
+        .bind(&uri)
+        .bind(&root)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(context(&root, 0)["ancestors"].as_array().unwrap().len(), 2);
+    mutate("DELETE", &child, 2, "", &[200]);
+    assert!(read(&leaf, 0, 200)["in_reply_to_id"].is_null());
+    assert_eq!(context(&leaf, 0)["ancestors"], serde_json::json!([]));
+}
