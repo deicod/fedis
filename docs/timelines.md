@@ -57,6 +57,22 @@ removes candidates, advance an internal cursor past the scanned IDs and
 refill in bounded batches. Build client links from returned IDs. Use integer
 comparisons throughout.
 
+### Local home batches in M6-02
+
+Migration 0048 processes up to 64 candidates per leased home job and keeps
+the newest 256 IDs per account as an initial cache budget. Writers lock
+accounts in ID order before insertion and trimming. The per-job cursor
+advances over scanned followers, including skipped rows, and disappears
+with the job. Neither post IDs nor event IDs indicate completion.
+
+For now an active reader is an unsuspended local account with at least
+one active member. Fedis does not track recent home reads yet. Preparation
+requires an active follow visible at publication and no block in either
+direction. Direct posts also require explicit addressing. Edits reuse
+the publication snapshot and post ID. Deletions remove up to 64 entries
+per transaction. These local candidates still require read-time permission
+checks. Remote ingestion and cold-reader reconstruction need separate work.
+
 ## Choosing and changing the path
 
 Estimate the number of eligible local entries per post and the author's

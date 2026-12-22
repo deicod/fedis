@@ -359,7 +359,21 @@ async fn local_startup_and_restart() {
         let start = server.terminate();
         server.assert_drained(start, &mut admin).await;
     }
+    sqlx::raw_sql(
+        "INSERT INTO fedis.account_ids VALUES (70000,'https://one.test/a'),(70001,'https://one.test/b');
+         INSERT INTO fedis.accounts(id,kind,username) VALUES (70000,'local','a'),(70001,'local','b');
+         INSERT INTO fedis.users(email,state) VALUES ('b@one.test','active');
+         INSERT INTO fedis.account_memberships(account_id,user_id,role) SELECT 70001,id,'owner' FROM fedis.users;
+         INSERT INTO fedis.local_follows(follower,followed,active) VALUES(70001,70000,true);"
+    ).execute(&mut admin).await.unwrap();
     for role in ["serve", "worker"] {
+        sqlx::query(
+            "SELECT fedis.enqueue('home',fedis.record_post_event(fedis.insert_text_post(
+            70000,100,'test','test','',false,NULL,'direct',ARRAY[70001]::bigint[],ARRAY[false])))",
+        )
+        .execute(&mut admin)
+        .await
+        .unwrap();
         sqlx::query("INSERT INTO fedis.jobs(kind,work_id) VALUES ('worker_test',1)")
             .execute(&mut admin)
             .await
@@ -374,6 +388,14 @@ async fn local_startup_and_restart() {
             assert!(Instant::now() < deadline);
             sleep(Duration::from_millis(10));
         }
+        assert_eq!(
+            sqlx::query("DELETE FROM fedis.home_entries WHERE account_id=70001")
+                .execute(&mut admin)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
         assert_eq!(TcpStream::connect(HTTP).is_ok(), role == "serve");
         let start = server.terminate();
         server.assert_drained(start, &mut admin).await;
@@ -1492,11 +1514,25 @@ async fn grant(admin: &mut sqlx::PgConnection, account: i64, key: u8, scope: &st
             FROM fedis.account_memberships m CROSS JOIN fedis.oauth_applications a WHERE m.account_id=$4")
             .bind(Sha256::digest(format!("{key:064x}")).as_slice()).bind(vec![key;32]).bind(scope).bind(account).execute(admin).await.unwrap();
 }
+// Keep publication and cancellation assertions independent of worker polling.
+async fn defer_home(admin: &mut sqlx::PgConnection) {
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.defer_home() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN NEW.run_at := now()+interval '1 day'; RETURN NEW; END $$;
+        CREATE TRIGGER defer_home BEFORE INSERT ON fedis.jobs FOR EACH ROW
+        WHEN (NEW.kind='home') EXECUTE FUNCTION public.defer_home()",
+    )
+    .execute(admin)
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
 async fn publish_status() {
     let _port = HTTP_PORT.lock().await;
     let (_cluster, _server, mut admin, [alice, bob, _]) = local_accounts().await;
+    defer_home(&mut admin).await;
     grant(&mut admin, alice, 1, "write:statuses").await;
     grant(&mut admin, bob, 2, "write").await;
     grant(&mut admin, alice, 3, "read").await;
@@ -1870,6 +1906,7 @@ async fn status_visibility() {
     use status_http::{mutate, read, send};
     let _port = HTTP_PORT.lock().await;
     let (_cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
+    defer_home(&mut admin).await;
     grant(&mut admin, alice, 1, "write").await;
     grant(&mut admin, bob, 2, "write").await;
     grant(&mut admin, alice, 3, "read").await;
@@ -1975,11 +2012,15 @@ async fn status_visibility() {
         .unwrap(),
         128
     );
+    let mut tx = sqlx::Connection::begin(&mut admin).await.unwrap();
+    sqlx::query("UPDATE fedis.jobs SET run_at=now() WHERE id=(SELECT min(id) FROM fedis.jobs WHERE kind='home')")
+        .execute(&mut *tx).await.unwrap();
     let stale: (i64, i64) =
         sqlx::query_as("SELECT job_id,generation FROM fedis.claim_jobs('home',1)")
-            .fetch_one(&mut admin)
+            .fetch_one(&mut *tx)
             .await
             .unwrap();
+    tx.commit().await.unwrap();
     send(
         &format!("/api/v1/accounts/{alice}/unfollow"),
         2,
