@@ -24,7 +24,7 @@ impl fmt::Debug for Registration {
     }
 }
 
-fn random_value() -> Result<String, &'static str> {
+pub(crate) fn random_value() -> Result<String, &'static str> {
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).map_err(|_| "credential generation failed")?;
     Ok(hex::encode(bytes))

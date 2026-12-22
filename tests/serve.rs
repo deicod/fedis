@@ -409,8 +409,8 @@ async fn validates_before_listening_and_on_each_readiness_probe() {
 
     for change in [
         "INSERT INTO fedis._sqlx_migrations (version, description, success, checksum, execution_time)
-         VALUES (4, 'future', true, 'future', 0)",
-        "DELETE FROM fedis._sqlx_migrations WHERE version = 4;
+         VALUES (5, 'future', true, 'future', 0)",
+        "DELETE FROM fedis._sqlx_migrations WHERE version = 5;
          UPDATE fedis._sqlx_migrations SET success = false",
         "UPDATE fedis._sqlx_migrations SET success = true, checksum = 'changed'",
         "DELETE FROM fedis._sqlx_migrations",
@@ -421,9 +421,13 @@ async fn validates_before_listening_and_on_each_readiness_probe() {
 }
 
 fn post(path: &str, media: &str, body: &str) -> String {
+    post_with_headers(path, media, body, "")
+}
+
+fn post_with_headers(path: &str, media: &str, body: &str, headers: &str) -> String {
     let mut socket = TcpStream::connect(HTTP).unwrap();
     socket.set_read_timeout(Some(LIMIT)).unwrap();
-    write!(socket, "POST {path} HTTP/1.1\r\nHost: one.test\r\nContent-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+    write!(socket, "POST {path} HTTP/1.1\r\nHost: one.test\r\n{headers}Content-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
     let mut response = String::new();
     socket.read_to_string(&mut response).unwrap();
     response
@@ -530,4 +534,130 @@ async fn public_registration() {
     stdout.read_to_string(&mut logs).unwrap();
     stderr.read_to_string(&mut logs).unwrap();
     assert!(secrets.iter().all(|secret| !logs.contains(secret)));
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn app_tokens() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use sha2::{Digest, Sha256};
+    let _port = HTTP_PORT.lock().await;
+    drop(TcpListener::bind(HTTP).unwrap());
+    let cluster = Cluster::for_binary();
+    let mut admin = provision(&cluster).await;
+    migrate(&cluster.primary().username("fedis_migrator"), "one.test")
+        .await
+        .unwrap();
+    let mut server = serving(&cluster.address(5432), "one.test");
+    let app = register(
+        "application/json",
+        r#"{"client_name":"Example","redirect_uris":"https://example.test/cb","scopes":"read write"}"#,
+        200,
+    );
+    let id = app["client_id"].as_str().unwrap();
+    let secret = app["client_secret"].as_str().unwrap();
+    let encoded = STANDARD.encode(format!("{id}:{secret}"));
+    let basic = format!("Authorization: Basic {encoded}\r\n");
+    let grant = "grant_type=client_credentials";
+    let form = format!("{grant}&client_id={id}&client_secret={secret}");
+    let request = |body: &str, headers: &str, status: u16| {
+        let response = post_with_headers(
+            "/oauth/token",
+            "application/x-www-form-urlencoded",
+            body,
+            headers,
+        );
+        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")));
+        assert!(!response.contains(secret) && !response.contains(&encoded));
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("cache-control: no-store"));
+        let value: serde_json::Value = serde_json::from_str(body).unwrap();
+        if status != 200 {
+            assert!(value.as_object().unwrap().len() == 1 && value["error"].is_string());
+        }
+        value
+    };
+    request(&form, "", 401);
+    let enroll = "SELECT fedis.enroll_client($1)";
+    sqlx::query(enroll)
+        .bind(id)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    request(&form.replace(secret, &"0".repeat(64)), "", 401);
+    request(&form.replace(id, &"0".repeat(64)), "", 401);
+    request(&form, &basic, 400);
+    request(&format!("{grant}&client_id={id}"), &basic, 400);
+    request(grant, &basic.repeat(2), 400);
+    request(grant, "Authorization: Basic broken\r\n", 401);
+    request(&format!("{form}&client_secret={secret}"), "", 400);
+    assert!(request(&format!("{grant}&scope=read+push"), &basic, 400)["error"] == "invalid_scope");
+    // A concurrent withdrawal must block issuance, even before it commits.
+    let mut withdrawal = sqlx::Connection::begin(&mut admin).await.unwrap();
+    sqlx::query("SELECT fedis.withdraw_client($1)")
+        .bind(id)
+        .execute(&mut *withdrawal)
+        .await
+        .unwrap();
+    request(&form, "", 503);
+    withdrawal.rollback().await.unwrap();
+
+    let mut sensitive = vec![secret.to_string(), encoded.clone()];
+    for (body, headers, scope, generation) in [
+        (form.clone(), "", "read", 0_i64),
+        (
+            format!("{grant}&scope=write+read"),
+            basic.as_str(),
+            "write read",
+            1,
+        ),
+    ] {
+        let token = request(&body, headers, 200);
+        let bearer = token["access_token"].as_str().unwrap();
+        assert!(bearer.len() == 64 && !sensitive.iter().any(|s| s == bearer));
+        sensitive.push(bearer.to_string());
+        assert!(
+            token["token_type"] == "Bearer"
+                && token["scope"] == scope
+                && token["created_at"].is_i64()
+        );
+        let stored: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM fedis.app_tokens t WHERE token_digest=$1
+             AND application_id=$2 AND grant_generation=$3 AND scopes=$4)",
+        )
+        .bind(Sha256::digest(bearer.as_bytes()).as_slice())
+        .bind(app["id"].as_str().unwrap().parse::<i64>().unwrap())
+        .bind(generation)
+        .bind(scope.split(' ').collect::<Vec<_>>())
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+        assert!(stored);
+        sqlx::query("SELECT fedis.withdraw_client($1)")
+            .bind(id)
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        request(&form, "", 401);
+        sqlx::query(enroll)
+            .bind(id)
+            .execute(&mut admin)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.app_tokens")
+            .fetch_one(&mut admin)
+            .await
+            .unwrap(),
+        2
+    );
+    let mut stdout = server.0.stdout.take().unwrap();
+    let mut stderr = server.0.stderr.take().unwrap();
+    let start = server.terminate();
+    server.assert_drained(start, &mut admin).await;
+    let mut logs = String::new();
+    stdout.read_to_string(&mut logs).unwrap();
+    stderr.read_to_string(&mut logs).unwrap();
+    assert!(sensitive.iter().all(|secret| !logs.contains(secret)));
 }

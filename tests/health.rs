@@ -57,7 +57,6 @@ async fn only_health_is_available_without_a_database() {
         for (method, path) in [
             ("GET", "/.well-known/oauth-authorization-server"),
             ("GET", "/oauth/authorize"),
-            ("POST", "/oauth/token"),
             ("POST", "/oauth/revoke"),
         ] {
             assert!(
