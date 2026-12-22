@@ -1,5 +1,6 @@
 //! Internal ActivityPub documents. HTTP callers must first enforce signed fetch policy.
-use actpub_httpsig::{CavageSigner, RsaSigningKey, SigningKey};
+use crate::outbound::SignatureFormat;
+use actpub_httpsig::{CavageSigner, Component, Rfc9421Signer, RsaSigningKey, SigningKey};
 use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305,
     aead::{Aead, Payload},
@@ -133,18 +134,51 @@ impl Signer {
     pub(crate) async fn sign<B: Send + 'static>(
         &self,
         mut request: hyper::Request<B>,
+        format: SignatureFormat,
     ) -> Result<hyper::Request<B>, &'static str> {
         let signer = self.clone();
         blocking(move || {
-            let mut covered = vec!["host", "date"];
-            if request.method() == hyper::Method::POST {
-                covered.extend(["content-type", "digest"]);
+            let post = request.method() == hyper::Method::POST;
+            match format {
+                SignatureFormat::Cavage => {
+                    let mut covered = vec!["host", "date"];
+                    if post {
+                        covered.extend(["content-type", "digest"]);
+                    }
+                    covered.push("(request-target)");
+                    CavageSigner::new(&signer.key, &signer.key_id)
+                        .with_headers(covered)
+                        .sign(&mut request)
+                        .ok()?;
+                }
+                SignatureFormat::Rfc9421 => {
+                    // The library derives the HTTPS target URI from Host and
+                    // the origin-form path and query carried by HTTP/1.
+                    let mut components = vec![
+                        Component::Method,
+                        Component::TargetUri,
+                        Component::Header("date".into()),
+                    ];
+                    if post {
+                        components.extend([
+                            Component::Header("content-type".into()),
+                            Component::Header("content-digest".into()),
+                        ]);
+                    }
+                    Rfc9421Signer::new(&signer.key, &signer.key_id)
+                        .with_created(
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .ok()?
+                                .as_secs()
+                                .try_into()
+                                .ok()?,
+                        )
+                        .with_components(components)
+                        .sign(&mut request)
+                        .ok()?;
+                }
             }
-            covered.push("(request-target)");
-            CavageSigner::new(&signer.key, &signer.key_id)
-                .with_headers(covered)
-                .sign(&mut request)
-                .ok()?;
             Some(request)
         })
         .await

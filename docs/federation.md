@@ -127,10 +127,21 @@ until it finishes even if the caller times out. Signed reads and all
 POSTs reject redirects. Load an `actors::Signer` for the authorized local
 actor using the same wrapping secret as its document. Pass that signer to
 `discovery::resolve` or to `Request::Post` with the original activity bytes.
-The transport uses `actpub-httpsig` to sign Host, Date and the exact request
-target on each attempt. POSTs also sign Content-Type and the SHA-256 Digest.
-Retries reuse the activity URI and bytes. Attempts within the same second
-can have identical signatures. Only the earlier Mastodon format is enabled.
+Before sharing the transport, call `Transport::set_signature_format` for
+known destination origins (including port). Choose `SignatureFormat::Rfc9421`
+when supported or `SignatureFormat::Cavage` for legacy peers. A configured
+origin gets one attempt. For unknown origins, follow Mastodon v5.0.4 and
+try Cavage first, then RFC 9421 once on HTTP 400 or 401 within the same
+deadline. Each attempt repeats destination checks. No response populates
+the configuration. Connection failures and lost responses return to the
+caller without negotiation.
+
+The transport uses `actpub-httpsig` on each attempt. Cavage covers Host,
+Date and the request target. RFC 9421 covers the method, full HTTPS target
+URI and Date with a signed creation time. POSTs also sign Content-Type
+and the SHA-256 Digest (Cavage) or Content-Digest (RFC 9421). Delivery
+retries must reuse the activity URI and bytes. Attempts within the same
+second can have identical signatures.
 
 For each hop, check both domains and resolve the absolute DNS name.
 Reject the whole answer if any address is forbidden. Exclude special

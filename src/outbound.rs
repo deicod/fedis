@@ -13,7 +13,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{self, Read},
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     sync::{Arc, Mutex, RwLock},
@@ -24,7 +24,7 @@ use tokio_rustls::{
     TlsConnector,
     rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
 };
-use url::{Position, Url};
+use url::{Origin, Position, Url};
 
 const MAX_ACTIVE: usize = 16;
 const MAX_BODY: usize = 1024 * 1024;
@@ -55,6 +55,12 @@ pub enum Request {
     Get { accept: HeaderValue },
     SignedGet { signer: Signer },
     Post { signer: Signer, body: Bytes },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SignatureFormat {
+    Cavage,
+    Rfc9421,
 }
 
 type Active = Arc<Mutex<HashSet<(String, u16)>>>;
@@ -90,6 +96,7 @@ pub struct Transport {
     active: Active,
     policy: Arc<RwLock<Policy>>,
     resolve: Arc<Resolver>,
+    formats: HashMap<Origin, SignatureFormat>,
     tls: TlsConnector,
     deadline: Duration,
     #[cfg(test)]
@@ -108,6 +115,7 @@ impl Transport {
                     .map(|a| a.ip())
                     .collect())
             }),
+            formats: HashMap::new(),
             tls: connector(RootCertStore::from_iter(
                 webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
             )),
@@ -115,6 +123,11 @@ impl Transport {
             #[cfg(test)]
             route: None,
         }
+    }
+
+    /// Pin the supported format for a destination origin before sharing the transport.
+    pub fn set_signature_format(&mut self, peer: &Url, format: SignatureFormat) {
+        self.formats.insert(peer.origin(), format);
     }
 
     pub async fn send(
@@ -130,7 +143,21 @@ impl Transport {
         timeout(self.deadline, async {
             let mut url = destination.clone();
             for hop in 0..=MAX_REDIRECTS {
-                let response = self.attempt(actor, operation, &url, &request).await?;
+                let configured = self.formats.get(&url.origin()).copied();
+                let format = configured.unwrap_or(SignatureFormat::Cavage);
+                let mut response = self
+                    .attempt(actor, operation, &url, &request, format)
+                    .await?;
+                // One signed negotiation attempt for unknown peers, inside the
+                // original deadline. Ambiguous delivery failures go to the caller.
+                if configured.is_none()
+                    && !matches!(request, Request::Get { .. })
+                    && matches!(response.status().as_u16(), 400 | 401)
+                {
+                    response = self
+                        .attempt(actor, operation, &url, &request, SignatureFormat::Rfc9421)
+                        .await?;
+                }
                 if !response.status().is_redirection() {
                     return Ok(response);
                 }
@@ -160,6 +187,7 @@ impl Transport {
         operation: Operation,
         url: &Url,
         request: &Request,
+        format: SignatureFormat,
     ) -> Result<Response<Bytes>, Error> {
         let check = || {
             self.policy
@@ -176,7 +204,7 @@ impl Transport {
         }
         let name = ServerName::try_from(host.to_owned()).map_err(|_| Error::Denied)?;
         let slot = Slot::reserve(&self.active, host, port)?;
-        let outgoing = build(request, url).await?;
+        let outgoing = build(request, url, format).await?;
 
         // Keep the reservation in blocking work, even if its caller times out.
         let resolve = self.resolve.clone();
@@ -273,7 +301,11 @@ fn public(address: IpAddr) -> bool {
     }
 }
 
-async fn build(request: &Request, url: &Url) -> Result<http::Request<Full<Bytes>>, Error> {
+async fn build(
+    request: &Request,
+    url: &Url,
+    format: SignatureFormat,
+) -> Result<http::Request<Full<Bytes>>, Error> {
     let (method, body) = match request {
         Request::Post { body, .. } => (Method::POST, body.clone()),
         _ => (Method::GET, Bytes::new()),
@@ -304,9 +336,16 @@ async fn build(request: &Request, url: &Url) -> Result<http::Request<Full<Bytes>
             signer
         }
         Request::Post { signer, .. } => {
-            builder = builder
-                .header(header::CONTENT_TYPE, "application/activity+json")
-                .header("digest", actpub_httpsig::sha256_digest_header(&body));
+            builder = builder.header(header::CONTENT_TYPE, "application/activity+json");
+            builder = match format {
+                SignatureFormat::Cavage => {
+                    builder.header("digest", actpub_httpsig::sha256_digest_header(&body))
+                }
+                SignatureFormat::Rfc9421 => builder.header(
+                    "content-digest",
+                    actpub_httpsig::content_digest_header(&body),
+                ),
+            };
             signer
         }
     };
@@ -317,7 +356,10 @@ async fn build(request: &Request, url: &Url) -> Result<http::Request<Full<Bytes>
         )
         .body(Full::new(body))
         .map_err(|_| Error::InvalidRequest)?;
-    signer.sign(outgoing).await.map_err(|_| Error::Signing)
+    signer
+        .sign(outgoing, format)
+        .await
+        .map_err(|_| Error::Signing)
 }
 
 async fn receive(response: Response<hyper::body::Incoming>) -> Result<Response<Bytes>, Error> {
