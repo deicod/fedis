@@ -105,6 +105,21 @@ bytes. If a reader has fallen behind the retained range, close its affected
 streams and resume at the current position. A slow reader cannot extend
 retention indefinitely.
 
+Each streaming process starts one [`live::Reader`](../src/live.rs) with
+a dedicated listener slot and at least one other pool slot. Call `next`
+after handling each batch. It checks the next position and head together,
+waiting up to one second for a signal only at the tail. A missing next
+batch below the head returns `ReconnectAndResync` and advances to the
+head. Disconnect all local subscribers on that signal or before replacing
+the reader. On query errors retry with the same reader and back off.
+
+[Migration 0055](../migrations/0055_live_readers.sql) prunes whole batches
+on worker publication attempts, including idle polls. Keep up to five
+minutes and 4 MiB of logical changes. Charge 128 bytes per change plus
+text bytes and eight bytes per former recipient, independent of compression.
+Indexes and physical database space are outside this budget. A single
+oversized batch expires immediately. Pending work is exempt.
+
 Clients can reconnect to any process. Refresh the relevant REST timelines,
 notifications or conversations. Reconcile the recent visible window too.
 Fetching only newer IDs misses edits and deletions. Internal log positions

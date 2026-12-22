@@ -10,6 +10,7 @@ pub mod database;
 pub mod domain_policy;
 mod incoming;
 mod jobs;
+pub mod live;
 pub use jobs::run_worker;
 pub mod outbound;
 pub mod pagination;
