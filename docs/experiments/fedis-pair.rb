@@ -158,3 +158,24 @@ check_views(id, uri, [first, second], timeline: !FEDIS_READER)
 api(ALICE, source, :Delete)
 observe('Delete', uri)
 check_views(id, uri, [], timeline: !FEDIS_READER)
+
+# A public parent has a different database identity on each side.
+# Confirm the receiver maps the URI to its own ID, including after an edit.
+parent = api(ALICE, 'statuses', :Post, { visibility: 'public', status: SecureRandom.hex })
+parent = api(ALICE, "statuses/#{parent.fetch('id')}")
+parent_id = observe('Create', parent.fetch('uri')).last
+reply = api(ALICE, 'statuses', :Post, { visibility: 'private', status: SecureRandom.hex,
+                                      in_reply_to_id: parent.fetch('id') })
+reply = api(ALICE, "statuses/#{reply.fetch('id')}")
+reply_id = observe('Create', reply.fetch('uri')).last
+def check_parent(reply_id, parent_id)
+  path = "statuses/#{reply_id}"
+  raise unless api(BOB, path).fetch('in_reply_to_id') == parent_id
+  api(CAROL, path, expected: 404)
+  raise unless api(CAROL, "statuses/#{parent_id}").fetch('id') == parent_id
+end
+check_parent(reply_id, parent_id)
+api(ALICE, "statuses/#{reply.fetch('id')}", :Put, { status: SecureRandom.hex })
+raise unless observe('Update', reply.fetch('uri')).last == reply_id
+check_parent(reply_id, parent_id)
+puts 'Reply parent resolved before and after edit, independent access verified'

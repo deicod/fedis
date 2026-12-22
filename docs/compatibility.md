@@ -444,6 +444,18 @@ through deletion.
   discovery directly and dispatches the expected inbox jobs one at a
   time under lease. Production inbox dispatch remains open.
 
+### M7-05 reply parent identity
+
+On the Fedis `23b0e80` base, the [mixed pair](experiments/fedis-pair.rb)
+passed with Mastodon v5.0.4 in both directions. Run
+`bash docs/experiments/mastodon-pair.sh author` and repeat with `reader`
+for the combined layout. Alice published a public parent followed by a
+followers-only self-reply. Before and after editing the reply, Bob saw
+the receiving server's ID for that parent in `in_reply_to_id`. Carol
+could read the parent and received 404 for the reply. This exercise
+covers an already delivered public parent. Fedis omits protected parent
+URIs on outbound Notes as described in [reply context](posts.md#reply-context-in-m7-01).
+
 ### Outgoing HTTP signatures
 
 On the Fedis `cfb9cd7` base with M5-08a, run
