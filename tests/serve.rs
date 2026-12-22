@@ -287,6 +287,7 @@ async fn provision(cluster: &Cluster) -> sqlx::PgConnection {
     sqlx::raw_sql(
         "CREATE ROLE fedis_migrator LOGIN PASSWORD 'migration-secret';
          CREATE ROLE fedis_runtime LOGIN PASSWORD 'synthetic-secret';
+         CREATE ROLE fedis_operator NOLOGIN;
          CREATE SCHEMA fedis AUTHORIZATION fedis_migrator;",
     )
     .execute(&mut admin)
@@ -408,8 +409,8 @@ async fn validates_before_listening_and_on_each_readiness_probe() {
 
     for change in [
         "INSERT INTO fedis._sqlx_migrations (version, description, success, checksum, execution_time)
-         VALUES (3, 'future', true, 'future', 0)",
-        "DELETE FROM fedis._sqlx_migrations WHERE version = 3;
+         VALUES (4, 'future', true, 'future', 0)",
+        "DELETE FROM fedis._sqlx_migrations WHERE version = 4;
          UPDATE fedis._sqlx_migrations SET success = false",
         "UPDATE fedis._sqlx_migrations SET success = true, checksum = 'changed'",
         "DELETE FROM fedis._sqlx_migrations",
@@ -419,12 +420,17 @@ async fn validates_before_listening_and_on_each_readiness_probe() {
     }
 }
 
-fn register(media: &str, body: &str, status: u16) -> serde_json::Value {
+fn post(path: &str, media: &str, body: &str) -> String {
     let mut socket = TcpStream::connect(HTTP).unwrap();
     socket.set_read_timeout(Some(LIMIT)).unwrap();
-    write!(socket, "POST /api/v1/apps HTTP/1.1\r\nHost: one.test\r\nContent-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+    write!(socket, "POST {path} HTTP/1.1\r\nHost: one.test\r\nContent-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
     let mut response = String::new();
     socket.read_to_string(&mut response).unwrap();
+    response
+}
+
+fn register(media: &str, body: &str, status: u16) -> serde_json::Value {
+    let response = post("/api/v1/apps", media, body);
     let (headers, body) = response.split_once("\r\n\r\n").unwrap();
     assert!(
         headers.starts_with(&format!("HTTP/1.1 {status} ")),
@@ -480,6 +486,16 @@ async fn public_registration() {
         assert!(app["client_id"].as_str().unwrap().len() == 64);
         assert!(!secrets.iter().any(|s| s == secret));
         secrets.push(secret.to_string());
+        let client_id = app["client_id"].as_str().unwrap();
+        let token = post(
+            "/oauth/token",
+            "application/x-www-form-urlencoded",
+            &format!(
+                "grant_type=client_credentials&client_id={client_id}&client_secret={secret}&confidential=true"
+            ),
+        );
+        assert!(token.starts_with("HTTP/1.1 4"));
+        assert!(!token.contains(secret));
         assert!(
             app == json!({"id":id.to_string(),"name":"Example","website":null,"scopes":["read","write"],
             "redirect_uris":callbacks,"redirect_uri":callbacks.join("\n"),"client_id":app["client_id"],

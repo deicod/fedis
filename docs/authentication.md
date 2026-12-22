@@ -130,7 +130,7 @@ clients and conveys no user authority.
 
 ### Confidential client enrollment
 
-**M2 proposal.** Only the instance operator may enroll or withdraw a
+**M2 decision.** Only the instance operator may enroll or withdraw a
 specific local registration. For tests, the operator controls both the
 disposable instance and the synthetic server app. Keep every registration
 public until explicitly enrolled. Neither registration nor token requests
@@ -138,13 +138,21 @@ can change that status. Enrollment permits the app to request its own
 token within registered scopes. It grants no additional scopes or user
 access and changes no PKCE binding.
 
-Use a local PostgreSQL session with a dedicated operator role. Give that
-role access to two proposed routines, `enroll_client(client_id)` and
-`withdraw_client(client_id)`. Deny execution to `PUBLIC` and the runtime
-role. Let the runtime read enrollment but never write it, even when
-creating an app. Reject unknown IDs. Commit each change together with
-its history entry (database login, client ID, action and time). Keep
-credentials out of arguments and history.
+Use a local PostgreSQL login with the
+[`fedis_operator` role](operations.md#releases-and-shutdown).
+Call `SELECT fedis.enroll_client('verified-client-id')` or
+`SELECT fedis.withdraw_client('verified-client-id')` with the exact ID.
+Unknown IDs raise `no_data_found`. Repeating the current state does nothing.
+Each change locks the application row and records the database login,
+client ID, action and time in `fedis.client_enrollment_history` in the
+same transaction. Supply no credentials to these functions.
+Runtime can read the application state but cannot change enrollment.
+
+Withdrawal increments `fedis.oauth_applications.grant_generation`.
+M2-05 must serialize issuance with withdrawal and bind each app token to
+the current generation of a confidential client. M2-06 must reject tokens
+for public clients or a mismatched generation, even after re-enrollment.
+Token issuance and verification are pending.
 
 **Test walkthrough**
 

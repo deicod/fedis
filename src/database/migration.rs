@@ -50,6 +50,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0002_oauth_applications.sql")),
             false,
         ),
+        Migration::new(
+            3,
+            "client enrollment".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0003_client_enrollment.sql")),
+            false,
+        ),
     ]
 }
 
@@ -129,6 +136,7 @@ mod tests {
         let mut admin = connect(&cluster.primary()).await.unwrap();
         sqlx::raw_sql(
             "CREATE ROLE fedis_migrator LOGIN;
+             CREATE ROLE fedis_operator NOLOGIN;
              CREATE SCHEMA fedis AUTHORIZATION fedis_migrator;",
         )
         .execute(&mut admin)
@@ -168,6 +176,7 @@ mod tests {
             tables,
             [
                 ("_sqlx_migrations".into(), "fedis_migrator".into()),
+                ("client_enrollment_history".into(), "fedis_migrator".into()),
                 ("instance".into(), "fedis_migrator".into()),
                 ("oauth_applications".into(), "fedis_migrator".into()),
             ]
@@ -177,7 +186,7 @@ mod tests {
                 .fetch_all(&mut runtime)
                 .await
                 .unwrap();
-        assert_eq!(history, [(1, true), (2, true)]);
+        assert_eq!(history, [(1, true), (2, true), (3, true)]);
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
             .fetch_one(&mut runtime)
             .await

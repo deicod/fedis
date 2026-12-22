@@ -10,14 +10,14 @@ use fedis::database::{
 use sha2::{Digest, Sha256};
 use support::Cluster;
 
-#[tokio::test]
-#[ignore = "requires local Docker with postgres:19"]
-async fn public_applications_preserve_metadata_and_protect_credentials() {
+async fn setup() -> Cluster {
     let cluster = Cluster::start(19);
     let mut admin = connect(&cluster.primary()).await.unwrap();
     sqlx::raw_sql(
         "CREATE ROLE fedis_migrator LOGIN;
          CREATE ROLE fedis_runtime LOGIN;
+         CREATE ROLE fedis_operator NOLOGIN;
+         CREATE ROLE example_operator LOGIN IN ROLE fedis_operator;
          CREATE SCHEMA fedis AUTHORIZATION fedis_migrator;",
     )
     .execute(&mut admin)
@@ -26,6 +26,13 @@ async fn public_applications_preserve_metadata_and_protect_credentials() {
     migrate(&cluster.primary().username("fedis_migrator"), "one.test")
         .await
         .unwrap();
+    cluster
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
+async fn public_applications_preserve_metadata_and_protect_credentials() {
+    let cluster = setup().await;
     let mut db = connect(&cluster.primary().username("fedis_runtime"))
         .await
         .unwrap();
@@ -95,4 +102,108 @@ async fn public_applications_preserve_metadata_and_protect_credentials() {
         .await
         .unwrap_err();
     assert_eq!(error, "application creation failed");
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
+async fn enrollment_is_operator_only_and_transactional() {
+    use sqlx::Connection;
+    let cluster = setup().await;
+    let mut db = connect(&cluster.primary().username("fedis_runtime"))
+        .await
+        .unwrap();
+    let mut operator = connect(&cluster.primary().username("example_operator"))
+        .await
+        .unwrap();
+    let mut admin = connect(&cluster.primary()).await.unwrap();
+    let mut clients = Vec::new();
+    for _ in 0..2 {
+        clients.push(
+            create(
+                &mut db,
+                "Example",
+                None,
+                &["https://app.test/cb".into()],
+                &["read".into()],
+            )
+            .await
+            .unwrap()
+            .client_id,
+        );
+    }
+    let id = &clients[0];
+    let enroll = "SELECT fedis.enroll_client($1)";
+    let withdraw = "SELECT fedis.withdraw_client($1)";
+    for action in [enroll, withdraw] {
+        let error = sqlx::query(action)
+            .bind(id)
+            .execute(&mut db)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("42501")
+        );
+        let error = sqlx::query(action)
+            .bind("unknown")
+            .execute(&mut operator)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("P0002")
+        );
+    }
+    for conn in [&mut operator, &mut db] {
+        for statement in [
+            "SELECT fedis.set_client_enrollment('unknown', true)",
+            "DELETE FROM fedis.client_enrollment_history",
+            "UPDATE fedis.oauth_applications SET grant_generation = 0",
+        ] {
+            let error = sqlx::query(statement)
+                .execute(&mut *conn)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.as_database_error().unwrap().code().as_deref(),
+                Some("42501")
+            );
+        }
+    }
+
+    let state = "SELECT confidential, grant_generation FROM fedis.oauth_applications ORDER BY id";
+    let mut tx = operator.begin().await.unwrap();
+    sqlx::query(enroll)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    for (action, expected) in [
+        (None, (false, 0)),
+        (Some(enroll), (true, 0)),
+        (Some(withdraw), (false, 1)),
+        (Some(enroll), (true, 1)),
+    ] {
+        if let Some(action) = action {
+            for _ in 0..2 {
+                sqlx::query(action)
+                    .bind(id)
+                    .execute(&mut operator)
+                    .await
+                    .unwrap();
+            }
+        }
+        let rows: Vec<(bool, i64)> = sqlx::query_as(state).fetch_all(&mut db).await.unwrap();
+        assert_eq!(rows, [expected, (false, 0)]);
+    }
+    let history: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM fedis.client_enrollment_history WHERE login='example_operator'
+         AND client_id=$1 AND changed_at IS NOT NULL ORDER BY action",
+    )
+    .bind(id)
+    .fetch_all(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(history, ["enroll", "enroll", "withdraw"]);
 }
