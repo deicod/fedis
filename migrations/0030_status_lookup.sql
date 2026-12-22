@@ -8,7 +8,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 BEGIN ATOMIC
     WITH reader AS (
         SELECT m.account_id AS actor,
-            coalesce(f.allowed,true) AS followers_ok,
+            coalesce(f.allowed,f.role IN ('manager','owner')) AS followers_ok,
             coalesce(d.allowed,d.role IN ('manager','owner')) AS direct_ok
         FROM fedis.verify_token(digest) v
         JOIN fedis.user_tokens t ON t.token_digest=digest

@@ -1782,9 +1782,26 @@ async fn status_visibility() {
     grant(&mut admin, bob, 6, "read").await;
     read(&id, 6, 404);
     read(&direct, 6, 200);
+    sqlx::query("UPDATE fedis.account_memberships SET role='editor' WHERE account_id=$1")
+        .bind(bob)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM fedis.membership_permissions WHERE permission='read_followers_only'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    grant(&mut admin, bob, 7, "read:statuses").await;
+    read(&public, 7, 200);
+    read(&id, 7, 404);
+    read(&direct, 7, 404);
+    sqlx::query("INSERT INTO fedis.membership_permissions SELECT id,'read_followers_only',true FROM fedis.account_memberships WHERE account_id=$1")
+        .bind(bob).execute(&mut admin).await.unwrap();
+    grant(&mut admin, bob, 8, "read").await;
+    read(&id, 8, 200);
     send(&format!("/api/v1/accounts/{bob}/block"), 1, "", "block");
-    read(&direct, 6, 404);
-    read(&public, 6, 404);
+    read(&id, 8, 404);
+    read(&public, 8, 404);
     sqlx::query("UPDATE fedis.accounts SET suspended=true WHERE id=$1")
         .bind(alice)
         .execute(&mut admin)
