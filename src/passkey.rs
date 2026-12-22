@@ -20,6 +20,7 @@ use std::{
 use webauthn_rs::prelude::*;
 
 mod replacement;
+mod signup;
 
 const DENIED: StatusCode = StatusCode::FORBIDDEN;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
@@ -74,6 +75,8 @@ impl Attempts {
 pub(super) struct Service {
     rp: Webauthn,
     mail: crate::mail::Mail,
+    signups: crate::registration::Limit,
+    signup_starts: Attempts,
     issuance: Attempts,
     starts: Attempts,
     assertions: Attempts,
@@ -89,6 +92,8 @@ impl Service {
         Ok(Self {
             rp,
             mail,
+            signups: Default::default(),
+            signup_starts: Default::default(),
             issuance: Attempts::default(),
             starts: Attempts::default(),
             assertions: Attempts::default(),
@@ -99,6 +104,14 @@ impl Service {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    SignupMail {
+        email: String,
+    },
+    SignupRegister {
+        email: String,
+        username: String,
+        confirmation: String,
+    },
     Mail {
         email: String,
         handoff: String,
@@ -143,6 +156,30 @@ pub(super) async fn handle(
     };
     let (owner, _) = session::current(&mut tx, &id).await?;
     let (options, person, state) = match request {
+        Request::SignupMail { email } => {
+            if owner.is_some() {
+                return Err(DENIED);
+            }
+            return signup::request(service, tx, &digest, email.to_ascii_lowercase()).await;
+        }
+        Request::SignupRegister {
+            email,
+            username,
+            confirmation,
+        } => {
+            if owner.is_some() {
+                return Err(DENIED);
+            }
+            signup::start(
+                service,
+                &mut tx,
+                &digest,
+                email.to_ascii_lowercase(),
+                username,
+                confirmation,
+            )
+            .await?
+        }
         Request::Replace => replacement::start(&mut tx, service, &digest).await?,
         Request::Mail { email, handoff } => {
             if owner.is_some() || email.len() > 254 {
@@ -288,6 +325,9 @@ pub(super) async fn handle(
                         credential,
                     )
                     .await
+                }
+                None if state.starts_with("signup:") => {
+                    signup::finish(service, &mut attempt, &digest, &state[7..], credential).await
                 }
                 None => login(&mut attempt, service, &id, &state, credential).await,
             };

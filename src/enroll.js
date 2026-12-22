@@ -69,7 +69,7 @@ action("login", "Sign-in failed. Try again with your registered passkey.", async
   });
   await post({action: "finish", credential: credential.toJSON()});
   if (field("consent-login")) {
-    location.reload();
+    location.replace(location.pathname);
     return;
   }
   field("setup").hidden = field("login").hidden = true;
@@ -91,4 +91,38 @@ action("logout", "Could not end the session. Try again.", async () => {
   });
   if (!response.ok) throw new Error();
   location.reload();
+});
+
+if (field("signup")) field("host").textContent = location.hostname;
+
+action("signup-send", "Check your email address and make sure you are signed out. Try again later.", async () => {
+  if (!field("email").reportValidity()) throw new Error();
+  await post({action: "signup_mail", email: field("email").value.trim().toLowerCase()});
+  field("verify").hidden = false;
+  field("confirmation").value = "";
+  field("confirmation").focus();
+  statusLine.textContent = "If this address is available, a code will arrive by email. Paste it here within 15 minutes. Wait two minutes before requesting another.";
+});
+
+action("signup-register", "Check your code, choose an available username and try again with a passkey.", async () => {
+  if (!["email", "confirmation", "username"].every(id => field(id).reportValidity())) throw new Error();
+  const {publicKey} = await post({
+    action: "signup_register",
+    email: field("email").value.trim().toLowerCase(),
+    confirmation: field("confirmation").value.trim(),
+    username: field("username").value,
+  });
+  const credential = await navigator.credentials.create({
+    publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(publicKey),
+  });
+  await post({action: "finish", credential: credential.toJSON()});
+  field("confirmation").value = field("email").value = "";
+  field("setup").hidden = true;
+  statusLine.textContent = "Your account is active. Return to your app and sign in with your new passkey.";
+  if (location.pathname.startsWith("/oauth/consent/")) {
+    field("signup").id = "consent-login";
+    field("login").hidden = false;
+    field("login").focus();
+    statusLine.textContent = "Your account is active. Sign in with your new passkey. If the five-minute app request has expired, restart sign-in in your app.";
+  }
 });

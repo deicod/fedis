@@ -189,7 +189,9 @@ before increasing per-origin concurrency or setting queue and retry budgets.
 ## Mail delivery
 
 [Migration 0104](../migrations/0104_mail.sql) links each private outbox
-row to a single job. The HTTP handler commits the digest or passkey change,
+row to a single job. [Public signup](../migrations/0106_public_signup.sql)
+uses a separate outbox tied to the anonymous browser because the account
+does not exist until activation. The HTTP handler commits the digest or passkey change,
 outbox and job together. The job carries an opaque reference. Only the
 random proof is encrypted with XChaCha20-Poly1305 under the external
 [mail key](administration.md#mail-delivery). Authentication binds the

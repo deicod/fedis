@@ -21,6 +21,7 @@ struct Request {
     state: Option<String>,
     challenge: Option<Vec<u8>>,
     login: bool,
+    create: bool,
 }
 
 fn parse(query: &str) -> Result<Request, &'static str> {
@@ -50,7 +51,7 @@ fn parse(query: &str) -> Result<Request, &'static str> {
     let get = |key: &str| fields.get(key).map(String::as_str);
     if get("response_type") != Some("code")
         || fields.contains_key("invite_code")
-        || !matches!(get("prompt"), None | Some("login"))
+        || !matches!(get("prompt"), None | Some("login" | "create"))
     {
         return Err(INVALID);
     }
@@ -67,7 +68,8 @@ fn parse(query: &str) -> Result<Request, &'static str> {
         _ => return Err(INVALID),
     };
     let callback = get("redirect_uri").ok_or(INVALID)?.to_owned();
-    if callback == registration::ANDROID_CALLBACK && challenge.is_none() {
+    let create = get("prompt") == Some("create");
+    if (create || callback == registration::ANDROID_CALLBACK) && challenge.is_none() {
         return Err(INVALID);
     }
     if let Some((_, query)) = callback.split_once('?')
@@ -78,6 +80,7 @@ fn parse(query: &str) -> Result<Request, &'static str> {
     }
     Ok(Request {
         scopes: registration::scopes(get("scope").unwrap_or("read")).ok_or(SCOPE)?,
+        create,
         login: force || get("prompt").is_some(),
         client: fields.remove("client_id").ok_or(INVALID)?,
         callback,
@@ -92,6 +95,9 @@ async fn store(
     query: &str,
 ) -> Result<Response, &'static str> {
     let request = parse(query)?;
+    if request.create && !instance.signup_enabled().await {
+        return Err(INVALID);
+    }
     let previous = session::session_id(headers, &instance.domain).map_err(|_| INVALID)?;
     let new_session = previous.is_none();
     let browser = match previous {
@@ -127,7 +133,8 @@ async fn store(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("text/html"))
     {
-        Redirect::to(&format!("/oauth/consent/{handle}")).into_response()
+        let suffix = if request.create { "?create=1" } else { "" };
+        Redirect::to(&format!("/oauth/consent/{handle}{suffix}")).into_response()
     } else {
         Json(json!({"interaction":handle})).into_response()
     };
@@ -200,7 +207,9 @@ pub(super) async fn show(
     RawQuery(query): RawQuery,
 ) -> Result<Response, StatusCode> {
     let id = session::session_id(&headers, &instance.domain)?.ok_or(DENIED)?;
+    let create = query.as_deref() == Some("create=1");
     let after = match query {
+        _ if create => 0,
         Some(q) => q
             .strip_prefix("after=")
             .ok_or(DENIED)?
@@ -208,7 +217,7 @@ pub(super) async fn show(
             .map_err(|_| DENIED)?,
         None => 0,
     };
-    consent(&instance, id, handle, None, None, after).await
+    consent(&instance, id, handle, None, None, after, create).await
 }
 
 pub(super) async fn decide(
@@ -239,7 +248,7 @@ pub(super) async fn decide(
         return Err(DENIED);
     }
     let id = session::protected(&headers, &instance.domain, &csrf.ok_or(DENIED)?)?;
-    consent(&instance, id, handle, approve, member, 0).await
+    consent(&instance, id, handle, approve, member, 0, false).await
 }
 
 async fn consent(
@@ -249,6 +258,7 @@ async fn consent(
     approve: Option<bool>,
     member: Option<i64>,
     after: i64,
+    create: bool,
 ) -> Result<Response, StatusCode> {
     if handle.len() != 64 || !handle.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(DENIED);
@@ -276,8 +286,12 @@ async fn consent(
         .await
         .map_err(|_| UNAVAILABLE)?
         .ok_or(DENIED)?;
+    if login && create && user.is_none() {
+        drop(tx);
+        return crate::enroll::signup(State(instance.clone())).await;
+    }
     if login {
-        // Only this static page needs JavaScript. Keep consent and the
+        // Only static pages need JavaScript. Keep consent and the
         // out-of-band code page script-free, including untrusted app text.
         return Ok((
             [

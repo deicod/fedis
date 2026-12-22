@@ -1,6 +1,6 @@
 # First administrator and user management
 
-Public signup stays closed. An operator with a separate PostgreSQL login
+Public signup is closed by default. An operator with a separate PostgreSQL login
 creates a pending owner and explicitly appoints that user as an instance
 administrator in one transaction. Neither the first HTTP request nor the
 first registered profile gets special privileges.
@@ -71,6 +71,42 @@ The image entrypoint is `fedis`. Outside Compose, run
 operator environment. Use a unique lowercase ASCII email and a unique
 username with 1–30 lowercase ASCII letters, digits or underscores.
 Duplicate or invalid input rolls back the appointment and profile.
+
+## Public signup
+
+Set up the first administrator and [mail delivery](#mail-delivery) first.
+To open registration on this instance, connect to its database as the
+table owner or database administrator and run
+
+```sql
+UPDATE fedis.instance SET public_signup = true WHERE singleton;
+```
+
+The change takes effect without a restart. With SMTP configured,
+`GET /api/v2/instance` now returns `registrations.enabled` and
+`registrations.oauth` as true. Share `https://social.example/signup` or
+choose **Create account** in Mastodon for Android and enter the domain.
+Use a signed-out browser with WebAuthn JSON support. Keep the same session
+open, paste the emailed code within 15 minutes, choose a public username
+and create a passkey. The [username rules](#prepare-a-compose-deployment)
+also apply here. Reserved names include `admin`, `administrator`, `root`,
+`system`, `support`, `moderator`, `staff`, `abuse` and `postmaster`.
+
+Fedis creates an active owner account with no staff rights in the same
+transaction that stores the passkey. No manual approval is needed.
+Sign in with the passkey to review app access. If the five-minute OAuth
+request expired, restart sign-in in the app. A completed account remains
+active. Existing and operator-provisioned logins cannot be claimed here.
+
+Each server admits ten signup mail requests per minute. A mailbox has
+a two-minute cooldown across browsers. A new code in the same session
+replaces the old one. Switching addresses abandons the previous request.
+Monitor relay usage and abuse reports. To close registration and discard
+pending requests without affecting existing accounts, run
+
+```sql
+UPDATE fedis.instance SET public_signup = false WHERE singleton;
+```
 
 ## Enroll and verify
 
@@ -143,7 +179,7 @@ settings leaves delivery disabled. Mail requests then fail with 503 and
 credential replacement cannot commit without its notice. The in-memory
 mailbox is available only through the isolated test server APIs.
 
-Enrollment, recovery, replacement notices and appeal confirmations use
+Public signup, enrollment, recovery, replacement notices and appeal confirmations use
 the same [durable mail queue](jobs.md#mail-delivery). Check for generic
 `mail delivery deferred`, `mail delivery stopped`, `mail job failed` or
 `mail cleanup failed` messages. Check relay availability, credentials,

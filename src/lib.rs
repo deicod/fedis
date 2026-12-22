@@ -68,6 +68,14 @@ struct Instance {
 }
 
 impl Instance {
+    async fn signup_enabled(&self) -> bool {
+        self.passkeys.has_mail()
+            && sqlx::query_scalar("SELECT public_signup FROM fedis.instance WHERE singleton")
+                .fetch_one(&self.pool)
+                .await
+                .unwrap_or(false)
+    }
+
     async fn ready(&self) -> bool {
         // Leave room in the one-second budget for sending the HTTP response.
         matches!(
@@ -108,6 +116,12 @@ async fn discovery(
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, Json<Value>)> {
     discovery_ready(&instance).await?;
+    let registrations = if instance.signup_enabled().await {
+        json!({"enabled":true,"oauth":true,"approval_required":false,"reason_required":false,
+          "url":format!("https://{}/signup",instance.domain)})
+    } else {
+        json!({"enabled":false,"oauth":false})
+    };
     let configuration = json!({"urls":{"streaming":format!("wss://{}",instance.domain)}});
     #[cfg(unix)]
     let configuration = service.configuration(configuration);
@@ -133,7 +147,7 @@ async fn discovery(
             "title": instance.domain,
             "description": "",
             "version": VERSION,
-            "registrations": {"enabled": false, "oauth": false},
+            "registrations": registrations,
             "configuration":configuration,
             "api_versions": versions
         })),
@@ -143,6 +157,11 @@ async fn discovery(
 
 async fn oauth_metadata(State(instance): State<Instance>) -> Discovery {
     discovery_ready(&instance).await?;
+    let prompts = if instance.signup_enabled().await {
+        vec!["login", "create"]
+    } else {
+        vec!["login"]
+    };
     let origin = format!("https://{}", instance.domain);
     Ok(Json(json!({
         "issuer": format!("{origin}/"),
@@ -156,7 +175,7 @@ async fn oauth_metadata(State(instance): State<Instance>) -> Discovery {
         "grant_types_supported": ["authorization_code", "client_credentials"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
         "code_challenge_methods_supported": ["S256"],
-        "prompt_values_supported": ["login"],
+        "prompt_values_supported": prompts,
         // Only advertise scopes backed by protected resources.
         "scopes_supported": ["read", "read:accounts","read:statuses","read:search","read:notifications","write:notifications","profile", "write:statuses", "write:follows","write:blocks","write:media","write:reports", "write", "follow"]
     })))
@@ -324,6 +343,7 @@ async fn serve_configured(
                 .head(reject)
                 .layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
+        .route("/signup", get(enroll::signup).head(reject))
         .route("/enroll", get(enroll::page).head(reject))
         .route("/enroll.js", get(enroll::script).head(reject))
         .route(

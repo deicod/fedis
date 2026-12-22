@@ -77,7 +77,10 @@ class Receiver(socketserver.StreamRequestHandler):
                     return
                 raw = b"".join(lines)
                 msg = email.message_from_bytes(raw, policy=email.policy.default)
-                assert msg["To"] == "alex@one.test"
+                if msg["Subject"] == "Create your Fedis account":
+                    assert msg["To"] in ("sam@one.test", "lee@one.test")
+                else:
+                    assert msg["To"] == "alex@one.test"
                 if msg["Subject"] == "Passkey replaced":
                     assert "Account recovered" in msg.get_content()
                     proof = "notice"
@@ -154,7 +157,104 @@ def wait_for(check):
     raise RuntimeError("condition timed out")
 
 
-def android_login(page, port):
+def signup_post(page, body):
+    return page.evaluate(
+        """async body => (await fetch("/passkeys", {
+        method:"POST", headers:{"Content-Type":"application/json","X-CSRF-Token":await session()},
+        body: JSON.stringify(body)
+    })).status""",
+        body,
+    )
+
+
+def public_signup(page, sql):
+    email = "sam@one.test"
+    stages.put("ok")
+    page.fill("#email", email)
+    page.click("#signup-send")
+    expect(page.locator("#verify")).to_be_visible()
+    proof = received.get(timeout=15)[1]
+    wait_for(lambda: sql("SELECT count(*) FROM fedis.signup_outbox") == "0")
+    assert sql("SELECT count(*) FROM fedis.users") == "1"
+    assert (
+        sql("SELECT count(*) FROM fedis.account_ids WHERE actor_uri LIKE '%/sam'")
+        == "0"
+    )
+    body = {
+        "action": "signup_register",
+        "email": email,
+        "confirmation": proof,
+        "username": "sam",
+    }
+    with contextlib.closing(
+        page.context.browser.new_page(ignore_https_errors=True)
+    ) as other:
+        assert other.goto("https://one.test/signup").status == 200
+        assert signup_post(other, {"action": "signup_mail", "email": email}) == 204
+        assert sql("SELECT count(*) FROM fedis.signup_requests") == "1"
+        assert signup_post(other, body) == 403
+    assert signup_post(page, body | {"confirmation": "a" * 64}) == 403
+    for name in ("alex", "admin", "bad/name"):
+        assert signup_post(page, body | {"username": name}) == 403
+    assert signup_post(page, body) == 200
+    assert signup_post(page, {"action": "finish", "credential": {}}) == 403
+    assert sql("SELECT count(*) FROM fedis.users") == "1"
+    assert (
+        sql(
+            "SELECT count(*) FROM fedis.passkey_challenges WHERE ceremony LIKE 'signup:%'"
+        )
+        == "0"
+    )
+    page.fill("#confirmation", proof)
+    page.fill("#username", "sam")
+    page.click("#signup-register")
+    expect(page.locator("#status")).to_contain_text("account is active")
+    assert signup_post(page, body) == 403
+    assert signup_post(page, {"action": "signup_mail", "email": "alex@one.test"}) == 204
+    assert sql("SELECT count(*) FROM fedis.signup_requests") == "0"
+    assert (
+        sql("SELECT count(*) FROM fedis.browser_sessions WHERE user_id IS NOT NULL")
+        == "0"
+    )
+    assert (
+        sql("""SELECT count(*) FROM fedis.users u JOIN fedis.passkeys p ON p.user_id=u.id
+        WHERE u.email='sam@one.test' AND u.state='active' AND u.handoff_digest IS NULL
+          AND NOT EXISTS (SELECT FROM fedis.staff_permissions WHERE user_id=u.id)""")
+        == "1"
+    )
+
+
+def close_signup(page, sql):
+    stages.put("ok")
+    assert signup_post(page, {"action": "signup_mail", "email": "lee@one.test"}) == 204
+    proof = received.get(timeout=15)[1]
+    body = {
+        "action": "signup_register",
+        "email": "lee@one.test",
+        "confirmation": proof,
+        "username": "lee",
+    }
+    credential = page.evaluate(
+        """async body => {
+        const {publicKey} = await post(body);
+        const key = await navigator.credentials.create({
+            publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(publicKey)
+        });
+        return key.toJSON();
+    }""",
+        body,
+    )
+    sql("UPDATE fedis.instance SET public_signup=false")
+    assert sql("SELECT count(*) FROM fedis.signup_requests") == "0"
+    assert page.evaluate("async () => (await fetch('/signup')).status") == 404
+    sql("UPDATE fedis.instance SET public_signup=true")
+    assert signup_post(page, {"action": "finish", "credential": credential}) == 403
+    assert signup_post(page, body) == 403
+    assert sql("SELECT count(*) FROM fedis.users") == "2"
+    sql("UPDATE fedis.instance SET public_signup=false")
+
+
+def android_login(page, port, signup=None):
     """Replay the Android 4f503d6 requests around a real browser ceremony."""
     callback = "org.joinmastodon.android-auth://callback"
     scopes = "read write follow push"
@@ -178,6 +278,11 @@ def android_login(page, port):
     instance = api("/api/v2/instance")
     assert instance["api_versions"]["mastodon"] == 3
     assert isinstance(instance["description"], str)
+    assert instance["registrations"]["enabled"] == bool(signup)
+    assert instance["registrations"]["oauth"] == bool(signup)
+    prompts = api("/.well-known/oauth-authorization-server")["prompt_values_supported"]
+    assert ("create" in prompts) == bool(signup)
+    username = "sam" if signup else "alex"
     app = api(
         "/api/v1/apps",
         {
@@ -196,6 +301,8 @@ def android_login(page, port):
         "redirect_uri": callback,
         "scope": scopes,
     }
+    if signup:
+        params["prompt"] = "create"
     authorize = "/oauth/authorize?"
     api(authorize + urlencode(params), status=400)
     params.update(
@@ -207,11 +314,16 @@ def android_login(page, port):
     ):
         api(authorize + urlencode(params | change), status=400)
 
+    api(authorize + urlencode(params | {"invite_code": "ignored"}), status=400)
+    if not signup:
+        api(authorize + urlencode(params | {"prompt": "create"}), status=400)
     page.goto("https://one.test" + authorize + urlencode(params))
+    if signup:
+        signup(page)
     page.click("#login")
     expect(page.get_by_text("Mastodon for Android")).to_be_visible()
     expect(page.get_by_text(callback)).to_be_visible()
-    page.get_by_label("@alex").check()
+    page.get_by_label("@" + username).check()
     page.get_by_role("button", name="Approve").click()
     location, origin, referrer = redirects.get(timeout=5)
     assert origin == "https://one.test"
@@ -239,7 +351,7 @@ def android_login(page, port):
     assert result["scope"] == scopes
     token = result["access_token"]
     account = api(account_path, token=token)
-    assert account["acct"] == "alex"
+    assert account["acct"] == username
     for field in (
         "id",
         "username",
@@ -638,6 +750,21 @@ pg_ctl -o "-k /tmp -h 0.0.0.0" -l /tmp/server.log -w start""",
             == "11"
         )
         print("Disabled account appeal passed", flush=True)
+        page.context.clear_cookies()
+        cdp.send("WebAuthn.clearCredentials", authenticator)
+        assert page.evaluate("async () => (await fetch('/signup')).status") == 404
+        page.goto("https://one.test/enroll")
+        assert (
+            signup_post(page, {"action": "signup_mail", "email": "sam@one.test"}) == 403
+        )
+        sql("UPDATE fedis.instance SET public_signup=true")
+        android_login(page, port, lambda p: public_signup(p, sql))
+        assert "active\tsam\tfalse" in run("admin", "list")
+        close_signup(page, sql)
+        print(
+            "Public signup, mailbox binding, activation and Android consent passed",
+            flush=True,
+        )
     private()
     print("Chromium enrollment, fresh login, audit, revocation and disablement passed")
 

@@ -783,6 +783,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0105_credential_account.sql")),
             false,
         ),
+        Migration::new(
+            106,
+            "public signup".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0106_public_signup.sql")),
+            false,
+        ),
     ]
 }
 
@@ -1047,6 +1054,9 @@ mod tests {
                 ("reports".into(), "fedis_migrator".into()),
                 ("search_batches".into(), "fedis_migrator".into()),
                 ("search_mutes".into(), "fedis_migrator".into()),
+                ("signup_limits".into(), "fedis_migrator".into()),
+                ("signup_outbox".into(), "fedis_migrator".into()),
+                ("signup_requests".into(), "fedis_migrator".into()),
                 ("staff_permissions".into(), "fedis_migrator".into()),
                 ("staff_profiles".into(), "fedis_migrator".into()),
                 ("tag_follows".into(), "fedis_migrator".into()),
@@ -1170,7 +1180,8 @@ mod tests {
                 (102, true),
                 (103, true),
                 (104, true),
-                (105, true)
+                (105, true),
+                (106, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -1252,6 +1263,10 @@ mod tests {
             "UPDATE fedis.accounts SET locked = false",
             "SELECT token_digest FROM fedis.app_tokens",
             "DELETE FROM fedis.app_tokens",
+            "UPDATE fedis.instance SET public_signup=true",
+            "SELECT * FROM fedis.signup_requests",
+            "SELECT * FROM fedis.signup_outbox",
+            "SELECT * FROM fedis.signup_limits",
             "SELECT digest FROM fedis.browser_sessions",
             "DELETE FROM fedis.browser_sessions",
             "SELECT totp, staged_totp FROM fedis.users",
