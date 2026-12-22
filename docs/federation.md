@@ -327,7 +327,20 @@ leave both lists empty. An edit or deletion clears the stale payload.
 Migration 0046 freezes a local Update at each subsequent edit with a
 distinct `/updates/{version}` activity URI. It inherits the previous event's
 explicit grants, publication snapshot and upper follower ID. A new follower
-cannot join delivery through an edit. Delete delivery remains open.
+cannot join delivery through an edit.
+
+Migration 0047 queues a content-free Delete with a stable `/delete` URI.
+Expansion walks 64 deliveries at a time per prior version, deduplicating
+by exact inbox across versions. A lost acknowledgement or a subsequent
+unfollow does not remove a destination. The post version check stops
+content sends immediately and expansion marks pending attempts cancelled.
+Delivery still uses the signed transport and its destination checks.
+
+For incoming Deletes, `fedis.delete_note(work)` reads the authenticated
+receipt. It serializes with Create and Update on the object URI and stores
+a marker keyed by remote account and URI. A known post loses its content,
+history and recipients in the same transaction. An early marker grants no
+ownership and only suppresses that author's later retries.
 
 `GET /users/{name}/statuses/{id}` looks up the exact permanent Note URI.
 `fedis.read_note` returns the current version using the verified signer's

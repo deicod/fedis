@@ -364,6 +364,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0046_note_updates.sql")),
             false,
         ),
+        Migration::new(
+            47,
+            "note_deletes".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0047_note_deletes.sql")),
+            false,
+        ),
     ]
 }
 
@@ -489,6 +496,7 @@ mod tests {
                 ("authorization_codes".into(), "fedis_migrator".into()),
                 ("browser_sessions".into(), "fedis_migrator".into()),
                 ("client_enrollment_history".into(), "fedis_migrator".into()),
+                ("deleted_notes".into(), "fedis_migrator".into()),
                 ("deliveries".into(), "fedis_migrator".into()),
                 ("delivery_origins".into(), "fedis_migrator".into()),
                 ("delivery_recipients".into(), "fedis_migrator".into()),
@@ -509,6 +517,7 @@ mod tests {
                 ("membership_permissions".into(), "fedis_migrator".into()),
                 ("oauth_applications".into(), "fedis_migrator".into()),
                 ("outbound_creates".into(), "fedis_migrator".into()),
+                ("outbound_deletes".into(), "fedis_migrator".into()),
                 ("owner_proofs".into(), "fedis_migrator".into()),
                 ("passkey_challenges".into(), "fedis_migrator".into()),
                 ("passkeys".into(), "fedis_migrator".into()),
@@ -579,7 +588,8 @@ mod tests {
                 (43, true),
                 (44, true),
                 (45, true),
-                (46, true)
+                (46, true),
+                (47, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -596,6 +606,12 @@ mod tests {
             "SELECT * FROM fedis.reserve_account_id('https://one.test/a', 1)",
             "DELETE FROM fedis.account_ids",
             "DELETE FROM fedis.deliveries",
+            "DELETE FROM fedis.deleted_notes",
+            "DELETE FROM fedis.outbound_deletes",
+            "SELECT fedis.record_live_create(1)",
+            "SELECT * FROM fedis.update_live_note(1,NULL,NULL)",
+            "SELECT fedis.expand_content(1,1)",
+            "SELECT * FROM fedis.live_target(1,1,1)",
             "DELETE FROM fedis.early_follow_undos",
             "DELETE FROM fedis.follow_messages",
             "DELETE FROM fedis.incoming_follows",

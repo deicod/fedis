@@ -498,8 +498,6 @@ async fn followers_create() -> Result<(), sqlx::Error> {
         .execute(&pool)
         .await?;
     wait(3).await;
-    stop.send(true).unwrap();
-    worker.await.unwrap().unwrap();
     let update: serde_json::Value = {
         let requests = log.requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
@@ -545,6 +543,22 @@ async fn followers_create() -> Result<(), sqlx::Error> {
         .await?
     );
 
+    wait(4).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let delete: serde_json::Value = {
+        let requests = log.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[3].headers().contains_key("signature"));
+        assert_eq!(requests[3].uri().path(), "/inbox");
+        serde_json::from_slice(requests[3].body()).unwrap()
+    };
+    assert_eq!(delete["type"], "Delete");
+    assert_eq!(delete["actor"], create["actor"]);
+    assert_eq!(
+        delete["object"],
+        json!({"type":"Tombstone","id":note["id"]})
+    );
     drop(_guard);
     let mut peer = Command::new("bash")
         .arg("docs/experiments/mastodon-create.sh")
@@ -555,6 +569,7 @@ async fn followers_create() -> Result<(), sqlx::Error> {
     for activity in body {
         writeln!(input, "{activity}").unwrap();
     }
+    writeln!(input, "{delete}").unwrap();
     drop(input);
     assert!(peer.wait().unwrap().success());
     Ok(())
@@ -580,12 +595,19 @@ async fn remote_edits() -> Result<(), sqlx::Error> {
     )
     .execute(&mut admin)
     .await?;
+    let other = "https://peer.test/users/carol";
+    sqlx::query(
+        "SELECT fedis.cache_actor($1,'carol','peer.test','key2','pem',$1 || '/inbox',NULL)",
+    )
+    .bind(other)
+    .execute(&pool)
+    .await?;
     let mut store = async |doc: &serde_json::Value| {
         sqlx::query_scalar::<_, i64>(
             "INSERT INTO fedis.inbox(sender,key_id,target,body)
          VALUES($1,'key','https://local.test/inbox',$2) RETURNING id",
         )
-        .bind(ACTOR)
+        .bind(doc["actor"].as_str().unwrap())
         .bind(doc.to_string().into_bytes())
         .fetch_one(&mut admin)
         .await
@@ -594,6 +616,15 @@ async fn remote_edits() -> Result<(), sqlx::Error> {
     let mut doc = json!({"type":"Create","actor":ACTOR,"id":"https://peer.test/create",
         "object":{"type":"Note","attributedTo":ACTOR,"id":"https://peer.test/n",
         "published":"2026-01-01T00:00:00Z","content":"first","to":[format!("{ACTOR}/followers")]}});
+    let retire = async |id| {
+        sqlx::query_scalar::<_, bool>("SELECT fedis.delete_note($1)")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+    };
+    let mut delete = json!({"type":"Delete","actor":other,"id":"https://peer.test/d1",
+                             "object":"https://peer.test/n"});
+    assert!(retire(store(&delete).await?).await?);
     let create = store(&doc).await?;
     doc["type"] = "Update".into();
     doc["id"] = "https://peer.test/edit".into();
@@ -650,6 +681,40 @@ async fn remote_edits() -> Result<(), sqlx::Error> {
             .map(|v| v["content"].as_str().unwrap())
             .collect::<Vec<_>>(),
         ["<p>first</p>", "<p>second</p>", "<p>third</p>"]
+    );
+    delete["id"] = "https://peer.test/d2".into();
+    assert!(!retire(store(&delete).await?).await?);
+    delete["actor"] = ACTOR.into();
+    delete["object"] = json!({"type":"Tombstone","id":"https://peer.test/n"});
+    let removal = store(&delete).await?;
+    assert!(retire(removal).await?);
+    assert!(!retire(removal).await?);
+    let import = async |id| {
+        sqlx::query_scalar::<_, Option<i64>>("SELECT fedis.import_note($1)")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+    };
+    assert_eq!(import(create).await?, None);
+    assert_eq!(apply(tie).await.unwrap(), Ignored);
+    delete["id"] = "https://peer.test/d3".into();
+    delete["object"] = "https://peer.test/early".into();
+    assert!(retire(store(&delete).await?).await?);
+    doc["object"]["id"] = delete["object"].clone();
+    assert_eq!(apply(store(&doc).await?).await.unwrap(), Ignored);
+    doc["type"] = "Create".into();
+    doc["id"] = "https://peer.test/late".into();
+    assert_eq!(import(store(&doc).await?).await?, None);
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT deleted_at IS NOT NULL AND content_html IS NULL
+        AND NOT EXISTS (SELECT FROM fedis.post_revisions)
+        AND NOT EXISTS (SELECT FROM fedis.post_recipients)
+        FROM fedis.posts WHERE id=$1"
+        )
+        .bind(post)
+        .fetch_one(&mut admin)
+        .await?
     );
     Ok(())
 }
