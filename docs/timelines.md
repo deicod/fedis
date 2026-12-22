@@ -183,6 +183,26 @@ Both feeds allow anonymous reads. A supplied token requires `read` or
 `read:statuses`. Migration 0051 filters before the SQL limit, then
 `status_batch` and `posts::can_read` check access as for individual reads.
 
+### Account lists in M6-06
+
+An account owns its lists. Use a user token with `write` and the
+`manage_follows` membership permission to create a list with
+`POST /api/v1/lists` (`title`, optional `exclusive`, optional
+`replies_policy` defaulting to `list`). Policy values are `list`,
+`followed` and `none`. M7 adds reply filtering. Add or remove up to 64
+accounts with POST or DELETE on `/api/v1/lists/{id}/accounts` using
+`account_ids[]` form fields or a JSON `account_ids` array of decimal
+strings. Additions require active follows. Unfollowing removes membership
+even if the owner later follows the same author again.
+
+`GET /api/v1/timelines/list/{id}` requires `read` or `read:statuses` for
+the owning account. Other accounts see 404. Each batch checks membership
+and follows again. Public, unlisted and followers-only posts go through
+the same access checks as individual reads. Direct and limited posts stay
+off lists. Membership in any exclusive list removes that author's posts
+from both prepared and pulled home candidates before pagination. It leaves
+other lists, profile reads and public discovery unchanged.
+
 ## PostgreSQL 19 experiment
 
 Run the [SQL script](experiments/timelines.sql) in a disposable, empty

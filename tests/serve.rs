@@ -2943,3 +2943,84 @@ async fn public_and_profile_feeds() {
     feed("/api/v1/accounts/75000/statuses", 0, 404);
     feed("/api/v1/accounts/1/statuses", 0, 404);
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn exclusive_list() {
+    use serde_json::json;
+    use status_http::send;
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
+    defer_home(&mut admin).await;
+    for (account, key, scope) in [
+        (alice, 1, "write"),
+        (bob, 2, "write"),
+        (carol, 3, "write"),
+        (alice, 4, "read:statuses"),
+        (bob, 5, "read"),
+    ] {
+        grant(&mut admin, account, key, scope).await;
+    }
+    for id in [bob, carol] {
+        send(&format!("/api/v1/accounts/{id}/follow"), 1, "", "follow");
+    }
+    let list = send("/api/v1/lists", 1, "title=Quiet&exclusive=true", "create");
+    let id = list["id"].as_str().unwrap();
+    let path = format!("/api/v1/timelines/list/{id}");
+    let members = format!("/api/v1/lists/{id}/accounts");
+    let add = format!("account_ids[]={bob}&account_ids[]={carol}");
+    send(&members, 1, &add, "add");
+    feed(&path, 0, 401);
+    feed(&path, 1, 403);
+    feed(&path, 5, 404);
+    assert!(
+        post_with_headers(
+            &members,
+            "application/x-www-form-urlencoded",
+            &add,
+            &format!("Authorization: Bearer {:064x}\r\n", 2)
+        )
+        .starts_with("HTTP/1.1 404 ")
+    );
+    let publish = |key, name: &str, visibility: &str| {
+        send(
+            "/api/v1/statuses",
+            key,
+            &format!("status={name}&visibility={visibility}"),
+            name,
+        )
+    };
+    let first = publish(3, "first", "private");
+    let second = publish(2, "second", "public");
+    let last = publish(3, "last", "unlisted");
+    publish(3, "direct", &format!("direct&recipient_ids[]={alice}"));
+    sqlx::query("INSERT INTO fedis.home_entries VALUES ($1,$2)")
+        .bind(alice)
+        .bind(second["id"].as_str().unwrap().parse::<i64>().unwrap())
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(home("", 4, 206).1, json!([]));
+    assert_eq!(
+        feed("/api/v1/timelines/public", 0, 200).1[0]["id"],
+        second["id"]
+    );
+    let (headers, page) = feed(&format!("{path}?limit=1"), 4, 200);
+    let cursor = last["id"].as_str().unwrap();
+    assert_eq!(page[0]["id"], last["id"]);
+    assert!(headers.contains(&format!("{path}?limit=1&max_id={cursor}")));
+    let body = format!("account_ids[]={bob}");
+    let mut socket = TcpStream::connect(HTTP).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    write!(socket,"DELETE {members} HTTP/1.1\r\nHost: one.test\r\nAuthorization: Bearer {:064x}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",1,body.len()).unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    let next = feed(&format!("{path}?max_id={cursor}"), 4, 200).1;
+    assert_eq!(next.as_array().unwrap().len(), 1);
+    assert_eq!(next[0]["id"], first["id"]);
+    assert_eq!(home("", 4, 200).1[0]["id"], second["id"]);
+    send(&format!("/api/v1/accounts/{carol}/unfollow"), 1, "", "stop");
+    send(&format!("/api/v1/accounts/{carol}/follow"), 1, "", "again");
+    assert_eq!(feed(&path, 4, 200).1, json!([]));
+}
