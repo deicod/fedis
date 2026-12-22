@@ -18,6 +18,7 @@ impl Browsers {
             "inbox" | "invite" | "accept" | "change" => "/team",
             "enroll" | "confirm" | "complete" => "/totp",
             "stage" | "verify" => "/password",
+            "codes" | "link" | "redeem" => "/recovery",
             _ => "/passkeys",
         };
         let (_, body, _) = self.send(json!([jar, null, data, ORIGIN, path, token]), status);
@@ -303,6 +304,7 @@ async fn exercise_passkeys(
     );
     clients.post(0, json!({"action":"enroll"}), 403);
     clients.post(0, invite.clone(), 403);
+    clients.post(0, json!({"action":"codes"}), 403);
     owner.login(&mut clients, 0);
     let issued = clients.post(0, invite, 200);
     let inbox = clients.post(1, json!({"action":"inbox"}), 200);
@@ -323,6 +325,7 @@ async fn exercise_passkeys(
             .unwrap(),
         0
     );
+    recovery_checks(port, &mut clients, &mail, &mut admin).await;
     // Thirteen attempts from this proxy so far. Distinct logins share its limit.
     for i in 13..=30 {
         clients.post(
@@ -372,6 +375,7 @@ async fn password_checks(port: u16, clients: &mut Browsers, admin: &mut PgConnec
     wrong["password"] = json!("a café by the sea");
     assert_eq!(clients.post(1, wrong, 403), failure);
     clients.post(1, verify.clone(), 202);
+    clients.post(1, json!({"action":"codes"}), 403);
     assert!(
         clients
             .send(json!([1, null, null, null]), 200)
@@ -511,6 +515,7 @@ async fn key_checks(
     let assertion = device.assertion(clients, 1, ORIGIN, "fedis.test", false);
     clients.finish(1, &assertion, 403);
     clients.post(1, verify.clone(), 202);
+    clients.post(1, json!({"action":"codes"}), 403);
     let mut options = clients.post(1, login.clone(), 200);
     assert_eq!(options["publicKey"]["allowCredentials"][0]["id"], device.id);
     options["publicKey"]["allowCredentials"][0]["id"] = owner.id.clone();
@@ -524,6 +529,7 @@ async fn key_checks(
     .unwrap();
     clients.finish(1, &expired, 403);
     clients.post(1, verify.clone(), 202);
+    clients.post(1, json!({"action":"codes"}), 403);
     let stale = touch(&mut device, clients.post(1, login.clone(), 200));
     clients.post(1, verify, 202);
     clients.finish(1, &stale, 403);
@@ -534,4 +540,89 @@ async fn key_checks(
     assert_ne!(before, clients.token(1));
     clients.finish(1, &assertion, 403);
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM fedis.browser_sessions WHERE method='password_key' AND pending_user IS NULL").fetch_one(admin).await.unwrap(),1);
+}
+
+async fn recovery_checks(
+    port: u16,
+    signed: &mut Browsers,
+    mail: &LocalMail,
+    admin: &mut PgConnection,
+) {
+    let email = "jo@fedis.test";
+    let mut left = Browsers::start(port);
+    let mut right = Browsers::start(port);
+    let issue = json!({"action":"codes"});
+    signed.post(0, json!({"action":"codes","email":email}), 403);
+    let owner = signed.post(0, issue.clone(), 200);
+    let old = signed.post(1, issue.clone(), 200);
+    let new = signed.post(1, issue, 200);
+    let codes = new["codes"].as_array().unwrap();
+    assert_eq!(codes.len(), 10);
+    let send = |browser: &mut Browsers| {
+        browser.post(0, json!({"action":"link","email":email}), 204);
+        mail.take(email).unwrap()
+    };
+    let pair =
+        |link: &str, code: &Value| json!({"action":"redeem","email":email,"link":link,"code":code});
+    let expired = send(&mut left);
+    sqlx::query("UPDATE fedis.users SET recovery_deadline=clock_timestamp() WHERE email=$1")
+        .bind(email)
+        .execute(&mut *admin)
+        .await
+        .unwrap();
+    left.post(0, pair(&expired, &codes[0]), 403);
+    let replaced = send(&mut left);
+    let link = send(&mut left);
+    left.post(0, pair(&replaced, &codes[0]), 403);
+    left.post(0, pair(&link, &old["codes"][0]), 403);
+    left.post(0, pair(&link, &owner["codes"][0]), 403);
+    let request = pair(&link, &codes[0]);
+    signed.post(0, request.clone(), 403);
+    let barrier = std::sync::Barrier::new(2);
+    let race = |browser: &mut Browsers| {
+        let before = browser.token(0);
+        barrier.wait();
+        let (status, set, _, _) =
+            browser.request(json!([0, null, request, ORIGIN, "/recovery", before]));
+        assert_eq!(set.is_some(), status == 204);
+        assert_eq!(browser.token(0) != before, status == 204);
+        browser.post(0, json!({"action":"inbox"}), 403);
+        status
+    };
+    let mut statuses = std::thread::scope(|scope| {
+        let a = scope.spawn(|| race(&mut left));
+        [race(&mut right), a.join().unwrap()]
+    });
+    statuses.sort();
+    assert_eq!(statuses, [204, 403]);
+    assert!(sqlx::query_scalar::<_,bool>("SELECT count(*)=1 FROM fedis.recovery_interactions r
+        JOIN fedis.users u ON u.id=r.person JOIN fedis.browser_sessions s ON s.digest=r.session_digest
+        WHERE u.email=$1 AND fedis.recovery_context(s.digest)=u.id AND s.user_id IS NULL AND cardinality(u.recovery_codes)=9
+        AND r.expires_at BETWEEN now() AND now()+interval '5 minutes'")
+        .bind(email).fetch_one(&mut *admin).await.unwrap());
+    left.post(0, pair(&link, &codes[1]), 403);
+    let next = send(&mut left);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.recovery_interactions")
+            .fetch_one(&mut *admin)
+            .await
+            .unwrap(),
+        0
+    );
+    left.post(0, pair(&next, &codes[0]), 403);
+    left.post(0, pair(&next, &codes[1]), 204);
+    left.post(0, pair(&next, &codes[1]), 429);
+    sqlx::query("UPDATE fedis.recovery_interactions SET expires_at=now()")
+        .execute(&mut *admin)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT fedis.recovery_context(session_digest) IS NULL FROM fedis.recovery_interactions"
+        )
+        .fetch_one(&mut *admin)
+        .await
+        .unwrap()
+    );
+    signed.post(1, json!({"action":"inbox"}), 200);
 }

@@ -32,7 +32,8 @@ Keep public signup closed. App registration creates no user. Use the
 The [passkey and team endpoints](#m3-08-passkeys) implement part of this table.
 Password [staging and verification](#m3-09-passwords) support
 [authenticator apps](#m3-10-authenticator-apps) and
-[security keys](#m3-10a-security-keys). Recovery and grant workflows remain planned.
+[security keys](#m3-10a-security-keys). [Recovery proofs](#m3-11-recovery-proofs)
+are available. Factor replacement and grants remain planned.
 
 | Transition | Required proof | Result and invalidation |
 | --- | --- | --- |
@@ -266,6 +267,29 @@ passkeys. WebAuthn requests preferred user verification for these keys.
 A touch can suffice after password verification. Even a verified assertion
 from a credential registered this way cannot sign in by itself. Tests use
 a software authenticator. Physical keys remain untested.
+
+### M3-11 recovery proofs
+
+Send JSON to `POST /recovery` with the same origin, session and CSRF headers
+as `/passkeys`. The body limit is 1 KiB. Each action allows ten attempts per
+login and 100 across the loopback proxy per minute per server process.
+
+1. With a fresh complete login send `{"action":"codes"}`. Save the ten values
+   in the returned `codes` array offline. Each request replaces the set and
+   cancels outstanding recovery links and interactions.
+2. In a signed-out browser send `{"action":"link","email":"jo@fedis.test"}`.
+   A 204 discloses nothing about enrollment. For an active login with codes
+   remaining, the harness receives the 15-minute link token via
+   `LocalMail::take`. Reissue cancels any earlier link and interaction.
+3. In a signed-out browser send `action` set to `redeem` with `email`,
+   the mailbox token in `link` and one offline `code`. A 204 burns both
+   proofs and rotates the cookie. The browser remains signed out.
+   The restricted interaction lasts at most five minutes and ends on link
+   or session expiry, logout, rotation, disablement or reissue.
+
+M3-17 must check `fedis.recovery_context(session_digest)` within the
+replacement transaction. It returns the active login ID or NULL. No
+credential or existing authenticated session changes during redemption.
 
 ## Mastodon 5 client contract
 

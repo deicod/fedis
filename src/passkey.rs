@@ -27,7 +27,7 @@ const DONE: StatusCode = StatusCode::NO_CONTENT;
 pub struct LocalMail(Arc<Mutex<VecDeque<(String, String, Instant)>>>);
 
 impl LocalMail {
-    fn deliver(&self, email: String, proof: String) {
+    pub(super) fn deliver(&self, email: String, proof: String) {
         let mut messages = self.0.lock().unwrap();
         messages.retain(|(to, _, _)| to != &email);
         if messages.len() >= 100 {
@@ -46,9 +46,9 @@ impl LocalMail {
 
 // One trusted loopback source. Never partition by forwarding headers.
 #[derive(Clone, Default)]
-struct Attempts(Arc<Mutex<VecDeque<(Instant, String)>>>);
+pub(super) struct Attempts(Arc<Mutex<VecDeque<(Instant, String)>>>);
 impl Attempts {
-    fn admit(&self, login: &str) -> Result<(), StatusCode> {
+    pub(super) fn admit(&self, login: &str) -> Result<(), StatusCode> {
         let mut recent = self.0.lock().unwrap();
         recent.retain(|(time, _)| time.elapsed() < Duration::from_secs(60));
         if recent.len() >= 100
