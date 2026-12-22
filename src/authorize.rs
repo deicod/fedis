@@ -317,8 +317,11 @@ async fn consent(
             ));
         }
         let csrf = session::csrf(&id);
+        // A proxy may append no-referrer, causing a native form POST to
+        // send Origin: null. Keep the origin without disclosing the handle.
         page(format!(
-            r#"<h1>Authorize <bdi>{}</bdi>?</h1>
+            r#"<meta name="referrer" content="strict-origin">
+<h1>Authorize <bdi>{}</bdi>?</h1>
 <p>Callback <bdi>{}</bdi></p><p>Requested scopes {}</p>
 <form method="post"><input type="hidden" name="csrf" value="{csrf}">
 <fieldset><legend>Choose a profile</legend>{options}</fieldset>

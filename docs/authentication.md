@@ -394,7 +394,10 @@ For `prompt=login` or `force_login=true` (also `1`),
 login must follow request creation. The selector shows the app, callback,
 scopes and live profiles, 100 per page. Submit one form to the same URL
 with the session CSRF proof, same-origin Origin and `decision=deny` or
-`decision=approve` with the selected `membership`.
+`decision=approve` with the selected `membership`. The form page repeats
+`strict-origin` in HTML so a proxy appending `no-referrer` cannot suppress
+the POST origin. The referrer carries no interaction path. A missing or
+null Origin still fails the session check.
 
 A decision consumes the interaction. Approval rechecks enrollment and
 membership, and saves only the digest of a random one-minute code with

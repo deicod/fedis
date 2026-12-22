@@ -108,7 +108,13 @@ class Proxy(http.server.BaseHTTPRequestHandler):
         res = conn.getresponse()
         # Capture the app handoff before desktop Chromium tries to launch it.
         if res.status == 303 and self.path.startswith("/oauth/consent/"):
-            redirects.put(res.getheader("Location"))
+            redirects.put(
+                (
+                    res.getheader("Location"),
+                    self.headers.get("Origin"),
+                    self.headers.get("Referer"),
+                )
+            )
             self.send_response(204)
             self.end_headers()
             conn.close()
@@ -117,6 +123,8 @@ class Proxy(http.server.BaseHTTPRequestHandler):
         for key, value in res.getheaders():
             if key.lower() not in ("connection", "transfer-encoding"):
                 self.send_header(key, value)
+        # A reverse proxy can append this even when Fedis set a policy.
+        self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
         self.wfile.write(res.read())
         conn.close()
@@ -205,7 +213,9 @@ def android_login(page, port):
     expect(page.get_by_text(callback)).to_be_visible()
     page.get_by_label("@alex").check()
     page.get_by_role("button", name="Approve").click()
-    location = redirects.get(timeout=5)
+    location, origin, referrer = redirects.get(timeout=5)
+    assert origin == "https://one.test"
+    assert referrer == "https://one.test/"
     assert location.startswith(callback + "?code=")
     code = parse_qs(urlsplit(location).query)["code"][0]
     client = {"client_id": app["client_id"], "client_secret": app["client_secret"]}

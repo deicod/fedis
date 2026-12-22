@@ -1136,6 +1136,16 @@ async fn authorization_tabs() {
         .next()
         .unwrap();
     let approval = format!("csrf={csrf}&membership={member}&decision=approve");
+    for origin in ["", "Origin: null\r\n", "Origin: https://other.test\r\n"] {
+        let response = post_with_headers(
+            &format!("/oauth/consent/{first}"),
+            "application/x-www-form-urlencoded",
+            &approval,
+            &format!("Cookie: {live}\r\n{origin}"),
+        );
+        assert!(response.starts_with("HTTP/1.1 403"));
+        assert!(!response.contains("location:"));
+    }
     for (handle, body) in [
         (first, approval.replace(csrf, "bad")),
         (first, format!("{approval}&scope=write")),
