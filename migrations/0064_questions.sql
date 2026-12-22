@@ -319,6 +319,7 @@ DECLARE
     event_id bigint;
     q fedis.polls;
     prior fedis.polls;
+    unchanged boolean;
 BEGIN
     SELECT * INTO STRICT receipt FROM fedis.inbox WHERE id=work FOR SHARE;
     BEGIN
@@ -354,7 +355,7 @@ BEGIN
         RETURN;
     END IF;
     IF original.addressing IS NULL OR original.addressing IS DISTINCT FROM fedis.note_addresses(doc)
-       OR current_post.deleted_at IS NOT NULL OR current_post.version>=64
+       OR current_post.deleted_at IS NOT NULL
        OR NOT EXISTS (SELECT FROM fedis.accounts a JOIN fedis.account_ids i USING(id)
             WHERE a.id=current_post.author_id AND i.actor_uri=receipt.sender
               AND a.kind='remote' AND NOT a.suspended FOR SHARE)
@@ -364,6 +365,13 @@ BEGIN
     warning := coalesce(note->>'summary','');
     sensitive_flag := coalesce((note->>'sensitive')::boolean,false);
     IF html='<p></p>' THEN RETURN; END IF;
+    SELECT * INTO prior FROM fedis.polls WHERE post_id=current_post.id;
+    IF note->>'type'='Question' THEN q := fedis.parse_question(note); END IF;
+    unchanged := (html,warning,sensitive_flag) =
+       (current_post.content_html,current_post.spoiler_text,current_post.sensitive)
+       AND (prior.options,prior.multiple,prior.expires_at,prior.hidden)
+           IS NOT DISTINCT FROM (q.options,q.multiple,q.expires_at,q.hidden);
+    IF NOT unchanged AND current_post.version>=64 THEN RETURN; END IF;
     stamp := fedis.note_time(note->>'updated');
     IF stamp<original.latest THEN RETURN; END IF;
     IF stamp IS NULL OR original.latest IS NULL OR stamp=original.latest THEN
@@ -378,13 +386,7 @@ BEGIN
     ON CONFLICT DO NOTHING;
     IF NOT FOUND THEN RETURN; END IF;
     UPDATE fedis.incoming_notes SET latest=stamp,generation=original.generation+1 WHERE uri=note_uri;
-    SELECT * INTO prior FROM fedis.polls WHERE post_id=current_post.id;
-    IF note->>'type'='Question' THEN q := fedis.parse_question(note); END IF;
-    IF (html,warning,sensitive_flag) =
-       (current_post.content_html,current_post.spoiler_text,current_post.sensitive)
-       AND (prior.options,prior.multiple,prior.expires_at,prior.hidden)
-           IS NOT DISTINCT FROM (q.options,q.multiple,q.expires_at,q.hidden)
-    THEN
+    IF unchanged THEN
         IF q.options IS NULL THEN RETURN; END IF;
         -- A tally refresh does not consume an edit history slot.
         PERFORM fedis.save_question(current_post.id,q);

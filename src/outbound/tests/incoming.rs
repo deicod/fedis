@@ -954,5 +954,26 @@ async fn remote_questions() -> Result<(), sqlx::Error> {
     assert_ne!(replacement["id"], first["id"]);
     assert_eq!(replacement["votes_count"], 0);
     assert_eq!(replacement["options"][0]["title"], "c");
+
+    // Fill the remaining 62 history slots with real edits. A tally
+    // refresh still fits, but an additional content edit does not.
+    for version in 3..=65 {
+        doc["id"] = format!("https://peer.test/edit/{version}").into();
+        doc["object"]["updated"] = format!("2026-01-03T00:00:00.{version:03}Z").into();
+        doc["object"]["content"] = format!("pick {version}").into();
+        assert_eq!(
+            update(store(&doc).await?).await?.as_deref(),
+            (version <= 64).then_some("applied")
+        );
+    }
+    doc["id"] = "https://peer.test/final".into();
+    doc["object"]["updated"] = "2026-01-03T00:00:01Z".into();
+    doc["object"]["content"] = "pick 64".into();
+    doc["object"]["oneOf"][0]["replies"]["totalItems"] = 7.into();
+    assert_eq!(
+        update(store(&doc).await?).await?.as_deref(),
+        Some("applied")
+    );
+    assert_eq!(read(post).await?["votes_count"], 7);
     Ok(())
 }
