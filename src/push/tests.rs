@@ -47,7 +47,7 @@ async fn validation_and_storage() {
             .extend(patch.as_object().unwrap().clone());
         assert_eq!(service.seal(&[1; 32], bad).await, Err(BAD));
     }
-    let sealed = service.seal(&[1; 32], device.clone()).await.unwrap();
+    let (sealed, _) = service.seal(&[1; 32], device.clone()).await.unwrap();
     assert!(!String::from_utf8_lossy(&sealed).contains("device-secret"));
     assert_eq!(service.response(&[2; 32], 1, &sealed, "{}"), Err(BUSY));
     let response = service.response(&[1; 32], 1, &sealed, "{}").unwrap();
@@ -220,13 +220,15 @@ async fn private_alert() -> Result<(), sqlx::Error> {
     };
     let (key, auth) = ece::generate_keypair_and_auth_secret().unwrap();
     let digest = Sha256::digest(format!("{:064x}", 1));
-    let sealed=sender.service.seal(&digest,json!({"standard":true,"endpoint":"https://peer.test/device-secret",
+    let (sealed,origin)=sender.service.seal(&digest,json!({"standard":true,"endpoint":"https://peer.test/device-secret",
         "keys":{"auth":URL_SAFE_NO_PAD.encode(auth),"p256dh":URL_SAFE_NO_PAD.encode(key.pub_as_raw().unwrap())}})).await.unwrap();
     let register = async || {
-        sqlx::query("SELECT * FROM fedis.push_subscription($1,'POST',$2,'{\"policy\":\"all\",\"alerts\":{\"mention\":true}}')")
-            .bind(digest.as_slice()).bind(&sealed).execute(&instance.pool).await.unwrap();
+        sqlx::query("SELECT fedis.bind_provider(id,$3) FROM fedis.push_subscription($1,'POST',$2,'{\"policy\":\"all\",\"alerts\":{\"mention\":true}}')")
+            .bind(digest.as_slice()).bind(&sealed).bind(&origin).execute(&instance.pool).await.unwrap();
     };
-    register().await;
+    // An existing sealed device has no provider digest before its first claim.
+    sqlx::query("SELECT * FROM fedis.push_subscription($1,'POST',$2,'{\"policy\":\"all\",\"alerts\":{\"mention\":true}}')")
+        .bind(digest.as_slice()).bind(&sealed).execute(&instance.pool).await?;
     sqlx::raw_sql("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,source_text,content_html,audience)
         SELECT 65536,id,'https://one.test/secret','https://one.test/secret',now(),now(),'private text','attachment','direct'
         FROM fedis.accounts WHERE username='bob';
@@ -234,6 +236,14 @@ async fn private_alert() -> Result<(), sqlx::Error> {
         INSERT INTO fedis.notifications(recipient_id,kind,source_event_id,sender_id,post_id)
         SELECT r.account_id,'mention',r.mention_event,p.author_id,p.id FROM fedis.posts p JOIN fedis.post_recipients r ON r.post_id=p.id;")
         .execute(&mut db).await?;
+    let (job, generation): (i64, i64) =
+        sqlx::query_as("SELECT job_id,generation FROM fedis.claim_jobs('push',1)")
+            .fetch_one(&instance.pool)
+            .await?;
+    sender
+        .deliver(&instance.pool, "one.test", job, generation)
+        .await?;
+    assert!(receiver.log.requests.lock().unwrap().is_empty());
     let (job, generation): (i64, i64) =
         sqlx::query_as("SELECT job_id,generation FROM fedis.claim_jobs('push',1)")
             .fetch_one(&instance.pool)
@@ -299,6 +309,14 @@ async fn private_alert() -> Result<(), sqlx::Error> {
     }
     register().await;
     send().await;
+    sqlx::query("SELECT fedis.finish_push($1,$2,'gone',0)")
+        .bind(job)
+        .bind(generation)
+        .execute(&instance.pool)
+        .await?;
+    sqlx::query("UPDATE fedis.push_providers SET ready_at=now()")
+        .execute(&mut db)
+        .await?;
     sqlx::query(
         "INSERT INTO fedis.notifications(recipient_id,kind,source_event_id,sender_id,post_id)
         SELECT recipient_id,kind,source_event_id+1,sender_id,post_id FROM fedis.notifications",
@@ -317,5 +335,93 @@ async fn private_alert() -> Result<(), sqlx::Error> {
         .await
         .unwrap();
     assert_eq!(receiver.log.requests.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
+async fn provider_limits() -> Result<(), sqlx::Error> {
+    let (_cluster, mut db, instance) = database_fixture().await?;
+    sqlx::raw_sql(r#"
+        INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
+        SELECT sha256(convert_to(lpad(i::text,64,'0'),'UTF8')),sha256(convert_to(i::text,'UTF8')),m.id,a.id,
+        a.grant_generation,'https://app.test',ARRAY['push']
+        FROM fedis.account_memberships m CROSS JOIN fedis.oauth_applications a CROSS JOIN generate_series(4,19) i WHERE m.role='editor';
+        INSERT INTO fedis.push_providers VALUES(sha256('slow')),(sha256('fast'));
+        INSERT INTO fedis.push_subscriptions(token_digest,sealed,preferences,provider)
+        SELECT token_digest,repeat('x',64)::bytea,'{"policy":"all","alerts":{"mention":true}}',
+            CASE WHEN code_digest=sha256('1') THEN sha256('fast') ELSE sha256('slow') END
+        FROM fedis.user_tokens WHERE 'push'=ANY(scopes);
+    "#).execute(&mut db).await?;
+    sqlx::raw_sql("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,source_text,content_html,audience)
+        SELECT 65536,id,'https://one.test/secret','https://one.test/secret',now(),now(),'private text','attachment','direct'
+        FROM fedis.accounts WHERE username='bob';
+        INSERT INTO fedis.post_recipients(post_id,account_id,mentioned) SELECT 65536,id,true FROM fedis.accounts WHERE username='alice';
+        INSERT INTO fedis.notifications(recipient_id,kind,source_event_id,sender_id,post_id)
+        SELECT r.account_id,'mention',r.mention_event,p.author_id,p.id FROM fedis.posts p JOIN fedis.post_recipients r ON r.post_id=p.id;")
+        .execute(&mut db).await?;
+
+    sqlx::query("INSERT INTO fedis.notifications(recipient_id,kind,source_event_id,sender_id,post_id)
+        SELECT recipient_id,kind,source_event_id+i,sender_id,post_id FROM fedis.notifications CROSS JOIN generate_series(1,16) i")
+        .execute(&mut db).await?;
+    let stats:Vec<(i64,i64,bool)>=sqlx::query_as("SELECT pending,skipped,oldest_age>=interval '0' FROM fedis.push_stats WHERE pending>0 ORDER BY pending").fetch_all(&mut db).await?;
+    assert_eq!(stats, [(16, 1, true), (256, 33, true)]);
+    let counts:(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM fedis.notifications),count(*) FROM fedis.live_changes WHERE event='notification'").fetch_one(&mut db).await?;
+    assert_eq!(counts, (17, 17));
+    let claim = || {
+        sqlx::query_scalar::<_, i64>("SELECT job_id FROM fedis.claim_jobs('push',4)")
+            .fetch_all(&instance.pool)
+    };
+    let first = claim().await?;
+    assert_eq!(first.len(), 2);
+    sqlx::query("UPDATE fedis.push_providers SET ready_at=now()")
+        .execute(&mut db)
+        .await?;
+    assert!(claim().await?.is_empty());
+    let slow: i64 = sqlx::query_scalar(
+        "SELECT job_id FROM fedis.push_attempts WHERE job_id=ANY($1) AND provider=sha256('slow')",
+    )
+    .bind(&first)
+    .fetch_one(&mut db)
+    .await?;
+    let fast = *first.iter().find(|id| **id != slow).unwrap();
+    let finish = async |job: i64, result: &str, delay: i32| {
+        sqlx::query_scalar::<_, bool>("SELECT fedis.finish_push($1,1,$2,$3)")
+            .bind(job)
+            .bind(result)
+            .bind(delay)
+            .fetch_one(&instance.pool)
+            .await
+    };
+    assert!(finish(fast, "sent", 0).await?);
+    let next = claim().await?;
+    assert_eq!(next.len(), 1);
+    assert!(finish(slow, "limited", 90).await?);
+    assert!(!finish(slow, "gone", 0).await?);
+    assert!(sqlx::query_scalar::<_,bool>("SELECT throttles=1 AND ready_at>now()+interval '85 seconds' FROM fedis.push_stats WHERE provider=sha256('slow')").fetch_one(&mut db).await?);
+    assert!(claim().await?.is_empty());
+    sqlx::query("UPDATE fedis.push_providers SET ready_at=now()")
+        .execute(&mut db)
+        .await?;
+    let other = claim().await?[0];
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT count(DISTINCT revision)=2 FROM fedis.push_attempts WHERE job_id IN ($1,$2)"
+        )
+        .bind(slow)
+        .bind(other)
+        .fetch_one(&mut db)
+        .await?
+    );
+    assert!(finish(other, "retry", 172800).await?);
+    assert!(finish(next[0], "gone", 0).await?);
+    sqlx::raw_sql("UPDATE fedis.notifications SET created_at=now()-interval '49 hours'; UPDATE fedis.push_providers SET ready_at=now()").execute(&mut db).await?;
+    assert!(claim().await?.is_empty());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.push_attempts")
+            .fetch_one(&mut db)
+            .await?,
+        0
+    );
     Ok(())
 }
