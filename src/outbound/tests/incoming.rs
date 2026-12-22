@@ -977,3 +977,248 @@ async fn remote_questions() -> Result<(), sqlx::Error> {
     assert_eq!(read(post).await?["votes_count"], 7);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn incoming_ballots() -> Result<(), sqlx::Error> {
+    let (_cluster, mut admin, pool) = local_database().await;
+    owner(&mut admin).await?;
+    let voter: i64 = sqlx::query_scalar(
+        "SELECT fedis.cache_actor($1,'bob','peer.test','key','pem',$1 || '/inbox',NULL)",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await?;
+    let post: i64 = sqlx::query_scalar(
+        "SELECT fedis.publish(repeat('b',32)::bytea,NULL,'pick','',false,NULL,'followers','{}',
+            spec => '{\"options\":[\"red\",\"green\"],\"multiple\":false,\"hide_totals\":false,\"expires_in\":600}')",
+    ).fetch_one(&pool).await?;
+    let uri: String = sqlx::query_scalar("SELECT object_uri FROM fedis.posts WHERE id=$1")
+        .bind(post)
+        .fetch_one(&mut admin)
+        .await?;
+    let alice = "https://local.test/users/alice";
+    let vote = |id, name: &str| {
+        json!({"type":"Create","actor":ACTOR,"to":alice,
+        "id":format!("{ACTOR}#votes/{id}/activity"), "object":{"type":"Note",
+        "id":format!("{ACTOR}#votes/{id}"),"attributedTo":ACTOR,"name":name,
+        "inReplyTo":uri,"to":alice}})
+    };
+    let record = async |doc: serde_json::Value, db: &mut sqlx::PgConnection| {
+        let work: i64 = sqlx::query_scalar(
+            "INSERT INTO fedis.inbox(sender,key_id,target,body)
+             VALUES($1,'key','https://local.test/users/alice/inbox',$2) RETURNING id",
+        )
+        .bind(ACTOR)
+        .bind(doc.to_string().into_bytes())
+        .fetch_one(db)
+        .await?;
+        sqlx::query_scalar::<_, bool>("SELECT fedis.record_vote($1)")
+            .bind(work)
+            .fetch_one(&pool)
+            .await
+    };
+    assert!(!record(vote(1, "red"), &mut admin).await?);
+    sqlx::query("INSERT INTO fedis.local_follows(follower,followed,active) SELECT $1,author_id,true FROM fedis.posts")
+        .bind(voter).execute(&mut admin).await?;
+    let mut forged = vote(2, "green");
+    forged["object"]["attributedTo"] = "https://peer.test/users/carol".into();
+    assert!(!record(forged, &mut admin).await?);
+    let mut public = vote(3, "green");
+    public["cc"] = "https://www.w3.org/ns/activitystreams#Public".into();
+    assert!(!record(public, &mut admin).await?);
+    assert!(record(vote(4, "red"), &mut admin).await?);
+    assert!(!record(vote(4, "red"), &mut admin).await?);
+    assert!(!record(vote(5, "green"), &mut admin).await?);
+    let tally = async |db: &mut sqlx::PgConnection| {
+        sqlx::query_as::<_, (i64, i64, Vec<i64>)>("SELECT voters,votes,counts FROM fedis.polls")
+            .fetch_one(db)
+            .await
+    };
+    assert_eq!(tally(&mut admin).await?, (1, 1, vec![1, 0]));
+    let edit = async |options: &str| {
+        sqlx::query("SELECT fedis.edit_status($1,repeat('b',32)::bytea,$2,
+            jsonb_build_object('options',$2::jsonb,'multiple',true,'hide_totals',false,'expires_in',600))")
+            .bind(post).bind(options).execute(&pool).await
+    };
+    edit(r#"["red","blue","yellow"]"#).await?;
+    assert!(!record(vote(6, "red"), &mut admin).await?);
+    assert!(!record(vote(7, "green"), &mut admin).await?);
+    assert_eq!(tally(&mut admin).await?, (0, 0, vec![0, 0, 0]));
+    assert!(record(vote(8, "blue"), &mut admin).await?);
+    assert!(!record(vote(9, "blue"), &mut admin).await?);
+    assert!(!record(vote(8, "yellow"), &mut admin).await?);
+    assert!(record(vote(10, "yellow"), &mut admin).await?);
+    assert_eq!(tally(&mut admin).await?, (1, 2, vec![0, 1, 1]));
+    edit(r#"["green","white"]"#).await?;
+    assert!(!record(vote(11, "green"), &mut admin).await?);
+    sqlx::query("SELECT fedis.edit_status($1,repeat('b',32)::bytea,'change mode',
+        '{\"options\":[\"green\",\"white\"],\"multiple\":false,\"hide_totals\":false,\"expires_in\":600}')")
+        .bind(post).execute(&pool).await?;
+    assert!(!record(vote(12, "white"), &mut admin).await?);
+    edit(r#"["green","black"]"#).await?;
+    sqlx::query("UPDATE fedis.polls SET expires_at=clock_timestamp()")
+        .execute(&mut admin)
+        .await?;
+    assert!(!record(vote(13, "black"), &mut admin).await?);
+    assert_eq!(tally(&mut admin).await?, (0, 0, vec![0, 0]));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn outgoing_ballots() -> Result<(), sqlx::Error> {
+    let (_cluster, mut admin, pool) = local_database().await;
+    owner(&mut admin).await?;
+    sqlx::query("SELECT fedis.cache_actor($1,'bob','peer.test','key','pem',$1 || '/inbox','https://peer.test/inbox')")
+        .bind(ACTOR).execute(&pool).await?;
+    let mut doc = json!({"type":"Create","actor":ACTOR,"id":"https://peer.test/create",
+        "object":{"type":"Question","attributedTo":ACTOR,"id":"https://peer.test/q",
+        "published":"2026-01-01T00:00:00Z","content":"pick","to":["https://www.w3.org/ns/activitystreams#Public"],
+        "cc":[format!("{ACTOR}/followers")],
+        "endTime":"2099-01-04T00:00:00Z","anyOf":[
+            {"type":"Note","name":"a","replies":{"totalItems":2}},
+            {"type":"Note","name":"b","replies":{"totalItems":0}}]}});
+    let store = async |doc: &serde_json::Value, db: &mut sqlx::PgConnection| {
+        sqlx::query_scalar::<_, i64>(
+            "INSERT INTO fedis.inbox(sender,key_id,target,body)
+             VALUES($1,'key','https://local.test/inbox',$2) RETURNING id",
+        )
+        .bind(ACTOR)
+        .bind(doc.to_string().into_bytes())
+        .fetch_one(db)
+        .await
+    };
+    let post: i64 = sqlx::query_scalar("SELECT fedis.import_note($1)")
+        .bind(store(&doc, &mut admin).await?)
+        .fetch_one(&pool)
+        .await?;
+    let poll: i64 = sqlx::query_scalar("SELECT id FROM fedis.polls")
+        .fetch_one(&mut admin)
+        .await?;
+    let vote = async || {
+        sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT fedis.vote(repeat('b',32)::bytea,$1,ARRAY[0,1])",
+        )
+        .bind(poll)
+        .fetch_one(&pool)
+        .await
+    };
+    assert_eq!(vote().await?, Some(post));
+    assert_eq!(
+        vote()
+            .await
+            .unwrap_err()
+            .as_database_error()
+            .unwrap()
+            .code()
+            .as_deref(),
+        Some("22023")
+    );
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT votes,(SELECT count(*) FROM fedis.vote_notes) FROM fedis.polls"
+        )
+        .fetch_one(&mut admin)
+        .await?,
+        (2, 2)
+    );
+    let claim = async || {
+        sqlx::query_as::<_, (i64, i64, i64)>("SELECT * FROM fedis.claim_deliveries(1)")
+            .fetch_one(&pool)
+            .await
+    };
+    let target = async |(job, token, item): (i64, i64, i64)| {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT inbox,payload FROM fedis.delivery_target($1,$2,$3)",
+        )
+        .bind(job)
+        .bind(token)
+        .bind(item)
+        .fetch_optional(&pool)
+        .await
+    };
+    let first = claim().await?;
+    let (inbox, body) = target(first).await?.unwrap();
+    let note: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(inbox, format!("{ACTOR}/inbox"));
+    assert_eq!(note["object"]["name"], "a");
+    assert_eq!(note["object"]["to"], ACTOR);
+    assert_eq!(note["object"]["inReplyTo"], doc["object"]["id"]);
+    assert_eq!(
+        note["id"],
+        format!("{}/activity", note["object"]["id"].as_str().unwrap())
+    );
+    // Lose the lease and reclaim the delivery. Keep both identities.
+    sqlx::query("UPDATE fedis.jobs SET lease_until=now()-interval '1 second' WHERE id=$1")
+        .bind(first.0)
+        .execute(&mut admin)
+        .await?;
+    let retry = claim().await?;
+    assert_eq!(first.2, retry.2);
+    assert_eq!(target(first).await?, None);
+    assert_eq!(target(retry).await?, Some((inbox, body)));
+    let first = retry;
+    sqlx::query("UPDATE fedis.polls SET expires_at=clock_timestamp()")
+        .execute(&mut admin)
+        .await?;
+    assert_eq!(target(first).await?, None);
+    sqlx::query("UPDATE fedis.polls SET expires_at='2099-01-04 00:00:00+00'")
+        .execute(&mut admin)
+        .await?;
+    assert!(target(first).await?.is_some());
+    // Untimestamped tallies require a matching origin read and must
+    // preserve the timestamp used to order the next real edit.
+    doc["type"] = "Update".into();
+    doc["to"] = doc["object"]["to"].clone();
+    doc["id"] = "https://peer.test/refresh".into();
+    let mut conflicting = doc.clone();
+    conflicting["cc"] = json!([]);
+    assert!(
+        sqlx::query_scalar::<_, String>("SELECT action FROM fedis.update_note($1,NULL,NULL)")
+            .bind(store(&conflicting, &mut admin).await?)
+            .fetch_optional(&pool)
+            .await?
+            .is_none()
+    );
+    doc["object"]["anyOf"][1]["replies"]["totalItems"] = 1.into();
+    let refresh = store(&doc, &mut admin).await?;
+    let generation: i64 = sqlx::query_scalar(
+        "SELECT generation FROM fedis.update_note($1,NULL,NULL) WHERE action='fetch'",
+    )
+    .bind(refresh)
+    .fetch_one(&pool)
+    .await?;
+    let applied: String = sqlx::query_scalar("SELECT action FROM fedis.update_note($1,$2,$3)")
+        .bind(refresh)
+        .bind(generation)
+        .bind(doc["object"].to_string())
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(applied, "applied");
+    assert_eq!(
+        sqlx::query_as::<_, (i64, Vec<i32>)>(
+            "SELECT votes,choices FROM fedis.polls q JOIN fedis.ballots b ON b.poll_id=q.id"
+        )
+        .fetch_one(&mut admin)
+        .await?,
+        (3, vec![0, 1])
+    );
+    doc["id"] = "https://peer.test/edit".into();
+    doc["object"]["updated"] = "2026-01-02T00:00:00Z".into();
+    doc["object"]["anyOf"][1]["name"] = "c".into();
+    let update: String = sqlx::query_scalar("SELECT action FROM fedis.update_note($1,NULL,NULL)")
+        .bind(store(&doc, &mut admin).await?)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(update, "applied");
+    assert_eq!(target(first).await?, None);
+    assert_eq!(vote().await?, None);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.vote_notes")
+            .fetch_one(&mut admin)
+            .await?,
+        0
+    );
+    Ok(())
+}

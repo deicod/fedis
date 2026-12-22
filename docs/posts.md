@@ -353,6 +353,12 @@ Serialize on the parent before checking current visibility, poll identity
 and expiry. Only members with interaction access can see their account's
 selections. A local deletion removes both poll and ballots.
 
+Voting on an imported poll saves the account's `own_votes` and queues
+[private vote Notes](federation.md#poll-ballots-in-m7-08a) in the same
+transaction. The response confirms local submission. Counts come from
+the author and may lag or exclude a vote the peer rejected. Replacing
+the poll clears those selections and cancels pending Notes.
+
 ## Writes and timeline reads
 
 Persist the post, related rows and [pending delivery](project-structure.md#publishing-a-post)

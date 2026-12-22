@@ -343,12 +343,42 @@ An authenticated tally refresh replaces counts without creating a text
 revision. Changed choices, order or mode replace the local poll ID.
 A replay of the original Create cannot overwrite newer totals.
 
-Imported polls are read-only pending M7-08a. Mastodon v5.0.4's
+### Poll ballots in M7-08a
+
+Mastodon v5.0.4's
 [VoteSerializer](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/activitypub/vote_serializer.rb)
 addresses a Create and its Note to the author. The Note names the choice
 and uses the status URI as `inReplyTo`. Neither a version nor a timestamp
 identifies the poll generation. Matching a retained option by name alone
 could apply an old ballot to a replacement.
+
+Migration 0065 adds `fedis.record_vote(work)` for verified inbox Creates.
+Require a remote actor with current read access, a live local Question
+and the author's address on both layers. Reuse the Create identity checks
+without importing a post. Under the parent and poll locks, reject expired
+polls and receipts older than this poll. Reject names present in **any**
+archived poll with a different ID on this post. After replacing red/green
+with red/blue, a new blue Note can count. A red Note cannot, even if it
+carries a new ID. A mode-only change makes all retained names ambiguous.
+Single-choice ballots are final. For multiple choices, each distinct
+Note can add one new index to the same account's ballot.
+
+For a remote Question, `fedis.vote` queues one Create per choice to the
+author's personal inbox. The delivery ID fixes the two wire IDs. A
+replacement cascades through `ballots` and `vote_notes` and invalidates
+pending sends, including retained names. Recheck the live poll, expiry,
+audience, blocks and destination before sending. A peer can still change
+its poll after the final check or before Fedis learns of an edit. Only
+the receiving authority can reject an ambiguous Note already in flight.
+
+For visible totals on local polls, coalesce votes into the existing
+expansion job. Walk the publication snapshot in pages of 64, also
+including voters on public and unlisted posts. Each Update uses the
+current event and total as its identity. Skip superseded sends. The
+ordinary delivery and deletion checks still apply. For remote totals,
+use authenticated Question Updates with signed origin reconciliation
+when the timestamp is ambiguous. A tally without an edit timestamp
+preserves the known publication or edit time.
 
 ## Sending a post
 
