@@ -462,6 +462,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0060_quotes.sql")),
             false,
         ),
+        Migration::new(
+            61,
+            "reactions".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0061_reactions.sql")),
+            false,
+        ),
     ]
 }
 
@@ -583,6 +590,7 @@ mod tests {
                 ("account_memberships".into(), "fedis_migrator".into()),
                 ("accounts".into(), "fedis_migrator".into()),
                 ("actor_keys".into(), "fedis_migrator".into()),
+                ("announce_routes".into(), "fedis_migrator".into()),
                 ("app_tokens".into(), "fedis_migrator".into()),
                 ("authorization_codes".into(), "fedis_migrator".into()),
                 ("browser_sessions".into(), "fedis_migrator".into()),
@@ -593,6 +601,7 @@ mod tests {
                 ("delivery_recipients".into(), "fedis_migrator".into()),
                 ("disablement_history".into(), "fedis_migrator".into()),
                 ("early_follow_undos".into(), "fedis_migrator".into()),
+                ("early_reaction_undos".into(), "fedis_migrator".into()),
                 ("follow_messages".into(), "fedis_migrator".into()),
                 ("home_authors".into(), "fedis_migrator".into()),
                 ("home_entries".into(), "fedis_migrator".into()),
@@ -605,6 +614,7 @@ mod tests {
                 ("instance".into(), "fedis_migrator".into()),
                 ("interactions".into(), "fedis_migrator".into()),
                 ("jobs".into(), "fedis_migrator".into()),
+                ("like_messages".into(), "fedis_migrator".into()),
                 ("list_members".into(), "fedis_migrator".into()),
                 ("lists".into(), "fedis_migrator".into()),
                 ("live_batches".into(), "fedis_migrator".into()),
@@ -706,7 +716,8 @@ mod tests {
                 (57, true),
                 (58, true),
                 (59, true),
-                (60, true)
+                (60, true),
+                (61, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -730,6 +741,12 @@ mod tests {
             "SELECT fedis.expand_content(1,1)",
             "SELECT * FROM fedis.live_target(1,1,1)",
             "DELETE FROM fedis.early_follow_undos",
+            "DELETE FROM fedis.early_reaction_undos",
+            "DELETE FROM fedis.announce_routes",
+            "SELECT * FROM fedis.ready_deliveries",
+            "SELECT * FROM fedis.like_messages",
+            "SELECT * FROM fedis.post_target(1,2,3)",
+            "SELECT fedis.reaction_route(1,2,'Like',2)",
             "DELETE FROM fedis.follow_messages",
             "DELETE FROM fedis.incoming_follows",
             "SELECT fedis.answer_follow(1,2,true)",

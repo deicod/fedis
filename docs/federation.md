@@ -302,6 +302,36 @@ withdraws only the sender's matching generation. An early Undo records the
 sender and reference without claiming the Follow URI. A personal inbox or
 embedded target limits that cancellation to the named local account.
 
+### Reactions in M7-05a
+
+Run `fedis.record_reaction(work)` under the inbox lease for a signed
+Like, Announce or corresponding Undo. Migration 0061 accepts URI targets
+already stored as original posts. A Like needs a readable local Note.
+An Announce needs a public or unlisted original and the public collection
+in `to` or `cc`. Keep the wrapper unlisted if either layer is unlisted.
+A personal delivery must go to the original author or, for Announce, a
+local follower of the sender. A shared receipt needs the same local interest.
+Never import embedded original content from an Announce.
+
+Use the activity URI on the favourite or as the wrapper's object URI.
+An Undo references that exact URI and sender. An embedded reference must
+also match the type and original. Remember an early withdrawal for that
+actor and destination without claiming the referenced ID. The activity
+registry prevents a replay from restoring a retired reaction.
+
+Send a local favourite on a remote Note to its author's personal inbox.
+Check the relationship ID and current access again before sending. As
+[Mastodon removes Likes by account and post](https://github.com/mastodon/mastodon/blob/v5.0.4/app/lib/activitypub/activity/undo.rb),
+suppress a delayed Undo after a newer Like was attempted. Send a local
+Announce to the original remote author and eligible remote followers
+using [post expansion](#sending-a-post). Recheck the author and visibility
+of the original separately at delivery. On withdrawal, use the Delete
+destination walk to send an Undo embedding the Announce. For each
+actor, original and inbox, hold a new Announce until every preceding
+withdrawal reaches a terminal delivery outcome. This also covers an Undo
+still awaiting expansion. Other ready deliveries to that inbox can proceed.
+As with other activities, exhausted retries leave remote state uncertain.
+
 ## Sending a post
 
 Save the activity ID, version and audience with the post. Expand eligible

@@ -456,6 +456,17 @@ could read the parent and received 404 for the reply. This exercise
 covers an already delivered public parent. Fedis omits protected parent
 URIs on outbound Notes as described in [reply context](posts.md#reply-context-in-m7-01).
 
+### M7-05a reaction cycles
+
+Run `bash docs/experiments/mastodon-pair.sh author` and repeat with
+`reader`. With migration 0061 on the Fedis `f993a90` base, the
+[mixed pair](experiments/fedis-pair.rb) passed in both directions against
+Mastodon v5.0.4. Bob favourited and boosted Alice's public parent twice,
+undoing each operation before repeating it. Alice's server returned
+one and then zero for each corresponding count on each cycle.
+`tests/serve.rs` checks stale Undo handling separately in Fedis.
+This fixture uses test-only inbox dispatch and an already delivered Note.
+
 ### Outgoing HTTP signatures
 
 On the Fedis `cfb9cd7` base with M5-08a, run

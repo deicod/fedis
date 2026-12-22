@@ -54,6 +54,7 @@ async fn consume(
             "Accept" => "SELECT fedis.record_follow_decision($1)",
             "Create" => "SELECT fedis.import_note($1) IS NOT NULL",
             "Update" => "SELECT action='applied' FROM fedis.update_note($1,NULL,NULL)",
+            "Like" | "Announce" | "Undo" => "SELECT fedis.record_reaction($1)",
             "Delete" => "SELECT fedis.delete_note($1)",
             _ => panic!("unexpected inbox activity"),
         };
