@@ -33,7 +33,7 @@ The [passkey and team endpoints](#m3-08-passkeys) implement part of this table.
 Password [staging and verification](#m3-09-passwords) support
 [authenticator apps](#m3-10-authenticator-apps) and
 [security keys](#m3-10a-security-keys). [Recovery proofs](#m3-11-recovery-proofs)
-are available. Factor replacement and grants remain planned.
+permit [passkey replacement](#m3-17-account-recovery).
 
 | Transition | Required proof | Result and invalidation |
 | --- | --- | --- |
@@ -287,9 +287,32 @@ login and 100 across the loopback proxy per minute per server process.
    The restricted interaction lasts at most five minutes and ends on link
    or session expiry, logout, rotation, disablement or reissue.
 
-M3-17 must check `fedis.recovery_context(session_digest)` within the
-replacement transaction. It returns the active login ID or NULL. No
-credential or existing authenticated session changes during redemption.
+Redemption leaves credentials and existing authenticated sessions unchanged.
+
+### M3-17 account recovery
+
+After redemption use the rotated cookie and a new CSRF token for
+[`POST /passkeys`](#m3-08-passkeys). Complete both challenges within the
+original recovery deadline.
+
+1. Send `{"action":"replace"}` in the same browser. The reservation selects
+   the login. Register a discoverable, user-verified passkey using the returned
+   `publicKey` options. A new user handle avoids overwriting an existing
+   resident credential if recovery fails.
+2. Send `finish` with the registration `credential`. The response contains a
+   discoverable assertion challenge. Select the new passkey and send
+   `finish` with the signed assertion. Both the handle and key must match.
+3. A 204 ends the recovery session. Start a new session, sign in with the
+   replacement passkey and generate new offline codes. Existing memberships
+   remain in place.
+
+[Migration 0023](../migrations/0023_replace_passkey.sql) checks
+`fedis.recovery_context` under the login lock and commits replacement,
+revocation across profiles and a pending notice together. A failed
+verification consumes the challenge. A still-valid reservation can restart
+with `replace`. After commit the harness receives the notice via
+`LocalMail::take`. The pending flag is acknowledged against the new handle.
+The local test service has no background retry after a process interruption.
 
 ## Mastodon 5 client contract
 

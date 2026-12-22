@@ -82,7 +82,10 @@ impl Device {
         rp: &str,
         verified: bool,
     ) -> Value {
-        let mut options = clients.post(jar, json!({"action":"login"}), 200);
+        let options = clients.post(jar, json!({"action":"login"}), 200);
+        self.sign(options, origin, rp, verified)
+    }
+    fn sign(&mut self, mut options: Value, origin: &str, rp: &str, verified: bool) -> Value {
         let pk = &mut options["publicKey"];
         assert_eq!(pk["rpId"], "fedis.test");
         pk["rpId"] = json!(rp);
@@ -120,16 +123,24 @@ impl Device {
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19, Python 3 and openssl"]
 async fn verified_passkeys() {
-    run(false).await
+    run(Scenario::Passkeys).await
 }
 
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19, Python 3 and openssl"]
 async fn security_keys() {
-    run(true).await
+    run(Scenario::Keys).await
 }
 
-async fn run(keys: bool) {
+mod replacement;
+
+enum Scenario {
+    Passkeys,
+    Keys,
+    Recovery,
+}
+
+async fn run(scenario: Scenario) {
     let cluster = support::Cluster::start(19);
     let mut admin = connect(&cluster.primary()).await.unwrap();
     sqlx::raw_sql("CREATE ROLE fedis_migrator LOGIN; CREATE ROLE fedis_runtime LOGIN; CREATE ROLE fedis_operator LOGIN; CREATE SCHEMA fedis AUTHORIZATION fedis_migrator;").execute(&mut admin).await.unwrap();
@@ -155,14 +166,18 @@ async fn run(keys: bool) {
     ));
     let handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
-        handle.block_on(exercise_passkeys(
-            Browsers::start(port),
-            port,
-            mail,
-            operator,
-            admin,
-            keys,
-        ))
+        if matches!(scenario, Scenario::Recovery) {
+            handle.block_on(replacement::exercise(port, mail, operator, admin))
+        } else {
+            handle.block_on(exercise_passkeys(
+                Browsers::start(port),
+                port,
+                mail,
+                operator,
+                admin,
+                matches!(scenario, Scenario::Keys),
+            ))
+        }
     })
     .await
     .unwrap();
