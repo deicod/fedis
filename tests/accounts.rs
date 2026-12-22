@@ -540,3 +540,149 @@ async fn single_use_team_invitations() {
             .is_none()
     );
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
+async fn staff_authority_is_personal_and_locked_until_commit() {
+    use sqlx::Connection;
+
+    let cluster = Cluster::start(19);
+    let mut admin = connect(&cluster.primary()).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE ROLE fedis_migrator LOGIN;
+         CREATE ROLE fedis_runtime LOGIN;
+         CREATE ROLE fedis_operator NOLOGIN;
+         CREATE ROLE tester LOGIN IN ROLE fedis_operator;
+         CREATE SCHEMA fedis AUTHORIZATION fedis_migrator;",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    migrate(&cluster.primary().username("fedis_migrator"), "one.test")
+        .await
+        .unwrap();
+    let mut op = connect(&cluster.primary().username("tester"))
+        .await
+        .unwrap();
+    let mut runtime = connect(&cluster.primary().username("fedis_runtime"))
+        .await
+        .unwrap();
+
+    sqlx::raw_sql(
+        "INSERT INTO fedis.users(email,state) VALUES ('a@one.test','active'),('b@one.test','active'),('c@one.test','active');
+         INSERT INTO fedis.account_ids VALUES (65536,'https://one.test/team'),(65537,'https://one.test/other');
+         INSERT INTO fedis.accounts VALUES (65536,'local','team'),(65537,'local','other');
+         INSERT INTO fedis.account_memberships(account_id,user_id,role) VALUES
+            (65536,1,'editor'),(65536,2,'editor'),(65536,3,'owner'),(65537,1,'owner');
+         INSERT INTO fedis.oauth_applications(client_id,secret_digest,name,callbacks,scopes)
+            VALUES ('app',sha256('secret'),'app',ARRAY['cb'],ARRAY['admin:read:reports','admin:read','read']);
+         INSERT INTO fedis.browser_sessions(digest,user_id,method,authenticated_at,idle_until,ends_at)
+            VALUES (sha256('session'),1,'passkey',now(),now()+interval '10 minutes',now()+interval '1 hour');"
+    ).execute(&mut admin).await.unwrap();
+
+    const APPOINT: &str = "SELECT fedis.set_staff(1,1,ARRAY['read_report'],ARRAY['65537'])";
+    const REMOVE: &str = "SELECT fedis.set_staff(1,NULL,NULL,NULL)";
+    const SESSION: &str =
+        "SELECT fedis.authorize_staff(NULL,sha256('session'),'read_report','65537')";
+    const READ: &str = "INSERT INTO reads(actor) SELECT actor
+        FROM fedis.authorize_staff(sha256('1'),NULL,'read_report','65537') actor
+        WHERE actor IS NOT NULL";
+    sqlx::query("CREATE TEMP TABLE reads(actor bigint NOT NULL)")
+        .execute(&mut runtime)
+        .await
+        .unwrap();
+    assert!(sqlx::query(APPOINT).execute(&mut runtime).await.is_err());
+    assert!(
+        sqlx::query("SELECT fedis.set_staff(1,2,ARRAY['read_report'],ARRAY['65537'])")
+            .execute(&mut op)
+            .await
+            .is_err()
+    );
+    sqlx::query(APPOINT).execute(&mut op).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, Option<i64>>(SESSION)
+            .fetch_one(&mut runtime)
+            .await
+            .unwrap(),
+        None
+    );
+    sqlx::raw_sql(
+        "UPDATE fedis.browser_sessions SET authenticated_at=clock_timestamp();
+         INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
+         SELECT sha256(i::text::bytea), sha256(('code'||i)::bytea), least(i,4), 1, 0, 'cb', ARRAY['admin:read']
+         FROM generate_series(1,4) i;
+         INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
+         VALUES (sha256('ordinary'),sha256('ordinary_code'),1,1,0,'cb',ARRAY['read']),
+                (sha256('leaf'),sha256('leaf_code'),1,1,0,'cb',ARRAY['admin:read:reports']);
+         INSERT INTO fedis.authorization_codes VALUES (sha256('pending'),1,1,0,'cb',ARRAY['admin:read'],NULL,now()+interval '1 minute');"
+    ).execute(&mut admin).await.unwrap();
+    for (key, action, target, expected) in [
+        ("1", "read_report", "65537", Some(1)),
+        ("leaf", "read_report", "65537", Some(1)),
+        ("2", "read_report", "65537", None),
+        ("3", "read_report", "65537", None),
+        ("4", "read_report", "65537", None),
+        ("ordinary", "read_report", "65537", None),
+        ("1", "resolve_report", "65537", None),
+        ("1", "read_report", "65536", None),
+    ] {
+        let actor: Option<i64> =
+            sqlx::query_scalar("SELECT fedis.authorize_staff(sha256($1),NULL,$2,$3)")
+                .bind(key.as_bytes())
+                .bind(action)
+                .bind(target)
+                .fetch_one(&mut runtime)
+                .await
+                .unwrap();
+        assert_eq!(actor, expected);
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, Option<i64>>(SESSION)
+            .fetch_one(&mut runtime)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+
+    // Hold withdrawal uncommitted. A protected operation must wait and
+    // see the new authorization state before writing its result.
+    assert_eq!(
+        sqlx::query(READ)
+            .execute(&mut runtime)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    let mut withdrawal = op.begin().await.unwrap();
+    sqlx::query(REMOVE).execute(&mut *withdrawal).await.unwrap();
+    let mut operation = Box::pin(sqlx::query(READ).execute(&mut runtime));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut operation)
+            .await
+            .is_err()
+    );
+    withdrawal.commit().await.unwrap();
+    assert_eq!(operation.await.unwrap().rows_affected(), 0);
+    assert_eq!(
+        sqlx::query_scalar::<_, Option<i64>>(SESSION)
+            .fetch_one(&mut runtime)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(sqlx::query_scalar::<_,bool>(
+        "SELECT NOT EXISTS (SELECT FROM fedis.authorization_codes)
+            AND NOT EXISTS (SELECT FROM fedis.user_tokens WHERE membership_id=1 AND 'read' <> ALL(scopes))
+            AND EXISTS (SELECT FROM fedis.verify_token(sha256('4')) WHERE account_id=65537)
+            AND EXISTS (SELECT FROM fedis.verify_token(sha256('ordinary')) WHERE account_id=65536)"
+    ).fetch_one(&mut admin).await.unwrap());
+    sqlx::query(APPOINT).execute(&mut op).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, Option<i64>>(SESSION)
+            .fetch_one(&mut runtime)
+            .await
+            .unwrap(),
+        None
+    );
+}

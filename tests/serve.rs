@@ -949,7 +949,7 @@ async fn authorization_tabs() {
     };
     let app = |callback: &str| {
         let body = serde_json::json!({
-            "client_name":"demo", "redirect_uris":callback, "scopes":"read profile read:accounts push"
+            "client_name":"demo", "redirect_uris":callback, "scopes":"read profile read:accounts push admin:read:reports"
         });
         let registration = register_at(
             path("app_registration_endpoint"),
@@ -1398,6 +1398,29 @@ async fn authorization_tabs() {
         .unwrap();
     invalid(&before_change);
     verify("GET", account, &role_device, 401);
+    // A login that predates appointment cannot mint an admin code.
+    sqlx::query("SELECT fedis.set_staff($1,$2,ARRAY['read_report'],ARRAY['65537'])")
+        .bind(user)
+        .bind(member)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let (_, staff) = authorize(
+        &format!("{base}{pkce}&scope=admin:read:reports"),
+        &live,
+        200,
+    );
+    let staff = staff["interaction"].as_str().unwrap();
+    assert!(decide(staff, &approval).starts_with("HTTP/1.1 403"));
+    sqlx::query(
+        "UPDATE fedis.browser_sessions SET authenticated_at=clock_timestamp() WHERE user_id=$1",
+    )
+    .bind(user)
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    assert!(decide(staff, &approval).contains("location: https://a.test/end?code="));
+
     let removed_device = issue_device();
     let stale = exchange(&approve_again());
     let (_, removed) = authorize(&format!("{base}{pkce}"), &live, 200);
