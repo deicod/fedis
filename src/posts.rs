@@ -43,6 +43,8 @@ pub fn can_read(author_id: i64, audience: Audience, reader: Option<Reader>) -> b
 }
 
 pub(crate) struct Publication {
+    pub quoted: Option<i64>,
+    pub policy: String,
     pub parent: Option<i64>,
     pub source: String,
     pub warning: String,
@@ -62,7 +64,7 @@ pub(crate) async fn publish(
     crate::database::check_session(&mut tx, &instance.domain)
         .await
         .map_err(|e| sqlx::Error::Protocol(e.into()))?;
-    let id = sqlx::query_scalar("SELECT fedis.publish($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+    let id = sqlx::query_scalar("SELECT fedis.publish($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
         .bind(digest.as_slice())
         .bind(key)
         .bind(post.source)
@@ -78,6 +80,8 @@ pub(crate) async fn publish(
         })
         .bind(post.recipients)
         .bind(post.parent)
+        .bind(post.quoted)
+        .bind(post.policy)
         .fetch_one(&mut *tx)
         .await?;
     tx.commit().await?;
