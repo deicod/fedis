@@ -6,7 +6,7 @@ mod support;
 mod authorize;
 pub mod config;
 pub mod database;
-// M4-09 will enqueue from the authorized publish transaction.
+// M4-08 will run workers and M4-09 will enqueue from the authorized publish transaction.
 #[allow(dead_code)]
 mod jobs;
 mod passkey;
