@@ -194,6 +194,56 @@ clients, throughput changed by less than 1% and p99 by about 2%.
 Treat small differences as noise given two short runs and a shared host
 with the load generator. Discovery says nothing about federation capacity.
 
+#### M6-13 feed burst
+
+Run the [load fixture](../tests/serve/feed_load.rs) twice on Linux with
+Docker, readable process RSS in `/proc` and loopback port 8080 free.
+
+```sh
+cargo test --release --locked --test serve feed_load::burst -- --ignored --nocapture
+```
+
+Measured the server at `ce64cb4` on an Intel Core i9-14900K (24 cores,
+32 threads), 124 GiB RAM, Linux 7.3.9 and rustc 1.100.1. Each layout
+used a fresh PostgreSQL 19.0 container (two CPUs, 1 GiB, tmpfs).
+Combined ran `serve`. Split paired the same HTTP library in a test child
+with the CLI `worker`. Both ran one worker with four slots. Each process
+had an eight-connection pool, so split also increased the connection budget.
+
+One writer sent 18 sequential private posts (262–263 ASCII characters)
+while a follower requested 32 home pages. The author had 1,024 active
+local follows including 1,023 synthetic accounts without clients. Both
+layouts switched to on-demand reads. Four user WebSockets shared the
+follower's token. Two waited 50 ms before each read. Home times include
+loopback HTTP and JSON decoding. Live delay starts before the POST and
+ends when the client reads the frame, including any deliberate wait.
+
+| Run | Layout | Burst ms | Peak RSS MiB | Peak jobs | Peak age ms | Drain ms | Home p50/p95 ms | Fast p50/p95 ms | Slow p50/p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Combined | 220 | 19.3 | 28 | 164 | 535 | 15/49 | 67/90 | 405/706 |
+| 1 | Split | 77 | 37.1 | 36 | 238 | 679 | 12/66 | 165/226 | 503/924 |
+| 2 | Combined | 116 | 19.6 | 31 | 214 | 647 | 14/36 | 85/131 | 453/851 |
+| 2 | Split | 75 | 37.2 | 36 | 264 | 707 | 12/42 | 187/242 | 527/956 |
+
+Sampled through drain with 5 ms sleeps between observations. Peak RSS
+sums the API and worker processes, excluding the database and clients.
+Queue depth includes leased jobs. Age measures time since the oldest
+scheduled `run_at`. Drain runs from the final POST response until the
+first observed empty `home` and `expand` queues. Sampling can miss peaks.
+All 18 notification jobs remained pending for later milestones.
+
+Each connection read all 18 expected IDs in order. With those clients
+disconnected, the author sent a nineteenth post. After reconnect, the
+follower's home page matched all 19 IDs newest first and a nonfollower's
+page was empty. These checks cover local delivery only.
+
+In both runs the split writer finished sooner but all 36 jobs accumulated
+and live p95 rose. Slow readers fell behind without disconnecting. No
+request failed in these release runs. An exploratory debug run saturated
+the combined setup with a home 503 and WebSocket reset, so the benchmark
+only builds with debug assertions off. Two short bursts with buffered
+loopback sockets cannot establish a sustained rate or a disconnect limit.
+
 ## Database experiment
 
 Run [`bash docs/experiments/bootstrap.sh`](experiments/bootstrap.sh) with

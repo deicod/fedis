@@ -3493,3 +3493,7 @@ async fn websocket_and_sse_subscriptions() {
     assert!(idle.fill_buf().unwrap().is_empty());
     server.assert_drained(start, &mut admin).await;
 }
+
+#[cfg(all(target_os = "linux", not(debug_assertions)))]
+#[path = "serve/feed_load.rs"]
+mod feed_load;
