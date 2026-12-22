@@ -2263,3 +2263,135 @@ async fn actor_fetch_policy() {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn remote_follows() {
+    use serde_json::{Value, json};
+    const ALICE: &str = "https://author.test/ap/users/42";
+    const BOB: &str = "https://one.test/users/bob";
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, [_, bob, _]) = local_accounts().await;
+    grant(&mut db, bob, 2, "write:follows").await;
+    let alice: i64 = sqlx::query_scalar(
+        "SELECT fedis.cache_actor($1,'alice','author.test',
+        'key','pem','https://author.test/ap/users/42/inbox',NULL)",
+    )
+    .bind(ALICE)
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    let change = |op: &str| {
+        let response = post_with_headers(
+            &format!("/api/v1/accounts/{alice}/{op}"),
+            "application/json",
+            "{}",
+            &format!("Authorization: Bearer {:064x}\r\n", 2),
+        );
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    async fn deliver(db: &mut sqlx::PgConnection) -> Value {
+        let (job, token, item): (i64, i64, i64) =
+            sqlx::query_as("SELECT * FROM fedis.claim_deliveries(1)")
+                .fetch_one(&mut *db)
+                .await
+                .unwrap();
+        let body: Option<String> =
+            sqlx::query_scalar("SELECT payload FROM fedis.delivery_target($1,$2,$3)")
+                .bind(job)
+                .bind(token)
+                .bind(item)
+                .fetch_optional(&mut *db)
+                .await
+                .unwrap();
+        assert!(
+            sqlx::query_scalar::<_, bool>("SELECT fedis.finish_delivery($1,$2,$3)")
+                .bind(job)
+                .bind(token)
+                .bind(if body.is_some() { "sent" } else { "permanent" })
+                .fetch_one(db)
+                .await
+                .unwrap()
+        );
+        serde_json::from_str(body.as_deref().unwrap_or("null")).unwrap()
+    }
+    async fn decide(db: &mut sqlx::PgConnection, sender: &str, doc: Value) -> bool {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO fedis.inbox(sender,key_id,target,body)
+             VALUES($1,'key',$2,$3) RETURNING id",
+        )
+        .bind(sender)
+        .bind(format!("{BOB}/inbox"))
+        .bind(doc.to_string().as_bytes())
+        .fetch_one(&mut *db)
+        .await
+        .unwrap();
+        sqlx::query_scalar("SELECT fedis.record_follow_decision($1)")
+            .bind(id)
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+    let decision = |kind: &str, object: &Value, n: i32| json!({"type":kind,"actor":ALICE,"object":object,"id":format!("{ALICE}#decisions/{n}")});
+    let active = || sqlx::query_scalar::<_, bool>("SELECT active FROM fedis.local_follows");
+    assert_eq!(change("follow")["requested"], true);
+    assert_eq!(change("follow")["requested"], true);
+    let mut first = deliver(&mut db).await;
+    assert_eq!(
+        first.as_object_mut().unwrap().remove("@context").unwrap(),
+        "https://www.w3.org/ns/activitystreams"
+    );
+    assert_eq!(
+        first,
+        json!({"actor":BOB,"type":"Follow","object":ALICE,"id":first["id"]})
+    );
+    assert!(decide(&mut db, ALICE, decision("Reject", &first, 1)).await);
+    assert_eq!(active().fetch_optional(&mut db).await.unwrap(), None);
+
+    change("follow");
+    let old = deliver(&mut db).await;
+    assert_eq!(change("unfollow")["requested"], false);
+    change("unfollow");
+    assert_eq!(active().fetch_optional(&mut db).await.unwrap(), None);
+    let undo = deliver(&mut db).await;
+    assert_eq!(undo["type"], "Undo");
+    assert_eq!(undo["object"]["id"], old["id"]);
+
+    change("follow");
+    let current = deliver(&mut db).await;
+    assert_ne!(old["id"], current["id"]);
+    for kind in ["Accept", "Reject"] {
+        assert!(!decide(&mut db, ALICE, decision(kind, &old, 2)).await);
+    }
+    let accept = decision("Accept", &current, 3);
+    assert!(!decide(&mut db, "https://author.test/ap/users/8", accept.clone()).await);
+    let mut forged = accept.clone();
+    forged["object"]["actor"] = json!("https://one.test/users/carol");
+    assert!(!decide(&mut db, ALICE, forged).await);
+    assert!(!decide(&mut db, ALICE, decision("Accept", &current, 1)).await);
+    assert!(!active().fetch_one(&mut db).await.unwrap());
+    assert!(decide(&mut db, ALICE, accept.clone()).await);
+    assert!(!decide(&mut db, ALICE, accept).await);
+    assert!(!decide(&mut db, ALICE, decision("Reject", &current, 4)).await);
+    assert!(active().fetch_one(&mut db).await.unwrap());
+    assert_eq!(change("follow")["following"], true);
+    assert_eq!(change("unfollow")["following"], false);
+    assert_eq!(deliver(&mut db).await["object"]["id"], current["id"]);
+    change("follow");
+    change("unfollow");
+    assert!(deliver(&mut db).await.is_null());
+    assert_eq!(deliver(&mut db).await["type"], "Undo");
+
+    change("follow");
+    let last = deliver(&mut db).await;
+    assert!(decide(&mut db, ALICE, decision("Accept", &last["id"], 5)).await);
+    sqlx::query("UPDATE fedis.accounts SET suspended=true WHERE id=$1")
+        .bind(alice)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(change("unfollow")["following"], false);
+    assert_eq!(active().fetch_optional(&mut db).await.unwrap(), None);
+    assert!(deliver(&mut db).await.is_null());
+}

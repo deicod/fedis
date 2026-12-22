@@ -94,7 +94,7 @@ async fn send(
             .map_err(|_| Error::InvalidRequest)?;
     if doc["id"].as_str() != Some(id)
         || doc["actor"].as_str() != Some(author)
-        || doc["type"] != "Create"
+        || !matches!(doc["type"].as_str(), Some("Create" | "Follow" | "Undo"))
     {
         return Err(Error::InvalidRequest);
     }

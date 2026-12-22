@@ -244,6 +244,20 @@ delivery records its live local target and can narrow the classification
 from direct to limited when the target is silent. Collection expansion
 and remote post import are separate work. The receipt alone grants no read.
 
+Migration 0042 uses the same relationship lock and generation for local
+requests to cached remote actors. Each new request queues a unique Follow
+to the personal inbox. Only the current pending generation can be sent.
+Withdrawal removes access immediately and queues an Undo embedding the
+original Follow. Mastodon v5.0.4 [handles Undo by account pair](https://github.com/mastodon/mastodon/blob/v5.0.4/app/lib/activitypub/activity/undo.rb).
+Suppress old Undo retries once a newer request has been attempted.
+
+Call `fedis.record_follow_decision(work_id)` inside the inbox lease transaction.
+The verified sender must be the followed actor. The decision must identify
+the pending Follow by URI or embed its matching ID, type, actor and object.
+The Follow identifies the recipient even at a shared inbox. A personal inbox
+must also match that recipient. Applied decisions share the activity ID
+registry with Creates.
+
 ## Sending a post
 
 Save the activity ID, version and audience with the post. Expand eligible
