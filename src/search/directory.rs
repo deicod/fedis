@@ -15,6 +15,7 @@ struct Page {
     limit: i32,
     offset: i32,
     following: bool,
+    resolve: bool,
 }
 
 fn parse(raw: &str, lookup: bool) -> Option<Page> {
@@ -37,6 +38,7 @@ fn parse(raw: &str, lookup: bool) -> Option<Page> {
             limit: 1,
             offset: 0,
             following: false,
+            resolve: false,
         });
     }
     let limit: i32 = params
@@ -54,18 +56,29 @@ fn parse(raw: &str, lookup: bool) -> Option<Page> {
         None | Some("false" | "0") => false,
         _ => return None,
     };
+    let resolve = match params.get("resolve").map(|v| v.as_ref()) {
+        Some("true") => true,
+        None | Some("false") => false,
+        _ => return None,
+    };
     (limit > 0 && (0..=1000).contains(&offset)).then(|| Page {
         term: term.into(),
         limit: limit.min(40),
         offset,
         following,
+        resolve,
     })
 }
 
-pub(crate) fn route(executor: Arc<Executor>, lookup: bool) -> MethodRouter<Instance> {
+pub(crate) fn route(
+    executor: Arc<Executor>,
+    lookup: bool,
+    federation: Option<Arc<crate::incoming::Service>>,
+) -> MethodRouter<Instance> {
     get(
         move |State(instance): State<Instance>, headers: HeaderMap, RawQuery(raw): RawQuery| {
             let executor = executor.clone();
+            let federation = federation.clone();
             async move {
                 let digest = if headers.contains_key(header::AUTHORIZATION) || !lookup {
                     Some(
@@ -93,8 +106,8 @@ pub(crate) fn route(executor: Arc<Executor>, lookup: bool) -> MethodRouter<Insta
                         .map_err(|_| ())?;
                     let result: (i32, Option<String>) =
                         sqlx::query_as("SELECT * FROM fedis.account_page($1,$2,$3,$4,$5,$6)")
-                            .bind(digest)
-                            .bind(page.term)
+                            .bind(&digest)
+                            .bind(&page.term)
                             .bind(if lookup { "lookup" } else { "search" })
                             .bind(page.following)
                             .bind(page.limit)
@@ -116,6 +129,30 @@ pub(crate) fn route(executor: Arc<Executor>, lookup: bool) -> MethodRouter<Insta
                 };
                 let mut rows: serde_json::Value =
                     serde_json::from_str(&payload).map_err(|_| unavailable())?;
+                if page.resolve
+                    && page.offset == 0
+                    && super::resolution::candidate(&page.term, &instance.domain)
+                    && let Some(service) = federation
+                    && let Some(digest) = digest
+                {
+                    let signer = service
+                        .load_signer(&format!("https://{}/actor", instance.domain))
+                        .await
+                        .map_err(|_| unavailable())?;
+                    let resolver = super::Resolver {
+                        transport: &service.transport,
+                        signer: &signer,
+                        executor: &executor,
+                    };
+                    rows = match resolver
+                        .fetch(&digest, &page.term, true, page.following)
+                        .await
+                        .map_err(|_| unavailable())?
+                    {
+                        Some(hit) => serde_json::json!([hit["account"]]),
+                        None => serde_json::json!([]),
+                    };
+                }
                 if lookup {
                     rows = rows
                         .get_mut(0)

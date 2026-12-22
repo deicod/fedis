@@ -96,7 +96,7 @@ impl Drop for Slot {
 /// Share one instance across workers so a slow origin holds at most one slot.
 pub struct Transport {
     active: Active,
-    policy: Arc<RwLock<Policy>>,
+    pub(crate) policy: Arc<RwLock<Policy>>,
     resolve: Arc<Resolver>,
     formats: HashMap<Origin, SignatureFormat>,
     tls: TlsConnector,

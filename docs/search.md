@@ -46,9 +46,7 @@ the same statement. Return no total, vectors or reasons for inclusion.
 
 This database entry point matches plain words or allows an empty library
 query. M8-06 still needs to connect typed predicates, request budgets and
-`read:search` to the API. There are currently no stored mutes or domain
-rules available to the read policy. Apply those exclusions before paging
-when available.
+`read:search` to the API. M8-06 must also apply search mutes and domain rules before paging.
 
 ## Storage and changes
 
@@ -129,8 +127,7 @@ Require `read:search` or `read` for authorized searches.
 
 `GET /api/v1/accounts/lookup?acct=…` accepts anonymous requests and checks
 `read:accounts` or `read` on supplied tokens. `GET /api/v1/accounts/search?q=…`
-requires a user with either scope. Both use `fedis.account_page` and only
-consult local accounts and current cached handles, even with `resolve=true`.
+requires a user with either scope. Both use `fedis.account_page` for local accounts and current cached handles.
 Lookup requires an exact handle. Search ranks exact handles before handle
 and display name prefixes, then matches within discoverable bios. Ties
 use handle and ID. `following=true` requires an active relationship.
@@ -142,8 +139,27 @@ C ordering puts the exact prefix first. A missing `tag_reviews` row means
 unreviewed, hidden with `exclude_unreviewed`. A rejection always hides the
 tag. Reviews currently require database administration. Neither query
 includes suspended authors or accounts blocked in either direction.
-Both use the hashtag feed's Unicode fold. M8-05 adds explicit resolution
-and M8-06 connects the combined response, including tag serialization.
+Both use the hashtag feed's Unicode fold. M8-06 connects the combined
+response, including tag serialization.
+
+### Explicit resolution in M8-05
+
+With federation configured, v1 account search can resolve a full remote
+handle or canonical actor HTTPS URL on the first page with `resolve=true`.
+Lookup stays local. Use the instance signer, the shared federation transport
+and one search slot. The 12-second resolution deadline covers WebFinger,
+signed reads and result loading. Failed discovery supplies no remote row.
+Actor URLs must match the actor returned by WebFinger.
+
+`search::Resolver::search` provides the single optional account or status
+for M8-06. A signed GET can identify a Note or Question by exact object URI.
+Only return an existing local copy through `status_batch`, even outside the
+index. Fetching never imports content or confers recipient rights. Unknown
+posts, collections and HTML aliases are unsupported. Status reads still
+require broad `read` until the search scope is wired through the read policy.
+Migration 0080 checks the active user and scopes again after network I/O.
+Administrators can insert reader and subject IDs into `fedis.search_mutes`
+to suppress directory and resolved hits, including accepted quotes.
 
 ## Parsing and cost limits
 

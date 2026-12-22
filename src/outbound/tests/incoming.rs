@@ -778,7 +778,7 @@ async fn remote_edits() -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-async fn owner(admin: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+pub(super) async fn owner(admin: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(
         "SELECT fedis.provision_owner('alice@local.test','alice',repeat('x',32)::bytea);
          UPDATE fedis.users SET state='active',handoff_digest=NULL,handoff_expires_at=NULL;

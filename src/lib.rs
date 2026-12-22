@@ -187,11 +187,11 @@ pub async fn serve_with_factors(
     let app = app
         .route(
             "/api/v1/accounts/lookup",
-            directory::route(directory.clone(), true).head(reject),
+            directory::route(directory.clone(), true, None).head(reject),
         )
         .route(
             "/api/v1/accounts/search",
-            directory::route(directory, false).head(reject),
+            directory::route(directory, false, _verifier.clone()).head(reject),
         );
     #[cfg(unix)]
     let app = app

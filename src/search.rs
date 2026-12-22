@@ -298,6 +298,8 @@ impl Executor {
 }
 
 pub(crate) mod directory;
+mod resolution;
+pub use resolution::Resolver;
 
 #[cfg(test)]
 mod tests;

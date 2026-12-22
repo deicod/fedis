@@ -132,8 +132,7 @@ async fn handle(State(service): State<Arc<Service>>, request: Request<Body>) -> 
 }
 
 impl Service {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    pub(crate) async fn sign_media_as(&self, actor: &str) -> Result<actors::Signer, StatusCode> {
+    pub(crate) async fn load_signer(&self, actor: &str) -> Result<actors::Signer, StatusCode> {
         let mut db = self.pool.acquire().await.map_err(|_| BUSY)?;
         crate::database::check_session(&mut db, &self.domain)
             .await
