@@ -5040,22 +5040,6 @@ async fn post_media_revisions() {
     use status_http::{mutate, read};
     let _port = HTTP_PORT.lock().await;
     let (_cluster, _server, mut admin, [alice, bob, _]) = local_accounts().await;
-    // Permission changes revoke tokens. Exercise a fresh status grant while denied.
-    sqlx::query("INSERT INTO fedis.membership_permissions SELECT id,'upload_media',false FROM fedis.account_memberships WHERE account_id=$1").bind(alice).execute(&mut admin).await.unwrap();
-    grant(&mut admin, alice, 3, "write:statuses").await;
-    assert!(
-        post_with_headers(
-            "/api/v1/statuses",
-            "application/json",
-            r#"{"status":"one","visibility":"public","media_ids":["1"]}"#,
-            &format!("Authorization: Bearer {:064x}\r\n", 3)
-        )
-        .starts_with("HTTP/1.1 403 ")
-    );
-    sqlx::query("DELETE FROM fedis.membership_permissions WHERE permission='upload_media'")
-        .execute(&mut admin)
-        .await
-        .unwrap();
     grant(&mut admin, alice, 1, "write").await;
     grant(&mut admin, bob, 2, "write").await;
     sqlx::query("UPDATE fedis.user_tokens SET scopes=ARRAY['read','write']")
@@ -5157,5 +5141,36 @@ async fn post_media_revisions() {
             .unwrap()
             .len(),
         2
+    );
+    // Permission changes revoke tokens. Exercise a fresh status grant while denied.
+    sqlx::query("INSERT INTO fedis.membership_permissions SELECT id,'upload_media',false FROM fedis.account_memberships WHERE account_id=$1").bind(alice).execute(&mut admin).await.unwrap();
+    grant(&mut admin, alice, 3, "write:statuses").await;
+    assert!(
+        post_with_headers(
+            "/api/v1/statuses",
+            "application/json",
+            r#"{"status":"one","visibility":"public","media_ids":["5"]}"#,
+            &format!("Authorization: Bearer {:064x}\r\n", 3)
+        )
+        .starts_with("HTTP/1.1 403 ")
+    );
+    let original = first["id"].as_str().unwrap();
+    mutate(
+        "PUT",
+        original,
+        3,
+        r#"{"status":"blocked","media_ids":["1","5"]}"#,
+        &[403],
+    );
+    mutate(
+        "PUT",
+        original,
+        3,
+        r#"{"status":"restored","media_ids":["2","1"],"media_attributes":[{"id":"2","description":"edited"}]}"#,
+        &[200],
+    );
+    assert_eq!(
+        read(original, 0, 200)["media_attachments"][0]["description"],
+        "edited"
     );
 }

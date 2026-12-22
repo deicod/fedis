@@ -46,9 +46,6 @@ BEGIN
     SELECT a.id,a.user_id INTO member,person FROM fedis.user_tokens t
         JOIN fedis.account_memberships a ON a.id=t.membership_id
         WHERE t.token_digest=digest AND a.account_id=actor;
-    IF NOT EXISTS (SELECT FROM fedis.permission_inputs(person,member,actor,'upload_media')
-                   WHERE coalesce(allowed,role IN ('editor','manager','owner')))
-        THEN RAISE insufficient_privilege; END IF;
     ids := ARRAY(SELECT (value->>'id')::bigint FROM jsonb_array_elements(attachments));
     IF (SELECT count(DISTINCT id) FROM unnest(ids) id)<>cardinality(ids)
         THEN RAISE invalid_parameter_value; END IF;
@@ -62,6 +59,9 @@ BEGIN
         SELECT * INTO previous FROM fedis.post_media
             WHERE post_id=target AND revision=rev-1 AND media_id=m.id;
         IF m.post_id IS NULL THEN
+            IF NOT EXISTS (SELECT FROM fedis.permission_inputs(person,member,actor,'upload_media')
+                           WHERE coalesce(allowed,role IN ('editor','manager','owner')))
+                THEN RAISE insufficient_privilege; END IF;
             UPDATE fedis.media SET post_id=target WHERE id=m.id;
         END IF;
         INSERT INTO fedis.post_media VALUES (target,rev,pos,m.id,m.version,
