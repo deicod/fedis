@@ -33,6 +33,21 @@ Unknown, inactive and nonlocal handles return an empty 404 without
 contacting a peer. Renaming a handle changes the subject but preserves
 the actor URI.
 
+The internal `actors::document` lookup takes the full URI. A local
+`Person` must still resolve through WebFinger under its current handle.
+The instance `Application` uses `https://<stored-domain>/actor` without
+a login. Each actor has its own `#main-key`, inbox and collections. They
+share `https://<stored-domain>/inbox`. These identifiers do not enable
+HTTP access. Enforce request policy before exposing documents.
+
+On first lookup, store an RSA-3072 private key as PKCS#8 encrypted with
+XChaCha20-Poly1305 under a dedicated random 32-byte application secret.
+The first 24 bytes are the random nonce. Authenticate the full actor URI
+as associated data. Back up the secret separately from PostgreSQL and use
+the same secret across processes and restarts. A failed decryption must
+never replace a key. The internal caller supplies this secret until
+runtime integration.
+
 The v5.0.4 [WebFinger fixture](https://github.com/mastodon/mastodon/blob/v5.0.4/spec/fixtures/requests/activitypub-webfinger.txt)
 contains three `self` links. The ActivityPub link is the second. Both the
 single-type and [multiple-type actor fixtures](https://github.com/mastodon/mastodon/blob/v5.0.4/spec/services/resolve_account_service_spec.rb#L165-L194)

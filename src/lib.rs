@@ -3,6 +3,7 @@
 #[allow(dead_code)]
 mod support;
 
+pub mod actors;
 mod authorize;
 pub mod config;
 pub mod database;
