@@ -100,7 +100,7 @@ fn probe(path: &str, status: u16) {
                 "domain": "one.test",
                 "title": "one.test",
                 "version": env!("CARGO_PKG_VERSION"),
-                "registrations": {"enabled": false},
+                "registrations": {"enabled": false, "oauth": false},
                 "configuration": {},
                 "api_versions": {}
             }),
@@ -440,7 +440,11 @@ fn post_with_headers(path: &str, media: &str, body: &str, headers: &str) -> Stri
 }
 
 fn register(media: &str, body: &str, status: u16) -> serde_json::Value {
-    let response = post("/api/v1/apps", media, body);
+    register_at("/api/v1/apps", media, body, status)
+}
+
+fn register_at(path: &str, media: &str, body: &str, status: u16) -> serde_json::Value {
+    let response = post(path, media, body);
     let (headers, body) = response.split_once("\r\n\r\n").unwrap();
     assert!(
         headers.starts_with(&format!("HTTP/1.1 {status} ")),
@@ -779,10 +783,47 @@ async fn app_tokens() {
     restarted.assert_drained(start, &mut admin).await;
 }
 
-fn authorize(query: &str, cookie: &str, status: u16) -> (String, serde_json::Value) {
+fn metadata() -> serde_json::Value {
     let mut socket = TcpStream::connect(HTTP).unwrap();
     socket.set_read_timeout(Some(LIMIT)).unwrap();
-    write!(socket,"GET /oauth/authorize?{query} HTTP/1.1\r\nHost: one.test\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n").unwrap();
+    write!(
+        socket,
+        "GET /.well-known/oauth-authorization-server HTTP/1.1\r\nHost: invalid host\r\n\
+        Forwarded: host=proxy.test;proto=http\r\nX-Forwarded-Host: evil.test\r\n\
+        X-Forwarded-Proto: http\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200 "), "{headers}");
+    assert!(headers.contains("content-type: application/json"));
+    let data: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(
+        data,
+        serde_json::json!({
+            "issuer":"https://one.test/",
+            "app_registration_endpoint":"https://one.test/api/v1/apps",
+            "authorization_endpoint":"https://one.test/oauth/authorize",
+            "token_endpoint":"https://one.test/oauth/token",
+            "userinfo_endpoint":"https://one.test/oauth/userinfo",
+            "revocation_endpoint":"https://one.test/oauth/revoke",
+            "response_types_supported":["code"],
+            "response_modes_supported":["query"],
+            "grant_types_supported":["authorization_code","client_credentials"],
+            "token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"],
+            "code_challenge_methods_supported":["S256"],
+            "prompt_values_supported":["login"],
+            "scopes_supported":["read","read:accounts","profile"]
+        })
+    );
+    data
+}
+
+fn authorize_at(path: &str, query: &str, cookie: &str, status: u16) -> (String, serde_json::Value) {
+    let mut socket = TcpStream::connect(HTTP).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    write!(socket,"GET {path}?{query} HTTP/1.1\r\nHost: one.test\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n").unwrap();
     let mut response = String::new();
     socket.read_to_string(&mut response).unwrap();
     let (headers, body) = response.split_once("\r\n\r\n").unwrap();
@@ -814,11 +855,28 @@ async fn authorization_tabs() {
         .await
         .unwrap();
     let server = serving(&cluster.address(5432), "one.test");
+    let data = metadata();
+    // Route the configured HTTPS origin to our isolated loopback listener.
+    let path = |key: &str| {
+        data[key]
+            .as_str()
+            .unwrap()
+            .strip_prefix("https://one.test")
+            .unwrap()
+    };
+    let authorize = |query: &str, cookie: &str, status| {
+        authorize_at(path("authorization_endpoint"), query, cookie, status)
+    };
     let app = |callback: &str| {
         let body = serde_json::json!({
             "client_name":"demo", "redirect_uris":callback, "scopes":"read profile read:accounts push"
         });
-        let registration = register("application/json", &body.to_string(), 200);
+        let registration = register_at(
+            path("app_registration_endpoint"),
+            "application/json",
+            &body.to_string(),
+            200,
+        );
         (
             registration["client_id"].as_str().unwrap().to_owned(),
             registration["client_secret"].as_str().unwrap().to_owned(),
@@ -826,10 +884,17 @@ async fn authorization_tabs() {
     };
     let (a, ref secret) = app("https://a.test/end");
     let (b, ref other_secret) = app("urn:ietf:wg:oauth:2.0:oob");
-    let base = format!("response_type=code&client_id={a}&redirect_uri=https://a.test/end");
+    let base = format!(
+        "response_type=code&response_mode=query&client_id={a}&redirect_uri=https://a.test/end"
+    );
     let other = format!("response_type=code&client_id={b}&redirect_uri=urn:ietf:wg:oauth:2.0:oob");
     let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
-    let pkce = format!("&code_challenge={challenge}&code_challenge_method=S256");
+    let pkce = format!(
+        "&code_challenge={challenge}&code_challenge_method={}",
+        data["code_challenge_methods_supported"][0]
+            .as_str()
+            .unwrap()
+    );
     for invalid in [
         base.clone(),
         other.clone(),
@@ -1026,7 +1091,13 @@ async fn authorization_tabs() {
             "grant_type=authorization_code&client_id={a}&client_secret={secret}&redirect_uri=https://a.test/end&code={code}&scope=read+write&code_verifier={verifier}"
         )
     };
-    let send = |body: &str| post("/oauth/token", "application/x-www-form-urlencoded", body);
+    let send = |body: &str| {
+        post(
+            path("token_endpoint"),
+            "application/x-www-form-urlencoded",
+            body,
+        )
+    };
     let invalid = |body: &str| {
         let response = send(body);
         assert!(
@@ -1126,7 +1197,7 @@ async fn authorization_tabs() {
         serde_json::from_str::<serde_json::Value>(body).unwrap()
     };
     let account = "/api/v1/accounts/verify_credentials";
-    let info = "/oauth/userinfo";
+    let info = path("userinfo_endpoint");
     for (scope, status) in [("read", 200), ("read:accounts", 200), ("push", 403)] {
         let code = approve(
             scope,
@@ -1205,7 +1276,7 @@ async fn authorization_tabs() {
         (&a, secret, 401),
     ] {
         let response = post(
-            "/oauth/revoke",
+            path("revocation_endpoint"),
             "application/x-www-form-urlencoded",
             &format!("client_id={client}&client_secret={password}&token={device}"),
         );
