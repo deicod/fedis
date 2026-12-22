@@ -165,13 +165,14 @@ BEGIN
                 || CASE WHEN target IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('status_id',target::text) END
                 ORDER BY cursor_id DESC) AS items FROM summary
         )
-        SELECT jsonb_build_object('first',hi::text,'last',lo::text,'body',
+        SELECT jsonb_build_object('first',(SELECT max(latest)::text FROM summary),
+            'last',(SELECT min(earliest)::text FROM summary),'body',
             jsonb_build_object('accounts',accounts,'notification_groups',coalesce(items,'[]'),
                 'statuses',coalesce((SELECT jsonb_agg(s.payload::jsonb ORDER BY s.post_id)
                     FROM fedis.status_batch(ARRAY(SELECT DISTINCT target FROM summary WHERE target IS NOT NULL),
                         digest,'read:notifications'::text) s),'[]'))
             || CASE WHEN abbreviated THEN jsonb_build_object('partial_accounts',partial_accounts) ELSE '{}'::jsonb END)
-        INTO result FROM bounds CROSS JOIN objects CROSS JOIN groups;
+        INTO result FROM objects CROSS JOIN groups;
         IF op='group_show' AND result->>'first' IS NULL THEN RETURN QUERY SELECT 404,NULL::text; RETURN; END IF;
     END IF;
     RETURN QUERY SELECT 200,result::text;

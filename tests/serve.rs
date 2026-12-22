@@ -6338,6 +6338,14 @@ async fn grouped_notifications() -> Result<(), sqlx::Error> {
     };
     let first = insert(bob, 1, 0, false).fetch_one(&mut db).await?;
     let second = insert(carol, 2, 11, false).fetch_one(&mut db).await?;
+    let (links, _) = feed(&format!("{path}?min_id=0"), 1, 200);
+    assert!(links.contains(&format!("min_id={second}>")), "{links}");
+    assert!(links.contains(&format!("max_id={first}>")), "{links}");
+    let (links, _) = feed(path, 1, 200);
+    assert!(links.contains(&format!("max_id={first}>")), "{links}");
+    let (links, full) = feed(&format!("{path}?min_id=0&limit=1"), 1, 200);
+    assert!(links.contains(&format!("min_id={first}>")), "{links}");
+    assert_eq!(full["notification_groups"][0]["notifications_count"], 1);
     insert(bob, 3, 12, false).fetch_one(&mut db).await?;
     insert(carol, 4, 12, true).fetch_one(&mut db).await?;
     let (_, page) = feed(
