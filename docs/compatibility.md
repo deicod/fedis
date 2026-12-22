@@ -22,7 +22,7 @@ Bob's request is pending.
 | Case | Action | Observed on Mastodon v5.0.4 | Fedis |
 | --- | --- | --- | --- |
 | C01 | Read [instance information](https://docs.joinmastodon.org/methods/instance/) and [OAuth metadata](https://docs.joinmastodon.org/methods/oauth/#authorization-server-metadata) | Both return JSON and `200`. The instance reports API level `12`. OAuth advertises app registration and `S256`. | Pending |
-| C02 | [Register an app](https://docs.joinmastodon.org/methods/apps/#create) and request a `read` token with `client_credentials` | App verification returns `200` and the same app ID without client credentials. Account verification returns `422`. | Intentional enrollment difference. Verification matches after enrollment. |
+| C02 | [Register an app](https://docs.joinmastodon.org/methods/apps/#create) and request a `read` token with `client_credentials` | App verification returns `200` and the same app ID without client credentials. Account verification returns `422`. | Intentional enrollment difference. [Verification](#c02-app-verification) matches statuses and credential omissions but lacks three metadata fields. |
 | C03 | [Revoke](https://docs.joinmastodon.org/methods/oauth/#revoke) the app token twice | Each revocation returns `200` and `{}`. App verification returns `401` after each attempt. | Matched after enrollment. |
 | C04 | Resolve Alice with [WebFinger](https://docs.joinmastodon.org/spec/webfinger/) and fetch the advertised actor without a signature | WebFinger returns `200` in both runs. With `AUTHORIZED_FETCH=actors` the actor request returns `401`. With `none` it returns `200`, the same actor URI and `manuallyApprovesFollowers=true`. | Pending |
 | C05 | [Publish](https://docs.joinmastodon.org/methods/statuses/#create) with `visibility=private` and repeat with the same `Idempotency-Key` | Both responses identify the same status by its decimal string ID. Before approval, Bob, Carol and anonymous readers receive `404` on direct lookup. | Pending |
@@ -44,29 +44,51 @@ has no verified Mastodon API level.
 
 ### C02 app verification
 
-Run `cargo test --locked --test serve app_tokens -- --ignored` at
-`147301e` with Docker and loopback port 8080 available. The HTTP/1.1
-socket client in `tests/serve.rs` calls Fedis 0.1.0 at `one.test` with
-disposable PostgreSQL 19 and separate migration and runtime roles.
-Register an app with `read write` and an HTTPS test callback. The form
-grant with default scope `read` returns `401` for this ordinary registration.
-This intentionally differs from the direct grant in the
-[Mastodon v5.0.4 reference](experiments/mastodon.sh).
+Run both commands at `b17a3dd` with Docker and loopback port 8080 free.
+Each client sends HTTP requests to its own server on loopback with a
+fresh PostgreSQL 19 database.
 
-After a separate fixture enrollment via `fedis.enroll_client`, the grant
-returns a `read` bearer. App verification returns `200`, the same string ID,
-name and null website without client credentials. Account verification
-returns `422`. These match the reference assertions. M2-08 will repeat
-the lifecycle against both systems.
+```sh
+bash docs/experiments/mastodon.sh actors
+cargo test --locked --test serve app_tokens -- --ignored
+```
+
+The [reference script](experiments/mastodon.sh) uses Ruby 4.0.10
+Net::HTTP 0.9.1 against the digest-pinned Mastodon v5.0.4 image at
+`reference.test` with `AUTHORIZED_FETCH=actors`, Puma and Redis 7.
+The [Rust socket client](../tests/serve.rs) uses HTTP/1.1 against Fedis
+0.1.0 at `one.test` with separate migration and runtime roles.
+
+**Ordinary registration.** Both clients post form data to `/api/v1/apps`
+with name `Example`, scopes `read write` and callback
+`https://client.test/callback`. Both get `200` with a string ID, name,
+null website, scopes array, `redirect_uri`, `redirect_uris`, `client_id`,
+`client_secret` and `client_secret_expires_at` set to zero.
+Post those credentials with `grant_type=client_credentials&scope=read`
+to `/oauth/token`. Mastodon issues a token immediately. Fedis returns
+`401` with `invalid_client`, an [intentional difference](authentication.md#confidential-client-enrollment).
+
+**Fedis enrollment.** The fixture operator calls
+`SELECT fedis.enroll_client($1)` with the registered client ID.
+The client repeats the same grant. Mastodon needs no operator step.
+
+**Verification.** Both successful grants return `200` with `access_token`,
+`token_type` of `Bearer`, scope `read` and integer `created_at`. Send that
+bearer to `GET /api/v1/apps/verify_credentials`. Both return `200` with
+the original string ID, name and explicit null website. Both omit the
+client ID, secret and secret expiry. **Partial match.** Mastodon also
+returns the registered `scopes`, `redirect_uri` and `redirect_uris`.
+Fedis omits all three. Both return `422` for
+`GET /api/v1/accounts/verify_credentials`. This checks app tokens only.
+User grants and browser consent remain pending.
 
 ### C03 app revocation
 
-Repeat the C02 loopback test above at `7124dfc`. The same HTTP/1.1 client
-submits the enrolled app's form credentials and a fresh `read` token twice
-to `POST /oauth/revoke`. Both calls return `200` and `{}`, and app verification
-returns `401` after each, matching the Mastodon v5.0.4 assertions. Fedis
-also returns `401` after a server restart while a second token still works.
-A different enrolled client's request leaves the original token valid.
+The same runs submit the owner's form credentials and token twice to
+`POST /oauth/revoke`. Both servers return `200` and `{}` each time.
+Repeating app verification after each call returns `401` on both.
+Fedis also rejects the token after restart while a sibling token still
+works. A different enrolled client's revocation leaves the token valid.
 
 ### Reproduce the reference results
 
