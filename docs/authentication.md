@@ -457,10 +457,11 @@ random bearer, application ID, current generation, scopes and timestamp
 in `fedis.app_tokens`. Verification rejects tokens for public
 clients or a mismatched generation, even after re-enrollment.
 
-To revoke one app grant, send the bearer as the `token` field to
+To revoke one app or user grant, send the bearer as the `token` field to
 `POST /oauth/revoke` with the same form limit and client authentication
 options. After checking the secret, `fedis.revoke_app_token` deletes only
-the row matching both the client and the bearer digest. An authenticated
+the row matching both the client and the bearer digest. Other devices
+with separate grants retain access. An authenticated
 request returns `200` and `{}` even for an unknown, previously revoked or
 foreign token so callers cannot distinguish those cases.
 
