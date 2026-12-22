@@ -689,6 +689,63 @@ async fn app_tokens() {
             .unwrap(),
         2
     );
+    let other = register(
+        "application/json",
+        r#"{"client_name":"Other","redirect_uris":"https://other.test/cb"}"#,
+        200,
+    );
+    let other_id = other["client_id"].as_str().unwrap();
+    let other_secret = other["client_secret"].as_str().unwrap();
+    sensitive.push(other_secret.to_string());
+    sqlx::query(enroll)
+        .bind(other_id)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+
+    let issue = || {
+        request(&form, "", 200)["access_token"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let target = issue();
+    let sibling = issue();
+    sensitive.extend([target.clone(), sibling.clone()]);
+    let auth = format!("Authorization: Bearer {target}\r\n");
+    let sibling_auth = format!("Authorization: Bearer {sibling}\r\n");
+    let revoke = |body: &str, headers: &str, status: u16| {
+        let response = post_with_headers(
+            "/oauth/revoke",
+            "application/x-www-form-urlencoded",
+            body,
+            headers,
+        );
+        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")));
+        assert!(sensitive.iter().all(|secret| !response.contains(secret)));
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("cache-control: no-store"));
+        if status == 200 {
+            assert!(body == "{}");
+        }
+    };
+    let owner = format!("client_id={id}&client_secret={secret}");
+    let payload = format!("{owner}&token={target}");
+    verify("apps", &auth, 200);
+    revoke(&owner, "", 400);
+    revoke(&format!("{payload}&token={sibling}"), "", 400);
+    revoke(&payload.replace(secret, other_secret), "", 401);
+    revoke(
+        &format!("client_id={other_id}&client_secret={other_secret}&token={target}"),
+        "",
+        200,
+    );
+    verify("apps", &auth, 200);
+    for _ in 0..2 {
+        revoke(&payload, "", 200);
+        verify("apps", &auth, 401);
+        verify("apps", &sibling_auth, 200);
+    }
     let mut stdout = server.0.stdout.take().unwrap();
     let mut stderr = server.0.stderr.take().unwrap();
     let start = server.terminate();
@@ -697,4 +754,12 @@ async fn app_tokens() {
     stdout.read_to_string(&mut logs).unwrap();
     stderr.read_to_string(&mut logs).unwrap();
     assert!(sensitive.iter().all(|secret| !logs.contains(secret)));
+
+    let restarted = serving(&cluster.address(5432), "one.test");
+    verify("apps", &auth, 401);
+    verify("apps", &sibling_auth, 200);
+    revoke(&format!("token={sibling}"), &basic, 200);
+    verify("apps", &sibling_auth, 401);
+    let start = restarted.terminate();
+    restarted.assert_drained(start, &mut admin).await;
 }

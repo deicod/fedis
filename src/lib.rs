@@ -100,6 +100,11 @@ pub async fn serve(
                 .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
+            "/oauth/revoke",
+            axum::routing::post(token::revoke)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
             "/api/v1/apps/verify_credentials",
             get(verification::app).head(reject).fallback(reject),
         )
