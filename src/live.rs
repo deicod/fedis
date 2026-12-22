@@ -11,7 +11,9 @@ const POLL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, PartialEq)]
 pub struct Change {
-    pub post_id: i64,
+    /// Post ID, notification ID or completed decision cutoff, by event.
+    pub target: i64,
+    pub recipient_id: Option<i64>,
     pub version: i64,
     pub event: String,
     pub previous_audience: Option<String>,
@@ -111,14 +113,15 @@ impl Reader {
         loop {
             let (head, rows) = self.read(Some(self.position)).await?;
             if self.position != head {
-                if rows[0].try_get::<Option<i64>, _>("post_id")?.is_none() {
+                if rows[0].try_get::<Option<i64>, _>("target")?.is_none() {
                     self.position = head;
                     return Ok(Update::ReconnectAndResync);
                 }
                 let mut changes = Vec::with_capacity(rows.len());
                 for row in rows {
                     changes.push(Change {
-                        post_id: row.try_get("post_id")?,
+                        recipient_id: row.try_get("recipient_id")?,
+                        target: row.try_get("target")?,
                         version: row.try_get("version")?,
                         event: row.try_get("event")?,
                         previous_audience: row.try_get("previous_audience")?,

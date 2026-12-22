@@ -65,6 +65,7 @@ impl Service {
 
 fn channel(stream: &str, list: Option<&str>) -> Option<Channel> {
     match (stream, list) {
+        ("user:notification", None) => Some(Channel::Notifications),
         ("user", None) => Some(Channel::Home),
         ("list", Some(value)) => {
             let id = value.parse::<i64>().ok()?;
@@ -157,7 +158,11 @@ pub(crate) async fn events(
     let (digest, initial) = parameters(
         &headers,
         query.as_deref().unwrap_or_default(),
-        Some(&stream),
+        Some(if stream == "user/notification" {
+            "user:notification"
+        } else {
+            &stream
+        }),
     )?;
     let (_, _, writer) = connect(&instance, digest, initial).await?;
     let (tx, rx) = mpsc::channel(1);
@@ -232,6 +237,7 @@ async fn session(socket: WebSocket, router: Weak<Router>, id: Connection, writer
     let (mut output, mut input) = socket.split();
     let send = writer.run(async move |d: Delivery| {
         let stream = match d.channel {
+            Channel::Notifications => json!(["user:notification"]),
             Channel::Home => json!(["user"]),
             Channel::List(id) => json!(["list", id.to_string()]),
         };

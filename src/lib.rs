@@ -245,7 +245,7 @@ pub async fn serve_with_factors(
             change("bookmark", false),
         )
         .route(
-            "/api/v1/streaming/{stream}",
+            "/api/v1/streaming/{*stream}",
             get(live::transport::events).head(reject),
         )
         .route(

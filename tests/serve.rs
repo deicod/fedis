@@ -3190,7 +3190,8 @@ async fn live_routing() {
     };
     let change = |post_id, event: &str| {
         Update::Batch(vec![Change {
-            post_id,
+            target: post_id,
+            recipient_id: None,
             event: event.into(),
             version: if event == "delete" { 2 } else { 1 },
             previous_audience: None,
@@ -3948,7 +3949,8 @@ async fn boost_delivery() {
     tokio::spawn(writer.run(async move |d| tx.send(d).await.map_err(|_| ())));
     let change = |post_id, version, event: &str| {
         Update::Batch(vec![Change {
-            post_id,
+            target: post_id,
+            recipient_id: None,
             version,
             event: event.into(),
             previous_audience: None,
@@ -6423,5 +6425,176 @@ async fn grouped_notifications() -> Result<(), sqlx::Error> {
     let page = feed(path, 1, 200).1;
     assert_eq!(page["notification_groups"].as_array().unwrap().len(), 1);
     assert_eq!(page["notification_groups"][0]["notifications_count"], 2);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn live_notifications() -> Result<(), sqlx::Error> {
+    use fedis::live::{Change, Channel, Router, Update};
+    use futures_util::StreamExt;
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader};
+    use tokio::time::timeout;
+    use tokio_tungstenite::connect_async;
+
+    fn lines(stream: &mut BufReader<TcpStream>) -> String {
+        let mut result = String::new();
+        loop {
+            let mut line = String::new();
+            assert!(stream.read_line(&mut line).unwrap() > 0);
+            if line.trim().is_empty() {
+                return result;
+            }
+            result.push_str(&line);
+        }
+    }
+
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, _server, mut db, [alice, bob, carol]) = local_accounts().await;
+    let key = |i: u8| -> [u8; 32] { Sha256::digest(format!("{i:064x}")).into() };
+    for (i, scope) in [
+        (1, "read:notifications"),
+        (2, "read:statuses"),
+        (3, "write"),
+        (4, "read"),
+    ] {
+        grant(&mut db, alice, i, scope).await;
+    }
+    sqlx::query("WITH member AS (
+        INSERT INTO fedis.account_memberships(account_id,user_id,role)
+        SELECT $1,user_id,'editor' FROM fedis.account_memberships WHERE account_id=$2 RETURNING id)
+        INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
+        SELECT $3,$4,m.id,a.id,a.grant_generation,'https://a.test/end',ARRAY['read']
+        FROM member m CROSS JOIN fedis.oauth_applications a")
+        .bind(alice).bind(bob).bind(key(5).as_slice()).bind(vec![5u8;32]).execute(&mut db).await?;
+    for (path, i) in [("user/notification", 2), ("user", 1)] {
+        probe(
+            &format!("/api/v1/streaming/{path}?access_token={i:064x}"),
+            403,
+        );
+    }
+    let mut streams = vec![];
+    for (i, path, channel) in [
+        (1, "user/notification", "user:notification"),
+        (5, "user", "user"),
+        (2, "user", "user"),
+        (4, "user", "user"),
+    ] {
+        let mut socket = TcpStream::connect(HTTP).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(socket,"GET /api/v1/streaming/{path} HTTP/1.0\r\nHost: one.test\r\nAuthorization: Bearer {i:064x}\r\n\r\n").unwrap();
+        let mut sse = BufReader::new(socket);
+        assert!(lines(&mut sse).contains(" 200 "));
+        let (ws, _) = connect_async(format!(
+            "ws://{HTTP}/api/v1/streaming?stream={channel}&access_token={i:064x}"
+        ))
+        .await
+        .unwrap();
+        streams.push((i, channel, sse, ws));
+    }
+    sqlx::query("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
+            audience,source_text,content_html)
+            SELECT i,$1,'post'||i,'url',now(),now(),CASE WHEN i=80002 THEN 'public' ELSE 'direct' END,'word','word'
+            FROM generate_series(80000,80002) i").bind(carol).execute(&mut db).await?;
+    sqlx::query(
+        "INSERT INTO fedis.post_recipients(post_id,account_id,mentioned)
+            SELECT id,$1,true FROM fedis.posts WHERE audience='direct'",
+    )
+    .bind(alice)
+    .execute(&mut db)
+    .await?;
+    let alert = |id: i64| {
+        sqlx::query("SELECT fedis.add_alert($1,$2,'mention',$3,$3)")
+            .bind(alice)
+            .bind(carol)
+            .bind(id)
+    };
+    alert(80000).execute(&mut db).await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT fedis.decide_notification_request($1,$2,true)")
+            .bind(key(3).as_slice())
+            .bind(carol)
+            .fetch_one(&mut db)
+            .await?
+    );
+    timeout(LIMIT, async {
+        while sqlx::query_scalar::<_, bool>(
+            "SELECT completed_at IS NULL FROM fedis.notification_decisions",
+        )
+        .fetch_one(&mut db)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    alert(80001).execute(&mut db).await?;
+    alert(80002).execute(&mut db).await?;
+    // A later home status fences all notification work for the status-only token.
+    sqlx::query("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
+        audience,source_text,content_html) VALUES(80003,$1,'last','url',now(),now(),'public','last','last')").bind(alice).execute(&mut db).await?;
+    let list = feed("/api/v1/notifications", 1, 200).1;
+    for (i, channel, mut sse, mut ws) in streams {
+        let mut expected = vec![];
+        if i == 1 || i == 4 {
+            expected.push(("notifications_merged", json!(1)));
+            expected.push(("notification", list[1].clone()));
+        }
+        if i != 2 {
+            expected.push((
+                "notification",
+                feed("/api/v1/notifications", i, 200).1[0].clone(),
+            ));
+        }
+        if i != 1 {
+            expected.push(("update", Value::Null));
+        }
+        for (event, data) in expected {
+            let record = lines(&mut sse);
+            let payload = record
+                .strip_prefix(&format!("event: {event}\ndata: "))
+                .unwrap_or_else(|| panic!("{record}"))
+                .trim();
+            let frame = timeout(LIMIT, ws.next()).await.unwrap().unwrap().unwrap();
+            let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            assert_eq!(
+                frame,
+                json!({"stream":[channel],"event":event,"payload":payload})
+            );
+            let actual: Value = serde_json::from_str(payload).unwrap();
+            if event == "update" {
+                assert_eq!(actual["id"], "80003");
+            } else {
+                assert_eq!(actual, data);
+            }
+        }
+    }
+    let router = Router::new(
+        sqlx::PgPool::connect_with(cluster.primary().username("fedis_runtime")).await?,
+        "one.test".into(),
+    );
+    let (id, writer) = router.connect(key(1)).await?;
+    router.subscribe(id, Channel::Notifications).await?;
+    router
+        .route(Update::Batch(vec![Change {
+            target: list[0]["id"].as_str().unwrap().parse().unwrap(),
+            recipient_id: Some(alice),
+            version: 1,
+            event: "notification".into(),
+            previous_audience: None,
+            previous_recipients: None,
+        }]))
+        .await;
+    sqlx::query("DELETE FROM fedis.user_tokens WHERE token_digest=$1")
+        .bind(key(1).as_slice())
+        .execute(&mut db)
+        .await?;
+    timeout(LIMIT, writer.run(async |_| panic!("revoked delivery")))
+        .await
+        .unwrap();
     Ok(())
 }

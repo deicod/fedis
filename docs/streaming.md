@@ -141,8 +141,7 @@ Connect without a stream or with `?stream=user` or `?stream=list&list=7`.
 Both require `read` or `read:statuses`. Only the list owner may subscribe.
 Send text such as `{"type":"subscribe","stream":"list","list":"7"}` or
 `{"type":"unsubscribe","stream":"user"}`. Commands have a 4 KiB limit.
-Invalid or unauthorized commands disconnect the socket. Only the home
-and list status events above are implemented.
+Invalid or unauthorized commands disconnect the socket. See also [notification streams](#notification-streams-in-m8-11).
 
 ### Server-sent events in M6-12
 
@@ -160,6 +159,25 @@ receive a heartbeat comment every 15 seconds. The writer waits for the
 HTTP body to consume each event under the same deadline and permission
 checks as a socket write. A canceled event is discarded. Disconnecting
 or shutting down ends the writer and releases the subscription.
+
+### Notification streams in M8-11
+
+Subscribe to `user:notification` over WebSocket or request
+`GET /api/v1/streaming/user/notification` over HTTP with `read` or
+`read:notifications`. The same events appear on `user` when the grant
+also authorizes status reads. Lists carry only status events.
+
+[Migration 0086](../migrations/0086_live_notifications.sql) records the
+recipient and inbox ID on an unfiltered insert. The existing worker batches
+committed changes. A `notification` carries the member's current individual
+REST representation. Completing an acceptance records one
+`notifications_merged` with payload `1`, as in Mastodon's
+`UnfilterNotificationsWorker`. Require at least one still-visible merged
+row. Neither filtered inserts nor individual rows from a merge are replayed.
+Both checks run at routing and delivery. Notification IDs never count as
+receipts for post deletion. Decisions retain links to merged rows until
+the rows are deleted. Merges already underway during upgrade can only
+track rows unfiltered after migration.
 
 ## Recovering from a gap
 
