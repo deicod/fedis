@@ -26,6 +26,10 @@ impl Drop for Server {
 }
 
 fn start(address: &str, domain: &str) -> Server {
+    start_role(address, domain, "serve")
+}
+
+fn start_role(address: &str, domain: &str, role: &str) -> Server {
     Server(
         Command::new(env!("CARGO_BIN_EXE_fedis"))
             .env_clear()
@@ -34,7 +38,7 @@ fn start(address: &str, domain: &str) -> Server {
                 format!("postgres://fedis_runtime:synthetic-secret@{address}/postgres"),
             )
             .env("FEDIS_DOMAIN", domain)
-            .arg("serve")
+            .arg(role)
             .stderr(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -161,7 +165,14 @@ async fn exercise_outage(cluster: &Cluster, admin: &mut sqlx::PgConnection) {
     cluster.start_primary();
     probe("/ready", 200);
     probe("/api/v2/instance", 200);
-    // Disconnect pooled sessions, then replace the database at the same URL.
+    // Keep background polling from reconnecting during either rename.
+    let mut maintenance = connect(&cluster.primary().database("template1"))
+        .await
+        .unwrap();
+    sqlx::query("ALTER DATABASE postgres ALLOW_CONNECTIONS false")
+        .execute(&mut maintenance)
+        .await
+        .unwrap();
     cluster.restart();
     let mut maintenance = connect(&cluster.primary().database("template1"))
         .await
@@ -184,13 +195,18 @@ async fn exercise_outage(cluster: &Cluster, admin: &mut sqlx::PgConnection) {
     probe("/ready", 503);
     probe("/api/v2/instance", 503);
 
+    sqlx::query("ALTER DATABASE postgres ALLOW_CONNECTIONS false")
+        .execute(&mut maintenance)
+        .await
+        .unwrap();
     cluster.restart();
     let mut maintenance = connect(&cluster.primary().database("template1"))
         .await
         .unwrap();
     sqlx::raw_sql(
         "ALTER DATABASE postgres RENAME TO replacement;
-                   ALTER DATABASE original RENAME TO postgres",
+                   ALTER DATABASE original RENAME TO postgres;
+                   ALTER DATABASE postgres ALLOW_CONNECTIONS true",
     )
     .execute(&mut maintenance)
     .await
@@ -327,6 +343,25 @@ async fn local_startup_and_restart() {
         probe("/health", 200);
         probe("/ready", 200);
         probe("/api/v2/instance", 200);
+        let start = server.terminate();
+        server.assert_drained(start, &mut admin).await;
+    }
+    for role in ["serve", "worker"] {
+        sqlx::query("INSERT INTO fedis.jobs(kind,work_id) VALUES ('worker_test',1)")
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        let server = start_role(&primary, domain, role);
+        let deadline = Instant::now() + LIMIT;
+        while sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM fedis.jobs)")
+            .fetch_one(&mut admin)
+            .await
+            .unwrap()
+        {
+            assert!(Instant::now() < deadline);
+            sleep(Duration::from_millis(10));
+        }
+        assert_eq!(TcpStream::connect(HTTP).is_ok(), role == "serve");
         let start = server.terminate();
         server.assert_drained(start, &mut admin).await;
     }

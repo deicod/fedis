@@ -56,11 +56,16 @@ limit per lock wait. Under that lock the runner rejects a conflicting
 domain before applying migrations. History, schema and the initial domain
 commit together after a separate read verifies the stored value.
 
-On Unix, send `SIGTERM` to a running `fedis serve`. The process stops
-accepting connections and gives active requests up to eight seconds to
-finish. It then closes the PostgreSQL pool by the ninth second, leaving
+`fedis serve` runs HTTP and a [worker](jobs.md#claiming-and-finishing-work).
+`fedis worker` runs the same loop without a listener. Both commands use
+`FEDIS_DOMAIN` and the runtime login in `DATABASE_URL`.
+
+On Unix, send `SIGTERM` to either role. The process stops accepting
+connections and starting new claims. Active requests, in-flight claims
+and their handlers share eight seconds to finish. It then
+closes the PostgreSQL pool by the ninth second, leaving
 one second for process exit. A drain or pool timeout produces a nonzero
-exit status. Restart with `fedis serve` on the same schema and domain.
+exit status. Restart the same role on the same schema and domain.
 
 **Proposal.** Keep migrations and releases compatible during a rolling upgrade.
 
