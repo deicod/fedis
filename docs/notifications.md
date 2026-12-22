@@ -50,7 +50,8 @@ share an edge ID but have different types. Undo removes the alert. A worker
 must still lock the live source to write, so a delayed retry cannot restore it.
 
 The leased worker runs `fedis.notification_batch` and commits the cursor
-with up to 64 candidates. Mentions take precedence over opted-in post alerts.
+with up to 64 candidates. A late mention replaces an opted-in status alert in place, retaining its
+inbox ID. Retries cannot downgrade it.
 Post alerts exclude replies, boosts and direct or limited audiences. The
 worker checks current follows and opt-ins against a snapshot taken at enqueue.
 `local_follows.notify` defaults to false and currently has no client setter.

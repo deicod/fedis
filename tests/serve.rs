@@ -5948,5 +5948,38 @@ async fn account_inbox() -> Result<(), sqlx::Error> {
         .await?;
     drain(&mut db).await?;
     assert_eq!(inbox().fetch_all(&mut db).await?, [("follow".into(), 68)]);
+
+    // A later personal delivery adds a mention after follower fan-out.
+    sqlx::raw_sql(
+        "INSERT INTO fedis.account_ids VALUES (71000,'https://two.test/author');
+        INSERT INTO fedis.accounts(id,kind,username) VALUES(71000,'remote','author');
+        INSERT INTO fedis.local_follows(follower,followed,active,notify)
+            VALUES(70000,71000,true,true);",
+    )
+    .execute(&mut db)
+    .await?;
+    sqlx::query("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,audience,content_html)
+            VALUES(81000,71000,'remote','url',now(),now(),'public','text')")
+        .execute(&mut db).await?;
+    drain(&mut db).await?;
+    let alerts = || {
+        sqlx::query_as::<_, (i64, String)>(
+            "SELECT id,kind FROM fedis.notifications
+        WHERE recipient_id=70000 AND post_id=81000",
+        )
+    };
+    let (id, kind) = alerts().fetch_one(&mut db).await?;
+    assert_eq!(kind, "status");
+    sqlx::query(
+        "INSERT INTO fedis.post_recipients(post_id,account_id,mentioned) VALUES(81000,70000,true)",
+    )
+    .execute(&mut db)
+    .await?;
+    drain(&mut db).await?;
+    assert_eq!(alerts().fetch_all(&mut db).await?, [(id, "mention".into())]);
+    sqlx::query("SELECT fedis.enqueue('mention',mention_event) FROM fedis.post_recipients WHERE post_id=81000")
+        .execute(&mut db).await?;
+    drain(&mut db).await?;
+    assert_eq!(alerts().fetch_all(&mut db).await?, [(id, "mention".into())]);
     Ok(())
 }

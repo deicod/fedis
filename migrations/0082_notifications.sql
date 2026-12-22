@@ -139,6 +139,16 @@ BEGIN
               WHERE (blocker,blocked) IN ((dst,src),(src,dst)))
         FOR NO KEY UPDATE OF a;
     IF FOUND THEN
+        -- A personal delivery may arrive after follower expansion. Preserve
+        -- the existing inbox position, and never downgrade on a stale retry.
+        IF action='mention' THEN
+            UPDATE fedis.notifications SET kind='mention'
+            WHERE recipient_id=dst AND kind='status' AND source_event_id=event;
+            IF FOUND THEN RETURN; END IF;
+        ELSIF action='status' AND EXISTS (SELECT FROM fedis.notifications
+            WHERE recipient_id=dst AND kind='mention' AND source_event_id=event) THEN
+            RETURN;
+        END IF;
         INSERT INTO fedis.notifications(recipient_id,sender_id,kind,source_event_id,post_id)
         VALUES(dst,src,action,event,target) ON CONFLICT DO NOTHING;
     END IF;
