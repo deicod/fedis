@@ -3,7 +3,6 @@ use crate::domain_policy::{Restrictions, Severity};
 use flate2::{Compression, write::GzEncoder};
 use hyper::{server::conn::http1::Builder, service::service_fn};
 use std::{
-    convert::Infallible,
     io::Write,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -14,8 +13,7 @@ use tokio_rustls::{
 };
 
 // Concurrent signer tests can otherwise exhaust the two shared RSA slots.
-#[cfg(unix)]
-static DATABASE_SIGNER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static TEST_SIGNER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const PUBLIC: &str = "93.184.216.34";
 const V6: &str = "2606:4700:4700::1111";
@@ -110,10 +108,11 @@ impl Fixture {
 async fn respond(
     log: Arc<Log>,
     request: http::Request<hyper::body::Incoming>,
-) -> Result<Response<Full<Bytes>>, Infallible> {
+) -> Result<Response<Full<Bytes>>, io::Error> {
     let (parts, body) = request.into_parts();
     let path = parts.uri.path().to_owned();
     let target = parts.uri.to_string();
+    let modern = parts.headers.contains_key("signature-input");
     let body = body.collect().await.unwrap().to_bytes();
     log.requests
         .lock()
@@ -137,6 +136,26 @@ async fn respond(
             };
             response = response.status(307).header(header::LOCATION, location);
             Bytes::new()
+        }
+        "/reject" => {
+            response = response.status(401);
+            Bytes::new()
+        }
+        "/modern" if !modern => {
+            response = response.status(400);
+            Bytes::new()
+        }
+        "/lost"
+            if log
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.uri().path() == "/lost")
+                .count()
+                == 1 =>
+        {
+            return Err(io::ErrorKind::ConnectionReset.into());
         }
         "/stall" => {
             log.stalled.notify_one();
@@ -318,7 +337,61 @@ async fn changed_resolution_is_checked_even_for_relative_redirects() {
 }
 
 #[tokio::test]
+async fn negotiates_only_on_explicit_rejection_and_never_unsigned() {
+    let _guard = TEST_SIGNER.lock().await;
+    let mut fixture = Fixture::start().await;
+    let signer = Signer::fixture();
+    let get = || Request::SignedGet {
+        signer: signer.clone(),
+    };
+    let post = || Request::Post {
+        signer: signer.clone(),
+        body: Bytes::from_static(b"activity"),
+    };
+    assert_eq!(
+        fixture
+            .send("https://peer.test/modern", get())
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let rejected = "https://peer.test/reject";
+    assert_eq!(fixture.send(rejected, post()).await.unwrap().status(), 401);
+    fixture
+        .transport
+        .set_signature_format(&url(rejected), SignatureFormat::Cavage);
+    fixture
+        .transport
+        .set_signature_format(&url("https://peer.test:8443"), SignatureFormat::Rfc9421);
+    assert_eq!(fixture.send(rejected, get()).await.unwrap().status(), 401);
+    assert_eq!(
+        fixture
+            .send("https://peer.test:8443/reject", post())
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let requests = fixture.log.requests.lock().unwrap();
+    assert_eq!(requests.len(), 6);
+    for pair in requests.chunks(2) {
+        for (i, request) in pair.iter().enumerate() {
+            let headers = request.headers();
+            assert!(headers.contains_key("signature"));
+            assert_eq!(headers.contains_key("signature-input"), i == 1);
+            if request.method() == Method::POST {
+                assert_eq!(request.body(), "activity");
+                assert_eq!(headers.contains_key("content-digest"), i == 1);
+                assert_eq!(headers.contains_key("digest"), i == 0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn rejects_unsafe_redirects_and_never_replays_signatures() {
+    let _guard = TEST_SIGNER.lock().await;
     let fixture = Fixture::start().await;
     for target in ["https://peer.test/private", "https://peer.test/downgrade"] {
         assert_eq!(
@@ -479,7 +552,7 @@ async fn local_database() -> (crate::support::Cluster, sqlx::PgConnection, sqlx:
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19"]
 async fn remote_identity() {
-    let _guard = DATABASE_SIGNER.lock().await;
+    let _guard = TEST_SIGNER.lock().await;
     use discovery::{Error::Invalid, resolve};
     use serde_json::json;
     let (_cluster, mut admin, pool) = local_database().await;
@@ -593,7 +666,7 @@ async fn remote_identity() {
 #[tokio::test]
 #[ignore = "requires Docker with postgres:19 and Mastodon v5.0.4"]
 async fn mastodon_signatures() {
-    let _guard = DATABASE_SIGNER.lock().await;
+    let _guard = TEST_SIGNER.lock().await;
     use serde_json::json;
     use std::process::{Command, Stdio};
 
@@ -612,7 +685,7 @@ async fn mastodon_signatures() {
         .await
         .unwrap()
         .unwrap();
-    let fixture = Fixture::start().await;
+    let mut fixture = Fixture::start().await;
     let body = Bytes::from(
         json!({
             "id":"https://local.test/activity/1", "actor":local,
@@ -644,63 +717,78 @@ async fn mastodon_signatures() {
         );
     }
     assert!(fixture.log.dials.lock().unwrap().is_empty());
-    fixture
-        .send(
-            "https://peer.test/users/jo?x=%2F+y",
-            Request::SignedGet {
-                signer: signer.clone(),
-            },
-        )
-        .await
-        .unwrap();
-    let inbox = "https://peer.test:8443/inbox?user=jo";
-    fixture.send(inbox, post()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(1050)).await;
-    fixture.send(inbox, post()).await.unwrap();
-    let requests = fixture.log.requests.lock().unwrap();
-    assert_eq!(requests.len(), 3);
-    assert_eq!(requests[0].method(), Method::GET);
-    assert_eq!(requests[0].uri(), "/users/jo?x=%2F+y");
-    assert_eq!(requests[0].headers()["accept"], discovery::ACCEPT);
-    for req in &requests[1..] {
-        assert_eq!(req.method(), Method::POST);
-        assert_eq!(req.body(), &body);
+    for (peer, format) in [
+        ("peer.test", SignatureFormat::Cavage),
+        ("peer.test:8443", SignatureFormat::Rfc9421),
+    ] {
+        let origin = format!("https://{peer}");
+        fixture
+            .transport
+            .set_signature_format(&url(&origin), format);
+        fixture
+            .send(
+                &format!("{origin}/users/jo?x=%2F+y"),
+                Request::SignedGet {
+                    signer: signer.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        let inbox = format!("{origin}/lost?user=jo");
+        assert_eq!(fixture.send(&inbox, post()).await.unwrap_err(), Error::Http);
+        tokio::time::sleep(Duration::from_millis(1050)).await;
+        fixture.send(&inbox, post()).await.unwrap();
+        let requests = std::mem::take(&mut *fixture.log.requests.lock().unwrap());
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].method(), Method::GET);
+        assert_eq!(requests[0].uri(), "/users/jo?x=%2F+y");
+        assert_eq!(requests[0].headers()["accept"], discovery::ACCEPT);
+        for req in &requests[1..] {
+            assert_eq!(req.method(), Method::POST);
+            assert_eq!(req.body(), &body);
+        }
+        for req in requests.iter() {
+            assert_eq!(req.headers()["host"], peer);
+            assert_eq!(
+                req.headers().contains_key("signature-input"),
+                format == SignatureFormat::Rfc9421
+            );
+        }
+        assert_ne!(
+            requests[1].headers()["signature"],
+            requests[2].headers()["signature"]
+        );
+        let mut peer = Command::new("docker")
+            .args([
+                "run",
+                "--rm",
+                "--network",
+                "none",
+                "-i",
+                "--entrypoint",
+                "ruby",
+                "ghcr.io/mastodon/mastodon:v5.0.4",
+                "-e",
+                include_str!("../../docs/experiments/mastodon-signatures.rb"),
+            ])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = peer.stdin.take().unwrap();
+        for req in requests.iter() {
+            let headers = req
+                .headers()
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.to_str().unwrap()))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            let capture = json!({
+                "key":doc["publicKey"], "verb":req.method().as_str().to_lowercase(),
+                "target":req.uri().to_string(), "headers":headers,
+                "body":std::str::from_utf8(req.body()).unwrap()
+            });
+            writeln!(input, "{capture}").unwrap();
+        }
+        drop(input);
+        assert!(peer.wait().unwrap().success());
     }
-    assert_eq!(requests[1].headers()["host"], "peer.test:8443");
-    assert_ne!(
-        requests[1].headers()["signature"],
-        requests[2].headers()["signature"]
-    );
-    let mut peer = Command::new("docker")
-        .args([
-            "run",
-            "--rm",
-            "--network",
-            "none",
-            "-i",
-            "--entrypoint",
-            "ruby",
-            "ghcr.io/mastodon/mastodon:v5.0.4",
-            "-e",
-            include_str!("../../docs/experiments/mastodon-signatures.rb"),
-        ])
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = peer.stdin.take().unwrap();
-    for req in requests.iter() {
-        let headers = req
-            .headers()
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.to_str().unwrap()))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        let capture = json!({
-            "key":doc["publicKey"], "verb":req.method().as_str().to_lowercase(),
-            "target":req.uri().to_string(), "headers":headers,
-            "body":std::str::from_utf8(req.body()).unwrap()
-        });
-        writeln!(input, "{capture}").unwrap();
-    }
-    drop(input);
-    assert!(peer.wait().unwrap().success());
 }

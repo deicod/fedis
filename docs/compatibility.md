@@ -328,15 +328,16 @@ replay and both Fedis directions remain untested.
 
 ### Outgoing HTTP signatures
 
-On the Fedis `0f4986b` base with M5-08, run
+On the Fedis `cfb9cd7` base with M5-08a, run
 `cargo test --locked --lib mastodon_signatures -- --ignored` with Docker,
 PostgreSQL 19 and the Mastodon v5.0.4 image. The isolated TLS fixture
-captured an actor GET with an encoded query and two inbox POSTs to a
-nondefault port. The [comparison](experiments/mastodon-signatures.rb)
-verified each RSA signature against the published instance key using
-the bytes constructed by Mastodon's `HttpSignatureDraft`. Signature
-headers and POST digests matched. The second POST preserved the activity
-bytes and had a fresh signature. This checks the earlier wire format only.
+captured an actor GET with an encoded query and two inbox POSTs per
+configured origin. The [comparison](experiments/mastodon-signatures.rb)
+verified signatures and body digests against the published instance key
+using Mastodon's `HttpSignatureDraft` on the default port and
+`SignedRequest::HttpMessageSignature` with Linzer on port 8443.
+After a dropped response the caller retried with identical activity
+bytes and a fresh signature in both formats.
 Acceptance by a running Mastodon inbox remains untested.
 
 ## Intentional security differences
