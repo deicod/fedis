@@ -2,6 +2,7 @@ pub mod config;
 pub mod database;
 mod registration;
 mod token;
+mod verification;
 
 use axum::{
     Json, Router,
@@ -97,6 +98,14 @@ pub async fn serve(
             "/oauth/token",
             axum::routing::post(token::issue)
                 .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/v1/apps/verify_credentials",
+            get(verification::app).head(reject).fallback(reject),
+        )
+        .route(
+            "/api/v1/accounts/verify_credentials",
+            get(verification::account).head(reject).fallback(reject),
         )
         .with_state(Instance {
             pool,

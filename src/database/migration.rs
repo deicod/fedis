@@ -64,6 +64,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0004_app_tokens.sql")),
             false,
         ),
+        Migration::new(
+            5,
+            "verify app token".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0005_verify_app_token.sql")),
+            false,
+        ),
     ]
 }
 
@@ -194,7 +201,10 @@ mod tests {
                 .fetch_all(&mut runtime)
                 .await
                 .unwrap();
-        assert_eq!(history, [(1, true), (2, true), (3, true), (4, true)]);
+        assert_eq!(
+            history,
+            [(1, true), (2, true), (3, true), (4, true), (5, true)]
+        );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
             .fetch_one(&mut runtime)
             .await
@@ -206,6 +216,7 @@ mod tests {
             "ALTER TABLE fedis.instance ADD COLUMN extra int",
             "CREATE TABLE fedis.extra (id int)",
             "DELETE FROM fedis._sqlx_migrations",
+            "SELECT token_digest FROM fedis.app_tokens",
             "DELETE FROM fedis.app_tokens",
             "INSERT INTO fedis.instance (domain) VALUES ('runtime.test')",
         ] {
