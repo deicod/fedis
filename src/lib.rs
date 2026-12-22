@@ -23,6 +23,7 @@ mod password;
 pub mod posts;
 mod recovery;
 mod registration;
+pub mod search;
 pub mod session;
 mod statuses;
 mod team;

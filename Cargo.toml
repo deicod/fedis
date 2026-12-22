@@ -40,6 +40,8 @@ url = "2"
 webauthn-rs = { version = "0.6.3", default-features = false, features = ["danger-allow-state-serialisation", "conditional-ui"] }
 webpki-roots = "1"
 zeroize = "1"
+chrono-tz = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tokio-tungstenite = "0.29"
