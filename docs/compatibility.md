@@ -127,11 +127,82 @@ The new account advertised `/ap/users/<id>`. Follow the verified `self` link.
 Mastodon [also supports username-based actor URIs](https://github.com/mastodon/mastodon/blob/v5.0.4/app/lib/activitypub/tag_manager.rb#L37-L60).
 Keep actor IDs stable and independent of the public profile URL.
 
+### C09 browser authorization
+
+Browser probe 1 (a local Python client using Playwright 1.66.1 and headless
+Chromium 159.0.8154.112) drove both servers. The S256 flow worked on both.
+The same client without PKCE could sign in only on Mastodon. This observation
+does not establish compatibility with the [native apps](authentication.md#client-compatibility).
+
+- **Fedis `71fffe0`** used the disposable PostgreSQL 19 setup from
+  `tests/serve.rs::authorization_tabs`. A temporary fixture hook supplied
+  the rotated session cookie for Jo after simulated passkey authentication.
+  Jo selected the editor membership for `@sam` on approval. Denial and
+  omitted PKCE ran in one fresh database and the other cases in another.
+- **Mastodon v5.0.4** used the pinned image and isolated PostgreSQL 19,
+  Redis 7 and Puma configuration from [mastodon.sh](experiments/mastodon.sh)
+  with `AUTHORIZED_FETCH=actors`. In place of the API scenarios, create
+  a confirmed, approved synthetic Sam with a random password. The first
+  request redirected to `/auth/sign_in`. Sam signed in there and returned
+  to consent. Later requests reused that browser session.
+- A temporary loopback HTTPS proxy routed document requests for `one.test`
+  or `reference.test` to the corresponding HTTP listener, marking the
+  scheme as HTTPS for Puma. It answered `client.test` callbacks locally.
+  The probe used direct HTTP with the same host routing for API calls.
+  This tested native HTML form submission with cookies and CSRF fields.
+  Subresources were blocked and the browser ignored test certificate errors.
+  Neither Fedis login nor production TLS was under test.
+
+#### Sanitized reproduction
+
+Use a fresh registration per case, no confidential enrollment and a new
+random state. Send form-encoded POST bodies. The client presents its issued
+secret at exchange and revocation as required by the API. Fedis still
+[treats it as public](authentication.md#pkce-requirement).
+
+```text
+POST /api/v1/apps
+  client_name=Browser probe 1, redirect_uris=https://client.test/callback, scopes=read:accounts
+GET /oauth/authorize
+  response_type=code, client_id=<id>, redirect_uri=https://client.test/callback,
+  scope=read:accounts, state=<state>, code_challenge_method=S256,
+  code_challenge=<base64url without padding of SHA256(verifier)>
+POST /oauth/token
+  grant_type=authorization_code, client_id=<id>, client_secret=<secret>,
+  redirect_uri=https://client.test/callback, code=<code>, code_verifier=<verifier>
+GET /api/v1/accounts/verify_credentials
+  Authorization: Bearer <token>
+POST /oauth/revoke
+  client_id=<id>, client_secret=<secret>, token=<token>
+GET /api/v1/accounts/verify_credentials
+  Authorization: Bearer <same token>
+```
+
+Generate each verifier from 32 random bytes encoded as unpadded base64url.
+Registration returned 200. With S256, Fedis redirected (303) to
+`/oauth/consent/<interaction>` and Mastodon showed consent at
+`/oauth/authorize`. Both rendered 200. Submit the displayed form there.
+Fedis returned 303 and Mastodon 302 to the callback, preserving state.
+
+| Case | Mastodon | Fedis |
+| --- | --- | --- |
+| Approve with S256 | Code, exchange 200 with `read:accounts`, lookup 200 for Sam with string ID, revoke 200, repeat lookup 401 | Matched sequence and identity. Account representation is partial. |
+| Deny with S256 | `access_denied` with description and state. No code or token in the callback or database for that app. | Same denial without description. No code or token in the callback. Both grant tables remained empty after this and the omitted-PKCE request. |
+| Replace verifier with 43 lowercase x characters | 400 `invalid_grant`, no token | Matched |
+| Repeat a successful exchange verbatim before revocation, then retry lookup with original token | 400 `invalid_grant`, lookup still 200 | 400 `invalid_grant`, lookup 401. Fedis revokes the grant on verified replay. |
+| Omit both challenge parameters and the verifier | Approval, exchange, lookup and revocation worked as with S256 | Intentional rejection at authorization, 400 `invalid_request` without consent or callback |
+
+The missing account fields are a compatibility gap. Fedis returned only
+`id`, `username`, `acct`, `uri` and `url`. Mastodon also included fields
+such as `display_name`, `avatar`, `source` and `roles`. The 401 after
+revocation also differed in wording (`invalid_token` on Fedis and
+`The access token was revoked` on Mastodon).
+
 ## Next scenarios
 
 | Order | Scenario | What to check on both servers |
 | --- | --- | --- |
-| 1 | [User authorization](authentication.md#mastodon-5-client-contract) | Complete browser consent with S256, verify the selected profile, deny a wrong verifier and a reused code, then revoke access. |
+| 1 | [User authorization](authentication.md#mastodon-5-client-contract) | [C09](#c09-browser-authorization) exercised the browser flow. Check released mobile clients next. |
 | 2 | [Federation](federation.md#receiving-an-activity) | Run the two-server scenario below in both directions. |
 | 3 | [Timelines](timelines.md#other-timelines-and-mastodon-compatibility) and [streaming](streaming.md#mastodon-5-client-contract) | Check page boundaries, filters and reconnects. Compare WebSocket and SSE events for creates, edits and deletes. Repeat after access changes. |
 | 4 | [Posts](posts.md#replies-quotes-and-boosts) and [media](media.md#mastodon-client-contract) | Check replies, boosts, quotes, polls, ordered attachments, edits and the visibility of embedded content. |
