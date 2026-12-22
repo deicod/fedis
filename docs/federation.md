@@ -242,8 +242,25 @@ and of the Note with its addressing. It supports literal `to` and `cc`
 lists of up to 256 URIs each. If both layers provide addressing they must
 agree. Shared deliveries record only explicit local actors. A personal
 delivery records its live local target and can narrow the classification
-from direct to limited when the target is silent. Collection expansion
-and remote post import are separate work. The receipt alone grants no read.
+from direct to limited when the target is silent. The receipt alone grants
+no read.
+
+Migration 0045 adds `fedis.import_note(work_id)` for the same transaction.
+It requires a cached remote author, calls `record_create` and returns a
+local status ID or NULL on rejection. Only an exact actor URI followed
+by `/followers` identifies the supported followers collection. A silent
+personal delivery of that collection does not add a permanent grant.
+Direct and limited imports use verified recipient effects. A replay may
+add a new recipient but cannot replace content or restore a deleted row.
+
+For text Notes up to 64 KiB of HTML, Fedis strips tags for readability
+and escapes remaining angle brackets inside a fixed paragraph. Character
+references stay in text. This discards links and formatting and can retain
+text from malformed markup. The local composition source is NULL. Both
+URI and URL use the verified object URI. A separate local ID uses the
+publication time when suitable and receipt time otherwise, with the
+[same bounded suffix allocation](identifiers.md#importing-the-same-object-twice)
+as local writes.
 
 Migration 0042 uses the same relationship lock and generation for local
 requests to cached remote actors. Each new request queues a unique Follow

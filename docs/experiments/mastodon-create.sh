@@ -18,7 +18,11 @@ reader=$(start --network "$net" --memory 3g \
     -e LOCAL_DOMAIN=peer.test -e EMAIL_DOMAIN_ALLOWLIST=peer.test -e SMTP_DELIVERY_METHOD=test \
     -e DB_HOST=127.0.0.1 -e DB_NAME=reader -e DB_USER=postgres -e REDIS_HOST=127.0.0.1 \
     -e RAILS_LOG_LEVEL=warn "$image" sleep 600)
-docker exec -i "$reader" sh -c 'cat > /tmp/activities'
+if [[ ${1:-} == publish ]]; then
+    docker exec "$reader" touch /tmp/publish
+else
+    docker exec -i "$reader" sh -c 'cat > /tmp/activities'
+fi
 for ((i=0; i<60; i++)); do
     if docker exec "$db" pg_isready -qh 127.0.0.1 -U postgres; then break; fi
     sleep 0.5
@@ -34,13 +38,27 @@ require 'sidekiq/api'
 require 'socket'
 raise unless Socket.getifaddrs.map(&:name).uniq == ['lo']
 raise unless ActionMailer::Base.delivery_method.to_s == 'test'
-bob, carol = %w[bob carol].map do |name|
+def local_account(name)
   user = User.create!(account: Account.new(username: name), email: "#{name}@peer.test",
                       password: SecureRandom.hex, agreement: true,
                       bypass_registration_checks: true, confirmed_at: Time.current, current_sign_in_at: Time.current)
   user.approve!
   user.account
 end
+if File.exist?('/tmp/publish')
+  alice = local_account('alice')
+  alice.update!(locked: true)
+  uri = 'https://one.test/users/bob'
+  bob = Account.create!(username: 'bob', domain: 'one.test', protocol: :activitypub,
+                        uri: uri, inbox_url: "#{uri}/inbox")
+  FollowRequest.create!(account: bob, target_account: alice, uri: 'https://one.test/f/1').authorize!
+  raise unless bob.following?(alice)
+  post = Status.create!(account: alice, text: 'a < b', visibility: :private)
+  puts ActiveModelSerializers::SerializableResource.new(post, serializer: ActivityPub::CreateNoteSerializer,
+                                                       adapter: ActivityPub::Adapter).to_json
+  exit
+end
+bob, carol = %w[bob carol].map { |name| local_account(name) }
 uri = 'https://local.test/users/alice'
 alice = Account.create!(username: 'alice', domain: 'local.test', protocol: :activitypub,
                         locked: true, uri: uri, inbox_url: "#{uri}/inbox", followers_url: "#{uri}/followers")
