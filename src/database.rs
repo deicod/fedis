@@ -43,6 +43,7 @@ pub mod account_ids;
 pub mod accounts;
 pub mod applications;
 mod migration;
+pub mod permissions;
 
 /// Initialize a writable primary and bind its canonical hostname atomically.
 pub async fn migrate(options: &PgConnectOptions, domain: &str) -> Result<(), &'static str> {
