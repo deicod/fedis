@@ -26,6 +26,7 @@ the ID refers to.
 | Web Push | Pending send | Attempt delivery to one [subscription revision](notifications.md#web-push) |
 | Media | Upload version | Produce one set of [renditions](media.md#from-upload-to-post) |
 | Media fetch | Remote source ID | Fill a [remote cache entry](media.md#remote-cache) |
+| Inbox | [Verified envelope](federation.md#receiving-an-activity) | Check authorship and recipient eligibility before applying a delivery |
 | Federation expansion | Activity | Resolve a batch of recipients and record pending sends |
 | Federation delivery | Destination origin | Attempt one eligible send |
 

@@ -16,7 +16,7 @@ use url::Url;
 
 pub(super) struct Proof {
     pub actor: Url,
-    key_id: String,
+    pub(super) key_id: String,
     policy: VerifyPolicy,
 }
 
