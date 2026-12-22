@@ -87,6 +87,16 @@ fn attachments(
     Some(Some(json!(items).to_string()))
 }
 
+pub(crate) fn valid_language(tag: &str) -> bool {
+    let mut parts = tag.split('-');
+    let primary = parts.next().unwrap_or_default();
+    (2..=8).contains(&primary.len())
+        && primary.bytes().all(|c| c.is_ascii_alphabetic())
+        && parts.all(|part| {
+            (1..=8).contains(&part.len()) && part.bytes().all(|c| c.is_ascii_alphanumeric())
+        })
+}
+
 fn parse(media: &str, body: &[u8]) -> Option<Publication> {
     let input: Input = if media.eq_ignore_ascii_case("application/json") {
         if body.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
@@ -127,17 +137,12 @@ fn parse(media: &str, body: &[u8]) -> Option<Publication> {
     {
         return None;
     }
-    if let Some(tag) = &input.language {
-        let mut parts = tag.split('-');
-        let primary = parts.next()?;
-        if !(2..=8).contains(&primary.len())
-            || !primary.bytes().all(|c| c.is_ascii_alphabetic())
-            || parts.any(|part| {
-                !(1..=8).contains(&part.len()) || !part.bytes().all(|c| c.is_ascii_alphanumeric())
-            })
-        {
-            return None;
-        }
+    if input
+        .language
+        .as_deref()
+        .is_some_and(|tag| !valid_language(tag))
+    {
+        return None;
     }
     let mut recipients = vec![];
     for raw in input.recipient_ids {

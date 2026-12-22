@@ -123,6 +123,32 @@ time per request. Keep search from consuming all available connections.
 Validate documents against [PostgreSQL limits](https://www.postgresql.org/docs/19/textsearch-limitations.html)
 before indexing. Track oversized documents without logging their contents.
 
+### Rust query contract
+
+`search::Search::parse` accepts up to 1,024 UTF-8 bytes and 16 clauses
+(including scope), a page size of 1–40 and an offset up to 1,000. A positive
+tag counts as a term. Allow a single positive scope and recognize self by
+`from:me` or the acting account's local handle. Reject unknown filters,
+unbalanced double quotes and repeated signs. Dates use YYYY-MM-DD and
+compare the local calendar day of publication, excluding the named day
+for before and after. Missing or unknown IANA zones use UTC.
+
+Share one `search::Executor` per pool. Admit at most two searches without
+waiting, leaving at least one pool slot for other operations. Allow two
+seconds including acquisition and set a transaction-local 750 ms statement
+timeout. Bind all values and keep database errors out of responses. Keep
+parameter logging off on database servers and proxies.
+
+`Executor::ids` appends predicates and pagination to a trusted, already
+authorized ID query. Its candidate alias `s` supplies unique bigint IDs,
+live public_entry and library flags, terms, published_at, language,
+lowercase fully qualified author_handle and a text array of properties.
+Use media, image, audio, video, poll, link and embed for `has:`, and
+sensitive, reply and quote for `is:`. Missing properties never match.
+The fixture exercises this contract only. Production integration still
+needs permission-safe access to candidate rows and tag relations without
+granting runtime raw table access.
+
 ## PostgreSQL 19 experiment
 
 Run [`bash docs/experiments/search.sh`](experiments/search.sh) with Docker.
