@@ -156,6 +156,31 @@ retention. Regenerate previews and fetch remote cache entries on demand.
 Run [`pg_verifybackup`](https://www.postgresql.org/docs/19/app-pgverifybackup.html)
 and automate isolated restore drills on a schedule and before major changes.
 
+### Recovery set drill
+
+Run [`bash docs/experiments/backup.sh`](experiments/backup.sh) with Docker.
+The source writes a physical backup and WAL to an archive volume. It
+copies a domain configuration and three immutable objects and encrypts
+two synthetic signing key versions with a random password kept on a
+second volume. The runtime SQL role cannot read server files or write
+the archive. The source container exits before four network-isolated
+containers mount the volumes read-only and restore into empty storage.
+
+On PostgreSQL 19.0, system `7722149619888123927`, timeline 1, the base
+started at `0/02000028`. Replay reached the named point `common` at
+`0/04000390` in segment `000000010000000000000004`. This was the last
+verified common point. The recovered inventory matched the manifest by
+kind, name, length and SHA-256, including the decrypted keys. Removing
+the target segment prevented replay. Withholding the older signing key
+or held evidence separately allowed replay but blocked verification.
+
+The script deletes both volumes on exit. This tests a single timeline,
+synthetic rows and local files on one Docker host. It does not exercise
+bucket retention, application startup, a separate physical failure domain
+or production key custody. The database owner and Docker administrator
+are trusted. Keep the [audit export](moderation.md#audit-recovery-drill)
+independent and reconcile later restrictions before reopening.
+
 ## Database failure
 
 1. Stop admitting writes and pause jobs when the primary is unreachable.
