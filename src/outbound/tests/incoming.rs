@@ -1558,6 +1558,15 @@ async fn incoming_flags() -> Result<(), sqlx::Error> {
         .await
     };
     let alice = "https://local.test/users/alice";
+    let recipients = (0..129)
+        .map(|id| format!("https://local.test/users/u{id}"))
+        .collect::<Vec<_>>();
+    let mut create = json!({"type":"Create","actor":ACTOR,"id":"https://peer.test/create",
+        "object":{"type":"Note","content":"hi","id":"https://peer.test/n","attributedTo":ACTOR,"to":recipients}});
+    assert_eq!(post(&create).await, 429);
+    create["object"].as_object_mut().unwrap().remove("to");
+    create["cc"] = json!(recipients);
+    assert_eq!(post(&create).await, 429);
     let mut doc = json!({"type":"Flag","actor":ACTOR,"id":"https://other.test/f","object":alice});
     assert_eq!(post(&doc).await, 400);
     doc["id"] = json!("https://peer.test/flag/1");

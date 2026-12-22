@@ -73,7 +73,10 @@ impl Service {
                     || usize::from(tags["type"] == "Mention"),
                     |list| list.iter().filter(|tag| tag["type"] == "Mention").count(),
                 );
-                Attempt::post(object["content"].as_str().unwrap_or_default(), count)
+                Attempt::post(
+                    object["content"].as_str().unwrap_or_default(),
+                    count.max(explicit_recipients(&doc, proof.actor.as_str())),
+                )
             }
             _ => Attempt::new("inbox"),
         };
@@ -131,6 +134,32 @@ impl Service {
     }
 }
 
+// Mirror record_create: only fall back to the envelope when neither
+// addressing field occurs on the object. Explicit recipients can trigger
+// notifications without a Mention tag or visible handle.
+fn explicit_recipients(doc: &Value, sender: &str) -> usize {
+    let object = &doc["object"];
+    let source = if object.get("to").is_some() || object.get("cc").is_some() {
+        object
+    } else {
+        doc
+    };
+    let followers = format!("{sender}/followers");
+    let mut recipients = std::collections::HashSet::new();
+    for field in [&source["to"], &source["cc"]] {
+        let values = field
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(field));
+        for address in values.iter().filter_map(Value::as_str) {
+            if address != "https://www.w3.org/ns/activitystreams#Public" && address != followers {
+                recipients.insert(address);
+            }
+        }
+    }
+    recipients.len()
+}
+
 // Read only literal ActivityStreams fields. Never expand aliases, load
 // contexts or dereference any of the supplied identifiers.
 fn activity(body: &[u8]) -> Option<Value> {
@@ -176,6 +205,20 @@ fn activity(body: &[u8]) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn address_only_mentions() {
+        let actor = "https://peer.test/users/a";
+        let alice = "https://local.test/users/alice";
+        let bob = "https://local.test/users/bob";
+        let mut doc = serde_json::json!({"object":{"content":"hi"},"to":alice,
+            "cc":[alice,bob,format!("{actor}/followers"),"https://www.w3.org/ns/activitystreams#Public"]});
+        assert_eq!(explicit_recipients(&doc, actor), 2);
+        doc["object"]["cc"] = serde_json::json!([bob]);
+        assert_eq!(explicit_recipients(&doc, actor), 1);
+        doc["object"]["to"] = serde_json::json!(alice);
+        assert_eq!(explicit_recipients(&doc, actor), 2);
+    }
+
     #[test]
     fn bounded_activities() {
         let supported = |bytes: &[u8]| activity(bytes).is_some();
