@@ -87,6 +87,25 @@ This lookup validates the document without claiming a handle or creating
 an account. Two peers that require signatures to fetch even their instance
 keys may need prior discovery to establish trust.
 
+### Remote profile views
+
+An explicit account resolution or a profile read by local ID may refresh
+the public Mastodon account card at the verified origin. Require the exact
+actor URI and local username. Keep the local ID and relationship state.
+Ordinary searches and lookups use cached data only. Refresh successful
+cards after five minutes and expire them after one day. Serve profile
+images through the local media policy and sandboxed PNG decoder.
+
+An authenticated first page of account statuses may fetch the actor and
+the first page of its Mastodon outbox with the instance signature. Inspect
+at most 20 activities once per two minutes per account. Import only the
+actor's public original Notes through the existing Create checks. Skip
+replies, boosts, private addressing and local recipients. Historical
+imports do not create live events or notification jobs. Pagination, pins
+and anonymous requests read stored posts only. Failure leaves the local
+timeline available. Featured tags, familiar followers and pinned posts
+return empty collections until Fedis supports them.
+
 ## Receiving an activity
 
 Consider Jo editing a remote note that Alex follows. The HTTP signature
@@ -220,8 +239,8 @@ registries and the [Azure platform address](https://learn.microsoft.com/en-us/az
 Limit IPv6 to global unicast in `2000::/3`. Open a fresh HTTP/1.1 connection
 to the first approved address with the URL host for TLS and HTTP. Enforce
 1 MiB each for POST bodies, received body bytes and decoded output.
-Accept identity or a single gzip member. Larger media will need a separate
-size budget under the same destination policy.
+Profile image GETs allow up to 2 MiB each before and after decompression
+under the same destination policy. Accept identity or a single gzip member.
 
 ## Who can change what
 

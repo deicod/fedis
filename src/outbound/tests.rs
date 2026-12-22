@@ -182,6 +182,7 @@ async fn respond(
             std::future::pending().await
         }
         "/raw" => vec![1; MAX_BODY + 1].into(),
+        "/huge" => vec![1; 2 * MAX_BODY + 1].into(),
         "/compressed" | "/exact" => {
             response = response.header(header::CONTENT_ENCODING, "gzip");
             let mut writer = GzEncoder::new(Vec::new(), Compression::fast());
@@ -460,6 +461,32 @@ async fn bounds_both_encoded_and_decoded_bytes() {
     for target in ["https://peer.test/raw", "https://peer.test/compressed"] {
         assert_eq!(
             fixture.send(target, get()).await.unwrap_err(),
+            Error::TooLarge
+        );
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let actor = url("https://peer.test/users/Bob");
+        for path in ["raw", "compressed"] {
+            let src = url(&format!("https://peer.test/{path}"));
+            assert_eq!(
+                fixture
+                    .transport
+                    .profile_image(&actor, &src)
+                    .await
+                    .unwrap()
+                    .body()
+                    .len(),
+                MAX_BODY + 1
+            );
+        }
+        let src = url("https://peer.test/huge");
+        assert_eq!(
+            fixture
+                .transport
+                .profile_image(&actor, &src)
+                .await
+                .unwrap_err(),
             Error::TooLarge
         );
     }

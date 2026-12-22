@@ -172,6 +172,7 @@ pub(super) fn scopes(requested: &str) -> Option<Vec<String>> {
             scope,
             "read"
                 | "read:accounts"
+                | "read:follows"
                 | "read:statuses"
                 | "read:search"
                 | "read:notifications"

@@ -27,6 +27,7 @@ pub mod pagination;
 mod passkey;
 mod password;
 pub mod posts;
+mod profiles;
 mod push;
 mod recovery;
 mod registration;
@@ -177,7 +178,7 @@ async fn oauth_metadata(State(instance): State<Instance>) -> Discovery {
         "code_challenge_methods_supported": ["S256"],
         "prompt_values_supported": prompts,
         // Only advertise scopes backed by protected resources.
-        "scopes_supported": ["read", "read:accounts","read:statuses","read:search","read:notifications","write:notifications","profile", "write:statuses", "write:follows","write:blocks","write:media","write:reports", "write", "follow"]
+        "scopes_supported": ["read", "read:accounts","read:follows","read:statuses","read:search","read:notifications","write:notifications","profile", "write:statuses", "write:follows","write:blocks","write:media","write:reports", "write", "follow"]
     })))
 }
 
@@ -274,7 +275,7 @@ async fn serve_configured(
         .route("/api/v2/media", axum::routing::post(uploads::create))
         .route(
             "/media/{id}/{version}/{variant}",
-            get(uploads::files::serve).layer(axum::Extension(_verifier)),
+            get(uploads::files::serve).layer(axum::Extension(_verifier.clone())),
         )
         .layer(axum::Extension(uploads::Service::new(
             uploads::configured_store()?,
@@ -369,8 +370,34 @@ async fn serve_configured(
             get(statuses::public).head(reject),
         )
         .route(
+            "/api/v1/accounts/{id}",
+            get(profiles::show)
+                .head(reject)
+                .layer(axum::Extension(_verifier.clone())),
+        )
+        .route(
+            "/api/v1/accounts/familiar_followers",
+            get(profiles::familiar).head(reject),
+        )
+        .route(
+            "/api/v1/accounts/relationships",
+            get(profiles::relationships).head(reject),
+        )
+        .route(
+            "/api/v1/accounts/{id}/featured_tags",
+            get(profiles::featured).head(reject),
+        )
+        .route(
+            "/api/v1/accounts/{id}/images/{kind}",
+            get(profiles::image)
+                .head(reject)
+                .layer(axum::Extension(_verifier.clone())),
+        )
+        .route(
             "/api/v1/accounts/{id}/statuses",
-            get(statuses::account).head(reject),
+            get(statuses::account)
+                .head(reject)
+                .layer(axum::Extension(_verifier.clone())),
         )
         .route(
             "/api/v1/lists",

@@ -14,7 +14,7 @@ use std::{sync::Arc, time::Duration};
 
 // Directory rows omit profile media and bios. Use the same public defaults
 // and local account timestamp as status authors, also for newly resolved hits.
-pub(super) fn complete_account(account: &mut Value) -> Option<()> {
+pub(crate) fn complete_account(account: &mut Value) -> Option<()> {
     let id = account["id"].as_str()?.parse::<i64>().ok()?;
     let created = DateTime::from_timestamp_millis(id >> 16)?;
     let fields = account.as_object_mut()?;
@@ -163,7 +163,7 @@ pub(crate) fn route(
                 if page.resolve
                     && page.offset == 0
                     && super::resolution::candidate(&page.term, &instance.domain)
-                    && let Some(service) = federation
+                    && let Some(service) = &federation
                     && let Some(digest) = digest
                 {
                     let signer = service
@@ -176,13 +176,23 @@ pub(crate) fn route(
                         executor: &executor,
                     };
                     rows = match resolver
-                        .fetch(&digest, &page.term, true, page.following)
+                        .fetch_profile(
+                            &digest,
+                            &page.term,
+                            true,
+                            page.following,
+                            &instance,
+                            service,
+                        )
                         .await
                         .map_err(|_| unavailable())?
                     {
                         Some(hit) => serde_json::json!([hit["account"]]),
                         None => serde_json::json!([]),
                     };
+                }
+                if let Some(accounts) = rows.as_array_mut() {
+                    crate::profiles::decorate(&instance, accounts).await;
                 }
                 if lookup {
                     rows = rows
