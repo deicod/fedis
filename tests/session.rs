@@ -216,3 +216,6 @@ async fn exercise(
         clients.send(json!([0, null, null, null]), 403);
     }
 }
+
+#[path = "session/passkey.rs"]
+mod passkey;

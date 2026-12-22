@@ -25,3 +25,18 @@ pub async fn provision(
         .map_err(|_| "owner provisioning failed")?;
     Ok(Provisioned { user_id, handoff })
 }
+
+/// Replace a pending handoff and invalidate any associated mailbox proof.
+pub async fn reissue(
+    operator: &mut PgConnection,
+    user_id: i64,
+) -> Result<Provisioned, &'static str> {
+    let handoff = random_value()?;
+    sqlx::query("SELECT fedis.reissue_handoff($1,$2)")
+        .bind(user_id)
+        .bind(Sha256::digest(handoff.as_bytes()).as_slice())
+        .execute(operator)
+        .await
+        .map_err(|_| "handoff unavailable")?;
+    Ok(Provisioned { user_id, handoff })
+}

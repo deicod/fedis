@@ -29,7 +29,8 @@ connected. An app requesting `write` can never override a team restriction.
 **M3 decision for isolated tests.** Provision each synthetic login locally.
 Keep public signup closed. App registration creates no user. Use the
 [team role defaults](accounts.md#role-defaults) only after authentication.
-These are acceptance criteria for later tasks, not available endpoints.
+The [passkey and team endpoints](#m3-08-passkeys) implement part of this table.
+Password, recovery and grant workflows remain planned.
 
 | Transition | Required proof | Result and invalidation |
 | --- | --- | --- |
@@ -141,12 +142,55 @@ on creation.
 After verifying a complete login, call `session::authenticate` in the
 transaction consuming the challenge. Send the rotated cookie after commit.
 Use `session::current` within the protected transaction to check the user
-and freshness. No browser endpoint accepts an authentication assertion yet.
+and freshness.
 
 Run `cargo test --locked --test session -- --ignored` with local Docker,
 PostgreSQL 19 image, Python 3 and OpenSSL. Two independent test cookie jars
 trust a disposable certificate for `https://fedis.test`. The test maps that
 origin's port 443 to a private ephemeral loopback TLS listener.
+
+### M3-08 passkeys
+
+Use `serve_with_mail` with a private `LocalMail` per isolated test. Only
+the harness can call `take(email)`. The ordinary server has no mailbox
+reader. No mail leaves the process. Provision the [pending owner](accounts.md#provisioning-synthetic-profiles)
+through the operator. To replace a lost or expired handoff call
+`database::accounts::reissue` with the operator connection and pending user ID.
+
+For `POST /passkeys` send JSON up to 32 KiB with `Content-Type: application/json`,
+the configured HTTPS Origin, the session cookie and `X-CSRF-Token` set to the
+form value from `GET /session`. Use a JSON `action` field.
+
+1. In an anonymous session send `mail` with `email` and `handoff`. The response
+   is empty even for unknown accounts. Collect the confirmation from the
+   synthetic mailbox. Each proof lasts 15 minutes. Replacing either cancels
+   pending enrollment. Replacing the handoff also cancels the confirmation.
+2. Send `register` with the same fields and `confirmation` from that mailbox.
+   Use the returned `publicKey` options for WebAuthn creation. Send `finish`
+   with the JSON `credential` from the authenticator. Verified registration
+   activates the user, consumes both proofs and ends the session atomically.
+3. Start another session and send `login` without identifying the user.
+   Use the returned `publicKey` options for a discoverable assertion, then
+   send `finish` with `credential`. Success rotates the cookie. Fetch a new
+   form token after rotation. Repeat in a signed-in session to refresh
+   authentication for that same user.
+4. To add a key, send `register` with only the signed-in user's `email`,
+   then `finish`. Both steps require authentication within five minutes.
+   Each user can store up to ten credentials.
+
+[Migration 0013](../migrations/0013_passkeys.sql) keeps the
+[webauthn-rs](https://docs.rs/webauthn-rs/0.6.3/webauthn_rs/struct.Webauthn.html)
+state server-side. One ceremony per cookie lasts at most five minutes.
+Starting another replaces it. Even a failed credential verification consumes
+the challenge. The configured host determines both HTTPS origin and RP ID.
+The local service admits 100 mail attempts, 100 starts and 100 identifiable
+assertions per rolling minute per process across the loopback source.
+Each category also admits at most ten attempts per supplied login or
+authenticator handle. Anonymous assertion starts have no login to limit.
+
+`tests/session/passkey.rs` exercises both HTTPS cookie jars with a software
+authenticator. The test adapter supplies resident credential discovery.
+Hardware authenticators and production mail have not been tested.
 
 ## Mastodon 5 client contract
 

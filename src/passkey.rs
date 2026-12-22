@@ -1,0 +1,336 @@
+//! Verified, discoverable credentials. Only the server serializes ceremony
+//! state, and only to a short-lived PostgreSQL row tied to the session.
+use crate::{Instance, database::applications::random_value, session};
+use axum::{
+    Json,
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{Connection, PgConnection};
+use std::{
+    collections::VecDeque,
+    io,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use webauthn_rs::prelude::*;
+
+const DENIED: StatusCode = StatusCode::FORBIDDEN;
+const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+const DONE: StatusCode = StatusCode::NO_CONTENT;
+
+#[derive(Clone, Default)]
+pub struct LocalMail(Arc<Mutex<VecDeque<(String, String, Instant)>>>);
+
+impl LocalMail {
+    fn deliver(&self, email: String, proof: String) {
+        let mut messages = self.0.lock().unwrap();
+        messages.retain(|(to, _, _)| to != &email);
+        if messages.len() >= 100 {
+            messages.pop_front();
+        }
+        messages.push_back((email, proof, Instant::now()));
+    }
+    /// Private to the local harness. No reader is mounted on the HTTP service.
+    pub fn take(&self, email: &str) -> Option<String> {
+        let mut messages = self.0.lock().unwrap();
+        let index = messages.iter().position(|(to, _, _)| to == email)?;
+        let (_, proof, issued) = messages.remove(index)?;
+        (issued.elapsed() < Duration::from_secs(900)).then_some(proof)
+    }
+}
+
+// One trusted loopback source. Never partition by forwarding headers.
+#[derive(Clone, Default)]
+struct Attempts(Arc<Mutex<VecDeque<(Instant, String)>>>);
+impl Attempts {
+    fn admit(&self, login: &str) -> Result<(), StatusCode> {
+        let mut recent = self.0.lock().unwrap();
+        recent.retain(|(time, _)| time.elapsed() < Duration::from_secs(60));
+        if recent.len() >= 100
+            || (!login.is_empty() && recent.iter().filter(|(_, key)| key == login).count() >= 10)
+        {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        recent.push_back((Instant::now(), login.to_owned()));
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Service {
+    rp: Webauthn,
+    mail: LocalMail,
+    issuance: Attempts,
+    starts: Attempts,
+    assertions: Attempts,
+}
+
+impl Service {
+    pub(super) fn new(domain: &str, mail: LocalMail) -> io::Result<Self> {
+        let invalid = || io::Error::other("invalid relying party");
+        let origin = Url::parse(&format!("https://{domain}")).map_err(|_| invalid())?;
+        let rp = WebauthnBuilder::new(domain, &origin)
+            .and_then(|b| b.timeout(Duration::from_secs(300)).build())
+            .map_err(|_| invalid())?;
+        Ok(Self {
+            rp,
+            mail,
+            issuance: Attempts::default(),
+            starts: Attempts::default(),
+            assertions: Attempts::default(),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    Mail {
+        email: String,
+        handoff: String,
+    },
+    Register {
+        email: String,
+        handoff: Option<String>,
+        confirmation: Option<String>,
+    },
+    Login,
+    Finish {
+        credential: Value,
+    },
+}
+
+fn serialized(value: &impl Serialize) -> Result<String, StatusCode> {
+    serde_json::to_string(value).map_err(|_| UNAVAILABLE)
+}
+
+pub(super) async fn handle(
+    State(instance): State<Instance>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, StatusCode> {
+    let (id, request) = session::json_post::<Request>(&headers, &instance.domain, &body)?;
+    let service = &instance.passkeys;
+    let digest = session::digest(&id);
+    let mut tx = instance.pool.begin().await.map_err(|_| UNAVAILABLE)?;
+    let (owner, _) = session::current(&mut tx, &id).await?;
+    let (options, person, state) = match request {
+        Request::Mail { email, handoff } => {
+            if owner.is_some() || email.len() > 254 {
+                return Err(DENIED);
+            }
+            service.issuance.admit(&email)?;
+            let proof = random_value().map_err(|_| UNAVAILABLE)?;
+            let deliver: bool = sqlx::query_scalar("SELECT fedis.send_confirmation($1,$2,$3,$4)")
+                .bind(&digest)
+                .bind(&email)
+                .bind(session::digest(&handoff))
+                .bind(session::digest(&proof))
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| DENIED)?;
+            tx.commit().await.map_err(|_| UNAVAILABLE)?;
+            if deliver {
+                service.mail.deliver(email, proof);
+            }
+            return Ok(DONE.into_response());
+        }
+        Request::Register {
+            email,
+            handoff,
+            confirmation,
+        } => {
+            if email.len() > 254 {
+                return Err(DENIED);
+            }
+            service.starts.admit(&email)?;
+            let (user, handle, exclude): (i64, String, Vec<Vec<u8>>) = sqlx::query_as(
+                "SELECT person, handle, exclusions FROM fedis.registration_target($1,$2,$3,$4)",
+            )
+            .bind(&digest)
+            .bind(&email)
+            .bind(handoff.as_deref().map(session::digest))
+            .bind(confirmation.as_deref().map(session::digest))
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| DENIED)?
+            .ok_or(DENIED)?;
+            if exclude.len() >= 10 {
+                return Err(DENIED);
+            }
+            let (options, state) = service
+                .rp
+                .start_passkey_registration(
+                    handle.parse().map_err(|_| DENIED)?,
+                    &email,
+                    &email,
+                    Some(exclude),
+                )
+                .map_err(|_| DENIED)?;
+            let mut options = json!(options);
+            // Require a discoverable credential for the username-free login.
+            let selection = &mut options["publicKey"]["authenticatorSelection"];
+            selection["residentKey"] = json!("required");
+            selection["requireResidentKey"] = json!(true);
+            (options, Some(user), serialized(&state)?)
+        }
+        Request::Login => {
+            service.starts.admit("")?;
+            let (options, state) = service
+                .rp
+                .start_discoverable_authentication()
+                .map_err(|_| DENIED)?;
+            (json!(options), None, serialized(&state)?)
+        }
+        Request::Finish { credential } => {
+            let (person, state, deadline): (Option<i64>, String, i64) =
+                sqlx::query_as("SELECT * FROM fedis.take_ceremony($1,$2)")
+                    .bind(&digest)
+                    .bind(&instance.domain)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|_| DENIED)?
+                    .ok_or(DENIED)?;
+            // Keep the challenge consumed on a rejected response. Roll back
+            // any counter, factor or session changes made by verification.
+            let mut attempt = tx.begin().await.map_err(|_| UNAVAILABLE)?;
+            let result = match person {
+                Some(user) => {
+                    register(
+                        &mut attempt,
+                        service,
+                        &digest,
+                        user,
+                        owner.is_none(),
+                        &state,
+                        credential,
+                    )
+                    .await
+                }
+                None => login(&mut attempt, service, &id, &state, credential).await,
+            };
+            let valid = result.is_ok()
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT extract(epoch FROM clock_timestamp()) * 1000000 < $1::bigint",
+                )
+                .bind(deadline)
+                .fetch_one(&mut *attempt)
+                .await
+                .map_err(|_| UNAVAILABLE)?;
+            if valid {
+                attempt.commit().await.map_err(|_| UNAVAILABLE)?;
+            } else {
+                attempt.rollback().await.map_err(|_| UNAVAILABLE)?;
+            }
+            tx.commit().await.map_err(|_| UNAVAILABLE)?;
+            return if valid { result } else { Err(DENIED) };
+        }
+    };
+    sqlx::query("SELECT fedis.start_ceremony($1,$2,$3,$4)")
+        .bind(&digest)
+        .bind(person)
+        .bind(&instance.domain)
+        .bind(state)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    tx.commit().await.map_err(|_| UNAVAILABLE)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(options)).into_response())
+}
+
+async fn register(
+    db: &mut PgConnection,
+    service: &Service,
+    digest: &[u8],
+    user: i64,
+    bootstrap: bool,
+    state: &str,
+    credential: Value,
+) -> Result<Response, StatusCode> {
+    let response: RegisterPublicKeyCredential =
+        serde_json::from_value(credential).map_err(|_| DENIED)?;
+    let state = serde_json::from_str(state).map_err(|_| DENIED)?;
+    let key = service
+        .rp
+        .finish_passkey_registration(&response, &state)
+        .map_err(|_| DENIED)?;
+    if response.type_ != "public-key"
+        || &response.raw_id != key.cred_id()
+        || response
+            .extensions
+            .cred_props
+            .is_some_and(|p| p.rk == Some(false))
+    {
+        return Err(DENIED);
+    }
+    let saved: bool = sqlx::query_scalar("SELECT fedis.store_passkey($1,$2,$3,$4)")
+        .bind(digest)
+        .bind(user)
+        .bind(key.cred_id())
+        .bind(serialized(&key)?)
+        .fetch_one(db)
+        .await
+        .map_err(|_| DENIED)?;
+    if !saved {
+        return Err(DENIED);
+    }
+    Ok(if bootstrap {
+        session::clear(DONE)
+    } else {
+        DONE.into_response()
+    })
+}
+
+async fn login(
+    db: &mut PgConnection,
+    service: &Service,
+    id: &str,
+    state: &str,
+    credential: Value,
+) -> Result<Response, StatusCode> {
+    let response: PublicKeyCredential = serde_json::from_value(credential).map_err(|_| DENIED)?;
+    let client: Value =
+        serde_json::from_slice(&response.response.client_data_json).map_err(|_| DENIED)?;
+    if response.type_ != "public-key" || client["crossOrigin"] == true {
+        return Err(DENIED);
+    }
+    let (handle, credential_id) = service
+        .rp
+        .identify_discoverable_authentication(&response)
+        .map_err(|_| DENIED)?;
+    service.assertions.admit(&handle.to_string())?;
+    let (user, material): (i64, String) = sqlx::query_as("SELECT * FROM fedis.login_key($1,$2)")
+        .bind(handle.to_string())
+        .bind(credential_id)
+        .fetch_optional(&mut *db)
+        .await
+        .map_err(|_| DENIED)?
+        .ok_or(DENIED)?;
+    let mut key: Passkey = serde_json::from_str(&material).map_err(|_| DENIED)?;
+    let state = serde_json::from_str(state).map_err(|_| DENIED)?;
+    let verified = service
+        .rp
+        .finish_discoverable_authentication_v2(&response, state, &key)
+        .map_err(|_| DENIED)?;
+    if !verified.user_verified() {
+        return Err(DENIED);
+    }
+    if key.update_credential(&verified).ok_or(DENIED)? {
+        sqlx::query("SELECT fedis.update_passkey($1,$2,$3)")
+            .bind(user)
+            .bind(credential_id)
+            .bind(serialized(&key)?)
+            .execute(&mut *db)
+            .await
+            .map_err(|_| DENIED)?;
+    }
+    let rotated = session::authenticate(db, id, user, session::Authentication::VerifiedPasskey)
+        .await?
+        .ok_or(DENIED)?;
+    Ok((DONE, [(header::SET_COOKIE, session::cookie(&rotated))]).into_response())
+}

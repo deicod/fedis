@@ -157,8 +157,9 @@ before the owner confirms it.
 
 [Migration 0010](../migrations/0010_membership_changes.sql) exposes
 `fedis.change_membership(proof_digest, account_id, target_membership_id, operation)`
-to the runtime at Read Committed. Only test fixtures issue the single-use
-membership-bound proofs until M3-08. Authentication must be less than five
+to the runtime at Read Committed. For browser changes `fedis.team_change` creates
+a single-use owner proof from the current session inside the transaction
+that consumes it. Authentication must be less than five
 minutes old after locking. Changes require `manage_memberships` and any
 change involving ownership also requires `transfer_ownership`.
 
@@ -182,7 +183,18 @@ permission, suspending the account or disabling either login cancels the offer.
 Use the authenticated user ID for `person` in the inbox and
 `fedis.accept_invitation(person, invitation)`. Acceptance consumes the
 offer and records the granting owner and new member in `membership_history`
-with a null previous role. M3-08 will supply the session identity.
+with a null previous role.
+
+`POST /team` uses the [same protected JSON requests](authentication.md#m3-08-passkeys)
+with a 2 KiB body limit. All IDs are decimal strings. The session supplies
+the actor. Changes require fresh authentication.
+
+| Action | Fields | Result |
+| --- | --- | --- |
+| `inbox` | Optional `after` invitation ID | Up to 100 offers in ascending ID order |
+| `invite` | `profile`, `recipient` user ID, `role` | Invitation `id` |
+| `accept` | `invitation` ID | New `membership` ID |
+| `change` | `profile`, `membership`, `operation` | Target membership `id` |
 
 ## What a Mastodon client sees
 

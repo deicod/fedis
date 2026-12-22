@@ -28,7 +28,7 @@ fn generate() -> Result<String, StatusCode> {
     Ok(hex::encode(secret))
 }
 
-fn digest(id: &str) -> Vec<u8> {
+pub(super) fn digest(id: &str) -> Vec<u8> {
     Sha256::digest(id.as_bytes()).to_vec()
 }
 
@@ -154,7 +154,7 @@ pub(super) async fn show(
     ))).into_response())
 }
 
-fn clear(status: StatusCode) -> Response {
+pub(super) fn clear(status: StatusCode) -> Response {
     (
         status,
         [
@@ -201,4 +201,20 @@ pub(super) async fn logout(
     } else {
         DENIED
     }))
+}
+
+pub(super) fn json_post<T: serde::de::DeserializeOwned>(
+    headers: &HeaderMap,
+    domain: &str,
+    body: &[u8],
+) -> Result<(String, T), StatusCode> {
+    if single(headers, CONTENT_TYPE)? != "application/json" {
+        return Err(DENIED);
+    }
+    let id = protected(
+        headers,
+        domain,
+        single(headers, HeaderName::from_static("x-csrf-token"))?,
+    )?;
+    Ok((id, serde_json::from_slice(body).map_err(|_| DENIED)?))
 }
