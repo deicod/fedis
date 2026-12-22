@@ -1987,17 +1987,163 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
             0
         );
     }
-    let requests = log.requests.lock().unwrap();
-    assert_eq!(requests.len(), 5);
-    assert!(
-        requests
-            .iter()
-            .all(|r| !r.headers().contains_key(header::AUTHORIZATION))
+    {
+        let requests = log.requests.lock().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert!(
+            requests
+                .iter()
+                .all(|r| !r.headers().contains_key(header::AUTHORIZATION))
+        );
+        assert!(
+            requests[3..]
+                .iter()
+                .all(|r| r.headers().contains_key("signature"))
+        );
+    }
+    // Two statuses published in the same whole second still sort by
+    // the source millisecond. An unrelated ID cannot move a post in time.
+    let base = 1_767_225_600_000_i64;
+    for offset in [1, 999, 1_000] {
+        let n = (base + offset) << 16;
+        let stamp: i64 =
+            sqlx::query_scalar("SELECT fedis.profile_millis($1,$2,'2026-02-01'::timestamptz)")
+                .bind(format!("{ACTOR}/statuses/{n}/activity"))
+                .bind(base)
+                .fetch_one(&mut admin)
+                .await?;
+        assert_eq!(stamp, if offset < 1_000 { base + offset } else { base });
+    }
+    // The local page cursor must identify the wrapper, not its original.
+    sqlx::query("DELETE FROM fedis.profile_history")
+        .execute(&mut admin)
+        .await?;
+    let owner = "https://next.test/users/jo";
+    let original = format!("{owner}/statuses/99");
+    let announce = |n: i32| {
+        json!({
+            "type":"Announce","id":format!("{ACTOR}/statuses/{n}/activity"),"actor":ACTOR,
+            "to":[public],"cc":[format!("{ACTOR}/followers")],"published":"2026-01-03T00:00:00Z",
+            "object":original
+        })
+    };
+    sqlx::query("INSERT INTO fedis.early_reaction_undos(actor,uri) VALUES($1,$2)")
+        .bind(id)
+        .bind(format!("{ACTOR}/statuses/14/activity"))
+        .execute(&mut admin)
+        .await?;
+    let event = announce(13);
+    let mut embedded = announce(15);
+    embedded["object"] = json!({"type":"Note","content":"unverified"});
+    let mut private = announce(16);
+    private["to"] = json!([format!("{ACTOR}/followers")]);
+    private["cc"] = json!([public]);
+    let mut spoofed = announce(17);
+    spoofed["actor"] = json!(owner);
+    let mut bad = announce(18);
+    bad["object"] = json!("https://next.test/users/jo/statuses/100");
+    let page = |query: &str, items: Value| {
+        json!({"id":format!("{ACTOR}/outbox?{query}"),
+        "type":"OrderedCollectionPage","partOf":format!("{ACTOR}/outbox"),"orderedItems":items})
+    };
+    put(
+        "/users/bob/outbox?page=true",
+        ap,
+        page(
+            "page=true",
+            json!([bad, spoofed, private, embedded, announce(14), event, event]),
+        ),
     );
-    assert!(
-        requests[3..]
-            .iter()
-            .all(|r| r.headers().contains_key("signature"))
+    put(
+        "/users/jo/statuses/100/activity",
+        ap,
+        json!({"type":"Create","actor":owner,
+        "id":"https://next.test/users/jo/statuses/100/activity","to":[public],"object":{
+            "id":"https://next.test/users/jo/statuses/100","type":"Note","to":[public],"attributedTo":ACTOR}}),
+    );
+    put(
+        "/users/jo/statuses/99/activity",
+        ap,
+        json!({"type":"Create","actor":owner,
+        "id":format!("{original}/activity"),"to":[public],"object":{
+        "id":original,"type":"Note","to":[public],"attributedTo":owner,"published":"2026-01-02T00:00:00Z",
+        "content":"<p>Independent source</p>","sensitive":false}}),
+    );
+    put(
+        "/users/jo",
+        ap,
+        json!({"id":owner,"type":"Person","preferredUsername":"Jo","inbox":"https://next.test/inbox",
+        "publicKey":{"id":format!("{owner}#key"),"owner":owner,
+        "publicKeyPem":String::from_utf8(openssl::rsa::Rsa::generate(2048).unwrap().public_key_to_pem().unwrap()).unwrap()}}),
+    );
+    put(
+        "/.well-known/webfinger?resource=acct%3Ajo%40next.test",
+        "application/jrd+json",
+        json!({"subject":"acct:jo@next.test","links":[{"rel":"self","type":ap,"href":owner}]}),
+    );
+    put(
+        "/api/v1/accounts/lookup?acct=jo",
+        "application/json",
+        json!({"uri":owner,"acct":"jo","username":"Jo",
+        "url":"https://next.test/@jo","display_name":"Jo Test","created_at":"2020-05-01T00:00:00Z"}),
+    );
+    let first = statuses::account(
+        Extension(service.clone()),
+        State(instance.clone()),
+        Path(id.to_string()),
+        RawQuery(Some("exclude_replies=true&limit=1".into())),
+        headers.clone(),
+    )
+    .await
+    .unwrap();
+    let links = first.headers()[header::LINK].to_str().unwrap().to_string();
+    let data = body(first).await;
+    assert_eq!(data[0]["uri"], event["id"], "{data}");
+    assert_eq!(data[0]["reblog"]["uri"], original);
+    assert_eq!(data[0]["reblog"]["account"]["display_name"], "Jo Test");
+    assert_eq!(data[0]["reblog"]["content"], "<p>Independent source</p>");
+    let wrapper = data[0]["id"].as_str().unwrap();
+    let after = format!("exclude_replies=true&limit=1&max_id={wrapper}");
+    assert!(links.contains(&format!("?{after}>; rel=\"next\"")));
+    assert_eq!(timeline("exclude_reblogs=true", true).await, result);
+    let mut older = note(12, public);
+    older["object"]["published"] = json!("2026-01-02T12:00:00Z");
+    put(
+        "/users/bob/outbox?max_id=13&page=true",
+        ap,
+        page("page=true&max_id=13", json!([event, older])),
+    );
+    let count = || log.requests.lock().unwrap().len();
+    let prior = count();
+    assert_eq!(timeline(&after, false).await[0]["id"], result[0]["id"]);
+    assert_eq!(
+        timeline(
+            &format!("max_id={}", data[0]["reblog"]["id"].as_str().unwrap()),
+            true
+        )
+        .await,
+        result
+    );
+    assert_eq!(prior, count());
+    let second = timeline(&after, true).await;
+    assert_eq!(second[0]["uri"], format!("{ACTOR}/statuses/12"));
+    assert_eq!(timeline(&after, true).await, second);
+    assert_eq!(count(), prior + 2);
+    assert_eq!(timeline("", true).await.as_array().unwrap().len(), 3);
+    sqlx::query("INSERT INTO fedis.local_blocks SELECT a.id,i.id FROM fedis.accounts a CROSS JOIN fedis.account_ids i WHERE a.kind='local' AND i.actor_uri=$1")
+        .bind(owner).execute(&mut admin).await?;
+    assert_eq!(timeline("", true).await.as_array().unwrap().len(), 2);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.live_changes")
+            .fetch_one(&mut admin)
+            .await?,
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.jobs WHERE kind='remote_alert'")
+            .fetch_one(&mut admin)
+            .await?,
+        0
     );
     Ok(())
 }

@@ -73,6 +73,11 @@ impl Request {
         }))
     }
 
+    /// Only plain descending requests can extend a remote history.
+    pub(crate) fn history(&self) -> Option<Option<Cursor>> {
+        self.0.above.is_none().then_some(self.0.below)
+    }
+
     /// Fetch unique keys in scan order, including rejected rows as (key, None).
     /// A short batch signals exhaustion. Only supply authorized values as Some.
     pub async fn page<T, E>(

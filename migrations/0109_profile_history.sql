@@ -1,0 +1,160 @@
+-- Mastodon serializes published with second precision. Recover only the
+-- milliseconds within that same second from the status URI. Keep the
+-- published value, signed document, local suffix and existing IDs intact.
+CREATE FUNCTION fedis.profile_millis(uri text, fallback bigint, received timestamptz)
+RETURNS bigint LANGUAGE plpgsql IMMUTABLE STRICT SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    remote_ms bigint;
+BEGIN
+    remote_ms := substring(uri FROM '/statuses/([1-9][0-9]{0,17})(?:/activity)?$')::bigint >> 16;
+    IF fallback%1000=0 AND remote_ms/1000=fallback/1000
+        AND remote_ms<=floor(extract(epoch FROM received)*1000)
+        THEN RETURN remote_ms; END IF;
+    RETURN fallback;
+END
+$$;
+REVOKE ALL ON FUNCTION fedis.profile_millis(text,bigint,timestamptz) FROM PUBLIC;
+
+-- Specialize only the outbox receipt in the existing Note importer.
+-- Do not duplicate its replay, visibility or ID collision handling.
+DO $$
+DECLARE
+    definition text := pg_get_functiondef('fedis.import_create(bigint)'::regprocedure);
+    marker constant text := 'milliseconds := floor(extract(epoch FROM published)*1000);';
+BEGIN
+    IF strpos(definition,marker)=0 THEN RAISE EXCEPTION 'unknown Note importer'; END IF;
+    EXECUTE replace(definition,marker,marker || $patch$
+        IF receipt.key_id='outbox' THEN
+            milliseconds := fedis.profile_millis(note_uri,milliseconds,receipt.received_at);
+        END IF;$patch$);
+END
+$$;
+
+-- A history request must start at a readable status of this account.
+-- The client supplies only a local key. Never sign a URL supplied by a
+-- client or follow a pagination link from a peer.
+CREATE TABLE fedis.profile_history (
+    subject bigint REFERENCES fedis.remote_actors,
+    anchor bigint NOT NULL,
+    originals boolean NOT NULL,
+    expires timestamptz NOT NULL,
+    PRIMARY KEY(subject,anchor,originals)
+);
+REVOKE ALL ON fedis.profile_history FROM PUBLIC,fedis_runtime,fedis_operator;
+
+CREATE FUNCTION fedis.claim_history(target bigint, digest bytea, before_id bigint, notes_only boolean)
+RETURNS TABLE(actor text, object_uri text)
+LANGUAGE plpgsql STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+SET lock_timeout='500ms' AS $$
+BEGIN
+    IF NOT fedis.profile_visible(target,digest) THEN RETURN; END IF;
+    SELECT i.actor_uri INTO actor FROM fedis.account_ids i JOIN fedis.remote_actors r ON r.account_id=i.id
+        WHERE i.id=target AND r.handle IS NOT NULL;
+    IF NOT FOUND THEN RETURN; END IF;
+    IF before_id<>0 THEN
+        SELECT p.object_uri INTO object_uri FROM fedis.posts p
+        JOIN fedis.status_batch(ARRAY[before_id],digest,'read:statuses') v ON v.post_id=p.id
+        WHERE p.id=before_id AND p.author_id=target AND p.audience='public' AND p.deleted_at IS NULL;
+        IF NOT FOUND THEN RETURN; END IF;
+    END IF;
+    DELETE FROM fedis.profile_history h WHERE h.subject=target AND h.expires<=now();
+    IF notes_only AND EXISTS (SELECT FROM fedis.profile_history h
+        WHERE h.subject=target AND h.anchor=before_id AND NOT h.originals)
+        THEN RETURN; END IF;
+    INSERT INTO fedis.profile_history VALUES(target,before_id,notes_only,now()+interval '2 minutes')
+        ON CONFLICT DO NOTHING;
+    IF FOUND THEN RETURN NEXT; END IF;
+END
+$$;
+REVOKE ALL ON FUNCTION fedis.claim_history(bigint,bytea,bigint,boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION fedis.claim_history(bigint,bytea,bigint,boolean) TO fedis_runtime;
+
+-- Public profile history has an authenticated reader instead of an inbox
+-- recipient. Preserve the Announce identity used by record_reaction and
+-- Undo. Only an independently fetched Create can supply a missing original.
+CREATE FUNCTION fedis.profile_announce(target bigint, digest bytea, actor text, payload text, source text)
+RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+SET lock_timeout='500ms' AS $$
+DECLARE
+    doc jsonb;
+    activity text;
+    uri text;
+    original fedis.posts;
+    owner_id bigint;
+    stamp timestamptz;
+    candidate bigint;
+    milliseconds bigint;
+    fetched jsonb;
+    everyone constant text := 'https://www.w3.org/ns/activitystreams#Public';
+BEGIN
+    PERFORM pg_advisory_xact_lock_shared(1178944585,100);
+    IF digest IS NULL OR NOT fedis.profile_visible(target,digest)
+        OR octet_length(payload)>131072 OR octet_length(source)>131072
+        OR NOT EXISTS (SELECT FROM fedis.remote_actors r JOIN fedis.account_ids i ON i.id=r.account_id
+            WHERE i.id=target AND i.actor_uri=actor AND r.handle IS NOT NULL)
+        THEN RETURN NULL; END IF;
+    doc := payload::jsonb;
+    activity := doc->>'id';
+    uri := doc->>'object';
+    IF (doc->>'type'='Announce' AND doc->>'actor'=actor AND jsonb_typeof(doc->'object')='string'
+        AND octet_length(uri) BETWEEN 1 AND 2048 AND octet_length(activity) BETWEEN 1 AND 2048
+        AND starts_with(activity,actor||'/statuses/') AND activity<>uri
+        AND everyone=ANY(fedis.addresses(doc->'to')) AND fedis.addresses(doc->'cc') IS NOT NULL)
+        IS NOT TRUE OR doc ?| ARRAY['bto','bcc'] THEN RETURN NULL; END IF;
+    stamp := fedis.note_time(doc->>'published');
+    IF stamp IS NULL OR stamp<timestamptz 'epoch' + interval '1 millisecond'
+        OR stamp>clock_timestamp()+interval '5 minutes' THEN RETURN NULL; END IF;
+    PERFORM pg_advisory_xact_lock(hashtextextended(activity,47));
+    IF EXISTS (SELECT FROM fedis.posts p WHERE p.object_uri=activity AND p.author_id=target
+               AND p.deleted_at IS NULL AND p.boost_of_id IS NOT NULL) THEN RETURN 'stored'; END IF;
+    IF EXISTS (SELECT FROM fedis.incoming_activities a WHERE a.uri=activity)
+        OR EXISTS (SELECT FROM fedis.incoming_notes n WHERE n.uri=activity)
+        OR EXISTS (SELECT FROM fedis.posts p WHERE p.object_uri=activity)
+        OR EXISTS (SELECT FROM fedis.deleted_notes d WHERE d.author=target AND d.uri=activity)
+        OR EXISTS (SELECT FROM fedis.early_reaction_undos u WHERE u.actor=$1 AND u.uri=activity
+                   AND (u.kind IS NULL OR (u.kind='Announce' AND u.target=doc->>'object')))
+        THEN RETURN NULL; END IF;
+    SELECT * INTO original FROM fedis.posts p WHERE p.object_uri=uri FOR SHARE;
+    IF NOT FOUND THEN
+        IF source IS NULL THEN RETURN 'fetch'; END IF;
+        fetched := source::jsonb;
+        IF fetched#>>'{object,id}' IS DISTINCT FROM uri OR fetched->>'id' IS DISTINCT FROM uri||'/activity'
+            THEN RETURN NULL; END IF;
+        SELECT i.id INTO owner_id FROM fedis.account_ids i JOIN fedis.remote_actors r ON r.account_id=i.id
+        WHERE i.actor_uri=fetched->>'actor' AND r.handle IS NOT NULL;
+        IF NOT FOUND OR NOT fedis.profile_visible(owner_id,digest)
+            OR EXISTS (SELECT FROM fedis.local_blocks WHERE (blocker,blocked)
+                IN ((target,owner_id),(owner_id,target))) THEN RETURN NULL; END IF;
+        PERFORM fedis.profile_create(owner_id,digest,fetched->>'actor',source);
+        SELECT * INTO original FROM fedis.posts p WHERE p.object_uri=uri FOR SHARE;
+        IF NOT FOUND THEN RETURN NULL; END IF;
+    END IF;
+    IF original.deleted_at IS NOT NULL OR original.boost_of_id IS NOT NULL OR original.audience<>'public'
+       OR NOT fedis.profile_visible(original.author_id,digest)
+       OR EXISTS (SELECT FROM fedis.local_blocks WHERE (blocker,blocked)
+               IN ((target,original.author_id),(original.author_id,target)))
+       THEN RETURN NULL; END IF;
+    INSERT INTO fedis.incoming_activities VALUES(activity,NULL,sha256(convert_to(doc::text,'UTF8')))
+        ON CONFLICT DO NOTHING;
+    IF NOT FOUND THEN RETURN NULL; END IF;
+    milliseconds := fedis.profile_millis(activity,floor(extract(epoch FROM stamp)*1000)::bigint,clock_timestamp());
+    FOR attempt IN 1..16 LOOP
+        candidate := (milliseconds << 16)
+                     | (nextval('fedis.status_suffix') & 65535);
+        INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
+                                content_html,audience,boost_of_id)
+        VALUES(candidate,target,activity,activity,stamp,clock_timestamp(),'','public',original.id)
+        ON CONFLICT DO NOTHING;
+        IF FOUND THEN
+            DELETE FROM fedis.jobs WHERE kind='remote_alert' AND work_id=candidate;
+            DELETE FROM fedis.live_changes WHERE post_id=candidate AND event='create';
+            RETURN 'stored';
+        END IF;
+        IF EXISTS (SELECT FROM fedis.posts WHERE author_id=target AND boost_of_id=original.id
+                   AND deleted_at IS NULL) THEN RETURN NULL; END IF;
+    END LOOP;
+    RAISE EXCEPTION 'profile Announce ID exhaustion';
+END
+$$;
+REVOKE ALL ON FUNCTION fedis.profile_announce(bigint,bytea,text,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION fedis.profile_announce(bigint,bytea,text,text,text) TO fedis_runtime;
