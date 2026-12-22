@@ -126,7 +126,30 @@ imports of one URI returned one local ID and exactly one `created = true`.
 Compare late imports and timestamp edge cases against a running Mastodon
 instance before claiming compatibility.
 
-## Open implementation questions
+## Status reservations
 
-- Should status writers also limit numeric collisions to 16 attempts?
-- How should Fedis prevent reuse of deleted status IDs during historical imports?
+For M4 the [post row](posts.md#local-text-posts-in-m4) itself reserves the
+primary key and the unique, case-sensitive full object URI permanently.
+Keep both constraints unconditional across deletion. Use a separate status
+sequence and try at most 16 candidates at the same accepted millisecond.
+Retry only a numeric primary key collision, rolling back the attempt and
+rebuilding the local URI for the next candidate. Even if both keys collide,
+a new local publish must never return the existing post as a successful
+creation. Check the numeric reservation first when classifying a conflict.
+Roll back the publish on exhaustion or any other error and distinguish
+exhaustion from database failure.
+
+### Worked allocation
+
+At 2026-01-01T00:00:00Z (1767225600000 ms), suffix 1 gives Alice's
+`115816896921600001`. If the low bits wrap to 1 for another publish
+at that millisecond, suffix 2 on retry gives `115816896921600002`.
+The same retry applies after Alice deletes her post.
+
+As a design check for future imports, a note received the next day but
+published at 2025-01-01T00:00:00Z (1735689600000 ms) with suffix 1 gets
+`113750153625600001`. It sorts below both posts even if its URI is
+`https://peer.example/notes/115816896921600001`. Keep that URI fixed
+across numeric retries. A repeat of the verified URI finds its reservation,
+including any deletion marker. Neither a matching tail nor a URI lookup
+grants permission to update or revive a post.
