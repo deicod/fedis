@@ -387,9 +387,10 @@ generation, callback, display flag, scopes, state and decoded challenge.
 A session holds up to 16 live requests, each lasting five minutes. Requests
 follow cookie rotation and disappear on logout.
 
-Open `GET /oauth/consent/{handle}` in the same session. If prompted,
-complete login using the existing authentication endpoints in this browser,
-then reload the form. For `prompt=login` or `force_login=true` (also `1`),
+Open `GET /oauth/consent/{handle}` in the same session. The sign-in page
+uses the existing passkey ceremony and reloads the interaction after
+session rotation. The consent and code pages exclude scripts.
+For `prompt=login` or `force_login=true` (also `1`),
 login must follow request creation. The selector shows the app, callback,
 scopes and live profiles, 100 per page. Submit one form to the same URL
 with the session CSRF proof, same-origin Origin and `decision=deny` or
@@ -408,6 +409,12 @@ Authenticate with HTTP Basic or form fields `client_id` and `client_secret`.
 Include `code_verifier` exactly when the request used S256. Any supplied
 `scope` leaves the approved scopes unchanged.
 
+Android sends a JSON object with the same grant type, code, redirect URI,
+client ID, client secret and mandatory verifier. JSON revocation takes
+`client_id`, `client_secret` and `token`. Both shapes reject extra or
+duplicate fields and a simultaneous Authorization header. Form and JSON
+requests share the same secret check and grant transactions.
+
 `fedis.exchange_code` consumes the code and stores a fresh bearer digest in
 `fedis.user_tokens` with the membership, application generation and approved
 scopes. The row retains the code digest, callback and challenge so a verified
@@ -419,8 +426,11 @@ An invalid or reused code returns `invalid_grant`.
 Send one bearer in the Authorization header. Both token kinds identify
 the app at `GET /api/v1/apps/verify_credentials`. Account verification
 accepts user tokens with `profile`, `read` or `read:accounts` and returns
-`id`, `username`, `acct`, `uri` and `url`. This is the identity subset of
-a credential account. GET and POST at `/oauth/userinfo` require `profile`
+`id`, `username`, `acct`, `uri` and `url`. Migration 105 adds
+`fedis.verify_account` for the display name, escaped note, profile image
+fields, creation time from the account ID and source fields. It uses
+`verify_token` in the same snapshot. Image URLs are empty until available.
+GET and POST at `/oauth/userinfo` require `profile`
 and return `iss`, `sub`, `preferred_username` and `profile`.
 
 The token selects the membership regardless of the browser cookie.
@@ -438,8 +448,12 @@ and 1–16 exact `redirect_uris` as a JSON array, repeated form
 `redirect_uris[]` fields or one newline-separated string. Each URI is
 limited to 2048 bytes. Use HTTPS, HTTP on literal `127.0.0.1` or `[::1]`,
 a reverse-domain scheme such as `org.example.app:/callback`, or the OOB
-value above. Fragments and user information are rejected. The optional
-`website` accepts HTTP or HTTPS.
+value above. The only private scheme with an authority accepted for
+Android is the literal `org.joinmastodon.android-auth://callback`. It
+requires S256 even if an operator has enrolled the client. The callback
+is compared byte for byte at authorization and exchange. It does not
+identify a trusted application. Fragments and user information are rejected.
+The optional `website` accepts HTTP or HTTPS.
 
 The space-separated scope list accepts `read` (the default), `read:accounts`, `read:statuses`,
 `write`, `write:statuses`, `write:follows`, `write:blocks`, `follow`, `push` and `profile`. Registration records requested
@@ -559,7 +573,7 @@ would suffice.
 
 | Client source inspected | Consequence of requiring PKCE |
 | --- | --- |
-| [Mastodon for Android](https://github.com/mastodon/mastodon-android/blob/4f503d66bb5a67cd34895325ca41b5e5c6eb03dd/mastodon/src/main/java/org/joinmastodon/android/api/session/AccountSessionManager.java#L281-L291) | Sends S256 when the [advertised Mastodon API version is at least 3](https://github.com/mastodon/mastodon-android/blob/4f503d66bb5a67cd34895325ca41b5e5c6eb03dd/mastodon/src/main/java/org/joinmastodon/android/model/Instance.java#L84-L106). Test below and above this boundary. Advertise only verified capabilities. |
+| [Mastodon for Android](https://github.com/mastodon/mastodon-android/blob/4f503d66bb5a67cd34895325ca41b5e5c6eb03dd/mastodon/src/main/java/org/joinmastodon/android/api/session/AccountSessionManager.java#L281-L291) | Sends S256 when the [advertised Mastodon API version is at least 3](https://github.com/mastodon/mastodon-android/blob/4f503d66bb5a67cd34895325ca41b5e5c6eb03dd/mastodon/src/main/java/org/joinmastodon/android/model/Instance.java#L84-L106). Fedis returns 3 for this client during [instance discovery](compatibility.md#c01-partial-comparison). |
 | [Mastodon for iOS](https://github.com/mastodon/mastodon-ios/blob/6891b7dfeced1dfca5161ed918dd48210a059dc4/MastodonSDK/Sources/MastodonSDK/API/Mastodon+API+OAuth.swift#L160-L239) | The inspected authorization request omits PKCE. Fedis will reject it before issuing a code. |
 
 These are source snapshots. Verify the behavior with released apps and

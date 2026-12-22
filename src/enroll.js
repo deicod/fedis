@@ -25,10 +25,11 @@ async function post(body, path = "/passkeys") {
 }
 
 function action(id, failure, run) {
+  if (!field(id)) return;
   field(id).onclick = async () => {
     const buttons = document.querySelectorAll("button");
     buttons.forEach(button => button.disabled = true);
-    field("result").textContent = "";
+    if (field("result")) field("result").textContent = "";
     statusLine.textContent = "Working…";
     try {
       await run();
@@ -67,6 +68,10 @@ action("login", "Sign-in failed. Try again with your registered passkey.", async
     publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(publicKey),
   });
   await post({action: "finish", credential: credential.toJSON()});
+  if (field("consent-login")) {
+    location.reload();
+    return;
+  }
   field("setup").hidden = field("login").hidden = true;
   field("logout").hidden = field("audit").hidden = false;
   statusLine.textContent = "Signed in. Staff access requires a recent login.";

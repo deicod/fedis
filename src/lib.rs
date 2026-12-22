@@ -42,7 +42,8 @@ mod webfinger;
 use axum::{
     Json,
     extract::State,
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
     routing::get,
 };
 use serde_json::{Value, json};
@@ -104,20 +105,40 @@ async fn discovery_ready(instance: &Instance) -> Result<(), (StatusCode, Json<Va
 async fn discovery(
     State(instance): State<Instance>,
     #[cfg(unix)] axum::Extension(service): axum::Extension<uploads::Service>,
-) -> Discovery {
+    headers: HeaderMap,
+) -> Result<Response, (StatusCode, Json<Value>)> {
     discovery_ready(&instance).await?;
     let configuration = json!({"urls":{"streaming":format!("wss://{}",instance.domain)}});
     #[cfg(unix)]
     let configuration = service.configuration(configuration);
-    Ok(Json(json!({
-        "domain": instance.domain,
-        "title": instance.domain,
-        "description": "",
-        "version": VERSION,
-        "registrations": {"enabled": false, "oauth": false},
-        "configuration":configuration,
-        "api_versions": {}
-    })))
+    // Android gates S256 on level 3. This is a response format hint only,
+    // never a client identity or an exception to OAuth validation.
+    let android = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("MastodonAndroid/"))
+        .is_some_and(|version| !version.is_empty());
+    let versions = if android {
+        json!({"mastodon":3})
+    } else {
+        json!({})
+    };
+    Ok((
+        [
+            (header::VARY, "User-Agent"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Json(json!({
+            "domain": instance.domain,
+            "title": instance.domain,
+            "description": "",
+            "version": VERSION,
+            "registrations": {"enabled": false, "oauth": false},
+            "configuration":configuration,
+            "api_versions": versions
+        })),
+    )
+        .into_response())
 }
 
 async fn oauth_metadata(State(instance): State<Instance>) -> Discovery {

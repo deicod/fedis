@@ -42,17 +42,86 @@ const SCOPE: &str = "invalid_scope";
 const GRANT: &str = "invalid_grant";
 const SERVER: &str = "server_error";
 
+fn check_client(id: &str, secret: &str) -> Result<(), &'static str> {
+    if [id, secret]
+        .iter()
+        .any(|s| s.len() != 64 || !s.bytes().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Err(CLIENT);
+    }
+    Ok(())
+}
+
+// The Android app posts JSON for code exchange and revocation. Keep these
+// shapes strict so duplicate fields and mixed authentication fail closed.
+fn parse_json(endpoint: Endpoint, body: &[u8]) -> Result<Request, &'static str> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Exchange {
+        grant_type: String,
+        client_id: String,
+        client_secret: String,
+        redirect_uri: String,
+        code: String,
+        code_verifier: String,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Revoke {
+        client_id: String,
+        client_secret: String,
+        token: String,
+    }
+    // Serde also accepts positional arrays for structs.
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return Err(INVALID);
+    }
+    let (id, secret, action) = match endpoint {
+        Endpoint::Issue => {
+            let input: Exchange = serde_json::from_slice(body).map_err(|_| INVALID)?;
+            if input.grant_type != "authorization_code" || input.code.is_empty() {
+                return Err(INVALID);
+            }
+            (
+                input.client_id,
+                input.client_secret,
+                Action::Exchange {
+                    code: input.code,
+                    callback: input.redirect_uri,
+                    verifier: Some(input.code_verifier),
+                },
+            )
+        }
+        Endpoint::Revoke => {
+            let input: Revoke = serde_json::from_slice(body).map_err(|_| INVALID)?;
+            if input.token.is_empty() {
+                return Err(INVALID);
+            }
+            (
+                input.client_id,
+                input.client_secret,
+                Action::Revoke(input.token),
+            )
+        }
+    };
+    check_client(&id, &secret)?;
+    Ok(Request { id, secret, action })
+}
+
 fn parse(endpoint: Endpoint, headers: &HeaderMap, body: &[u8]) -> Result<Request, &'static str> {
     let mut media = headers.get_all(header::CONTENT_TYPE).iter();
     let content_type = media.next().and_then(|v| v.to_str().ok()).ok_or(INVALID)?;
-    if media.next().is_some()
-        || !content_type
-            .split(';')
-            .next()
-            .unwrap()
-            .trim()
-            .eq_ignore_ascii_case("application/x-www-form-urlencoded")
-    {
+    if media.next().is_some() {
+        return Err(INVALID);
+    }
+    let kind = content_type.split(';').next().unwrap().trim();
+    if kind.eq_ignore_ascii_case("application/json") {
+        if headers.contains_key(header::AUTHORIZATION) {
+            return Err(INVALID);
+        }
+        return parse_json(endpoint, body);
+    }
+    if !kind.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
         return Err(INVALID);
     }
     let mut grant = None;
@@ -117,12 +186,7 @@ fn parse(endpoint: Endpoint, headers: &HeaderMap, body: &[u8]) -> Result<Request
     } else {
         (id.ok_or(CLIENT)?, secret.ok_or(CLIENT)?)
     };
-    if [&id, &secret]
-        .iter()
-        .any(|s| s.len() != 64 || !s.bytes().all(|c| c.is_ascii_hexdigit()))
-    {
-        return Err(CLIENT);
-    }
+    check_client(&id, &secret)?;
     let action = match endpoint {
         Endpoint::Issue if grant.as_deref() == Some("authorization_code") => Action::Exchange {
             code: code.ok_or(INVALID)?,
@@ -268,4 +332,50 @@ async fn handle(
         .headers_mut()
         .insert(header::PRAGMA, header::HeaderValue::from_static("no-cache"));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_requires_unambiguous_code_exchange_credentials() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            "application/json; charset=utf-8".parse().unwrap(),
+        );
+        let client = "a".repeat(64);
+        let secret = "b".repeat(64);
+        let verifier = "c".repeat(43);
+        let body = json!({
+            "grant_type":"authorization_code","client_id":client,"client_secret":secret,
+            "redirect_uri":registration::ANDROID_CALLBACK,"code":"code","code_verifier":verifier,
+        })
+        .to_string();
+        let request = parse(Endpoint::Issue, &headers, body.as_bytes()).unwrap();
+        assert!(matches!(request.action, Action::Exchange { verifier:Some(v), .. } if v==verifier));
+        for invalid in [
+            body.replacen('{', r#"{"code":"shadow","#, 1),
+            body.replace("authorization_code", "client_credentials"),
+            body.replace("code_verifier", "scope"),
+            json!([
+                "authorization_code",
+                client,
+                secret,
+                registration::ANDROID_CALLBACK,
+                "code",
+                verifier
+            ])
+            .to_string(),
+        ] {
+            assert!(parse(Endpoint::Issue, &headers, invalid.as_bytes()).is_err());
+        }
+        assert!(parse(Endpoint::Revoke, &headers, body.as_bytes()).is_err());
+        headers.insert(header::AUTHORIZATION, "Basic YTpi".parse().unwrap());
+        assert!(parse(Endpoint::Issue, &headers, body.as_bytes()).is_err());
+        headers.remove(header::AUTHORIZATION);
+        headers.append(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        assert!(parse(Endpoint::Issue, &headers, body.as_bytes()).is_err());
+    }
 }

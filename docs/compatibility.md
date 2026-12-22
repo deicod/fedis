@@ -21,7 +21,7 @@ Bob's request is pending.
 
 | Case | Action | Observed on Mastodon v5.0.4 | Fedis |
 | --- | --- | --- | --- |
-| C01 | Read [instance information](https://docs.joinmastodon.org/methods/instance/) and [OAuth metadata](https://docs.joinmastodon.org/methods/oauth/#authorization-server-metadata) | Both return JSON and `200`. The instance reports API level `12`. OAuth advertises app registration and `S256`. | [Partial](#c01-partial-comparison). Both return 200. No verified API level. |
+| C01 | Read [instance information](https://docs.joinmastodon.org/methods/instance/) and [OAuth metadata](https://docs.joinmastodon.org/methods/oauth/#authorization-server-metadata) | Both return JSON and `200`. The instance reports API level `12`. OAuth advertises app registration and `S256`. | [Partial](#c01-partial-comparison). Both return 200. Android receives level 3 for S256. |
 | C02 | [Register an app](https://docs.joinmastodon.org/methods/apps/#create) and request a `read` token with `client_credentials` | App verification returns `200` and the same app ID without client credentials. Account verification returns `422`. | Intentional enrollment difference. [Verification](#c02-app-verification) matches statuses and credential omissions but lacks three metadata fields. |
 | C03 | [Revoke](https://docs.joinmastodon.org/methods/oauth/#revoke) the app token twice | Each revocation returns `200` and `{}`. App verification returns `401` after each attempt. | Matched after enrollment. |
 | C04 | Resolve Alice with [WebFinger](https://docs.joinmastodon.org/spec/webfinger/) and fetch the advertised actor without a signature | WebFinger returns `200` in both runs. With `AUTHORIZED_FETCH=actors` the actor request returns `401`. With `none` it returns `200`, the same actor URI and `manuallyApprovesFollowers=true`. | Matched [local HTTP results](#c04-actor-fetch) for discovery and both actor fetch modes. [Both peer directions](#m5-21-live-peer-exchange) matched in actors mode. |
@@ -129,12 +129,24 @@ In a JVM test with Gson and Android stubs, [Mastodon for Android at
 `4f503d6`](https://github.com/mastodon/mastodon-android/blob/4f503d66bb5a67cd34895325ca41b5e5c6eb03dd/mastodon/src/main/java/org/joinmastodon/android/model/Instance.java#L24-L28)
 rejected the missing field and accepted the updated loopback response.
 
-Sign-in remains blocked. On loopback, app registration returned 422 for
-[Android's callback](https://github.com/mastodon/mastodon-android/blob/4f503d66bb5a67cd34895325ca41b5e5c6eb03dd/mastodon/src/main/java/org/joinmastodon/android/api/session/AccountSessionManager.java#L92-L93)
-`org.joinmastodon.android-auth://callback`. With a single slash, registration
-succeeded but authorization returned 400 without PKCE and 200 with S256.
-[Android skips PKCE](authentication.md#client-compatibility) at the current
-advertised API level.
+For the [Android user agent](https://github.com/mastodon/mastodon-android/blob/4f503d66bb5a67cd34895325ca41b5e5c6eb03dd/mastodon/src/main/java/org/joinmastodon/android/api/MastodonAPIController.java#L102)
+`MastodonAndroid/<version>`, discovery returns `api_versions.mastodon = 3`
+to enable [S256](authentication.md#client-compatibility). The app also uses
+v2 grouped notifications and unread counts at this level. Other clients
+still receive `api_versions: {}` because level 3 also covers
+[attribution domains](https://github.com/mastodon/mastodon/commit/a3baae0b99),
+which Fedis has not implemented. Responses vary by User-Agent and disable
+caching. No authorization decision depends on that header.
+
+Run `uv run --with playwright tests/admin.py IMAGE` with the local image,
+Chromium and Docker. The test replays the Android requests through app
+registration, a virtual passkey in Chromium, explicit profile consent,
+the exact app redirect, JSON exchange, account lookup and revocation.
+It checks missing and wrong PKCE proofs, plain challenges and changed
+callbacks. In a separate JVM check, the pinned Android models accepted
+the discovery, app, token and account responses and selected PKCE.
+The browser test captures the redirect before launching an external
+application. Physical device handoff remains untested.
 
 Remaining differences against the v5.0.4 serializers keep C01 partial.
 
@@ -142,8 +154,7 @@ Remaining differences against the v5.0.4 serializers keep C01 partial.
   lacks `source_url`, `usage`, `thumbnail`, `icon`, `languages`,
   `wrapstodon`, `contact` and `rules` in Fedis. Registration is closed and
   `registrations.oauth` is false. Fedis omits `approval_required`,
-  `reason_required`, `message`, `min_age` and `url`. No `api_versions.mastodon`
-  is verified. [`configuration.urls.streaming`](streaming.md#server-sent-events-in-m6-12)
+  `reason_required`, `message`, `min_age` and `url`. [`configuration.urls.streaming`](streaming.md#server-sent-events-in-m6-12)
   is present. Configured upload storage also enables
   [`configuration.media_attachments`](media.md#audio-processing).
   Fedis omits other URLs, `vapid`, `accounts`,
@@ -289,9 +300,11 @@ Fedis returned 303 and Mastodon 302 to the callback, preserving state.
 | Repeat a successful exchange verbatim before revocation, then retry lookup with original token | 400 `invalid_grant`, lookup still 200 | 400 `invalid_grant`, lookup 401. Fedis revokes the grant on verified replay. |
 | Omit both challenge parameters and the verifier | Approval, exchange, lookup and revocation worked as with S256 | Intentional rejection at authorization, 400 `invalid_request` without consent or callback |
 
-The missing account fields are a compatibility gap. Fedis returned only
+In that run Fedis returned only
 `id`, `username`, `acct`, `uri` and `url`. Mastodon also included fields
-such as `display_name`, `avatar`, `source` and `roles`. The 401 after
+such as `display_name`, `avatar`, `source` and `roles`. The current
+[credential account](authentication.md#authorized-identity) adds the first
+three and still omits roles. The 401 after
 revocation also differed in wording (`invalid_token` on Fedis and
 `The access token was revoked` on Mastodon).
 
@@ -568,7 +581,7 @@ starts independently, even when registration fails.
 | --- | --- | --- |
 | Mastodon web v5.0.4 | Its [web route](https://github.com/mastodon/mastodon/blob/v5.0.4/app/javascript/mastodon/actions/push_notifications/registerer.js#L24-L34) returned 404. | The pinned worker requested detail with `Bearer undefined`. With a simulated 401 it displayed the generic title, body and icon, offered no quick actions and asked to open `/notifications` on tap. Navigation alone grants no inbox access. |
 | iOS `6891b7d` | [Standard subscription](https://github.com/mastodon/mastodon-ios/blob/6891b7dfeced1dfca5161ed918dd48210a059dc4/MastodonSDK/Sources/MastodonSDK/API/Mastodon+API+Push.swift#L157-L195) with `data.policy=followed` returned 200 and retained the policy. | The required string `access_token` is absent. The extension would return original content before replacing text, setting the badge or attaching plaintext. No decoded tap or action tested. |
-| Android `4f503d6` | [Standard mode requires API level 4](https://github.com/mastodon/mastodon-android/blob/4f503d66bb5a67cd34895325ca41b5e5c6eb03dd/mastodon/src/main/java/org/joinmastodon/android/api/PushSubscriptionManager.java#L221-L227). Fedis advertises no Mastodon level. The resulting `standard=false` request returned 422. | The model accepts this mention without a token. The receiver uses local account authorization for detail. Generic text remains in both branches. A successful lookup adds the notification to the account tap intent, enables favourite and, on Android N+, reply. Direct posts have no usable boost intent. Failed lookup leaves an account intent without the item or actions. |
+| Android `4f503d6` | [Standard mode requires API level 4](https://github.com/mastodon/mastodon-android/blob/4f503d66bb5a67cd34895325ca41b5e5c6eb03dd/mastodon/src/main/java/org/joinmastodon/android/api/PushSubscriptionManager.java#L221-L227). The original fixture omitted the API level. Level 3 also falls below this threshold. The resulting `standard=false` request returned 422. | The model accepts this mention without a token. The receiver uses local account authorization for detail. Generic text remains in both branches. A successful lookup adds the notification to the account tap intent, enables favourite and, on Android N+, reply. Direct posts have no usable boost intent. Failed lookup leaves an account intent without the item or actions. |
 
 **Android policy mismatch.** Forcing `standard=true` in the
 [Android request layout](https://github.com/mastodon/mastodon-android/blob/4f503d66bb5a67cd34895325ca41b5e5c6eb03dd/mastodon/src/main/java/org/joinmastodon/android/api/requests/notifications/RegisterForPushNotifications.java)
