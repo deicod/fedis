@@ -795,3 +795,102 @@ async fn mastodon_signatures() {
 
 #[cfg(unix)]
 mod incoming;
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn signed_delivery() -> Result<(), sqlx::Error> {
+    let _guard = TEST_SIGNER.lock().await;
+    let (cluster, mut admin, _) = local_database().await;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(cluster.primary().username("fedis_runtime"))
+        .await?;
+    let fixture = Fixture::start().await;
+    sqlx::raw_sql(
+        "INSERT INTO fedis.account_ids VALUES
+            (70000,'https://local.test/users/alice'), (70001,'https://peer.test/bob');
+         INSERT INTO fedis.accounts(id,kind,username) VALUES
+            (70000,'local','alice'), (70001,'remote','bob');
+         INSERT INTO fedis.users(email,state) VALUES ('alice@local.test','active');
+         INSERT INTO fedis.account_memberships(account_id,user_id,role)
+            SELECT 70000,id,'manager' FROM fedis.users;
+         INSERT INTO fedis.remote_actors(account_id,key_id,public_pem,inbox,shared_inbox)
+            VALUES(70001,'key','pem','https://peer.test/bob/inbox','https://peer.test/stall');
+         INSERT INTO fedis.local_follows(follower,followed,active) VALUES(70001,70000,true);",
+    )
+    .execute(&mut admin)
+    .await?;
+    async fn publish(admin: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+        sqlx::raw_sql(
+        "SELECT fedis.record_post_event(fedis.insert_text_post(70000,100,'test','test','',false,
+            NULL,'followers','{}','{}'));
+         UPDATE fedis.outbound_creates SET payload=jsonb_build_object('id',uri,'type','Create',
+            'actor','https://local.test/users/alice','bcc','secret') WHERE payload IS NULL;"
+    ).execute(&mut *admin).await?;
+        sqlx::query(
+            "SELECT fedis.expand_create(job_id,generation) FROM fedis.claim_jobs('expand',1)",
+        )
+        .execute(admin)
+        .await?;
+        Ok(())
+    }
+    publish(&mut admin).await?;
+    let deliver = || deliver_one(&pool, "local.test", &fixture.transport, &[42; 32]);
+    // Lose the worker once the peer has recorded the POST.
+    tokio::select! {
+        result=deliver()=>panic!("unexpected completion {result:?}"),
+        _=fixture.log.stalled.notified()=>{
+            // A stalled peer must leave the sole runtime connection available.
+            let _db=timeout(Duration::from_secs(1), pool.acquire()).await.unwrap()?;
+        }
+    }
+    let old: (i64, i64) = sqlx::query_as(
+        "UPDATE fedis.jobs SET lease_until=clock_timestamp()-interval '1 second'
+        WHERE kind='deliver' RETURNING id,generation",
+    )
+    .fetch_one(&mut admin)
+    .await?;
+    fixture
+        .log
+        .documents
+        .lock()
+        .unwrap()
+        .insert("/stall".into(), ("application/json", serde_json::json!({})));
+    assert_eq!(deliver().await?, Some(true));
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT fedis.finish_delivery($1,$2,'temporary')")
+            .bind(old.0)
+            .bind(old.1)
+            .fetch_one(&pool)
+            .await?
+    );
+    let status: (String, i32) = sqlx::query_as("SELECT outcome,attempts FROM fedis.deliveries")
+        .fetch_one(&mut admin)
+        .await?;
+    assert_eq!(status, ("sent".into(), 2));
+    {
+        let requests = fixture.log.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].body(), requests[1].body());
+        let doc: serde_json::Value = serde_json::from_slice(requests[0].body()).unwrap();
+        assert!(doc["id"].as_str().unwrap().ends_with("/activity"));
+        assert!(doc.get("bcc").is_none());
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.headers().contains_key("signature"))
+        );
+    }
+    for change in [
+        "UPDATE fedis.posts SET version=2 WHERE version=1",
+        "UPDATE fedis.remote_actors SET shared_inbox='https://peer.test/changed'",
+        "UPDATE fedis.local_follows SET active=false",
+    ] {
+        publish(&mut admin).await?;
+        sqlx::query(change).execute(&mut admin).await?;
+        assert_eq!(deliver().await?, Some(true));
+        assert_eq!(fixture.log.requests.lock().unwrap().len(), 2);
+    }
+    Ok(())
+}
