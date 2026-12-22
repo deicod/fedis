@@ -8,6 +8,8 @@ use std::{
     path::Path,
 };
 
+pub(crate) const UPLOAD_LIMIT: u64 = 8 * 1024 * 1024;
+
 #[derive(Clone, Copy)]
 pub enum Storage {
     Staging,
@@ -247,3 +249,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod images;

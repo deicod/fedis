@@ -85,6 +85,25 @@ unknown, keep any files whose reservation cannot be cancelled. Abandoned
 reservations expire after two minutes and are reclaimed on the next
 reservation. Orphan file reconciliation remains part of M7-18.
 
+### Still image processing
+
+On x86-64 Linux, call `media::images::normalize` with the trusted Fedis
+binary and one staged input. Each Fedis process admits two attempts at
+once. A fresh child with an empty environment installs a seccomp allowlist
+before reading stdin. It can read only the job pipe and write only the
+result pipe. It checks that opening a file and creating a socket both fail.
+There is no unsandboxed fallback. Limit each child to 256 MiB of address
+space, eight CPU seconds, twelve elapsed seconds and no temporary files.
+
+Accept a single still JPEG or PNG up to 8 MiB, 8,192 pixels per axis and
+4,194,304 pixels total. Apply EXIF orientation and encode only RGBA8 pixels
+as PNG. Preserve full dimensions after orientation and fit a preview within
+400 × 400 without enlarging. Decode the generated PNGs in isolation and
+compare pixels. The parent checks framing, dimensions and chunk types and
+requires successful exit before returning both files (17 MiB total including
+framing). Treat invalid input separately from capacity, sandbox and process
+failures. Storage, lease checks and publication follow in M7-12.
+
 ## Mastodon client contract
 
 Follow the [media API](https://docs.joinmastodon.org/methods/media/) and test

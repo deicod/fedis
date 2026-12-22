@@ -120,6 +120,10 @@ fn run() -> Result<(), &'static str> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--image-child")) {
+        return fedis::media::images::child();
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {

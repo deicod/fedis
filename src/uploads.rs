@@ -25,7 +25,7 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 
-const MAX: u64 = 8 * 1024 * 1024;
+const MAX: u64 = crate::media::UPLOAD_LIMIT;
 const WIRE_MAX: u64 = MAX + 65536;
 const INVALID: Status = Status::UNPROCESSABLE_ENTITY;
 const BUSY: Status = Status::SERVICE_UNAVAILABLE;
