@@ -5983,3 +5983,162 @@ async fn account_inbox() -> Result<(), sqlx::Error> {
     assert_eq!(alerts().fetch_all(&mut db).await?, [(id, "mention".into())]);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn notification_requests() -> Result<(), sqlx::Error> {
+    use sha2::{Digest, Sha256};
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, _server, mut db, [alice, bob, carol]) = local_accounts().await;
+    grant(&mut db, alice, 1, "write").await;
+    grant(&mut db, bob, 2, "write").await;
+    let key = |i: u8| Sha256::digest(format!("{i:064x}")).to_vec();
+    sqlx::query("WITH member AS (
+        INSERT INTO fedis.account_memberships(account_id,user_id,role)
+        SELECT $1,user_id,'editor' FROM fedis.account_memberships WHERE account_id=$2 RETURNING id)
+        INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
+        SELECT $3,$4,m.id,a.id,a.grant_generation,'https://a.test/end',ARRAY['read']
+        FROM member m CROSS JOIN fedis.oauth_applications a")
+        .bind(alice).bind(bob).bind(key(3)).bind(vec![3u8;32]).execute(&mut db).await?;
+    sqlx::query("UPDATE fedis.user_tokens SET scopes=ARRAY['read','write']")
+        .execute(&mut db)
+        .await?;
+    let policy = |i| {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT fedis.set_notification_policy($1,
+        '{\"filter_not_following\":true,\"for_bots\":\"drop\"}')->>'for_not_following'",
+        )
+        .bind(key(i))
+    };
+    assert_eq!(policy(3).fetch_one(&mut db).await?, None);
+    assert_eq!(
+        policy(1).fetch_one(&mut db).await?.as_deref(),
+        Some("filter")
+    );
+    sqlx::query("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
+            audience,source_text,content_html)
+            SELECT i,$1,'post'||i,'url',now(),now(),CASE WHEN i=80000 THEN 'public' ELSE 'direct' END,'word','word'
+            FROM generate_series(80000,80069) i").bind(carol).execute(&mut db).await?;
+    sqlx::query(
+        "INSERT INTO fedis.post_recipients(post_id,account_id,mentioned)
+            SELECT id,$1,true FROM fedis.posts UNION ALL SELECT id,$2,true FROM fedis.posts",
+    )
+    .bind(alice)
+    .bind(bob)
+    .execute(&mut db)
+    .await?;
+    let alert = |recipient, id: i64| {
+        sqlx::query("SELECT fedis.add_alert($1,$2,'mention',$3,$3)")
+            .bind(recipient)
+            .bind(carol)
+            .bind(id)
+    };
+    sqlx::query("UPDATE fedis.accounts SET bot=true WHERE id=$1")
+        .bind(carol)
+        .execute(&mut db)
+        .await?;
+    alert(alice, 80069).execute(&mut db).await?;
+    sqlx::query("UPDATE fedis.accounts SET bot=false WHERE id=$1")
+        .bind(carol)
+        .execute(&mut db)
+        .await?;
+    alert(alice, 80069).execute(&mut db).await?;
+    sqlx::query("SELECT fedis.add_alert($1,$2,'mention',i,i) FROM generate_series(80000,80065) i")
+        .bind(alice)
+        .bind(carol)
+        .execute(&mut db)
+        .await?;
+    alert(bob, 80001).execute(&mut db).await?;
+    let requests = |i| {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT sender,pending FROM fedis.notification_requests($1)",
+        )
+        .bind(key(i))
+    };
+    assert_eq!(requests(1).fetch_all(&mut db).await?, [(carol, 66)]);
+    assert_eq!(requests(3).fetch_all(&mut db).await?, [(carol, 1)]);
+    let decide = |i, accept: bool| {
+        sqlx::query_scalar::<_, bool>("SELECT fedis.decide_notification_request($1,$2,$3)")
+            .bind(key(i))
+            .bind(carol)
+            .bind(accept)
+    };
+    assert!(!decide(3, true).fetch_one(&mut db).await?);
+    // Management by itself cannot authorize changing hidden rows. Grant
+    // replacement is necessary because the override revokes previous tokens.
+    sqlx::query(
+        "INSERT INTO fedis.membership_permissions
+        SELECT id,'manage_notifications',true FROM fedis.account_memberships WHERE role='editor'",
+    )
+    .execute(&mut db)
+    .await?;
+    sqlx::query("INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
+        SELECT $1,$2,m.id,a.id,a.grant_generation,'https://a.test/end',ARRAY['read','write']
+        FROM fedis.account_memberships m CROSS JOIN fedis.oauth_applications a WHERE m.role='editor'")
+        .bind(key(4)).bind(vec![4u8;32]).execute(&mut db).await?;
+    assert_eq!(
+        policy(4).fetch_one(&mut db).await?.as_deref(),
+        Some("filter")
+    );
+    assert!(!decide(4, true).fetch_one(&mut db).await?);
+    assert!(decide(2, false).fetch_one(&mut db).await?);
+    alert(bob, 80002).execute(&mut db).await?;
+    assert_eq!(requests(2).fetch_all(&mut db).await?, [(carol, 1)]);
+    assert_eq!(requests(1).fetch_all(&mut db).await?, [(carol, 66)]);
+
+    let mut other =
+        <sqlx::PgConnection as sqlx::Connection>::connect_with(&cluster.primary()).await?;
+    let mut tx = sqlx::Connection::begin(&mut db).await?;
+    assert!(decide(1, true).fetch_one(&mut *tx).await?);
+    // Pause the leased merge so that a target can disappear after acceptance.
+    sqlx::query(
+        "UPDATE fedis.jobs SET run_at=now()+interval '1 day' WHERE kind='notification_decision'",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let arrival = alert(alice, 80066).execute(&mut other);
+    tokio::pin!(arrival);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut arrival)
+            .await
+            .is_err()
+    );
+    tx.commit().await?;
+    arrival.await?;
+    sqlx::query("DELETE FROM fedis.post_recipients WHERE account_id=$1 AND post_id=80005")
+        .bind(alice)
+        .execute(&mut db)
+        .await?;
+    sqlx::query("UPDATE fedis.jobs SET run_at=now() WHERE kind='notification_decision'")
+        .execute(&mut db)
+        .await?;
+    let start = Instant::now();
+    while sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT FROM fedis.notification_decisions WHERE completed_at IS NULL)",
+    )
+    .fetch_one(&mut db)
+    .await?
+    {
+        assert!(start.elapsed() < std::time::Duration::from_secs(15));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    alert(bob, 80001).execute(&mut db).await?;
+    assert_eq!(requests(2).fetch_all(&mut db).await?, [(carol, 1)]);
+    sqlx::query("INSERT INTO fedis.notification_mutes(recipient_id,sender_id) VALUES($1,$2)")
+        .bind(alice)
+        .bind(carol)
+        .execute(&mut db)
+        .await?;
+    alert(alice, 80067).execute(&mut db).await?;
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT count(*),count(*) FILTER(WHERE filtered),max(post_id)
+        FROM fedis.notifications WHERE recipient_id=$1"
+        )
+        .bind(alice)
+        .fetch_one(&mut db)
+        .await?,
+        (66, 0, 80066)
+    );
+    Ok(())
+}

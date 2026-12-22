@@ -115,6 +115,7 @@ async fn process_batch(
     let more: bool = sqlx::query_scalar(match kind {
         "notifications" | "mention" | "quote" | "remote_alert" | "favourite" | "follow"
         | "follow_request" => "SELECT fedis.notification_batch($1,$2)",
+        "notification_decision" => "SELECT fedis.apply_notification_decision($1,$2)",
         "expand" => "SELECT fedis.expand_create($1,$2)",
         "search" => "SELECT fedis.search_batch($1,$2)",
         "home" => "SELECT fedis.prepare_home($1,$2)",
@@ -233,6 +234,7 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
         "search",
         "worker_test",
         "notifications",
+        "notification_decision",
         "remote_alert",
         "mention",
         "quote",

@@ -59,7 +59,7 @@ Existing jobs without a snapshot can still deliver mentions. Deletion jobs
 remove rows in batches. The recipient account row serializes ID allocation.
 
 The inbox holds IDs and event metadata only. No device configuration is
-required. Account policies, membership checks at read time, grouping,
+required. Membership checks at read time, grouping,
 streaming and delivery are subsequent tasks. There is no historical
 backfill for events without pending work.
 
@@ -92,6 +92,31 @@ acceptance, allow future notifications from the sender and merge the pending
 rows in batches. Emit [`notifications_merged`](https://github.com/mastodon/mastodon/blob/v5.0.4/app/workers/unfilter_notifications_worker.rb#L35-L43)
 on completion, without replaying old pushes. Dismissal removes only the
 pending request and its filtered rows. Keep later arrivals outside that batch.
+
+### Request handling in M8-08
+
+Migration 0083 exposes SQL functions to the runtime. Pass a user token
+digest with `read` for `notification_requests` or `write` for
+`set_notification_policy` and `decide_notification_request`. Narrow
+notification scopes are checked too, pending their registration with the
+client API. Managers and owners have `manage_notifications` by default.
+A decision requires access to every pending item from that sender.
+
+Patch the six `for_*` fields with action strings or supply `filter_*`
+booleans. Sender age uses the local account ID timestamp (first observation
+for remote actors). Existing follows start the three-day window at upgrade.
+Bot and limited flags and sender and thread mutes have database inputs only.
+Mute a thread by its root post. Reply traversal follows up to 101 known
+ancestors. These rules cover the event types emitted by M8-07.
+
+Requests are derived from pending rows, grouped by sender, in pages of 64
+after a sender ID. The latest ID identifies a visible mention or quote.
+A decision records the highest pending ID under the inbox lock. Acceptance
+also supplies the ongoing sender exception. Leased jobs apply disjoint
+ID ranges in pages of 64, rechecking access and retaining suppression keys
+for retries. Completion records a timestamp and wakes listeners with an
+empty `notifications_merged` signal. M8-11 owns client stream delivery.
+Suppression keys and decision history currently have no expiry.
 
 ## Reading and grouping
 
