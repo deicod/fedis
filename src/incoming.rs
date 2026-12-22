@@ -41,7 +41,7 @@ struct Refresh {
     allow_rotation: bool,
 }
 
-struct Service {
+pub(crate) struct Service {
     pool: PgPool,
     domain: String,
     require_signature: bool,
@@ -51,7 +51,7 @@ struct Service {
     refreshes: Mutex<HashMap<String, Arc<AsyncMutex<Refresh>>>>,
 }
 
-pub(super) fn routes(pool: PgPool, domain: String) -> io::Result<Router> {
+pub(super) fn routes(pool: PgPool, domain: String) -> io::Result<(Router, Option<Arc<Service>>)> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
     let required = match env::var("FEDIS_AUTHORIZED_FETCH").as_deref() {
         Err(env::VarError::NotPresent) | Ok("actors") => true,
@@ -59,9 +59,9 @@ pub(super) fn routes(pool: PgPool, domain: String) -> io::Result<Router> {
         _ => return Err(invalid()),
     };
     let Some(key) = wrapping_key()? else {
-        return Ok(Router::new());
+        return Ok((Router::new(), None));
     };
-    Ok(router(
+    Ok(build(
         pool,
         domain,
         key,
@@ -82,6 +82,7 @@ pub(crate) fn wrapping_key() -> io::Result<Option<Zeroizing<[u8; 32]>>> {
     Ok(Some(key))
 }
 
+#[cfg(test)]
 pub(crate) fn router(
     pool: PgPool,
     domain: String,
@@ -89,6 +90,16 @@ pub(crate) fn router(
     require_signature: bool,
     transport: Transport,
 ) -> Router {
+    build(pool, domain, wrapping_key, require_signature, transport).0
+}
+
+fn build(
+    pool: PgPool,
+    domain: String,
+    wrapping_key: Zeroizing<[u8; 32]>,
+    require_signature: bool,
+    transport: Transport,
+) -> (Router, Option<Arc<Service>>) {
     let service = Arc::new(Service {
         pool,
         domain,
@@ -99,14 +110,15 @@ pub(crate) fn router(
         refreshes: Default::default(),
     });
     let actor = get(handle).head(|| async { StatusCode::METHOD_NOT_ALLOWED });
-    Router::new()
+    let router = Router::new()
         .route("/actor", actor.clone())
         .route("/users/{name}", actor.clone())
         .route("/users/{name}/statuses/{id}", actor)
         .route("/inbox", post(handle))
         .route("/actor/inbox", post(handle))
         .route("/users/{name}/inbox", post(handle))
-        .with_state(service)
+        .with_state(service.clone());
+    (router, Some(service))
 }
 
 async fn handle(State(service): State<Arc<Service>>, request: Request<Body>) -> Response {
@@ -122,6 +134,49 @@ async fn handle(State(service): State<Arc<Service>>, request: Request<Body>) -> 
 impl Service {
     async fn process(&self, request: Request<Body>) -> Result<Response, StatusCode> {
         let _slot = self.capacity.try_acquire().map_err(|_| BUSY)?;
+        let (request, proof) = self.verify(request).await?;
+        if let Some(proof) = &proof
+            && request.method() == Method::POST
+        {
+            return self.accept(&request, proof).await;
+        }
+        let uri = format!("https://{}{}", self.domain, request.uri().path());
+        if request.uri().path().contains("/statuses/") {
+            let note: Option<String> = sqlx::query_scalar("SELECT fedis.read_note($1,$2)")
+                .bind(uri)
+                .bind(proof.as_ref().map(|p| p.actor.as_str()))
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|_| BUSY)?;
+            return Ok((
+                [(header::CONTENT_TYPE, "application/activity+json")],
+                note.ok_or(StatusCode::NOT_FOUND)?,
+            )
+                .into_response());
+        }
+        let mut db = self.pool.acquire().await.map_err(|_| BUSY)?;
+        let doc = actors::document(&mut db, &uri, &self.wrapping_key)
+            .await
+            .map_err(|_| BUSY)?
+            .ok_or(StatusCode::NOT_FOUND)?;
+        Ok((
+            [(header::CONTENT_TYPE, "application/activity+json")],
+            Json(doc),
+        )
+            .into_response())
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn media_signer(&self, request: Request<Body>) -> Result<String, StatusCode> {
+        let _slot = self.capacity.try_acquire().map_err(|_| BUSY)?;
+        let (_, proof) = self.verify(request).await?;
+        Ok(proof.ok_or(DENIED)?.actor.to_string())
+    }
+
+    async fn verify(
+        &self,
+        request: Request<Body>,
+    ) -> Result<(Request<Bytes>, Option<Proof>), StatusCode> {
         let post = request.method() == Method::POST;
         let headers = request.headers();
         if request.uri().authority().is_some()
@@ -167,34 +222,8 @@ impl Service {
             .map_err(|_| BUSY)?;
         if let Some(proof) = &proof {
             self.authenticate(&request, proof).await?;
-            if post {
-                return self.accept(&request, proof).await;
-            }
         }
-        let uri = format!("https://{}{}", self.domain, request.uri().path());
-        if request.uri().path().contains("/statuses/") {
-            let note: Option<String> = sqlx::query_scalar("SELECT fedis.read_note($1,$2)")
-                .bind(uri)
-                .bind(proof.as_ref().map(|p| p.actor.as_str()))
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|_| BUSY)?;
-            return Ok((
-                [(header::CONTENT_TYPE, "application/activity+json")],
-                note.ok_or(StatusCode::NOT_FOUND)?,
-            )
-                .into_response());
-        }
-        let mut db = self.pool.acquire().await.map_err(|_| BUSY)?;
-        let doc = actors::document(&mut db, &uri, &self.wrapping_key)
-            .await
-            .map_err(|_| BUSY)?
-            .ok_or(StatusCode::NOT_FOUND)?;
-        Ok((
-            [(header::CONTENT_TYPE, "application/activity+json")],
-            Json(doc),
-        )
-            .into_response())
+        Ok((request, proof))
     }
 
     fn refresh_slot(&self, actor: &str) -> Result<Arc<AsyncMutex<Refresh>>, StatusCode> {

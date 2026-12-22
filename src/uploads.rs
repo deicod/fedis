@@ -1,3 +1,4 @@
+pub(super) mod files;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::media::images;
 use crate::{
