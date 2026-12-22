@@ -101,6 +101,21 @@ edit times, HTML, warning, sensitivity, language and API visibility. Only
 authenticated readers receive `favourited` and `reblogged`, both false
 until interactions exist. Omit composition source and silent recipients.
 
+### Editing local text and reading history
+
+`PUT /api/v1/statuses/{id}` accepts only `status` as JSON or URL-encoded
+form data up to 16 KiB. Supply a user token for the author account with
+`write` or `write:statuses`. Check `edit_public` or `edit_unlisted` for
+those audiences. For private and direct posts use the same permissions
+as publication. Another account receives 404. Preserve all other content
+fields and return ID, URI, URL, creation and edit times, HTML and visibility.
+
+`GET /api/v1/statuses/{id}/history` uses the same authorization as lookup.
+Each version includes its start time as `created_at`, rendered content,
+warning, sensitivity, language and the current account summary. To bound
+a complete history response, M4 accepts up to 64 versions including the
+original. Further edits return 422 and leave the full history intact.
+
 ### Version and deletion records
 
 Lock the live row and recheck authority on each mutation. In one transaction

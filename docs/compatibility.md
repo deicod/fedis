@@ -27,7 +27,7 @@ Bob's request is pending.
 | C04 | Resolve Alice with [WebFinger](https://docs.joinmastodon.org/spec/webfinger/) and fetch the advertised actor without a signature | WebFinger returns `200` in both runs. With `AUTHORIZED_FETCH=actors` the actor request returns `401`. With `none` it returns `200`, the same actor URI and `manuallyApprovesFollowers=true`. | Pending |
 | C05 | [Publish](https://docs.joinmastodon.org/methods/statuses/#create) with `visibility=private` and repeat with the same `Idempotency-Key` | Both responses identify the same status by its decimal string ID. Before approval, Bob, Carol and anonymous readers receive `404` on direct lookup. | [Matched lookup](#c05-and-c06-local-status-lookup). Publish response is partial. |
 | C06 | Alice [approves Bob](https://docs.joinmastodon.org/methods/follow_requests/) | Bob can read the existing post. Carol still receives `404`. | [Matched](#c05-and-c06-local-status-lookup). |
-| C07 | Alice edits the post. Bob and Carol request [history](https://docs.joinmastodon.org/methods/statuses/#history). | ID and visibility stay unchanged. Bob sees the edited text and both versions oldest first. Carol receives `404` for history. | Pending |
+| C07 | Alice edits the post. Bob and Carol request [history](https://docs.joinmastodon.org/methods/statuses/#history). | ID and visibility stay unchanged. Bob sees the edited text and both versions oldest first. Carol receives `404` for history. | [Matched](#c07-local-text-edits) for text edits. |
 | C08 | Bob unfollows. Alice deletes the post. | Bob loses access to both post and history immediately on unfollow. After deletion Alice also receives `404` on both reads. | Pending |
 
 ### C05 and C06 local status lookup
@@ -41,6 +41,19 @@ the ID on publish, so check visibility on lookup. Pending Bob, Carol and
 anonymous readers received 404. After approval Bob received the original
 ID, private visibility and first version while Carol still received 404.
 The [status representation](posts.md#reading-local-statuses) is partial.
+
+### C07 local text edits
+
+Run `cargo test --locked --test serve status_visibility -- --ignored`
+at `e787f57` with Docker and port 8080 free. The local HTTP/1.1 socket
+client in [serve.rs](../tests/serve.rs) used synthetic grants against
+Fedis 0.1.0 and PostgreSQL 19. As in the
+[Mastodon v5.0.4 assertions](experiments/mastodon.sh), Alice's PUT kept
+the decimal string ID and private visibility. Bob read the updated post
+and both versions oldest first. Carol received 404 for history. Fedis
+also preserved the URI, URL and publication time and denied Carol's PUT.
+The [edit and history responses](posts.md#editing-local-text-and-reading-history)
+are partial. A fresh paired run remains for M4-13.
 
 ### C01 partial comparison
 

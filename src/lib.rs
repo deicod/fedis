@@ -196,7 +196,17 @@ pub async fn serve_with_factors(
         .route("/health", health)
         .route("/ready", ready)
         .route("/api/v2/instance", instance)
-        .route("/api/v1/statuses/{id}", get(statuses::show).head(reject))
+        .route(
+            "/api/v1/statuses/{id}",
+            get(statuses::show)
+                .put(statuses::edit)
+                .head(reject)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/v1/statuses/{id}/history",
+            get(statuses::history).head(reject),
+        )
         .route(
             "/.well-known/oauth-authorization-server",
             get(oauth_metadata).head(reject).fallback(reject),

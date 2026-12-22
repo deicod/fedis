@@ -1763,6 +1763,70 @@ async fn status_visibility() {
     assert_eq!(status["content"], "<p>first version</p>");
     assert_eq!(status["favourited"], false);
     read(&id, 5, 404);
+    let history = format!("{id}/history");
+    assert_eq!(read(&history, 4, 200).as_array().unwrap().len(), 1);
+    grant(&mut admin, carol, 10, "write:statuses").await;
+    let put = |id: &str, key: u8, body: &str, expected: u16| {
+        let mut socket = TcpStream::connect(HTTP).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        let media = if body.starts_with('{') {
+            "application/json"
+        } else {
+            "application/x-www-form-urlencoded"
+        };
+        write!(socket,"PUT /api/v1/statuses/{id} HTTP/1.1\r\nHost: one.test\r\nAuthorization: Bearer {key:064x}\r\nContent-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {expected} ")),
+            "{response}"
+        );
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("cache-control: no-store"));
+        serde_json::from_str::<serde_json::Value>(body).unwrap()
+    };
+    let edit = |key, body: &str, expected| put(&id, key, body, expected);
+    edit(10, "status=forged", 404);
+    edit(3, "status=read", 403);
+    edit(1, "status=new&visibility=public", 422);
+    edit(1, r#"{"status":" "}"#, 422);
+    let edited = edit(1, "status=second+version", 200);
+    let latest = read(&id, 4, 200);
+    for field in ["id", "url", "uri", "created_at", "visibility"] {
+        assert_eq!(edited[field], status[field]);
+        assert_eq!(latest[field], status[field]);
+    }
+    assert_eq!(latest["content"], "<p>second version</p>");
+    let versions = read(&history, 4, 200);
+    assert_eq!(versions.as_array().unwrap().len(), 2);
+    assert_eq!(versions[0]["created_at"], status["created_at"]);
+    assert_eq!(versions[1]["created_at"], latest["edited_at"]);
+    assert_eq!(versions[0]["content"], status["content"]);
+    assert_eq!(versions[1]["content"], latest["content"]);
+    assert!(versions[0].get("source_text").is_none());
+    read(&history, 5, 404);
+    read(&history, 0, 404);
+    std::thread::scope(|scope| {
+        scope.spawn(|| edit(1, r#"{"status":"<a>"}"#, 200));
+        scope.spawn(|| edit(1, "status=b", 200));
+    });
+    let race = read(&history, 4, 200);
+    assert_eq!(race.as_array().unwrap().len(), 4);
+    assert_eq!(race[1], versions[1]);
+    let mut texts = [
+        race[2]["content"].as_str().unwrap(),
+        race[3]["content"].as_str().unwrap(),
+    ];
+    texts.sort();
+    assert_eq!(texts, ["<p>&lt;a&gt;</p>", "<p>b</p>"]);
+    assert_eq!(race[3]["content"], read(&id, 4, 200)["content"]);
+    let post_id = id.parse::<i64>().unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM fedis.jobs j JOIN fedis.post_events e ON j.work_id=e.id WHERE e.post_id=$1 AND j.kind IN ('home','notifications')").bind(post_id).fetch_one(&mut admin).await.unwrap(),8);
+    for _ in 4..64 {
+        edit(1, "status=more", 200);
+    }
+    edit(1, "status=overflow", 422);
+    assert_eq!(read(&history, 4, 200).as_array().unwrap().len(), 64);
     let direct = publish(
         &format!("direct&recipient_ids[]={bob}&recipient_ids[]={carol}"),
         "dm",
@@ -1781,6 +1845,7 @@ async fn status_visibility() {
     read(&id, 4, 401);
     grant(&mut admin, bob, 6, "read").await;
     read(&id, 6, 404);
+    read(&history, 6, 404);
     read(&direct, 6, 200);
     sqlx::query("UPDATE fedis.account_memberships SET role='editor' WHERE account_id=$1")
         .bind(bob)
@@ -1802,6 +1867,18 @@ async fn status_visibility() {
     send(&format!("/api/v1/accounts/{bob}/block"), 1, "", "block");
     read(&id, 8, 404);
     read(&public, 8, 404);
+    read(&history, 8, 404);
+    sqlx::query("INSERT INTO fedis.membership_permissions SELECT id,'edit_public',false FROM fedis.account_memberships WHERE account_id=$1")
+        .bind(alice).execute(&mut admin).await.unwrap();
+    grant(&mut admin, alice, 11, "write:statuses").await;
+    put(&public, 11, "status=forbidden", 403);
+    assert_eq!(
+        read(&format!("{public}/history"), 0, 200)
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     sqlx::query("UPDATE fedis.accounts SET suspended=true WHERE id=$1")
         .bind(alice)
         .execute(&mut admin)

@@ -99,6 +99,17 @@ fn parse(media: &str, body: &[u8]) -> Option<Publication> {
     })
 }
 
+fn error(status: StatusCode) -> Response {
+    let cache = [(header::CACHE_CONTROL, "no-store")];
+
+    (
+        status,
+        cache,
+        Json(json!({"error":status.canonical_reason()})),
+    )
+        .into_response()
+}
+
 pub(super) async fn create(
     State(instance): State<Instance>,
     headers: HeaderMap,
@@ -107,14 +118,6 @@ pub(super) async fn create(
     let profile =
         verification::profile(&instance, headers.clone(), &["write", "write:statuses"]).await?;
     let cache = [(header::CACHE_CONTROL, "no-store")];
-    let error = |status: StatusCode| {
-        (
-            status,
-            cache.clone(),
-            Json(json!({"error":status.canonical_reason()})),
-        )
-            .into_response()
-    };
     let invalid = || error(StatusCode::UNPROCESSABLE_ENTITY);
     let mut keys = headers.get_all("idempotency-key").iter();
     let key = keys
@@ -149,10 +152,107 @@ pub(super) async fn create(
     }
 }
 
+fn status_id(raw: &str) -> Option<i64> {
+    raw.parse::<i64>()
+        .ok()
+        .filter(|n| *n > 0 && n.to_string() == raw)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Edit {
+    status: String,
+}
+
+fn edit_text(headers: &HeaderMap, body: &[u8]) -> Option<String> {
+    let media = headers
+        .get(header::CONTENT_TYPE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .next()?
+        .trim();
+    let source = if media.eq_ignore_ascii_case("application/json") {
+        if body.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
+            return None;
+        }
+        serde_json::from_slice::<Edit>(body).ok()?.status
+    } else if media.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+        let mut fields = url::form_urlencoded::parse(body);
+        let (key, value) = fields.next()?;
+        if key != "status" || fields.next().is_some() || value.contains('\u{fffd}') {
+            return None;
+        }
+        value.into_owned()
+    } else {
+        return None;
+    };
+    (!source.trim().is_empty() && !source.contains('\0')).then_some(source)
+}
+
+pub(super) async fn edit(
+    State(instance): State<Instance>,
+    axum::extract::Path(raw): axum::extract::Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Response> {
+    let profile =
+        verification::profile(&instance, headers.clone(), &["write", "write:statuses"]).await?;
+    let id = status_id(&raw).ok_or_else(|| error(StatusCode::NOT_FOUND))?;
+    let source =
+        edit_text(&headers, &body).ok_or_else(|| error(StatusCode::UNPROCESSABLE_ENTITY))?;
+    let update = async {
+        let mut conn = instance.pool.acquire().await?;
+        crate::database::check_session(&mut conn, &instance.domain)
+            .await
+            .map_err(|e| sqlx::Error::Protocol(e.into()))?;
+        sqlx::query_scalar::<_, Option<String>>("SELECT fedis.edit_status($1,$2,$3)")
+            .bind(id)
+            .bind(profile.digest.as_slice())
+            .bind(source)
+            .fetch_one(&mut *conn)
+            .await
+    };
+    match tokio::time::timeout(Duration::from_secs(3), update).await {
+        Ok(Ok(Some(payload))) => Ok((
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::CONTENT_TYPE, "application/json"),
+            ],
+            payload,
+        )
+            .into_response()),
+        Ok(Ok(None)) => Err(error(StatusCode::NOT_FOUND)),
+        Ok(Err(sqlx::Error::Database(e))) => Err(error(match e.code().as_deref() {
+            Some("42501") => StatusCode::FORBIDDEN,
+            Some("22023") => StatusCode::UNPROCESSABLE_ENTITY,
+            _ => StatusCode::SERVICE_UNAVAILABLE,
+        })),
+        _ => Err(error(StatusCode::SERVICE_UNAVAILABLE)),
+    }
+}
+
 pub(super) async fn show(
     State(instance): State<Instance>,
     axum::extract::Path(raw): axum::extract::Path<String>,
     headers: HeaderMap,
+) -> Result<Response, Response> {
+    read(instance, raw, headers, false).await
+}
+
+pub(super) async fn history(
+    State(instance): State<Instance>,
+    axum::extract::Path(raw): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    read(instance, raw, headers, true).await
+}
+
+async fn read(
+    instance: Instance,
+    raw: String,
+    headers: HeaderMap,
+    history: bool,
 ) -> Result<Response, Response> {
     let digest = if headers.contains_key(header::AUTHORIZATION) {
         Some(
@@ -164,21 +264,14 @@ pub(super) async fn show(
         None
     };
     let cache = [(header::CACHE_CONTROL, "no-store")];
-    let error = |status: StatusCode| {
-        (
-            status,
-            cache.clone(),
-            Json(json!({"error":status.canonical_reason()})),
-        )
-            .into_response()
-    };
     let missing = || error(StatusCode::NOT_FOUND);
-    let id = raw
-        .parse::<i64>()
-        .ok()
-        .filter(|n| *n > 0 && n.to_string() == raw)
-        .ok_or_else(missing)?;
-    match tokio::time::timeout(Duration::from_secs(3), lookup(&instance, id, digest)).await {
+    let id = status_id(&raw).ok_or_else(missing)?;
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        lookup(&instance, id, digest, history),
+    )
+    .await
+    {
         Ok(Ok(Some(status))) => Ok((cache, Json(status)).into_response()),
         Ok(Ok(None)) => Err(missing()),
         _ => Err(error(StatusCode::SERVICE_UNAVAILABLE)),
@@ -189,17 +282,22 @@ async fn lookup(
     instance: &Instance,
     id: i64,
     digest: Option<[u8; 32]>,
+    history: bool,
 ) -> Result<Option<Value>, sqlx::Error> {
     let mut conn = instance.pool.acquire().await?;
     crate::database::check_session(&mut conn, &instance.domain)
         .await
         .map_err(|e| sqlx::Error::Protocol(e.into()))?;
     use sqlx::Row;
-    let Some(row) = sqlx::query("SELECT * FROM fedis.status_lookup($1,$2)")
-        .bind(id)
-        .bind(digest.as_ref().map(|d| d.as_slice()))
-        .fetch_optional(&mut *conn)
-        .await?
+    let Some(row) = sqlx::query(if history {
+        "SELECT * FROM fedis.status_history($1,$2)"
+    } else {
+        "SELECT * FROM fedis.status_lookup($1,$2)"
+    })
+    .bind(id)
+    .bind(digest.as_ref().map(|d| d.as_slice()))
+    .fetch_optional(&mut *conn)
+    .await?
     else {
         return Ok(None);
     };
@@ -228,6 +326,9 @@ async fn lookup(
     }
     let mut status: Value = serde_json::from_str(row.try_get("payload")?)
         .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+    if history {
+        return Ok(Some(status));
+    }
     status["visibility"] = json!(match audience {
         Audience::Public => "public",
         Audience::Unlisted => "unlisted",
