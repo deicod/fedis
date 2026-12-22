@@ -117,7 +117,9 @@ Migration 0037 stores the HTTP sender, key ID, full signed destination
 and exact body (including addressing) in private `fedis.inbox` rows.
 `fedis.accept_inbox` checks personal destinations against current local
 actors and enqueues one `inbox` job per delivery. Return 503 on storage
-failure or when 4,096 envelopes are pending. No worker consumes them yet.
+failure or when 4,096 envelopes are pending. Migration 0095 routes
+[Flags](moderation.md#federated-reports) to the federation worker's
+`incoming_flag` queue. General `inbox` jobs remain pending.
 On completion the consumer must remove the raw envelope in the same
 transaction as the job. Authorship, replay handling and recipient
 authorization remain separate from admission.
@@ -125,7 +127,8 @@ authorization remain separate from admission.
 Accept the two ActivityStreams media types and literal compact field
 names only. Ignore contexts without resolving URLs or expanding aliases.
 Require a supported activity type, string ID and actor, and a string or
-embedded object. Reject duplicate keys, nesting reaching 128 containers
+embedded object. Flags also accept an array of 1–21 references.
+Reject duplicate keys, nesting reaching 128 containers
 and bodies with over 8,192 opening braces, opening brackets and commas
 combined, including inside strings. These limits apply before any
 interpretation of activity semantics.
