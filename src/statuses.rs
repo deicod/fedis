@@ -20,6 +20,9 @@ use std::time::Duration;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
+    media_ids: Option<Vec<String>>,
+    #[serde(default)]
+    media_attributes: Vec<Attribute>,
     poll: Option<polls::Spec>,
     quoted_status_id: Option<String>,
     quote_policy: Option<String>,
@@ -35,6 +38,55 @@ struct Input {
     recipient_ids: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Attribute {
+    id: String,
+    description: Option<String>,
+    focus: Option<String>,
+}
+
+fn attachments(
+    ids: Option<Vec<String>>,
+    attributes: Vec<Attribute>,
+    poll: bool,
+) -> Option<Option<String>> {
+    let Some(ids) = ids else {
+        return attributes.is_empty().then_some(None);
+    };
+    if ids.len() > 4 || (!ids.is_empty() && poll) {
+        return None;
+    }
+    let mut items = Vec::new();
+    for (index, id) in ids.iter().enumerate() {
+        if ids[..index].contains(id) {
+            return None;
+        }
+        items.push(json!({"id":status_id(id)?}));
+    }
+    for attr in attributes {
+        let item = &mut items[ids.iter().position(|id| id == &attr.id)?];
+        if item.get("description").is_some() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            item["description"] = json!(match attr.description {
+                Some(text) => Some(crate::uploads::description(&text).ok()?),
+                None => None,
+            });
+            if let Some(text) = attr.focus {
+                let (x, y) = crate::uploads::focus(&text).ok()?;
+                item["x"] = json!(x);
+                item["y"] = json!(y);
+            }
+        }
+        #[cfg(not(unix))]
+        return None;
+    }
+    Some(Some(json!(items).to_string()))
+}
+
 fn parse(media: &str, body: &[u8]) -> Option<Publication> {
     let input: Input = if media.eq_ignore_ascii_case("application/json") {
         if body.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
@@ -44,11 +96,13 @@ fn parse(media: &str, body: &[u8]) -> Option<Publication> {
     } else if media.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
         let mut fields = json!({});
         let mut ids = vec![];
+        let mut files = vec![];
         for (k, v) in url::form_urlencoded::parse(body) {
             if v.contains('\u{fffd}') || fields.get(k.as_ref()).is_some() {
                 return None;
             }
             match k.as_ref() {
+                "media_ids[]" => files.push(v.into_owned()),
                 "recipient_ids[]" => ids.push(v.into_owned()),
                 "sensitive" => fields["sensitive"] = Value::Bool(v.parse().ok()?),
                 "quote_policy" | "quoted_status_id" | "in_reply_to_id" | "status"
@@ -57,6 +111,9 @@ fn parse(media: &str, body: &[u8]) -> Option<Publication> {
                 }
                 _ => return None,
             }
+        }
+        if !files.is_empty() {
+            fields["media_ids"] = json!(files);
         }
         fields["recipient_ids"] = json!(ids);
         serde_json::from_value(fields).ok()?
@@ -98,6 +155,11 @@ fn parse(media: &str, body: &[u8]) -> Option<Publication> {
         _ => return None,
     };
     Some(Publication {
+        attachments: attachments(
+            input.media_ids,
+            input.media_attributes,
+            input.poll.is_some(),
+        )?,
         poll: match input.poll {
             Some(spec) => Some(spec.encode()?),
             None => None,
@@ -223,6 +285,9 @@ fn status_id(raw: &str) -> Option<i64> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Edit {
+    media_ids: Option<Vec<String>>,
+    #[serde(default)]
+    media_attributes: Vec<Attribute>,
     poll: Option<polls::Spec>,
     status: String,
 }
@@ -248,6 +313,8 @@ fn edit_text(headers: &HeaderMap, body: &[u8]) -> Option<Edit> {
         }
         Edit {
             status: value.into_owned(),
+            media_ids: None,
+            media_attributes: vec![],
             poll: None,
         }
     } else {
@@ -285,8 +352,10 @@ async fn mutate(
     let query = if let Some(body) = edit {
         let edit =
             edit_text(&headers, &body).ok_or_else(|| error(StatusCode::UNPROCESSABLE_ENTITY))?;
+        let files = attachments(edit.media_ids, edit.media_attributes, edit.poll.is_some())
+            .ok_or_else(|| error(StatusCode::UNPROCESSABLE_ENTITY))?;
         sqlx::query_scalar::<_, Option<String>>(
-            "SELECT fedis.edit_status($1,$2,$3,$4::text::jsonb)",
+            "SELECT fedis.edit_status($1,$2,$3,$4::text::jsonb,$5::text::jsonb)",
         )
         .bind(id)
         .bind(profile.digest.as_slice())
@@ -298,6 +367,7 @@ async fn mutate(
             ),
             None => None,
         })
+        .bind(files)
     } else {
         sqlx::query_scalar::<_, Option<String>>("SELECT fedis.delete_status($1,$2)")
             .bind(id)

@@ -186,7 +186,7 @@ upload capacity. While processing, a new thumbnail advances the input
 version for the existing job. On ready audio and video, the same sandbox
 validates a replacement before the preview changes. Concurrent thumbnail
 changes can return 409. Metadata edits preserve the file version.
-M7-15 must set `media.post_id` while holding the media lock. Attached
+Publication sets `media.post_id` while holding the media lock. Attached
 files leave draft reads and edits and reject DELETE. Retirement retains
 file references for M7-18 cleanup.
 
