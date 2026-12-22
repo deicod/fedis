@@ -1,0 +1,147 @@
+//! Exclusive keyset pagination for timeline candidates.
+
+use url::Url;
+
+const MAX_BATCHES: usize = 8;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Cursor(i64);
+
+impl Cursor {
+    pub fn new(id: i64) -> Option<Self> {
+        (id > 0).then_some(Self(id))
+    }
+
+    pub fn get(self) -> i64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Scan {
+    pub above: Option<Cursor>,
+    pub below: Option<Cursor>,
+    pub ascending: bool,
+    pub limit: usize,
+}
+
+impl Scan {
+    pub fn contains(&self, id: Cursor) -> bool {
+        self.above.is_none_or(|lower| id > lower) && self.below.is_none_or(|upper| id < upper)
+    }
+}
+
+pub struct Request(Scan);
+
+#[derive(Debug)]
+pub enum PageError<E> {
+    Source(E),
+    InvalidBatch,
+}
+
+pub struct Page<T> {
+    pub items: Vec<T>,
+    newest: Option<Cursor>,
+    oldest: Option<Cursor>,
+    limit: usize,
+}
+
+impl Request {
+    /// Read pagination fields from a raw query. Other fields belong to the endpoint.
+    pub fn parse(query: &str) -> Option<Self> {
+        let (mut max, mut since, mut min, mut limit) = (None, None, None, None);
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            let slot = match key.as_ref() {
+                "max_id" => &mut max,
+                "since_id" => &mut since,
+                "min_id" => &mut min,
+                "limit" => &mut limit,
+                _ => continue,
+            };
+            let n = value.parse::<i64>().ok()?;
+            if slot.is_some() || value != n.to_string() {
+                return None;
+            }
+            *slot = Some(Cursor::new(n)?);
+        }
+        let limit = limit.map_or(20, Cursor::get);
+        (limit <= 40).then_some(Self(Scan {
+            above: min.max(since),
+            below: max,
+            ascending: min.is_some(),
+            limit: limit as usize,
+        }))
+    }
+
+    /// Fetch unique keys in scan order, including rejected rows as (key, None).
+    /// A short batch signals exhaustion. Only supply authorized values as Some.
+    pub async fn page<T, E>(
+        self,
+        mut fetch: impl AsyncFnMut(Scan) -> Result<Vec<(Cursor, Option<T>)>, E>,
+    ) -> Result<Page<T>, PageError<E>> {
+        let mut scan = self.0;
+        let mut page = Page {
+            items: Vec::with_capacity(scan.limit),
+            newest: None,
+            oldest: None,
+            limit: scan.limit,
+        };
+        for _ in 0..MAX_BATCHES {
+            if matches!((scan.above,scan.below),(Some(lo),Some(hi)) if lo >= hi) {
+                break;
+            }
+            let rows = fetch(scan).await.map_err(PageError::Source)?;
+            if rows.len() > scan.limit {
+                return Err(PageError::InvalidBatch);
+            }
+            let exhausted = rows.len() < scan.limit;
+            for (id, item) in rows {
+                if !scan.contains(id) {
+                    return Err(PageError::InvalidBatch);
+                }
+                if scan.ascending {
+                    scan.above = Some(id);
+                } else {
+                    scan.below = Some(id);
+                }
+                if let Some(item) = item {
+                    page.newest = page.newest.max(Some(id));
+                    page.oldest = Some(page.oldest.map_or(id, |old| old.min(id)));
+                    page.items.push(item);
+                    if page.items.len() == page.limit {
+                        break;
+                    }
+                }
+            }
+            if exhausted || page.items.len() == page.limit {
+                break;
+            }
+        }
+        if scan.ascending {
+            page.items.reverse();
+        }
+        Ok(page)
+    }
+}
+
+impl<T> Page<T> {
+    /// HTTP Link value. Supply a trusted endpoint with only validated filters,
+    /// excluding credentials and pagination parameters.
+    pub fn link(&self, endpoint: &Url) -> Option<String> {
+        let target = |key: &str, id: Cursor| {
+            let mut url = endpoint.clone();
+            url.query_pairs_mut()
+                .append_pair("limit", &self.limit.to_string())
+                .append_pair(key, &id.get().to_string());
+            url
+        };
+        Some(format!(
+            r#"<{}>; rel="next", <{}>; rel="prev""#,
+            target("max_id", self.oldest?),
+            target("min_id", self.newest?)
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests;

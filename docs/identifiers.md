@@ -116,6 +116,19 @@ the cursor will only appear when reading that older range. For [bookmarks](https
 page by bookmark ID and put those cursors in the HTTP `Link` header, even
 though the response contains statuses.
 
+In Fedis, `pagination::Request::parse` accepts canonical positive decimal
+IDs through `i64::MAX` and limits from 1 to 40 (default 20). Reject duplicate
+pagination fields. If both lower bounds appear, use the larger ID and
+scan ascending because `min_id` requests the nearest newer records.
+
+`Request::page` reads up to eight batches of the requested size. Sources
+return unique candidates in scan order, including filtered keys with no
+payload. A short batch means the source is exhausted. Heavy filtering can
+leave a short or empty page even if more records exist beyond the budget.
+`Page::link` omits links on empty pages. Otherwise it starts a fresh older
+range below the oldest returned key and a newer range above the newest.
+Pass the trusted endpoint URL with only validated non-pagination filters.
+
 ## Verification
 
 Isolated PostgreSQL 19.0 checks covered four connections inserting 4,000
