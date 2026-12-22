@@ -114,7 +114,7 @@ fn probe_response(path: &str, status: u16) -> String {
                 "title": "one.test",
                 "version": env!("CARGO_PKG_VERSION"),
                 "registrations": {"enabled": false, "oauth": false},
-                "configuration": {},
+                "configuration": {"urls": {"streaming":"wss://one.test"}},
                 "api_versions": {}
             }),
             503 => serde_json::json!({"error": "Service unavailable"}),
@@ -3294,7 +3294,39 @@ async fn live_routing() {
 
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
-async fn websocket_subscriptions() {
+async fn websocket_and_sse_subscriptions() {
+    use std::io::{BufRead, BufReader};
+    fn line(stream: &mut BufReader<TcpStream>) -> String {
+        let mut line = String::new();
+        assert_ne!(stream.read_line(&mut line).unwrap(), 0);
+        line.strip_suffix('\n')
+            .unwrap()
+            .trim_end_matches('\r')
+            .to_owned()
+    }
+    fn open(path: &str) -> BufReader<TcpStream> {
+        // HTTP/1.0 uses EOF framing. Split even short SSE fields across reads.
+        let mut socket = TcpStream::connect(HTTP).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(socket,"GET /api/v1/streaming/{path} HTTP/1.0\r\nHost: one.test\r\nAuthorization: Bearer {:064x}\r\n\r\n",3).unwrap();
+        let mut stream = BufReader::with_capacity(3, socket);
+        assert!(line(&mut stream).contains(" 200 "));
+        let mut content = false;
+        loop {
+            let header = line(&mut stream);
+            if header.is_empty() {
+                break;
+            }
+            content |= header.eq_ignore_ascii_case("content-type: text/event-stream");
+        }
+        assert!(content);
+        stream
+    }
+    fn event(stream: &mut BufReader<TcpStream>, expected: &str, data: &str) {
+        assert_eq!(line(stream), format!("event: {expected}"));
+        assert_eq!(line(stream), format!("data: {data}"));
+        assert_eq!(line(stream), "");
+    }
     use futures_util::{SinkExt, StreamExt};
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
@@ -3304,7 +3336,7 @@ async fn websocket_subscriptions() {
         tungstenite::{Error, Message, client::IntoClientRequest},
     };
     let _port = HTTP_PORT.lock().await;
-    let (_cluster, _server, mut admin, [alice, bob, _]) = local_accounts().await;
+    let (_cluster, server, mut admin, [alice, bob, _]) = local_accounts().await;
     for (account, key, scope) in [
         (alice, 1, "write"),
         (bob, 2, "write"),
@@ -3324,6 +3356,27 @@ async fn websocket_subscriptions() {
         &format!("account_ids[]={bob}"),
         "add",
     );
+    probe("/api/v2/instance", 200);
+    probe(
+        &format!("/api/v1/streaming/public?access_token={:064x}", 3),
+        400,
+    );
+    probe(
+        &format!("/api/v1/streaming/user?stream=user&access_token={:064x}", 3),
+        400,
+    );
+    probe(
+        &format!("/api/v1/streaming/list?list={list}&access_token={:064x}", 4),
+        403,
+    );
+    let mut home = open("user");
+    home.get_ref()
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    assert_eq!(line(&mut home), ": heartbeat");
+    assert_eq!(line(&mut home), "");
+    home.get_ref().set_read_timeout(Some(LIMIT)).unwrap();
+    let mut listed = open(&format!("list?list={list}"));
     let url = format!("ws://{HTTP}/api/v1/streaming");
     for (query, code) in [
         (format!("stream=user&access_token={:064x}", 1), 401),
@@ -3407,17 +3460,22 @@ async fn websocket_subscriptions() {
     );
     let id = post["id"].as_str().unwrap();
     let payload = read(id, 3, 200).to_string();
+    event(&mut home, "update", &payload);
+    event(&mut listed, "update", &payload);
+    drop(home);
     let frames = [frame(&mut socket).await, frame(&mut socket).await];
     for stream in [json!(["user"]), json!(["list", list])] {
         assert!(frames.contains(&json!({"stream":stream,"event":"update","payload":payload})));
     }
     command(&mut socket, &json!({"type":"unsubscribe","stream":"user"})).await;
     mutate("PUT", id, 2, "status=second", &[200]);
+    event(&mut listed, "status.update", &read(id, 3, 200).to_string());
     assert_eq!(
         frame(&mut socket).await,
         json!({"stream":["list",list],"event":"status.update","payload":read(id,3,200).to_string()})
     );
     mutate("DELETE", id, 2, "", &[200]);
+    event(&mut listed, "delete", id);
     assert_eq!(
         frame(&mut socket).await,
         json!({"stream":["list",list],"event":"delete","payload":id})
@@ -3428,4 +3486,10 @@ async fn websocket_subscriptions() {
         .await
         .unwrap();
     disconnected(&mut socket).await;
+    assert!(listed.fill_buf().unwrap().is_empty());
+    grant(&mut admin, alice, 3, "read").await;
+    let mut idle = open("user");
+    let start = server.terminate();
+    assert!(idle.fill_buf().unwrap().is_empty());
+    server.assert_drained(start, &mut admin).await;
 }

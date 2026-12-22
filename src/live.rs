@@ -140,5 +140,5 @@ impl Reader {
 }
 
 mod routing;
-pub(crate) mod websocket;
+pub(crate) mod transport;
 pub use routing::{Channel, Connection, Delivery, Router, Writer};

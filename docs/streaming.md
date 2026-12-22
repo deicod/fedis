@@ -125,7 +125,7 @@ load tests.
 
 ### WebSockets in M6-11
 
-[`GET /api/v1/streaming`](../src/live/websocket.rs) starts one shared
+[`GET /api/v1/streaming`](../src/live/transport.rs) starts one shared
 reader lazily before accepting the first socket. Use exactly one credential
 location from Mastodon v5.0.4's `streaming/index.js` (`accountFromRequest`).
 Send a bearer Authorization header, an `access_token` query parameter or
@@ -138,8 +138,24 @@ Both require `read` or `read:statuses`. Only the list owner may subscribe.
 Send text such as `{"type":"subscribe","stream":"list","list":"7"}` or
 `{"type":"unsubscribe","stream":"user"}`. Commands have a 4 KiB limit.
 Invalid or unauthorized commands disconnect the socket. Only the home
-and list status events above are implemented. Discovery and HTTP event
-streams remain for M6-12.
+and list status events above are implemented.
+
+### Server-sent events in M6-12
+
+Instance discovery returns `configuration.urls.streaming` as
+`wss://<bound domain>`. Route WebSocket upgrades and HTTPS event streams
+to the same listener behind TLS. Disable proxy buffering on streaming
+routes. For HTTP, use the same host and request `GET /api/v1/streaming/user`
+or `GET /api/v1/streaming/list?list=7`. Supply a bearer header or
+`access_token`. The path selects the only subscription for that request.
+Scopes, ownership and event payloads match WebSocket delivery.
+
+Each `text/event-stream` record contains an `event` name and a `data` line
+with the status JSON or deleted ID, then a blank line. Idle connections
+receive a heartbeat comment every 15 seconds. The writer waits for the
+HTTP body to consume each event under the same deadline and permission
+checks as a socket write. A canceled event is discarded. Disconnecting
+or shutting down ends the writer and releases the subscription.
 
 ## Recovering from a gap
 
