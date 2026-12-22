@@ -356,8 +356,9 @@ Both discovery documents require the same database and domain check as
 when Host and forwarding headers disagree.
 
 Advertise code responses via query, S256, the `login` prompt and both
-token grants with Basic and form authentication. Only `read`,
-`read:accounts` and `profile` have protected resources today. Clients can
+token grants with Basic and form authentication. Advertise `read`,
+`read:accounts` and `profile` for identity and `write:follows`, `write` and
+`follow` for local follow commands. Clients can
 register applications, but account signup remains closed, including
 through OAuth (`registrations.oauth` is false).
 
@@ -434,7 +435,7 @@ value above. Fragments and user information are rejected. The optional
 `website` accepts HTTP or HTTPS.
 
 The space-separated scope list accepts `read` (the default), `read:accounts`,
-`write`, `follow`, `push` and `profile`. Registration records requested
+`write`, `write:follows`, `follow`, `push` and `profile`. Registration records requested
 scopes without granting access. The server admits ten validated attempts
 per rolling minute across the process, including failed database attempts.
 The limit resets on restart. The creation response alone includes the

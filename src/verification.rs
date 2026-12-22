@@ -1,7 +1,7 @@
 use crate::{Instance, database};
 use axum::{
     Json,
-    extract::State,
+    extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::time::Duration;
 
 struct Profile {
+    digest: [u8; 32],
     id: i64,
     username: String,
     actor_uri: String,
@@ -46,14 +47,14 @@ async fn authenticate(instance: &Instance, headers: HeaderMap) -> Result<Identit
         )
             .into_response()
     };
-    let token = bearer(&headers).ok_or_else(unauthorized)?;
+    let digest: [u8; 32] = Sha256::digest(bearer(&headers).ok_or_else(unauthorized)?).into();
     let lookup = async {
         let mut conn = instance.pool.acquire().await.map_err(|_| ())?;
         database::check_session(&mut conn, &instance.domain)
             .await
             .map_err(|_| ())?;
         sqlx::query_as("SELECT id, name, website, account_id, username, actor_uri, scopes FROM fedis.verify_token($1)")
-            .bind(Sha256::digest(token.as_bytes()).as_slice())
+            .bind(digest.as_slice())
             .fetch_optional(&mut *conn)
             .await
             .map_err(|_| ())
@@ -62,6 +63,7 @@ async fn authenticate(instance: &Instance, headers: HeaderMap) -> Result<Identit
         Ok(Ok(Some((id, name, website, account, username, actor_uri, scopes)))) => {
             let profile = match (account, username, actor_uri, scopes) {
                 (Some(id), Some(username), Some(actor_uri), Some(scopes)) => Some(Profile {
+                    digest,
                     id,
                     username,
                     actor_uri,
@@ -159,4 +161,73 @@ pub(super) async fn userinfo(
         Json(json!({"sub":p.actor_uri,"iss":format!("https://{}/",instance.domain),
             "preferred_username":p.username,"profile":format!("https://{}/@{}",instance.domain,p.username)})),
     ).into_response())
+}
+
+pub(super) async fn follow(
+    State(instance): State<Instance>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    relationship(instance, headers, id, false).await
+}
+
+pub(super) async fn approve(
+    State(instance): State<Instance>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    relationship(instance, headers, id, true).await
+}
+
+async fn relationship(
+    instance: Instance,
+    headers: HeaderMap,
+    id: String,
+    approve: bool,
+) -> Result<Response, Response> {
+    let cache = [(header::CACHE_CONTROL, "no-store")];
+    let error = |status, message: &str| {
+        (status, cache.clone(), Json(json!({"error":message}))).into_response()
+    };
+    let missing = || error(StatusCode::NOT_FOUND, "Record not found");
+    let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE, "server_error");
+    let actor = profile(&instance, headers, &["write", "write:follows", "follow"]).await?;
+    let peer = id.parse::<i64>().map_err(|_| missing())?;
+    let change = async {
+        let mut conn = instance.pool.acquire().await.map_err(|_| unavailable())?;
+        database::check_session(&mut conn, &instance.domain)
+            .await
+            .map_err(|_| unavailable())?;
+        sqlx::query_as::<_, (Option<bool>, Option<bool>)>(
+            "SELECT outgoing, incoming FROM fedis.local_follow($1,$2,$3)",
+        )
+        .bind(actor.digest.as_slice())
+        .bind(peer)
+        .bind(approve)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| {
+            if e.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501") {
+                error(StatusCode::FORBIDDEN, "This action is not allowed")
+            } else {
+                unavailable()
+            }
+        })
+    };
+    let (outgoing, incoming) = tokio::time::timeout(Duration::from_secs(3), change)
+        .await
+        .map_err(|_| unavailable())??
+        .ok_or_else(missing)?;
+    Ok((
+        cache,
+        Json(json!({
+            "id": peer.to_string(), "following": outgoing == Some(true),
+            "requested": outgoing == Some(false), "showing_reblogs": outgoing.is_some(),
+            "followed_by": incoming == Some(true), "requested_by": incoming == Some(false),
+            "notifying":false,"languages":null,"blocking":false,"blocked_by":false,
+            "muting":false,"muting_notifications":false,"muting_expires_at":null,
+            "domain_blocking":false,"endorsed":false,"note":""
+        })),
+    )
+        .into_response())
 }
