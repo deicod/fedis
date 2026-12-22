@@ -170,6 +170,20 @@ exceptions could elevate their access. Each changed membership gets a
 private `membership_history` entry. Role changes discard outstanding proofs
 and overrides. Grant invalidation follows in M3-16.
 
+### Team invitations
+
+[Migration 0011](../migrations/0011_team_invitations.sql) exposes
+`fedis.invite_member(proof_digest, profile, person, offer)` to owners with
+the `invite` permission. One offer per recipient and account may be pending.
+Expired offers disappear from `fedis.invitation_inbox(person)` and a new
+offer replaces the expired row with a new ID. Losing ownership or invite
+permission, suspending the account or disabling either login cancels the offer.
+
+Use the authenticated user ID for `person` in the inbox and
+`fedis.accept_invitation(person, invitation)`. Acceptance consumes the
+offer and records the granting owner and new member in `membership_history`
+with a null previous role. M3-08 will supply the session identity.
+
 ## What a Mastodon client sees
 
 Mastodon v5.0.4 [links a user to one account](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/user.rb#L71)
