@@ -63,6 +63,15 @@ budgets so slow uploads or offline peers leave capacity for local readers.
    On success remove the job. For another batch or retry set `run_at` and
    clear `lease_until`. Keep the generation monotonic across batches.
 
+[Migration 0028](../migrations/0028_job_leases.sql) grants the runtime
+login access to lease functions while keeping the table private.
+`jobs::claim` takes the number of free slots and returns at most 64 leases.
+Each claim or successful `Lease::renew` sets expiry one minute ahead.
+`Lease::finish` locks and checks the row, runs a local write callback,
+then checks ownership again before committing. The callback returns
+`None` to remove the job or `Some(seconds)` to release it for another
+attempt. A false result from renewal or completion means stop processing.
+
 Use an HTTP deadline shorter than the remaining lease. Renew long media
 jobs while processing. A late worker can still have sent an HTTP request.
 If the peer accepted it just before a crash, the next worker retries with
