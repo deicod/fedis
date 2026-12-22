@@ -3,6 +3,7 @@ require_relative 'pair-client'
 require 'socket'
 
 FEDIS_READER = ENV.fetch('LOCAL_DOMAIN') == 'author.test'
+ORDINARY = ENV.fetch('FEDIS_PAIR_ORDINARY', '0') == '1'
 DB = PG.connect(host: '127.0.0.1', user: 'postgres', dbname: 'pair')
 ALICE = FEDIS_READER ? credential('alice') : File.read('/tmp/alice.token')
 BOB = FEDIS_READER ? File.read('/tmp/bob.token') : credential('bob')
@@ -40,7 +41,7 @@ Thread.new do
       raise "Inbox returned #{response.split[1]}" unless response.split[1] == '202'
       doc = JSON.parse(body)
       kind = doc.fetch('type')
-      if kind == 'Create' && !dropped
+      if !ORDINARY && kind == 'Create' && !dropped
         # Interrupt the Fedis sender with the delivery lease still open.
         restart_worker unless FEDIS_READER
         dropped = true
@@ -121,6 +122,7 @@ def observe(kind, uri, occurrence = 1)
         next if EVENTS.empty?
         event, activity, object = EVENTS.pop
         raise 'Unexpected delivery' unless event == kind && object == uri
+        puts 'Private Create returned 202' if ORDINARY
       end
       next unless completed(activity) == occurrence
       if FEDIS_READER
@@ -145,6 +147,24 @@ first, second = Array.new(2) { SecureRandom.hex }
 post = api(ALICE, 'statuses', :Post, { visibility: 'private', status: first })
 source = "statuses/#{post.fetch('id')}"
 uri = api(ALICE, source).fetch('uri')
+if ORDINARY
+  begin
+    _, id = observe('Create', uri)
+  rescue RuntimeError => e
+    raise unless e.message == 'Create 1 timed out'
+    state = DB.exec_params(<<~SQL, [uri]).values.sole
+      SELECT j.run_at <= now(), j.generation, j.lease_until IS NULL,
+             EXISTS (SELECT FROM fedis.posts WHERE object_uri=$1)
+      FROM fedis.inbox i LEFT JOIN fedis.jobs j ON j.kind='inbox' AND j.work_id=i.id
+      WHERE convert_from(i.body,'UTF8')::jsonb->>'type'='Create'
+        AND convert_from(i.body,'UTF8')::jsonb#>>'{object,id}'=$1
+    SQL
+    puts "Create deadline: due=#{state[0]} generation=#{state[1]} unleased=#{state[2]} imported=#{state[3]}"
+    raise
+  end
+  check_views(id, uri, [first], timeline: false)
+  exit
+end
 create, id = observe('Create', uri)
 check_views(id, uri, [first], timeline: !FEDIS_READER)
 # The reference sender retries through Sidekiq. Restart the Fedis reader

@@ -86,6 +86,11 @@ async fn consume(
             .await?
         );
         println!("Completed {kind}");
+        // Only bootstrap the relationship. Leave the subsequent private
+        // Create entirely to run_federation_worker.
+        if kind == "Accept" && env::var("FEDIS_PAIR_ORDINARY").as_deref() == Ok("1") {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
