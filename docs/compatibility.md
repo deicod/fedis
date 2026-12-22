@@ -474,7 +474,28 @@ through deletion.
   HTTP routes, verification, delivery worker and inbox handlers. It
   supplies test-only DNS routing and certificate trust, invokes signed
   discovery directly and dispatches the expected inbox jobs one at a
-  time under lease. Production inbox dispatch remains open.
+  time under lease. See the [ordinary worker probe](#m9-24-private-create-dispatch).
+
+#### M9-24 Private Create dispatch
+
+Run `bash docs/experiments/mastodon-pair.sh ordinary-reader` with the
+[M5-21 prerequisites](#m5-21-live-peer-exchange). In this combined run
+on base `61cffe2`, Mastodon v5.0.4 approved Bob's follow. The fixture
+processed Accept and stopped claiming inbox jobs before Alice published
+one followers-only Note. The proxy passed through the 202 without
+forcing replay. Fedis used `run_federation_worker` with the isolated
+transport and no restart.
+
+The client matched the Create activity ID and Note URI and polled every
+200 ms for up to 90 s. The command exited with a timeout. One matching
+receipt still had a due `inbox` job with no lease and generation zero.
+[Claims](../migrations/0028_job_leases.sql) increment that generation.
+There was no imported post. [run_queues](../src/jobs.rs) omits `inbox`,
+so the worker never claimed the job to call `fedis.import_note`.
+The post and history probes for Bob and Carol could not run in this
+mode. In a separate `reader` control, manual dispatch imported the
+first Create in 0.402 s. Bob read the post and one revision and Carol
+received 404 for both. [M9-24a](tasks/m9.md#m9-24a) tracks dispatch and those checks.
 
 ### M7-05 reply parent identity
 

@@ -5,9 +5,14 @@ set -euo pipefail
 # Optional arguments replace one Mastodon instance with a Fedis test build.
 fedis=${1:-}
 layout=${2:-combined}
+ordinary=0
+if [[ $fedis == ordinary-reader ]]; then
+    fedis=reader
+    ordinary=1
+fi
 case "$fedis/$layout" in
     /combined|author/combined|reader/combined|author/split|reader/split) ;;
-    *) echo "usage: $0 [author|reader [combined|split]]" >&2; exit 2 ;;
+    *) echo "usage: $0 [author|reader|ordinary-reader [combined|split]]" >&2; exit 2 ;;
 esac
 image=ghcr.io/mastodon/mastodon:v5.0.4@sha256:43636fa58e4a441c44ad99aa2366de73f970b01517c69f1a32f8664d9067b526
 run=fedis-pair-$(openssl rand -hex 12)
@@ -181,7 +186,7 @@ tar -chf - --transform='s|.*/||' -T - <<< "$libs" 2>/dev/null |
 docker exec -i "$web" sh -ec 'cat > /tmp/pair; chmod +x /tmp/pair' < "$binary"
 docker exec "$web" sh -ec 'umask 077; openssl rand -hex 32 > /tmp/actor-key'
 launch() {
-    docker exec -d -e FEDIS_PAIR_ROLE="$1" -e FEDIS_PAIR_SITE="$fedis" "$web" bash -ec '
+    docker exec -d -e FEDIS_PAIR_ORDINARY="$ordinary" -e FEDIS_PAIR_ROLE="$1" -e FEDIS_PAIR_SITE="$fedis" "$web" bash -ec '
         umask 077
         export FEDIS_ACTOR_KEY=$(cat /tmp/actor-key)
         cmd=(/tmp/pair-libs/ld-linux*.so.* --library-path /tmp/pair-libs /tmp/pair
@@ -201,4 +206,4 @@ docker exec "$web" test -f /tmp/ready || { echo "Fedis startup or discovery fail
 if [[ $layout == split ]]; then launch worker; fi
 if [[ $peer == reader ]]; then resolve reader alice@author.test; else resolve author bob@reader.test; fi
 docker exec -i "$web" sh -ec 'cat > /tmp/peer.rb' < "$(dirname "$0")/fedis-pair.rb"
-docker exec "$web" bash -ec 'source /tmp/keys; bundle exec rails runner /tmp/peer.rb'
+docker exec -e FEDIS_PAIR_ORDINARY="$ordinary" "$web" bash -ec 'source /tmp/keys; bundle exec rails runner /tmp/peer.rb'

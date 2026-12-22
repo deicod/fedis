@@ -148,5 +148,6 @@ with [partial responses](compatibility.md#partial-response-support-in-c05c08).
   unrelated reader saw 404 at each probe. [Reaction cycles](compatibility.md#m7-05a-reaction-cycles)
   and [ballots](compatibility.md#m7-08a-ballot-exchange) passed both ways.
   [Quote approval and revocation](compatibility.md#m7-06-quote-authorization)
-  covered Fedis as requester only. Test dispatch leaves [ordinary worker
-  processing](tasks/m9.md#m9-24) to verify.
+  covered Fedis as requester only. The [ordinary worker](compatibility.md#m9-24-private-create-dispatch)
+  left a private Create unclaimed at the 90 s deadline. [Inbox dispatch](tasks/m9.md#m9-24a)
+  remains open.
