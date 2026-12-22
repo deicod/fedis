@@ -315,6 +315,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0039_expansion.sql")),
             false,
         ),
+        Migration::new(
+            40,
+            "delivery".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0040_delivery.sql")),
+            false,
+        ),
     ]
 }
 
@@ -441,6 +448,7 @@ mod tests {
                 ("browser_sessions".into(), "fedis_migrator".into()),
                 ("client_enrollment_history".into(), "fedis_migrator".into()),
                 ("deliveries".into(), "fedis_migrator".into()),
+                ("delivery_origins".into(), "fedis_migrator".into()),
                 ("delivery_recipients".into(), "fedis_migrator".into()),
                 ("disablement_history".into(), "fedis_migrator".into()),
                 ("inbox".into(), "fedis_migrator".into()),
@@ -519,7 +527,8 @@ mod tests {
                 (36, true),
                 (37, true),
                 (38, true),
-                (39, true)
+                (39, true),
+                (40, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -536,6 +545,9 @@ mod tests {
             "SELECT * FROM fedis.reserve_account_id('https://one.test/a', 1)",
             "DELETE FROM fedis.account_ids",
             "DELETE FROM fedis.deliveries",
+            "DELETE FROM fedis.delivery_origins",
+            "SELECT * FROM fedis.claim_queue_jobs('deliver',1)",
+            "SELECT fedis.finish_queue_job(1,1,NULL)",
             "DELETE FROM fedis.delivery_recipients",
             "SELECT * FROM fedis.outbound_creates",
             "DELETE FROM fedis.remote_actors",

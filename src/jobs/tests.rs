@@ -413,3 +413,137 @@ async fn expand_creates() -> Result<(), sqlx::Error> {
     assert!(next().await?.is_empty());
     Ok(())
 }
+
+async fn delivery_setup() -> Result<(Cluster, sqlx::PgConnection, PgPool), sqlx::Error> {
+    let (_cluster, mut admin, pool) = setup().await?;
+    sqlx::raw_sql(
+        "INSERT INTO fedis.account_ids VALUES(70000,'https://one.test/users/alice');
+         INSERT INTO fedis.accounts(id,kind,username) VALUES(70000,'local','alice');
+         SELECT fedis.record_post_event(fedis.insert_text_post(70000,100,'test','test','',false,
+            NULL,'public','{}','{}'));",
+    )
+    .execute(&mut admin)
+    .await?;
+    Ok((_cluster, admin, pool))
+}
+
+type Attempt = (i64, i64, i64);
+
+async fn reserve(pool: &PgPool) -> Result<Option<Attempt>, sqlx::Error> {
+    sqlx::query_as("SELECT * FROM fedis.claim_deliveries(1)")
+        .fetch_optional(pool)
+        .await
+}
+
+async fn finish_send(
+    pool: &PgPool,
+    (job, token, _): Attempt,
+    result: &str,
+    delay: i32,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT fedis.finish_delivery($1,$2,$3,$4)")
+        .bind(job)
+        .bind(token)
+        .bind(result)
+        .bind(delay)
+        .fetch_one(pool)
+        .await
+}
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn origin_scheduling() -> Result<(), sqlx::Error> {
+    let (_cluster, mut admin, pool) = delivery_setup().await?;
+    sqlx::raw_sql(
+        "INSERT INTO fedis.deliveries(event,inbox)
+            SELECT event,'https://slow.test/'||n FROM fedis.outbound_creates,generate_series(1,1000) n;
+         INSERT INTO fedis.deliveries(event,inbox)
+            SELECT event,'https://slow.test:8443/healthy' FROM fedis.outbound_creates;"
+    ).execute(&mut admin).await?;
+    assert!(claim(&pool, "one.test", "deliver", 4).await?.is_empty());
+    let slow = reserve(&pool).await?.unwrap();
+    let healthy = reserve(&pool).await?.unwrap();
+    assert_eq!(healthy.2, 1001);
+    assert!(reserve(&pool).await?.is_none());
+    // Race the last completion against an arrival at the same origin.
+    let insert = sqlx::query(
+        "INSERT INTO fedis.deliveries(event,inbox)
+        SELECT event,'https://slow.test:8443/new' FROM fedis.outbound_creates",
+    );
+    let (done, _) = tokio::try_join!(
+        finish_send(&pool, healthy, "sent", 0),
+        insert.execute(&mut admin)
+    )?;
+    assert!(done);
+    let next = reserve(&pool).await?.unwrap();
+    assert_eq!(next.2, 1002);
+    assert!(finish_send(&pool, next, "permanent", 0).await?);
+    assert!(reserve(&pool).await?.is_none());
+    assert!(finish_send(&pool, slow, "connection", 0).await?);
+    let second = reserve(&pool).await?.unwrap();
+    assert_ne!(second.2, slow.2);
+    assert!(finish_send(&pool, second, "connection", 3600).await?);
+    sqlx::query(
+        "INSERT INTO fedis.deliveries(event,inbox)
+        SELECT event,'https://slow.test/new' FROM fedis.outbound_creates",
+    )
+    .execute(&mut admin)
+    .await?;
+    assert!(reserve(&pool).await?.is_none());
+    let cooled: bool = sqlx::query_scalar(
+        "SELECT run_at>now()+interval '59 minutes' FROM fedis.jobs WHERE kind='deliver'",
+    )
+    .fetch_one(&mut admin)
+    .await?;
+    assert!(cooled);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn delivery_budget() -> Result<(), sqlx::Error> {
+    let (_cluster, mut admin, pool) = delivery_setup().await?;
+    sqlx::raw_sql(
+        "INSERT INTO fedis.deliveries(event,inbox)
+            SELECT event,'https://peer.test/first' FROM fedis.outbound_creates;",
+    )
+    .execute(&mut admin)
+    .await?;
+    let first = reserve(&pool).await?.unwrap();
+    assert!(finish_send(&pool, first, "temporary", 0).await?);
+    assert!(reserve(&pool).await?.is_none());
+    sqlx::query(
+        "INSERT INTO fedis.deliveries(event,inbox)
+        SELECT event,'https://peer.test/second' FROM fedis.outbound_creates",
+    )
+    .execute(&mut admin)
+    .await?;
+    let other = reserve(&pool).await?.unwrap();
+    assert_ne!(first.2, other.2);
+    assert!(finish_send(&pool, other, "permanent", 0).await?);
+    assert!(reserve(&pool).await?.is_none());
+    sqlx::raw_sql(
+        "UPDATE fedis.deliveries SET due=now();
+        UPDATE fedis.jobs SET run_at=now() WHERE kind='deliver'",
+    )
+    .execute(&mut admin)
+    .await?;
+    for _ in 2..=6 {
+        let lost = reserve(&pool).await?.unwrap();
+        assert_eq!(lost.2, first.2);
+        sqlx::query("UPDATE fedis.jobs SET lease_until=now() WHERE kind='deliver'")
+            .execute(&mut admin)
+            .await?;
+        assert!(!finish_send(&pool, lost, "sent", 0).await?);
+    }
+    assert!(reserve(&pool).await?.is_none());
+    let results: Vec<(String, i32)> =
+        sqlx::query_as("SELECT outcome,attempts FROM fedis.deliveries ORDER BY id")
+            .fetch_all(&mut admin)
+            .await?;
+    assert_eq!(
+        results,
+        vec![("exhausted".into(), 6), ("permanent".into(), 1)]
+    );
+    Ok(())
+}
