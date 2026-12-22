@@ -1,0 +1,313 @@
+//! Authenticate the HTTP sender only. Authorship and recipient authorization
+//! require separate checks before any activity can be applied.
+mod proof;
+
+use crate::{
+    actors, database,
+    outbound::{Transport, discovery},
+};
+use axum::{
+    Json, Router,
+    body::{Body, Bytes, to_bytes},
+    extract::State,
+    http::{Method, Request, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use proof::Proof;
+use sqlx::PgPool;
+use std::{
+    collections::HashMap,
+    env, io,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use zeroize::Zeroizing;
+
+const BUSY: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+const DENIED: StatusCode = StatusCode::UNAUTHORIZED;
+const COOLDOWN: Duration = Duration::from_secs(60);
+type Key = (String, String);
+
+#[derive(Default)]
+struct Refresh {
+    attempted: Option<Instant>,
+    // Tie a validated response to the observed database key, including
+    // first contact (None). A bad signature cannot consume another
+    // request's opportunity to verify against the same response.
+    candidate: Option<(Option<Key>, Key)>,
+    allow_rotation: bool,
+}
+
+struct Service {
+    pool: PgPool,
+    domain: String,
+    require_signature: bool,
+    wrapping_key: Zeroizing<[u8; 32]>,
+    transport: Transport,
+    capacity: Semaphore,
+    refreshes: Mutex<HashMap<String, Arc<AsyncMutex<Refresh>>>>,
+}
+
+pub(super) fn routes(pool: PgPool, domain: String) -> io::Result<Router> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
+    let required = match env::var("FEDIS_AUTHORIZED_FETCH").as_deref() {
+        Err(env::VarError::NotPresent) | Ok("actors") => true,
+        Ok("none") => false,
+        _ => return Err(invalid()),
+    };
+    let raw = match env::var("FEDIS_ACTOR_KEY") {
+        Ok(value) => Zeroizing::new(value),
+        Err(env::VarError::NotPresent) => return Ok(Router::new()),
+        Err(_) => return Err(invalid()),
+    };
+    let mut key = Zeroizing::new([0; 32]);
+    hex::decode_to_slice(raw.as_bytes(), key.as_mut()).map_err(|_| invalid())?;
+    Ok(router(
+        pool,
+        domain,
+        key,
+        required,
+        Transport::new(Default::default()),
+    ))
+}
+
+pub(crate) fn router(
+    pool: PgPool,
+    domain: String,
+    wrapping_key: Zeroizing<[u8; 32]>,
+    require_signature: bool,
+    transport: Transport,
+) -> Router {
+    let service = Arc::new(Service {
+        pool,
+        domain,
+        require_signature,
+        wrapping_key,
+        transport,
+        capacity: Semaphore::new(16),
+        refreshes: Default::default(),
+    });
+    let actor = get(handle).head(|| async { StatusCode::METHOD_NOT_ALLOWED });
+    Router::new()
+        .route("/actor", actor.clone())
+        .route("/users/{name}", actor)
+        .route("/inbox", post(handle))
+        .route("/actor/inbox", post(handle))
+        .route("/users/{name}/inbox", post(handle))
+        .with_state(service)
+}
+
+async fn handle(State(service): State<Arc<Service>>, request: Request<Body>) -> Response {
+    let result = tokio::time::timeout(Duration::from_secs(15), service.process(request)).await;
+    let mut response = result.unwrap_or(Err(BUSY)).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+impl Service {
+    async fn process(&self, request: Request<Body>) -> Result<Response, StatusCode> {
+        let _slot = self.capacity.try_acquire().map_err(|_| BUSY)?;
+        let post = request.method() == Method::POST;
+        let headers = request.headers();
+        if request.uri().authority().is_some()
+            || request.uri().scheme().is_some()
+            || request
+                .uri()
+                .path_and_query()
+                .is_none_or(|target| target.as_str().len() > 8192)
+            || headers
+                .get(header::HOST)
+                .is_none_or(|h| h != self.domain.as_str())
+            || headers
+                .keys()
+                .any(|name| headers.get_all(name).iter().nth(1).is_some())
+            || headers
+                .iter()
+                .map(|(k, v)| k.as_str().len() + v.len())
+                .sum::<usize>()
+                > 32768
+            || headers.contains_key(header::AUTHORIZATION)
+            || headers.contains_key(header::CONTENT_ENCODING)
+            || headers.contains_key(header::TRAILER)
+            || (!post && (headers.contains_key("digest") || headers.contains_key("content-digest")))
+        {
+            return Err(DENIED);
+        }
+        let signed = headers.contains_key("signature") || headers.contains_key("signature-input");
+        if !signed && (post || self.require_signature) {
+            return Err(DENIED);
+        }
+        let (parts, body) = request.into_parts();
+        let body = to_bytes(body, if post { 1024 * 1024 } else { 0 })
+            .await
+            .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+        let request = Request::from_parts(parts, body);
+        let proof = if signed {
+            Some(Proof::parse(&request, &self.domain).ok_or(DENIED)?)
+        } else {
+            None
+        };
+        database::check(&self.pool, &self.domain)
+            .await
+            .map_err(|_| BUSY)?;
+        if let Some(proof) = proof {
+            self.authenticate(&request, &proof).await?;
+            if post {
+                // M5-10 will accept the verified sender URI and exact body here.
+                return Err(StatusCode::NOT_IMPLEMENTED);
+            }
+        }
+        let uri = format!("https://{}{}", self.domain, request.uri().path());
+        let mut db = self.pool.acquire().await.map_err(|_| BUSY)?;
+        let doc = actors::document(&mut db, &uri, &self.wrapping_key)
+            .await
+            .map_err(|_| BUSY)?
+            .ok_or(StatusCode::NOT_FOUND)?;
+        Ok((
+            [(header::CONTENT_TYPE, "application/activity+json")],
+            Json(doc),
+        )
+            .into_response())
+    }
+
+    fn refresh_slot(&self, actor: &str) -> Result<Arc<AsyncMutex<Refresh>>, StatusCode> {
+        let mut slots = self.refreshes.lock().unwrap();
+        if slots.len() >= 512 {
+            slots.retain(|_, entry| {
+                Arc::strong_count(entry) > 1
+                    || entry
+                        .try_lock()
+                        .is_ok_and(|s| s.attempted.is_some_and(|t| t.elapsed() < COOLDOWN))
+            });
+            if slots.len() >= 512 && !slots.contains_key(actor) {
+                return Err(BUSY);
+            }
+        }
+        Ok(slots.entry(actor.to_owned()).or_default().clone())
+    }
+
+    async fn cached(&self, actor: &str) -> Result<Option<(Key, bool)>, StatusCode> {
+        let row: Option<(Option<String>, Option<String>, Option<bool>)> =
+            sqlx::query_as("SELECT * FROM fedis.sender_key($1)")
+                .bind(actor)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|_| BUSY)?;
+        match row {
+            None => Ok(None),
+            Some((Some(id), Some(pem), Some(fresh))) => Ok(Some(((id, pem), fresh))),
+            _ => Err(DENIED),
+        }
+    }
+
+    async fn authenticate(
+        &self,
+        request: &Request<Bytes>,
+        proof: &Proof,
+    ) -> Result<(), StatusCode> {
+        let permitted = || {
+            self.transport
+                .permits_actor(&proof.actor)
+                .then_some(())
+                .ok_or(DENIED)
+        };
+        permitted()?;
+        let actor = proof.actor.as_str();
+        let cached = self.cached(actor).await?;
+        if let Some((key, true)) = &cached
+            && proof.matches(request, key).await?
+        {
+            return permitted();
+        }
+
+        // Serialize only misses for the same actor. Recheck after waiting:
+        // another request may have already refreshed the persistent key.
+        let slot = self.refresh_slot(actor)?;
+        let mut state = slot.lock().await;
+        let current = self.cached(actor).await?;
+        if current != cached
+            && let Some((key, true)) = &current
+            && proof.matches(request, key).await?
+        {
+            return permitted();
+        }
+        let recent = state.attempted.is_some_and(|t| t.elapsed() < COOLDOWN);
+        let key = if recent {
+            let Some((observed, key)) = &state.candidate else {
+                return Err(DENIED);
+            };
+            if observed.as_ref() != current.as_ref().map(|(key, _)| key) {
+                return Err(DENIED);
+            }
+            if proof.matches(request, key).await? {
+                key.clone()
+            } else if state.allow_rotation {
+                self.refresh(request, proof, &mut state, None, false)
+                    .await?
+            } else {
+                return Err(DENIED);
+            }
+        } else {
+            let observed = current.as_ref().map(|(key, _)| key.clone());
+            self.refresh(request, proof, &mut state, observed, current.is_none())
+                .await?
+        };
+        permitted()?;
+        if let Some(((old_id, old_pem), _)) = current {
+            let updated: Option<bool> =
+                sqlx::query_scalar("SELECT fedis.refresh_sender_key($1,$2,$3,$4,$5)")
+                    .bind(actor)
+                    .bind(old_id)
+                    .bind(old_pem)
+                    .bind(&key.0)
+                    .bind(&key.1)
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(|_| BUSY)?;
+            if updated != Some(true) {
+                return Err(BUSY);
+            }
+        } else if self.cached(actor).await?.is_some() {
+            return Err(BUSY);
+        }
+        permitted()
+    }
+
+    async fn refresh(
+        &self,
+        request: &Request<Bytes>,
+        proof: &Proof,
+        state: &mut Refresh,
+        observed: Option<Key>,
+        initial: bool,
+    ) -> Result<Key, StatusCode> {
+        state.attempted = Some(Instant::now());
+        state.candidate = None;
+        state.allow_rotation = false;
+        let signer = {
+            let mut db = self.pool.acquire().await.map_err(|_| BUSY)?;
+            actors::Signer::load(
+                &mut db,
+                &format!("https://{}/actor", self.domain),
+                &self.wrapping_key,
+            )
+            .await
+            .map_err(|_| BUSY)?
+            .ok_or(BUSY)?
+        };
+        let key = discovery::sender_key(&self.transport, &proof.actor, signer)
+            .await
+            .map_err(|_| DENIED)?;
+        state.candidate = Some((observed, key.clone()));
+        if !proof.matches(request, &key).await? {
+            return Err(DENIED);
+        }
+        state.allow_rotation = initial;
+        Ok(key)
+    }
+}

@@ -31,7 +31,7 @@ async fn lookup(
 }
 
 // Keep RSA work off the executor. Cancellation must not release a running job's slot.
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Option<T> + Send + 'static,
 ) -> Result<T, &'static str> {
     let permit = CPU.try_acquire().map_err(|_| FAILED)?;
@@ -214,10 +214,23 @@ pub async fn document(
         String::from_utf8(key.public_key_to_pem().ok()?).ok()
     })
     .await?;
+    let locked = if application {
+        false
+    } else {
+        let Some(locked) = sqlx::query_scalar::<_, Option<bool>>("SELECT fedis.actor_locked($1)")
+            .bind(uri)
+            .fetch_one(db)
+            .await
+            .map_err(|_| FAILED)?
+        else {
+            return Ok(None);
+        };
+        locked
+    };
     Ok(Some(json!({
         "@context":["https://www.w3.org/ns/activitystreams","https://w3id.org/security/v1"],
         "id":uri, "type":if application {"Application"} else {"Person"},
-        "preferredUsername":handle,
+        "preferredUsername":handle, "manuallyApprovesFollowers":locked,
         "inbox":format!("{uri}/inbox"), "outbox":format!("{uri}/outbox"),
         "followers":format!("{uri}/followers"), "following":format!("{uri}/following"),
         "endpoints":{"sharedInbox":format!("https://{domain}/inbox")},

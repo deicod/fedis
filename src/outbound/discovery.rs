@@ -83,7 +83,7 @@ fn account<'a>(address: &'a str, local: &str) -> Result<(&'a str, &'a str), Erro
     Ok((name, host))
 }
 
-fn endpoint(raw: &str) -> Result<Url, Error> {
+pub(crate) fn endpoint(raw: &str) -> Result<Url, Error> {
     let u = Url::parse(raw).map_err(|_| Error::Invalid)?;
     if raw.len() > 2048
         || u.as_str() != raw
@@ -263,4 +263,15 @@ pub async fn resolve(
         .fetch_one(pool)
         .await
         .map_err(|_| Error::Database)
+}
+
+/// Revalidate only the actor/key binding. No WebFinger or handle assignment.
+pub(crate) async fn sender_key(
+    transport: &Transport,
+    url: &Url,
+    signer: crate::actors::Signer,
+) -> Result<(String, String), Error> {
+    let actor: Actor = read(transport, url, Request::SignedGet { signer }).await?;
+    let pem = actor.validate(url, &actor.preferred_username, transport)?;
+    Ok((actor.public_key.id, pem))
 }
