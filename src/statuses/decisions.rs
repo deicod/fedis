@@ -66,7 +66,7 @@ pub(crate) async fn apply(
     match input.r#type.as_str() {
         "disable" if person.is_some() && reversal.is_none() => (),
         _ if person.is_some() || confirmed.is_some() => return Err(invalid()),
-        "none" | "silence" | "sensitive" if reversal.is_none() => (),
+        "none" | "silence" | "sensitive" | "suspend" if reversal.is_none() => (),
         "reverse" if reversal.is_some() && report.is_none() && input.text.is_empty() => (),
         _ => return Err(invalid()),
     }

@@ -1614,3 +1614,131 @@ async fn incoming_flags() -> Result<(), sqlx::Error> {
     assert!(log.dials.lock().unwrap().is_empty());
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19 and Mastodon v5.0.4"]
+async fn profile_updates() -> Result<(), sqlx::Error> {
+    use std::process::{Command, Stdio};
+    let _guard = TEST_SIGNER.lock().await;
+    let (_cluster, mut admin, pool) = local_database().await;
+    owner(&mut admin).await?;
+    sqlx::raw_sql(
+        "SELECT fedis.provision_owner('mod@local.test','mod',repeat('y',32)::bytea);
+        UPDATE fedis.users SET state='active',handoff_digest=NULL,handoff_expires_at=NULL;
+        UPDATE fedis.oauth_applications SET scopes=scopes||ARRAY['admin:write'];
+        SELECT fedis.set_staff(m.user_id,m.id,ARRAY['moderate_account'],ARRAY[target.id::text])
+            FROM fedis.account_memberships m JOIN fedis.accounts a ON a.id=m.account_id
+            CROSS JOIN fedis.accounts target WHERE a.username='mod' AND target.username='alice';
+        INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,
+             grant_generation,callback,scopes)
+        SELECT repeat('d',32)::bytea,repeat('e',32)::bytea,m.membership_id,a.id,a.grant_generation,
+             a.callbacks[1],ARRAY['admin:write'] FROM fedis.staff_profiles m CROSS JOIN fedis.oauth_applications a;
+        SELECT fedis.cache_actor('https://peer.test/users/bob','bob','peer.test','key','pem',
+            'https://peer.test/users/bob/inbox',NULL);
+        INSERT INTO fedis.local_follows(follower,followed,active)
+            SELECT r.account_id,a.id,true FROM fedis.remote_actors r CROSS JOIN fedis.accounts a WHERE a.username='alice';"
+    ).execute(&mut admin).await?;
+    let alice = "https://local.test/users/alice";
+    let key = [1; 32];
+    let actor = crate::actors::document(&mut admin, alice, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    let Fixture { transport, log } = Fixture::start().await;
+    let subject: i64 = sqlx::query_scalar("SELECT id FROM fedis.accounts WHERE username='alice'")
+        .fetch_one(&mut admin)
+        .await?;
+    let act = async |command: &str, reversal: Option<i64>| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT fedis.account_action(repeat('d',32)::bytea,$3,$1,NULL,'private',$2)",
+        )
+        .bind(command)
+        .bind(reversal)
+        .bind(subject)
+        .fetch_one(&pool)
+        .await
+    };
+    let expand = async |kind: &str| {
+        let job = crate::jobs::claim(&pool, "local.test", kind, 1)
+            .await?
+            .pop()
+            .unwrap();
+        assert!(
+            job.finish(&pool, "local.test", async |tx| {
+                assert_eq!(crate::jobs::process_batch(kind, &job, tx).await?, None);
+                Ok(None)
+            })
+            .await?
+        );
+        Ok::<(), sqlx::Error>(())
+    };
+    let deliver = || delivery::deliver_one(&pool, "local.test", &transport, &key);
+    sqlx::query(
+        "SELECT fedis.publish(repeat('b',32)::bytea,NULL,'queued','',
+            false,NULL,'followers','{}')",
+    )
+    .execute(&pool)
+    .await?;
+    expand("expand").await?;
+    let first = act("suspend", None).await?;
+    // The pending ordinary Create has lost its sender.
+    assert_eq!(deliver().await?, Some(true));
+    assert!(log.requests.lock().unwrap().is_empty());
+    assert!(
+        Signer::load(&mut admin, alice, &key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    expand("actor_update").await?;
+    // Cancel a queued change before its first send.
+    act("reverse", Some(first)).await?;
+    assert_eq!(deliver().await?, Some(true));
+    assert!(log.requests.lock().unwrap().is_empty());
+    expand("actor_update").await?;
+    sqlx::query("INSERT INTO fedis.local_blocks SELECT followed,follower FROM fedis.local_follows")
+        .execute(&mut admin)
+        .await?;
+    assert_eq!(deliver().await?, Some(true));
+    assert!(log.requests.lock().unwrap().is_empty());
+    sqlx::query("DELETE FROM fedis.local_blocks")
+        .execute(&mut admin)
+        .await?;
+
+    let second = act("suspend", None).await?;
+    expand("actor_update").await?;
+    assert_eq!(deliver().await?, Some(true));
+    act("reverse", Some(second)).await?;
+    expand("actor_update").await?;
+    assert_eq!(deliver().await?, Some(true));
+    let bodies = {
+        let requests = log.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let mut bodies = Vec::new();
+        for (request, suspended) in requests.iter().zip([true, false]) {
+            assert_eq!(request.uri().path(), "/users/bob/inbox");
+            assert!(request.headers().contains_key("signature"));
+            let doc: serde_json::Value = serde_json::from_slice(request.body()).unwrap();
+            assert_eq!(doc["actor"], alice);
+            assert_eq!(doc["type"], "Update");
+            assert_eq!(doc["object"]["suspended"], suspended);
+            assert_eq!(doc["object"]["publicKey"], actor["publicKey"]);
+            assert!(!doc.to_string().contains("private"));
+            bodies.push(doc);
+        }
+        bodies
+    };
+    drop(_guard);
+    let mut peer = Command::new("bash")
+        .args(["docs/experiments/mastodon-create.sh", "suspension"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = peer.stdin.take().unwrap();
+    for doc in bodies {
+        writeln!(input, "{doc}").unwrap();
+    }
+    drop(input);
+    assert!(peer.wait().unwrap().success());
+    Ok(())
+}

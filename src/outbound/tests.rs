@@ -643,6 +643,49 @@ async fn remote_identity() {
     put("/users/jo", ap, actor(first));
     let old = lookup().await.unwrap();
     assert_eq!(lookup().await.unwrap(), old);
+    let mut withheld = actor(first);
+    withheld["suspended"] = json!(true);
+    put("/users/jo", ap, withheld);
+    assert_eq!(lookup().await, Err(Invalid));
+    // A validated origin refresh and staff reversal may arrive in either order.
+    let restriction = async |db: &mut sqlx::PgConnection| {
+        sqlx::query_scalar::<_, i64>(
+            "INSERT INTO fedis.account_decisions(account_id,actor_id,action,reason)
+            VALUES($1,1,'suspend','') RETURNING id",
+        )
+        .bind(old)
+        .fetch_one(db)
+        .await
+        .unwrap()
+    };
+    let reverse = async |db: &mut sqlx::PgConnection, decision: i64| {
+        sqlx::query(
+            "UPDATE fedis.account_decisions SET reversed_by=1,reversed_at=now() WHERE id=$1",
+        )
+        .bind(decision)
+        .execute(db)
+        .await
+        .unwrap();
+    };
+    let hidden = async |db: &mut sqlx::PgConnection| {
+        sqlx::query_as::<_, (bool, bool)>(
+            "SELECT suspended,origin_suspended FROM fedis.accounts WHERE id=$1",
+        )
+        .bind(old)
+        .fetch_one(db)
+        .await
+        .unwrap()
+    };
+    let one = restriction(&mut admin).await;
+    reverse(&mut admin, one).await;
+    assert_eq!(hidden(&mut admin).await, (true, true));
+    let two = restriction(&mut admin).await;
+    put("/users/jo", ap, actor(first));
+    assert_eq!(lookup().await, Err(Invalid));
+    assert_eq!(hidden(&mut admin).await, (true, false));
+    reverse(&mut admin, two).await;
+    assert_eq!(hidden(&mut admin).await, (false, false));
+    assert_eq!(lookup().await.unwrap(), old);
     sqlx::query(
         "INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
                      source_text,content_html,audience)

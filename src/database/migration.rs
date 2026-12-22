@@ -727,6 +727,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0097_login_freezes.sql")),
             false,
         ),
+        Migration::new(
+            98,
+            "profile suspension".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0098_profile_suspension.sql")),
+            false,
+        ),
     ]
 }
 
@@ -899,6 +906,7 @@ mod tests {
                 ("account_memberships".into(), "fedis_migrator".into()),
                 ("accounts".into(), "fedis_migrator".into()),
                 ("actor_keys".into(), "fedis_migrator".into()),
+                ("actor_updates".into(), "fedis_migrator".into()),
                 ("announce_routes".into(), "fedis_migrator".into()),
                 ("app_tokens".into(), "fedis_migrator".into()),
                 ("audit_events".into(), "fedis_migrator".into()),
@@ -1098,7 +1106,8 @@ mod tests {
                 (94, true),
                 (95, true),
                 (96, true),
-                (97, true)
+                (97, true),
+                (98, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -1129,6 +1138,9 @@ mod tests {
             "SELECT * FROM fedis.update_live_note(1,NULL,NULL)",
             "SELECT fedis.expand_content(1,1)",
             "SELECT * FROM fedis.live_target(1,1,1)",
+            "SELECT * FROM fedis.ordinary_target(1,1,1)",
+            "SELECT * FROM fedis.actor_updates",
+            "SELECT * FROM fedis.actor_route(1,1)",
             "DELETE FROM fedis.early_follow_undos",
             "DELETE FROM fedis.early_reaction_undos",
             "DELETE FROM fedis.withdrawn_proofs",

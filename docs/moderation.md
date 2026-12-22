@@ -230,10 +230,28 @@ confirmation records the moderator and affected user, calls
 `id`. Revoked tokens lose push subscriptions by cascade and live writers
 exit on the next grant check. Profile `reverse` cannot reactivate a login.
 
+Send `type=suspend` for the whole profile. The first active decision hides
+the account and invalidates its authorization codes, tokens, push
+subscriptions, invitations and owner proofs. Live streams close on the
+next grant check. Members retain their browser sessions and unrelated
+profiles. Lifting the last decision restores visibility without restoring
+credentials or changing anyone's login state.
+
 For a local suspension, queue an [actor update](https://github.com/mastodon/mastodon/blob/v5.0.4/app/services/suspend_account_service.rb#L44-L52).
 For remote accounts, keep origin state independent of local restrictions.
 An incoming [reinstatement](https://github.com/mastodon/mastodon/blob/v5.0.4/app/services/activitypub/process_account_service.rb#L295-L305)
-can only lift the origin's restriction. For individual posts, allow sensitive
+can only lift the origin's restriction. Fedis records that state on validated
+actor discovery. Direct processing of inbound profile Updates remains open.
+
+For both suspension and reinstatement the `actor_update` job walks up to
+64 followers per batch. Only remote follows already active at the change
+qualify. Each attempt checks the current revision, original follow, blocks,
+recipient suspension, destination and federation policy. A current delivery
+lease permits signing the [profile Update](compatibility.md#m9-08a-profile-suspension)
+even while ordinary actor lookup and signing are disabled. The Update
+includes the public key and suspension flag. The reason stays private.
+
+For individual posts, allow sensitive
 marking and removal. Never issue an author `Delete` for another server's post.
 
 Notify the affected local user or authorized team owners of the decision,

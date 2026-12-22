@@ -21,13 +21,21 @@ async fn lookup(
     db: &mut PgConnection,
     uri: &str,
     candidate: Option<Vec<u8>>,
+    update: Option<(i64, i64, i64)>,
 ) -> Result<Option<Record>, &'static str> {
-    sqlx::query_as("SELECT * FROM fedis.local_actor($1, $2)")
-        .bind(uri)
-        .bind(candidate)
-        .fetch_optional(db)
-        .await
-        .map_err(|_| FAILED)
+    let query = if let Some((job, token, item)) = update {
+        sqlx::query_as("SELECT * FROM fedis.update_signer($1,$2,$3,$4,$5)")
+            .bind(uri)
+            .bind(candidate)
+            .bind(job)
+            .bind(token)
+            .bind(item)
+    } else {
+        sqlx::query_as("SELECT * FROM fedis.local_actor($1, $2)")
+            .bind(uri)
+            .bind(candidate)
+    };
+    query.fetch_optional(db).await.map_err(|_| FAILED)
 }
 
 // Keep RSA work off the executor. Cancellation must not release a running job's slot.
@@ -56,8 +64,9 @@ async fn load(
     db: &mut PgConnection,
     uri: &str,
     wrapping_key: &[u8; 32],
+    update: Option<(i64, i64, i64)>,
 ) -> Result<Option<Local>, &'static str> {
-    let Some(mut record) = lookup(db, uri, None).await? else {
+    let Some(mut record) = lookup(db, uri, None, update).await? else {
         return Ok(None);
     };
     let cipher = XChaCha20Poly1305::new(wrapping_key.into());
@@ -80,7 +89,7 @@ async fn load(
             .map_err(|_| FAILED)?;
         sealed.extend(ciphertext);
         // Concurrent first reads must all publish the winning key.
-        let Some(winner) = lookup(db, uri, Some(sealed)).await? else {
+        let Some(winner) = lookup(db, uri, Some(sealed), update).await? else {
             return Ok(None);
         };
         record = winner;
@@ -121,7 +130,16 @@ impl Signer {
         uri: &str,
         wrapping_key: &[u8; 32],
     ) -> Result<Option<Self>, &'static str> {
-        let Some(local) = load(db, uri, wrapping_key).await? else {
+        Self::for_delivery(db, uri, wrapping_key, None).await
+    }
+
+    pub(crate) async fn for_delivery(
+        db: &mut PgConnection,
+        uri: &str,
+        wrapping_key: &[u8; 32],
+        update: Option<(i64, i64, i64)>,
+    ) -> Result<Option<Self>, &'static str> {
+        let Some(local) = load(db, uri, wrapping_key, update).await? else {
             return Ok(None);
         };
         let key = blocking(move || RsaSigningKey::from_pkcs8_der(&local.der).ok()).await?;
@@ -129,6 +147,10 @@ impl Signer {
             key_id: format!("{uri}#main-key"),
             key: Arc::new(SigningKey::Rsa(key)),
         }))
+    }
+
+    pub(crate) fn public_key(&self, uri: &str) -> Value {
+        json!({"id":self.key_id,"owner":uri,"publicKeyPem":self.key.verifying_key().to_pem().replace("\r\n","\n")})
     }
 
     pub(crate) async fn sign<B: Send + 'static>(
@@ -205,7 +227,7 @@ pub async fn document(
         handle,
         application,
         der,
-    }) = load(db, uri, wrapping_key).await?
+    }) = load(db, uri, wrapping_key, None).await?
     else {
         return Ok(None);
     };

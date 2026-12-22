@@ -35,6 +35,8 @@ struct Actor {
     id: String,
     r#type: Types,
     preferred_username: String,
+    #[serde(default)]
+    suspended: bool,
     public_key: Key,
     inbox: String,
     endpoints: Option<Endpoints>,
@@ -252,7 +254,7 @@ pub async fn resolve(
     )
     .await?;
     let pem = actor.validate(&url, name, transport)?;
-    sqlx::query_scalar("SELECT fedis.cache_actor($1,$2,$3,$4,$5,$6,$7)")
+    sqlx::query_scalar::<_, Option<i64>>("SELECT fedis.cache_origin_actor($1,$2,$3,$4,$5,$6,$7,$8)")
         .bind(&actor.id)
         .bind(&actor.preferred_username)
         .bind(host)
@@ -260,9 +262,11 @@ pub async fn resolve(
         .bind(pem)
         .bind(&actor.inbox)
         .bind(actor.shared())
+        .bind(actor.suspended)
         .fetch_one(pool)
         .await
-        .map_err(|_| Error::Database)
+        .map_err(|_| Error::Database)?
+        .ok_or(Error::Invalid)
 }
 
 /// Revalidate only the actor/key binding. No WebFinger or handle assignment.
@@ -272,6 +276,9 @@ pub(crate) async fn sender_key(
     signer: crate::actors::Signer,
 ) -> Result<(String, String), Error> {
     let actor: Actor = read(transport, url, Request::SignedGet { signer }).await?;
+    if actor.suspended {
+        return Err(Error::Invalid);
+    }
     let pem = actor.validate(url, &actor.preferred_username, transport)?;
     Ok((actor.public_key.id, pem))
 }

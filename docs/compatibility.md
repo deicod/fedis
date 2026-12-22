@@ -562,6 +562,17 @@ provider, actual navigation or device delivery was exercised. Test those
 separately on real devices with explicit approval. Other versions,
 distribution builds and event types remain untested.
 
+## M9-08a profile suspension
+
+Run `cargo test --locked --lib profile_updates -- --ignored --nocapture`
+with Docker. On the Fedis `f35755a` base with M9-08a, a local TLS fixture
+captured signed actor Updates for suspension and reinstatement. The
+[isolated Mastodon v5.0.4 reader](experiments/mastodon-create.sh) passed
+both bodies to its processing worker for an existing remote Alice. The
+first set remote suspension and the second cleared it. This checks the
+worker's account state. HTTP admission at Mastodon and redistribution
+of past posts remain untested.
+
 ## Intentional security differences
 
 Record each affected client and version. Keep these cases separate from

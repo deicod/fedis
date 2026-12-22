@@ -88,7 +88,7 @@ async fn send(
     if url.as_str() != inbox || url.fragment().is_some() {
         return Err(Error::Denied);
     }
-    let doc: serde_json::Value =
+    let mut doc: serde_json::Value =
         serde_json::from_str(payload.as_deref().ok_or(Error::InvalidRequest)?)
             .map_err(|_| Error::InvalidRequest)?;
     if doc["id"].as_str() != Some(id)
@@ -112,13 +112,19 @@ async fn send(
     {
         return Err(Error::InvalidRequest);
     }
-    let body = wire_payload(doc).map_err(|_| Error::InvalidRequest)?.into();
+    let actor_update = doc["type"] == "Update"
+        && doc["object"]["type"] == "Person"
+        && doc["object"]["id"] == doc["actor"];
     let mut db = connect(pool, domain).await.map_err(|_| Error::Busy)?;
-    let signer = Signer::load(&mut db, author, key)
+    let signer = Signer::for_delivery(&mut db, author, key, actor_update.then_some(lease))
         .await
         .map_err(|_| Error::Signing)?
         .ok_or(Error::Denied)?;
     drop(db);
+    if actor_update {
+        doc["object"]["publicKey"] = signer.public_key(author);
+    }
+    let body = wire_payload(doc).map_err(|_| Error::InvalidRequest)?.into();
     // Recheck after DNS, signing and TLS, including on signature negotiation.
     transport
         .send_checked(

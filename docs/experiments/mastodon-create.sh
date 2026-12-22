@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The followers_create Rust test provides captured Accept, Create and Delete bodies.
+# The followers_create Rust test provides captured post activities.
+# profile_updates supplies two captured actor Updates instead.
 set -euo pipefail
 image=ghcr.io/mastodon/mastodon:v5.0.4@sha256:43636fa58e4a441c44ad99aa2366de73f970b01517c69f1a32f8664d9067b526
 label=fedis.create=$(openssl rand -hex 12)
@@ -22,6 +23,7 @@ if [[ ${1:-} == publish ]]; then
     docker exec "$reader" touch /tmp/publish
 else
     docker exec -i "$reader" sh -c 'cat > /tmp/activities'
+    if [[ ${1:-} == suspension ]]; then docker exec "$reader" touch /tmp/suspension; fi
 fi
 for ((i=0; i<60; i++)); do
     if docker exec "$db" pg_isready -qh 127.0.0.1 -U postgres; then break; fi
@@ -65,6 +67,16 @@ bob, carol = %w[bob carol].map { |name| local_account(name) }
 uri = 'https://local.test/users/alice'
 alice = Account.create!(username: 'alice', domain: 'local.test', protocol: :activitypub,
                         locked: true, uri: uri, inbox_url: "#{uri}/inbox", followers_url: "#{uri}/followers")
+if File.exist?('/tmp/suspension')
+  suspend, restore = File.readlines('/tmp/activities')
+  worker = ActivityPub::ProcessingWorker.new
+  worker.perform(alice.id, suspend, bob.id)
+  raise unless alice.reload.suspended? && alice.suspension_origin_remote?
+  worker.perform(alice.id, restore, bob.id)
+  raise if alice.reload.suspended?
+  puts 'Mastodon applied remote suspension and reinstatement'
+  exit
+end
 FollowRequest.create!(account: bob, target_account: alice, uri: 'https://peer.test/f/1')
 accept, create, deletion = File.readlines('/tmp/activities')
 worker = ActivityPub::ProcessingWorker.new
