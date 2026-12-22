@@ -257,6 +257,10 @@ pub async fn serve_with_factors(
                 .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
+            "/api/v1/statuses/{id}/context",
+            get(statuses::context).head(reject),
+        )
+        .route(
             "/api/v1/statuses/{id}/history",
             get(statuses::history).head(reject),
         )

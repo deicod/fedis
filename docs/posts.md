@@ -13,7 +13,7 @@ to the original. A favourite is a relationship between an account and a post.
 | Time | `published_at`, `received_at`, `edited_at`, `deleted_at` | Preserve the publication time through edits and delayed delivery. |
 | Content | `source_text`, `content_html`, `spoiler_text`, `sensitive`, `language` | Keep the current version directly on the row. |
 | Access | `audience`, `quote_policy` | Apply the author's rules when reading or interacting with the post. |
-| Links | `reply_to_id`, `reply_to_uri`, `boost_of_id` | Keep an unresolved parent URI until a local ID is available. |
+| Links | `reply_to_uri`, `boost_of_id` | Resolve the parent URI on each read. |
 
 For a **local post**, keep the original text for [editing](https://docs.joinmastodon.org/methods/statuses/#source)
 and render the HTML body on write. For a **remote post**, store the
@@ -223,6 +223,23 @@ streaming, notifications and [search results](search.md#what-a-reader-can-find).
 - **Favourite.** Enforce uniqueness on `(account_id, post_id)`. Use a separate
   favourite ID for pagination. Count interactions separately from post edits.
 
+### Reply context in M7-01
+
+A local publication accepts a decimal string `in_reply_to_id`. The token
+needs status read and write scopes, and the parent must be readable at
+publication. The reply has its own audience. Migration 0057 stores the
+parent URI, including unresolved HTTPS `inReplyTo` values from new remote
+Creates. No fetch is triggered. Local Notes send the link only for public
+or unlisted parents. Edits preserve the relationship.
+
+Status reads expose `in_reply_to_id` and `in_reply_to_account_id` only for
+readable parents. `GET /api/v1/statuses/{id}/context` requires access to the
+root and returns oldest ancestor first and descendants breadth first. Each
+direction stops at 16 levels. Descendants have a total budget of 64
+candidates, including hidden posts. Traversal stops at inaccessible nodes
+and excludes duplicates and the root. A visible child still has its own
+status and context after parent deletion.
+
 ## Edits, media and polls
 
 On edit, lock the post, archive the previous version in `post_revisions` and
@@ -257,8 +274,8 @@ Start with indexes that serve specific reads or enforce uniqueness.
 ```sql
 CREATE INDEX posts_by_author ON posts (author_id, id DESC)
     WHERE deleted_at IS NULL;
-CREATE INDEX post_replies ON posts (reply_to_id, id)
-    WHERE reply_to_id IS NOT NULL AND deleted_at IS NULL;
+CREATE INDEX post_replies ON posts (reply_to_uri, id)
+    WHERE reply_to_uri IS NOT NULL AND deleted_at IS NULL;
 CREATE UNIQUE INDEX one_live_boost ON posts (author_id, boost_of_id)
     WHERE boost_of_id IS NOT NULL AND deleted_at IS NULL;
 ```

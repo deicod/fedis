@@ -189,7 +189,7 @@ An account owns its lists. Use a user token with `write` and the
 `manage_follows` membership permission to create a list with
 `POST /api/v1/lists` (`title`, optional `exclusive`, optional
 `replies_policy` defaulting to `list`). Policy values are `list`,
-`followed` and `none`. M7 adds reply filtering. Add or remove up to 64
+`followed` and `none`. Add or remove up to 64
 accounts with POST or DELETE on `/api/v1/lists/{id}/accounts` using
 `account_ids[]` form fields or a JSON `account_ids` array of decimal
 strings. Additions require active follows. Unfollowing removes membership
@@ -202,6 +202,16 @@ the same access checks as individual reads. Direct and limited posts stay
 off lists. Membership in any exclusive list removes that author's posts
 from both prepared and pulled home candidates before pagination. It leaves
 other lists, profile reads and public discovery unchanged.
+
+### Reply filters in M7-01
+
+Home keeps the reader's own replies, replies addressed to the reader and
+replies to readable posts by the reader or an active follow. Home accepts
+`exclude_replies=true` or `1` to hide all replies, including unresolved ones.
+List policy `none` hides every reply. Policies `list` and `followed` require
+a readable parent by a list member or an active follow respectively.
+Live home and list events use the same default filters. Individual status
+reads remain independent of timeline policy.
 
 ### Hashtag feeds in M6-07
 

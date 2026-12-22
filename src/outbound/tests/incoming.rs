@@ -615,7 +615,7 @@ async fn remote_edits() -> Result<(), sqlx::Error> {
     let apply = |id| reconcile_update(&pool, &fixture.transport, &signer, id);
     let mut doc = json!({"type":"Create","actor":ACTOR,"id":"https://peer.test/create",
         "object":{"type":"Note","attributedTo":ACTOR,"id":"https://peer.test/n",
-        "published":"2026-01-01T00:00:00Z","content":"first","to":[format!("{ACTOR}/followers")]}});
+        "published":"2026-01-01T00:00:00Z","content":"first","inReplyTo":"https://peer.test/late","to":[format!("{ACTOR}/followers")]}});
     let retire = async |id| {
         sqlx::query_scalar::<_, bool>("SELECT fedis.delete_note($1)")
             .bind(id)
@@ -636,6 +636,24 @@ async fn remote_edits() -> Result<(), sqlx::Error> {
         .bind(create)
         .fetch_one(&pool)
         .await?;
+    let parent = async || {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT payload::jsonb->>'in_reply_to_id'
+             FROM fedis.status_lookup($1,repeat('b',32)::bytea)",
+        )
+        .bind(post)
+        .fetch_one(&pool)
+        .await
+    };
+    assert_eq!(parent().await?, None);
+    let late = json!({"type":"Create","actor":ACTOR,"id":"https://peer.test/second-create",
+        "object":{"type":"Note","attributedTo":ACTOR,"id":"https://peer.test/late",
+        "content":"late parent","to":[format!("{ACTOR}/followers")]}});
+    let late_id: i64 = sqlx::query_scalar("SELECT fedis.import_note($1)")
+        .bind(store(&late).await?)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(parent().await?, Some(late_id.to_string()));
     assert_eq!(apply(edit).await.unwrap(), Applied);
     assert_eq!(apply(edit).await.unwrap(), Ignored);
     doc["id"] = "https://peer.test/other".into();
