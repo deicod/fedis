@@ -4,9 +4,7 @@ use crate::{
     support::Cluster,
 };
 
-#[tokio::test]
-#[ignore = "requires Docker with postgres:19"]
-async fn competing_workers() -> Result<(), sqlx::Error> {
+async fn setup() -> Result<(Cluster, sqlx::PgConnection, PgPool), sqlx::Error> {
     let cluster = Cluster::start(19);
     let mut admin = connect(&cluster.primary()).await.unwrap();
     sqlx::raw_sql(
@@ -20,6 +18,14 @@ async fn competing_workers() -> Result<(), sqlx::Error> {
     migrate(&cluster.primary().username("fedis_migrator"), "one.test")
         .await
         .unwrap();
+    let pool = PgPool::connect_with(cluster.primary().username("fedis_runtime")).await?;
+    Ok((cluster, admin, pool))
+}
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn competing_workers() -> Result<(), sqlx::Error> {
+    let (_cluster, mut admin, pool) = setup().await?;
     sqlx::raw_sql(
         "INSERT INTO fedis.jobs(kind,work_id) SELECT 'home',n FROM generate_series(1,130) n;
          INSERT INTO fedis.jobs(kind,work_id) VALUES ('notify',1);
@@ -31,18 +37,20 @@ async fn competing_workers() -> Result<(), sqlx::Error> {
     )
     .execute(&mut admin)
     .await?;
-    let pool = PgPool::connect_with(cluster.primary().username("fedis_runtime")).await?;
-    assert!(claim(&pool, "home", 0).await?.is_empty());
-    let (a, b) = tokio::try_join!(claim(&pool, "home", usize::MAX), claim(&pool, "home", 100))?;
+    assert!(claim(&pool, "one.test", "home", 0).await?.is_empty());
+    let (a, b) = tokio::try_join!(
+        claim(&pool, "one.test", "home", usize::MAX),
+        claim(&pool, "one.test", "home", 100)
+    )?;
     assert_eq!((a.len(), b.len()), (64, 64));
     let mut work: Vec<_> = a.iter().chain(&b).map(|job| job.work_id).collect();
     work.sort_unstable();
     assert_eq!(work, (1..=128).collect::<Vec<_>>());
-    assert_eq!(claim(&pool, "home", 1).await?[0].work_id, 129);
+    assert_eq!(claim(&pool, "one.test", "home", 1).await?[0].work_id, 129);
 
-    let old = claim(&pool, "notify", 1).await?.pop().unwrap();
+    let old = claim(&pool, "one.test", "notify", 1).await?.pop().unwrap();
     assert_eq!(old.generation, 1);
-    assert!(claim(&pool, "notify", 1).await?.is_empty());
+    assert!(claim(&pool, "one.test", "notify", 1).await?.is_empty());
     sqlx::query("UPDATE fedis.jobs SET lease_until = clock_timestamp() + interval '30 seconds' WHERE kind='notify'")
         .execute(&mut admin).await?;
     assert!(old.renew(&pool).await?);
@@ -51,7 +59,7 @@ async fn competing_workers() -> Result<(), sqlx::Error> {
 
     // Force expiry after the local write. Both writes must roll back.
     assert!(
-        !old.finish(&pool, async |tx| {
+        !old.finish(&pool, "one.test", async |tx| {
             sqlx::query("INSERT INTO public.effects VALUES (1)")
                 .execute(&mut **tx)
                 .await?;
@@ -67,22 +75,32 @@ async fn competing_workers() -> Result<(), sqlx::Error> {
         .execute(&mut admin)
         .await?;
     assert!(!old.renew(&pool).await?);
-    assert!(!old.finish(&pool, async |_| panic!("expired")).await?);
-    let current = claim(&pool, "notify", 1).await?.pop().unwrap();
+    assert!(
+        !old.finish(&pool, "one.test", async |_| panic!("expired"))
+            .await?
+    );
+    let current = claim(&pool, "one.test", "notify", 1).await?.pop().unwrap();
     assert_eq!((current.id, current.generation), (old.id, 2));
     assert!(!old.renew(&pool).await?);
-    assert!(!old.finish(&pool, async |_| panic!("stale")).await?);
-    assert!(current.finish(&pool, async |_| Ok(Some(3600))).await?);
+    assert!(
+        !old.finish(&pool, "one.test", async |_| panic!("stale"))
+            .await?
+    );
+    assert!(
+        current
+            .finish(&pool, "one.test", async |_| Ok(Some(3600)))
+            .await?
+    );
     assert!(!current.renew(&pool).await?);
-    assert!(claim(&pool, "notify", 1).await?.is_empty());
+    assert!(claim(&pool, "one.test", "notify", 1).await?.is_empty());
     sqlx::query("UPDATE fedis.jobs SET run_at = clock_timestamp() WHERE kind='notify'")
         .execute(&mut admin)
         .await?;
-    let retry = claim(&pool, "notify", 1).await?.pop().unwrap();
+    let retry = claim(&pool, "one.test", "notify", 1).await?.pop().unwrap();
     assert_eq!(retry.generation, 3);
     assert!(
         retry
-            .finish(&pool, async |tx| {
+            .finish(&pool, "one.test", async |tx| {
                 sqlx::query("INSERT INTO public.effects VALUES (1)")
                     .execute(&mut **tx)
                     .await?;
@@ -92,5 +110,77 @@ async fn competing_workers() -> Result<(), sqlx::Error> {
     );
     assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM public.effects) AND NOT EXISTS(SELECT FROM fedis.jobs WHERE kind='notify')")
         .fetch_one(&mut admin).await?);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn bounded_restart_and_drain() -> Result<(), sqlx::Error> {
+    use std::sync::Arc;
+    use tokio::{
+        sync::{Semaphore, mpsc},
+        time::timeout,
+    };
+    let (cluster, mut admin, pool) = setup().await?;
+    sqlx::query("INSERT INTO fedis.jobs(kind,work_id) SELECT 'worker_test',n FROM generate_series(1,5) n UNION ALL SELECT 'unknown',1")
+        .execute(&mut admin).await?;
+    assert!(claim(&pool, "other.test", "worker_test", 4).await.is_err());
+    let gate = Arc::new(Semaphore::new(0));
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let launch = |pool| {
+        let (stop, shutdown) = watch::channel(false);
+        let gate = gate.clone();
+        let started = started.clone();
+        let task = tokio::spawn(run_test_queue(
+            pool,
+            "one.test".into(),
+            shutdown,
+            move |id| {
+                let gate = gate.clone();
+                let started = started.clone();
+                async move {
+                    started.send(id).unwrap();
+                    gate.acquire().await.unwrap().forget();
+                }
+            },
+        ));
+        (stop, task)
+    };
+    let limit = Duration::from_secs(5);
+    let (_stop, first) = launch(pool.clone());
+    for _ in 0..4 {
+        timeout(limit, starts.recv()).await.unwrap().unwrap();
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.jobs WHERE generation=1")
+            .fetch_one(&mut admin)
+            .await?,
+        4
+    );
+    assert!(sqlx::query_scalar::<_,bool>("SELECT bool_and(xact_start IS NULL AND state='idle') FROM pg_stat_activity WHERE usename='fedis_runtime'")
+        .fetch_one(&mut admin).await?);
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    timeout(limit, pool.close()).await.unwrap();
+
+    let replacement = PgPool::connect_with(cluster.primary().username("fedis_runtime")).await?;
+    let (stop, second) = launch(replacement);
+    assert_eq!(timeout(limit, starts.recv()).await.unwrap(), Some(5));
+    sqlx::query("UPDATE fedis.jobs SET lease_until=clock_timestamp() WHERE work_id<5 AND kind='worker_test'")
+        .execute(&mut admin).await?;
+    for _ in 0..3 {
+        timeout(limit, starts.recv()).await.unwrap().unwrap();
+    }
+    stop.send(true).unwrap();
+    gate.add_permits(4);
+    timeout(limit, second).await.unwrap().unwrap().unwrap();
+    let remaining: Vec<(String, i64)> =
+        sqlx::query_as("SELECT kind,generation FROM fedis.jobs ORDER BY kind")
+            .fetch_all(&mut admin)
+            .await?;
+    assert_eq!(
+        remaining,
+        [("unknown".into(), 0), ("worker_test".into(), 1)]
+    );
     Ok(())
 }

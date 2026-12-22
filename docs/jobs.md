@@ -78,8 +78,15 @@ If the peer accepted it just before a crash, the next worker retries with
 the same activity URI. [ActivityPub inbox deduplication](https://www.w3.org/TR/activitypub/#inbox)
 uses this ID. Fedis cannot guarantee exactly one remote side effect.
 
-Idle workers poll with a capped, randomized delay. Wake local workers after
-commit. Consider [`LISTEN` and `NOTIFY`](https://www.postgresql.org/docs/19/sql-listen.html)
+Each `fedis serve` or `fedis worker` process runs up to four handlers.
+Only the synthetic `worker_test` kind is claimed and completed as a no-op.
+Each claim and completion rechecks the instance binding and migration
+history on its database connection. Empty polls and claim failures back
+off from 100–199 milliseconds to 1–2 seconds with jitter. A successful
+claim resets the delay.
+
+When publication enqueues real work, wake local workers after commit.
+Consider [`LISTEN` and `NOTIFY`](https://www.postgresql.org/docs/19/sql-listen.html)
 if idle polling costs too much or delays work across hosts. Always check
 the table on startup, after reconnecting and when scheduled work falls due.
 
