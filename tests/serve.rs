@@ -814,13 +814,14 @@ async fn authorization_tabs() {
         let body = serde_json::json!({
             "client_name":"demo", "redirect_uris":callback, "scopes":"read profile"
         });
-        register("application/json", &body.to_string(), 200)["client_id"]
-            .as_str()
-            .unwrap()
-            .to_owned()
+        let registration = register("application/json", &body.to_string(), 200);
+        (
+            registration["client_id"].as_str().unwrap().to_owned(),
+            registration["client_secret"].as_str().unwrap().to_owned(),
+        )
     };
-    let a = app("https://a.test/end");
-    let b = app("urn:ietf:wg:oauth:2.0:oob");
+    let (a, ref secret) = app("https://a.test/end");
+    let (b, ref other_secret) = app("urn:ietf:wg:oauth:2.0:oob");
     let base = format!("response_type=code&client_id={a}&redirect_uri=https://a.test/end");
     let other = format!("response_type=code&client_id={b}&redirect_uri=urn:ietf:wg:oauth:2.0:oob");
     let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
@@ -1002,6 +1003,99 @@ async fn authorization_tabs() {
         .bind(Sha256::digest(code).as_slice()).bind(member).bind(&a)
         .bind(base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, challenge).unwrap())
         .fetch_one(&mut admin).await.unwrap());
+    let approve_again = || {
+        let (_, pending) = authorize(&format!("{base}{pkce}&scope=profile"), &live, 200);
+        let response = decide(pending["interaction"].as_str().unwrap(), &approval);
+        response
+            .split_once("location: https://a.test/end?code=")
+            .unwrap()
+            .1
+            .split_once("\r\n")
+            .unwrap()
+            .0
+            .to_owned()
+    };
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let exchange = |code: &str| {
+        format!(
+            "grant_type=authorization_code&client_id={a}&client_secret={secret}&redirect_uri=https://a.test/end&code={code}&scope=read+write&code_verifier={verifier}"
+        )
+    };
+    let send = |body: &str| post("/oauth/token", "application/x-www-form-urlencoded", body);
+    let invalid = |body: &str| {
+        let response = send(body);
+        assert!(
+            response.starts_with("HTTP/1.1 400") && response.contains("invalid_grant"),
+            "{response}"
+        );
+    };
+    let body = exchange(code);
+    let wrong = body.replace(verifier, &"x".repeat(43));
+    invalid(&wrong);
+    invalid(&body.replace(&format!("&code_verifier={verifier}"), ""));
+    invalid(&body.replace("a.test", "A.test"));
+    invalid(&body.replace(&a, &b).replace(secret, other_secret));
+    // Fail the INSERT after DELETE, then retry the very same code.
+    sqlx::query("ALTER TABLE fedis.user_tokens ADD CONSTRAINT fail_insert CHECK(false)")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert!(send(&body).starts_with("HTTP/1.1 503"));
+    sqlx::query("ALTER TABLE fedis.user_tokens DROP CONSTRAINT fail_insert")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let result = send(&body);
+    assert!(result.starts_with("HTTP/1.1 200"), "{result}");
+    let value: serde_json::Value =
+        serde_json::from_str(result.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(value["scope"], "profile");
+    let token = value["access_token"].as_str().unwrap();
+    invalid(&wrong);
+    invalid(&body.replace(secret, other_secret).replace(&a, &b));
+    let expired = approve_again();
+    sqlx::query(
+        "UPDATE fedis.authorization_codes SET expires_at=clock_timestamp() WHERE digest=$1",
+    )
+    .bind(Sha256::digest(&expired).as_slice())
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    invalid(&exchange(&expired));
+
+    let retry = exchange(&approve_again());
+    std::thread::scope(|s| {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let requests: Vec<_> = (0..4)
+            .map(|_| {
+                let start = barrier.clone();
+                let retry = &retry;
+                s.spawn(move || {
+                    start.wait();
+                    send(retry)
+                })
+            })
+            .collect();
+        let results: Vec<_> = requests.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| r.starts_with("HTTP/1.1 200"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| r.contains("invalid_grant"))
+                .count(),
+            3
+        );
+    });
+    // Verified replay revoked only the competing grant.
+    assert!(sqlx::query_scalar::<_,bool>("SELECT count(*)=1 AND bool_and(token_digest=$1 AND membership_id=$2 AND scopes=ARRAY['profile']) FROM fedis.user_tokens")
+        .bind(Sha256::digest(token).as_slice()).bind(member).fetch_one(&mut admin).await.unwrap());
+    let stale = exchange(&approve_again());
     let (_, removed) = authorize(&format!("{base}{pkce}"), &live, 200);
     let removed = removed["interaction"].as_str().unwrap();
     assert!(show(removed, &live).contains("@sam"));
@@ -1010,6 +1104,7 @@ async fn authorization_tabs() {
         .execute(&mut admin)
         .await
         .unwrap();
+    invalid(&stale);
     assert!(decide(removed, &approval).starts_with("HTTP/1.1 403"));
     let denied = decide(removed, &format!("csrf={csrf}&decision=deny"));
     assert!(denied.contains("location: https://a.test/end?error=access_denied\r\n"));
