@@ -159,8 +159,11 @@ fn outcome(response: Result<Response<Bytes>, Error>) -> (&'static str, i32) {
         408 | 425 | 500..=599 => "temporary",
         _ => return ("permanent", 0),
     };
-    let delay = response
-        .headers()
+    (result, retry_after(response.headers()))
+}
+
+pub(crate) fn retry_after(headers: &axum::http::HeaderMap) -> i32 {
+    headers
         .get(header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| {
@@ -173,8 +176,8 @@ fn outcome(response: Result<Response<Bytes>, Error>) -> (&'static str, i32) {
                     .ok()?;
                 Some(i32::try_from(duration.as_secs() + 1).unwrap_or(i32::MAX))
             }
-        });
-    (result, delay.unwrap_or_default())
+        })
+        .unwrap_or_default()
 }
 
 #[test]

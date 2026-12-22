@@ -64,22 +64,60 @@ impl Sender {
             .map_err(|_| Error::Signing)
     }
 
-    pub(crate) async fn run(
+    pub(crate) async fn deliver(
         &self,
         pool: &PgPool,
         domain: &str,
         job: i64,
         generation: i64,
-    ) -> Result<(), Error> {
+    ) -> Result<(), sqlx::Error> {
+        let (outcome, delay) = self
+            .run(pool, domain, job, generation)
+            .await
+            .unwrap_or(("retry", 0));
+        if outcome == "moved" {
+            return Ok(());
+        }
+        let mut conn = pool.acquire().await?;
+        database::check_session(&mut conn, domain)
+            .await
+            .map_err(|e| sqlx::Error::Protocol(e.into()))?;
+        sqlx::query("SELECT fedis.finish_push($1,$2,$3,$4)")
+            .bind(job)
+            .bind(generation)
+            .bind(outcome)
+            .bind(delay)
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn run(
+        &self,
+        pool: &PgPool,
+        domain: &str,
+        job: i64,
+        generation: i64,
+    ) -> Result<(&'static str, i32), Error> {
         let Some((digest, ciphertext, alert, kind, _)) = attempt(pool, job, generation).await?
         else {
-            return Ok(());
+            return Ok(("skip", 0));
         };
         let device = self
             .service
             .open(&digest, &ciphertext)
             .map_err(|_| Error::Encoding)?;
         let url = Url::parse(&device.endpoint).map_err(|_| Error::InvalidRequest)?;
+        if sqlx::query_scalar::<_, bool>("SELECT fedis.classify_push($1,$2,$3)")
+            .bind(job)
+            .bind(generation)
+            .bind(provider(&url))
+            .fetch_one(pool)
+            .await
+            .map_err(|_| Error::Busy)?
+        {
+            return Ok(("moved", 0));
+        }
         let payload = json!({"notification_id":alert,"notification_type":kind,
             "preferred_locale":"en","title":"New notification","body":"Open Fedis to view it.",
             "icon":format!("https://{domain}/push/icon.svg")});
@@ -98,11 +136,42 @@ impl Sender {
                 Ok(Some(live.4))
             })
             .await;
-        match response {
-            Ok(r) if r.status().is_success() => Ok(()),
-            Err(Error::Denied) => Ok(()),
-            Ok(_) => Err(Error::Http),
-            Err(e) => Err(e),
-        }
+        Ok(classify(response))
     }
+}
+
+fn classify(response: Result<axum::http::Response<Bytes>, Error>) -> (&'static str, i32) {
+    let response = match response {
+        Ok(r) => r,
+        Err(Error::Denied | Error::InvalidRequest | Error::Redirect) => return ("skip", 0),
+        Err(_) => return ("retry", 0),
+    };
+    match response.status().as_u16() {
+        200..=299 => ("sent", 0),
+        404 | 410 => ("gone", 0),
+        429 => ("limited", crate::outbound::retry_after(response.headers())),
+        408 | 425 | 500..=599 => ("retry", crate::outbound::retry_after(response.headers())),
+        _ => ("skip", 0),
+    }
+}
+
+#[test]
+fn provider_responses() {
+    for (status, expected) in [
+        (201, ("sent", 0)),
+        (401, ("skip", 0)),
+        (403, ("skip", 0)),
+        (404, ("gone", 0)),
+        (410, ("gone", 0)),
+        (429, ("limited", 90)),
+        (503, ("retry", 90)),
+    ] {
+        let reply = axum::http::Response::builder()
+            .status(status)
+            .header(header::RETRY_AFTER, 90)
+            .body(Bytes::new())
+            .unwrap();
+        assert_eq!(classify(Ok(reply)), expected);
+    }
+    assert_eq!(classify(Err(Error::Timeout)), ("retry", 0));
 }

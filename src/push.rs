@@ -183,8 +183,13 @@ fn preferences(value: &Value) -> Result<Value, Status> {
     Ok(json!({"policy":policy,"alerts":alerts}))
 }
 
+fn provider(url: &Url) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(url.origin().ascii_serialization()).to_vec()
+}
+
 impl Service {
-    async fn seal(&self, digest: &[u8], value: Value) -> Result<Vec<u8>, Status> {
+    async fn seal(&self, digest: &[u8], value: Value) -> Result<(Vec<u8>, Vec<u8>), Status> {
         let device: Device = serde_json::from_value(value).map_err(|_| BAD)?;
         if !device.standard
             || !valid_key(&device.keys.p256dh, &decode(&device.keys.auth)?)
@@ -219,7 +224,7 @@ impl Service {
                 },
             )
             .map_err(|_| BUSY)?;
-        Ok([nonce.as_slice(), &ciphertext].concat())
+        Ok(([nonce.as_slice(), &ciphertext].concat(), provider(&url)))
     }
 
     fn open(&self, digest: &[u8], sealed: &[u8]) -> Result<Device, Status> {
@@ -288,13 +293,21 @@ async fn handle(
         sqlx::query_as("SELECT * FROM fedis.push_subscription($1,$2,$3,$4::text::jsonb)")
             .bind(profile.digest.as_slice())
             .bind(op)
-            .bind(device)
+            .bind(device.as_ref().map(|d| &d.0))
             .bind(prefs)
             .fetch_one(&mut *tx)
             .await
             .map_err(busy)?;
     if code != 200 {
         return Err(error(Status::from_u16(code as u16).unwrap_or(BUSY)));
+    }
+    if let Some((_, origin)) = device {
+        sqlx::query("SELECT fedis.bind_provider($1,$2)")
+            .bind(id)
+            .bind(origin)
+            .execute(&mut *tx)
+            .await
+            .map_err(busy)?;
     }
     let result = if op == "DELETE" {
         json!({})

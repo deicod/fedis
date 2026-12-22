@@ -2,6 +2,7 @@
 
 mod delivery;
 pub use delivery::deliver_one;
+pub(crate) use delivery::retry_after;
 pub mod discovery;
 
 use crate::actors::Signer;

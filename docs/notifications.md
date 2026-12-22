@@ -263,6 +263,26 @@ Measure omissions, oldest pending age and provider throttling before fixing
 the limits. Keep ordinary push delivery independent of the grouping option
 chosen by a client on a particular page.
 
+Migration 0089 groups providers by SHA-256 of the HTTPS origin. A digest
+can reveal the provider by guessing. Endpoint paths and keys stay sealed.
+Existing devices share a staging queue until the worker opens the device
+and moves its pending work before connecting. Initial limits are 16 alerts
+per revision and 256 per origin, including leased work. Upgrade keeps the
+newest eligible backlog within those limits. Workers lease the least
+recently served ready subscription, at most one outstanding send and one
+start per second per origin. Retry delays start at 5–10 seconds and double
+up to 2560–5120 seconds. A 429 or positive Retry-After on a retryable
+response pauses that origin. Retries must fit within the original lifetime.
+
+Operators can query `fedis.push_stats` for pending counts, oldest age,
+skips, throttle counts and next eligible time. A busy provider row skips
+admission to avoid blocking inbox writes. The separate `fedis.push_contention`
+sequence counts those skips approximately, including aborted transactions.
+The PostgreSQL 19 `provider_limits` fixture queued 272 of 306 device alerts
+and counted 34 omissions while preserving all 17 notifications and live
+changes. It observed one provider cooldown and continued delivery on the
+other origin. Tune these initial limits against production queue ages.
+
 ## Push privacy and client compatibility
 
 **Security difference.** Send a localized generic title and body,

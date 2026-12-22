@@ -309,12 +309,14 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
                     active.spawn(async move {
                         if kind == "push"
                             && let Some(sender) = sender
-                            && sender
-                                .run(&pool, &domain, job.id, job.generation)
+                        {
+                            if sender
+                                .deliver(&pool, &domain, job.id, job.generation)
                                 .await
                                 .is_err()
-                        {
-                            eprintln!("push delivery failed");
+                            {
+                                eprintln!("push delivery failed");
+                            }
                             return;
                         }
                         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
