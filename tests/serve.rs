@@ -1687,17 +1687,9 @@ async fn local_follows() {
     send(&block, 7, 403);
 }
 
-#[tokio::test]
-#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
-async fn status_visibility() {
-    let _port = HTTP_PORT.lock().await;
-    let (_cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
-    grant(&mut admin, alice, 1, "write").await;
-    grant(&mut admin, bob, 2, "write").await;
-    grant(&mut admin, alice, 3, "read").await;
-    grant(&mut admin, bob, 4, "read:statuses").await;
-    grant(&mut admin, carol, 5, "read").await;
-    let send = |path: &str, key: u8, body: &str, retry: &str| {
+mod status_http {
+    use super::*;
+    pub(super) fn send(path: &str, key: u8, body: &str, retry: &str) -> serde_json::Value {
         let response = post_with_headers(
             path,
             "application/x-www-form-urlencoded",
@@ -1707,19 +1699,8 @@ async fn status_visibility() {
         assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
         serde_json::from_str::<serde_json::Value>(response.split_once("\r\n\r\n").unwrap().1)
             .unwrap()
-    };
-    let publish = |visibility: &str, key: &str| {
-        send(
-            "/api/v1/statuses",
-            1,
-            &format!("status=first+version&visibility={visibility}"),
-            key,
-        )["id"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    };
-    let read = |id: &str, key: u8, status: u16| {
+    }
+    pub(super) fn read(id: &str, key: u8, status: u16) -> serde_json::Value {
         let mut socket = TcpStream::connect(HTTP).unwrap();
         socket.set_read_timeout(Some(LIMIT)).unwrap();
         let auth = if key == 0 {
@@ -1740,6 +1721,157 @@ async fn status_visibility() {
             assert_eq!(body, r#"{"error":"Not Found"}"#)
         }
         serde_json::from_str::<serde_json::Value>(body).unwrap()
+    }
+    pub(super) fn mutate(
+        method: &str,
+        id: &str,
+        key: u8,
+        body: &str,
+        expected: &[u16],
+    ) -> serde_json::Value {
+        let mut socket = TcpStream::connect(HTTP).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        let media = if body.starts_with('{') {
+            "application/json"
+        } else {
+            "application/x-www-form-urlencoded"
+        };
+        write!(socket,"{method} /api/v1/statuses/{id} HTTP/1.1\r\nHost: one.test\r\nAuthorization: Bearer {key:064x}\r\nContent-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(
+            expected
+                .iter()
+                .any(|code| response.starts_with(&format!("HTTP/1.1 {code} "))),
+            "{response}"
+        );
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("cache-control: no-store"));
+        serde_json::from_str::<serde_json::Value>(body).unwrap()
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn local_post_compatibility() {
+    use status_http::{mutate, read, send};
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, server, mut admin, [alice, bob, carol]) = local_accounts().await;
+    grant(&mut admin, alice, 1, "write").await;
+    grant(&mut admin, bob, 2, "write").await;
+    grant(&mut admin, alice, 3, "read").await;
+    grant(&mut admin, bob, 4, "read:statuses").await;
+    grant(&mut admin, carol, 5, "read").await;
+
+    // Mirror the isolated reference run in docs/experiments/mastodon.sh.
+    let run = |key: &str, suffix: &str| {
+        let pending = send(&format!("/api/v1/accounts/{alice}/follow"), 2, "", "follow");
+        assert_eq!(pending["requested"], true);
+        assert_eq!(pending["following"], false);
+        let publish = || {
+            send(
+                "/api/v1/statuses",
+                1,
+                "status=first+version&visibility=private",
+                key,
+            )
+        };
+        let post = publish();
+        let id = post["id"].as_str().unwrap();
+        assert_eq!(id.parse::<u64>().unwrap().to_string(), id);
+        assert_eq!(post, serde_json::json!({"id":id}));
+        assert_eq!(publish(), post);
+        for viewer in [4, 5, 0] {
+            read(id, viewer, 404);
+        }
+
+        let approved = send(
+            &format!("/api/v1/follow_requests/{bob}/authorize{suffix}"),
+            1,
+            "",
+            "approve",
+        );
+        assert_eq!(approved["followed_by"], true);
+        assert_eq!(approved["requested_by"], false);
+        let before = read(id, 4, 200);
+        assert_eq!(before["id"], id);
+        assert_eq!(before["visibility"], "private");
+        assert_eq!(before["content"], "<p>first version</p>");
+        assert!(before.get("edited_at").unwrap().is_null());
+        read(id, 5, 404);
+
+        let edit = mutate("PUT", id, 1, "status=second+version", &[200]);
+        let after = read(id, 4, 200);
+        for status in [&edit, &after] {
+            for field in ["id", "uri", "url", "created_at", "visibility"] {
+                assert_eq!(status.get(field).unwrap(), &before[field]);
+            }
+            assert!(status["edited_at"].is_string());
+            assert_eq!(status["content"], "<p>second version</p>");
+        }
+        let history = format!("{id}/history");
+        let versions = read(&history, 4, 200);
+        assert_eq!(versions.as_array().unwrap().len(), 2);
+        assert_eq!(versions[0]["content"], before["content"]);
+        assert_eq!(versions[1]["content"], after["content"]);
+        for (label, value) in [
+            ("Lookup", &before),
+            ("Edit", &edit),
+            ("History item", &versions[0]),
+        ] {
+            println!(
+                "{label} fields {:?}",
+                value.as_object().unwrap().keys().collect::<Vec<_>>()
+            );
+        }
+        read(&history, 5, 404);
+
+        let withdrawn = send(
+            &format!("/api/v1/accounts/{alice}/unfollow"),
+            2,
+            "",
+            "unfollow",
+        );
+        assert_eq!(withdrawn["following"], false);
+        assert_eq!(withdrawn["requested"], false);
+        read(id, 4, 404);
+        read(&history, 4, 404);
+        assert_eq!(mutate("DELETE", id, 1, "", &[200]), post);
+        read(id, 3, 404);
+        read(&history, 3, 404);
+        id.to_owned()
+    };
+    let first = run("repeat", "");
+    let start = server.terminate();
+    server.assert_drained(start, &mut admin).await;
+    let _restarted = serving(&cluster.address(5432), "one.test");
+    read(&first, 3, 404);
+    read(&format!("{first}/history"), 3, 404);
+    // A replacement request needs its generation to prevent stale approvals.
+    assert_ne!(first, run("repeat-after-restart", "?request_id=2"));
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn status_visibility() {
+    use status_http::{mutate, read, send};
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
+    grant(&mut admin, alice, 1, "write").await;
+    grant(&mut admin, bob, 2, "write").await;
+    grant(&mut admin, alice, 3, "read").await;
+    grant(&mut admin, bob, 4, "read:statuses").await;
+    grant(&mut admin, carol, 5, "read").await;
+    let publish = |visibility: &str, key: &str| {
+        send(
+            "/api/v1/statuses",
+            1,
+            &format!("status=first+version&visibility={visibility}"),
+            key,
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
     };
     send(&format!("/api/v1/accounts/{alice}/follow"), 2, "", "follow");
     let id = publish("private", "repeat");
@@ -1766,27 +1898,6 @@ async fn status_visibility() {
     let history = format!("{id}/history");
     assert_eq!(read(&history, 4, 200).as_array().unwrap().len(), 1);
     grant(&mut admin, carol, 10, "write:statuses").await;
-    let mutate = |method: &str, id: &str, key: u8, body: &str, expected: &[u16]| {
-        let mut socket = TcpStream::connect(HTTP).unwrap();
-        socket.set_read_timeout(Some(LIMIT)).unwrap();
-        let media = if body.starts_with('{') {
-            "application/json"
-        } else {
-            "application/x-www-form-urlencoded"
-        };
-        write!(socket,"{method} /api/v1/statuses/{id} HTTP/1.1\r\nHost: one.test\r\nAuthorization: Bearer {key:064x}\r\nContent-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
-        let mut response = String::new();
-        socket.read_to_string(&mut response).unwrap();
-        assert!(
-            expected
-                .iter()
-                .any(|code| response.starts_with(&format!("HTTP/1.1 {code} "))),
-            "{response}"
-        );
-        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
-        assert!(headers.contains("cache-control: no-store"));
-        serde_json::from_str::<serde_json::Value>(body).unwrap()
-    };
     let put = |id: &str, key, body: &str, expected| mutate("PUT", id, key, body, &[expected]);
     let delete = |id: &str, key, expected| mutate("DELETE", id, key, "", &[expected]);
     let edit = |key, body: &str, expected| put(&id, key, body, expected);
