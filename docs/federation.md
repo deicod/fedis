@@ -124,7 +124,13 @@ one per HTTPS origin, and returns `Busy` instead of queuing. A 10-second
 deadline covers resolution through body decoding, including up to three
 redirects for unsigned reads. Blocking DNS or decoding keeps its slot
 until it finishes even if the caller times out. Signed reads and all
-POSTs reject redirects. The caller supplies signatures for the exact URL.
+POSTs reject redirects. Load an `actors::Signer` for the authorized local
+actor using the same wrapping secret as its document. Pass that signer to
+`discovery::resolve` or to `Request::Post` with the original activity bytes.
+The transport uses `actpub-httpsig` to sign Host, Date and the exact request
+target on each attempt. POSTs also sign Content-Type and the SHA-256 Digest.
+Retries reuse the activity URI and bytes. Attempts within the same second
+can have identical signatures. Only the earlier Mastodon format is enabled.
 
 For each hop, check both domains and resolve the absolute DNS name.
 Reject the whole answer if any address is forbidden. Exclude special

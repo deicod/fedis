@@ -326,6 +326,19 @@ change, using the original reader ID for lookup and history. These
 snapshots cannot rule out transient exposure. Lost acknowledgement
 replay and both Fedis directions remain untested.
 
+### Outgoing HTTP signatures
+
+On the Fedis `0f4986b` base with M5-08, run
+`cargo test --locked --lib mastodon_signatures -- --ignored` with Docker,
+PostgreSQL 19 and the Mastodon v5.0.4 image. The isolated TLS fixture
+captured an actor GET with an encoded query and two inbox POSTs to a
+nondefault port. The [comparison](experiments/mastodon-signatures.rb)
+verified each RSA signature against the published instance key using
+the bytes constructed by Mastodon's `HttpSignatureDraft`. Signature
+headers and POST digests matched. The second POST preserved the activity
+bytes and had a fresh signature. This checks the earlier wire format only.
+Acceptance by a running Mastodon inbox remains untested.
+
 ## Intentional security differences
 
 Record each affected client and version. Keep these cases separate from

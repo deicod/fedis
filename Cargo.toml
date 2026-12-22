@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+actpub-httpsig = "0.2.3"
 argon2 = "0.5"
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json"] }
 base64 = "0.22"
@@ -12,6 +13,7 @@ flate2 = "1"
 getrandom = "0.4"
 hex = "0.4"
 http-body-util = "0.1"
+httpdate = "1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 mime = "0.3"

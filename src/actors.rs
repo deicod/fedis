@@ -1,4 +1,5 @@
 //! Internal ActivityPub documents. HTTP callers must first enforce signed fetch policy.
+use actpub_httpsig::{CavageSigner, RsaSigningKey, SigningKey};
 use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305,
     aead::{Aead, Payload},
@@ -6,6 +7,7 @@ use chacha20poly1305::{
 use openssl::{pkey::PKey, rsa::Rsa};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
+use std::sync::Arc;
 use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
@@ -42,13 +44,18 @@ async fn blocking<T: Send + 'static>(
     .ok_or(FAILED)
 }
 
-/// Use a dedicated random 32-byte wrapping key shared across processes and restarts.
-/// The caller supplies the full reserved actor URI, independent of the current handle.
-pub async fn document(
+struct Local {
+    domain: String,
+    handle: String,
+    application: bool,
+    der: Zeroizing<Vec<u8>>,
+}
+
+async fn load(
     db: &mut PgConnection,
     uri: &str,
     wrapping_key: &[u8; 32],
-) -> Result<Option<Value>, &'static str> {
+) -> Result<Option<Local>, &'static str> {
     let Some(mut record) = lookup(db, uri, None).await? else {
         return Ok(None);
     };
@@ -91,6 +98,83 @@ pub async fn document(
             )
             .map_err(|_| FAILED)?,
     );
+    Ok(Some(Local {
+        domain,
+        handle,
+        application,
+        der,
+    }))
+}
+
+/// A local signing identity. Keep it scoped to the authorized work.
+#[derive(Clone)]
+pub struct Signer {
+    key_id: String,
+    key: Arc<SigningKey>,
+}
+
+impl Signer {
+    /// Use the same dedicated wrapping secret as document().
+    pub async fn load(
+        db: &mut PgConnection,
+        uri: &str,
+        wrapping_key: &[u8; 32],
+    ) -> Result<Option<Self>, &'static str> {
+        let Some(local) = load(db, uri, wrapping_key).await? else {
+            return Ok(None);
+        };
+        let key = blocking(move || RsaSigningKey::from_pkcs8_der(&local.der).ok()).await?;
+        Ok(Some(Self {
+            key_id: format!("{uri}#main-key"),
+            key: Arc::new(SigningKey::Rsa(key)),
+        }))
+    }
+
+    pub(crate) async fn sign<B: Send + 'static>(
+        &self,
+        mut request: hyper::Request<B>,
+    ) -> Result<hyper::Request<B>, &'static str> {
+        let signer = self.clone();
+        blocking(move || {
+            let mut covered = vec!["host", "date"];
+            if request.method() == hyper::Method::POST {
+                covered.extend(["content-type", "digest"]);
+            }
+            covered.push("(request-target)");
+            CavageSigner::new(&signer.key, &signer.key_id)
+                .with_headers(covered)
+                .sign(&mut request)
+                .ok()?;
+            Some(request)
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Self {
+        Self {
+            key_id: "https://local.test/actor#main-key".into(),
+            key: Arc::new(SigningKey::generate_rsa(actpub_httpsig::RsaBits::Rsa2048).unwrap()),
+        }
+    }
+}
+
+/// Use a dedicated random 32-byte wrapping key shared across processes and restarts.
+/// The caller supplies the full reserved actor URI, independent of the current handle.
+pub async fn document(
+    db: &mut PgConnection,
+    uri: &str,
+    wrapping_key: &[u8; 32],
+) -> Result<Option<Value>, &'static str> {
+    let Some(Local {
+        domain,
+        handle,
+        application,
+        der,
+    }) = load(db, uri, wrapping_key).await?
+    else {
+        return Ok(None);
+    };
     let public = blocking(move || {
         let key = PKey::private_key_from_pkcs8(&der).ok()?;
         String::from_utf8(key.public_key_to_pem().ok()?).ok()

@@ -13,6 +13,10 @@ use tokio_rustls::{
     rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer},
 };
 
+// Concurrent signer tests can otherwise exhaust the two shared RSA slots.
+#[cfg(unix)]
+static DATABASE_SIGNER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const PUBLIC: &str = "93.184.216.34";
 const V6: &str = "2606:4700:4700::1111";
 
@@ -271,15 +275,6 @@ async fn checks_policy_before_dns_and_after_changes() {
             Error::Denied
         );
     }
-    let mut headers = HeaderMap::new();
-    headers.insert(header::HOST, HeaderValue::from_static("other.test"));
-    assert_eq!(
-        fixture
-            .send("https://peer.test/", Request::SignedGet { headers })
-            .await
-            .unwrap_err(),
-        Error::InvalidRequest
-    );
     fixture.transport.resolve = Arc::new(move |_| {
         policy
             .write()
@@ -331,13 +326,12 @@ async fn rejects_unsafe_redirects_and_never_replays_signatures() {
             Error::Denied
         );
     }
-    let mut headers = HeaderMap::new();
-    headers.insert("signature", HeaderValue::from_static("fixture"));
+    let signer = Signer::fixture();
     let post = Request::Post {
-        headers: headers.clone(),
+        signer: signer.clone(),
         body: Bytes::from_static(b"activity"),
     };
-    for request in [post, Request::SignedGet { headers }] {
+    for request in [post, Request::SignedGet { signer }] {
         assert_eq!(
             fixture
                 .send("https://peer.test/redirect", request)
@@ -352,7 +346,7 @@ async fn rejects_unsafe_redirects_and_never_replays_signatures() {
         assert_eq!(requests.len(), 4);
         assert_eq!(requests[2].method(), Method::POST);
         assert_eq!(requests[2].body(), "activity");
-        assert_eq!(requests[2].headers()["signature"], "fixture");
+        assert!(requests[2].headers().contains_key("signature"));
     }
     assert_eq!(
         fixture
@@ -456,15 +450,11 @@ async fn cancelled_lookup_holds_capacity_until_blocking_work_finishes() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-#[ignore = "requires local Docker with postgres:19"]
-async fn remote_identity() {
+async fn local_database() -> (crate::support::Cluster, sqlx::PgConnection, sqlx::PgPool) {
     use crate::{
         database::{connect, migrate},
         support::Cluster,
     };
-    use discovery::{Error::Invalid, resolve};
-    use serde_json::json;
     let cluster = Cluster::start(19);
     let mut admin = connect(&cluster.primary()).await.unwrap();
     sqlx::raw_sql(
@@ -482,6 +472,18 @@ async fn remote_identity() {
     let pool = sqlx::PgPool::connect_with(cluster.primary().username("fedis_runtime"))
         .await
         .unwrap();
+    (cluster, admin, pool)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
+async fn remote_identity() {
+    let _guard = DATABASE_SIGNER.lock().await;
+    use discovery::{Error::Invalid, resolve};
+    use serde_json::json;
+    let (_cluster, mut admin, pool) = local_database().await;
+    let signer = Signer::fixture();
     let fixture = Fixture::start().await;
     let transport = &fixture.transport;
     let put = |target: &str, media, doc| {
@@ -492,13 +494,7 @@ async fn remote_identity() {
             .unwrap()
             .insert(target.to_owned(), (media, doc));
     };
-    let sign = |_: &Url, accept: &str| {
-        let mut h = HeaderMap::new();
-        h.insert(header::ACCEPT, accept.parse().unwrap());
-        h.insert("signature", HeaderValue::from_static("test-only"));
-        Ok(h)
-    };
-    let lookup = || resolve(&pool, transport, "alias@next.test", sign);
+    let lookup = || resolve(&pool, transport, "alias@next.test", &signer);
     let alias = "/.well-known/webfinger?resource=acct%3Aalias%40next.test";
     let canonical = "/.well-known/webfinger?resource=acct%3Ajo%40peer.test";
     let record = |id: &str| {
@@ -525,7 +521,7 @@ async fn remote_identity() {
     let jrd = "application/jrd+json";
     let ap = "application/activity+json";
     assert_eq!(
-        resolve(&pool, transport, "jo@local.test", sign).await,
+        resolve(&pool, transport, "jo@local.test", &signer).await,
         Err(Invalid)
     );
     assert!(fixture.log.requests.lock().unwrap().is_empty());
@@ -533,16 +529,6 @@ async fn remote_identity() {
     put(canonical, jrd, record(second));
     assert_eq!(lookup().await, Err(Invalid));
     put(canonical, jrd, record(first));
-    assert_eq!(
-        resolve(
-            &pool,
-            transport,
-            "jo@peer.test",
-            |_, _| Ok(HeaderMap::new())
-        )
-        .await,
-        Err(discovery::Error::Signing)
-    );
     for field in [
         "/inbox",
         "/publicKey/owner",
@@ -601,4 +587,120 @@ async fn remote_identity() {
             (new, Some("jo@peer.test".into()), second.into(), false)
         ]
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19 and Mastodon v5.0.4"]
+async fn mastodon_signatures() {
+    let _guard = DATABASE_SIGNER.lock().await;
+    use serde_json::json;
+    use std::process::{Command, Stdio};
+
+    let (_cluster, _, pool) = local_database().await;
+    let local = "https://local.test/actor";
+    let mut db = pool.acquire().await.unwrap();
+    let signer = Signer::load(&mut db, local, &[42; 32])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        Signer::load(&mut db, local, &[43; 32]).await.err(),
+        Some("local actor unavailable")
+    );
+    let doc = crate::actors::document(&mut db, local, &[42; 32])
+        .await
+        .unwrap()
+        .unwrap();
+    let fixture = Fixture::start().await;
+    let body = Bytes::from(
+        json!({
+            "id":"https://local.test/activity/1", "actor":local,
+            "type":"Follow", "object":"https://peer.test/users/jo"
+        })
+        .to_string(),
+    );
+    let post = || Request::Post {
+        signer: signer.clone(),
+        body: body.clone(),
+    };
+    fixture
+        .transport
+        .policy
+        .write()
+        .unwrap()
+        .set(
+            "next.test",
+            Some(Restrictions {
+                severity: Severity::Suspend,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    for target in ["https://next.test/inbox", "https://private.test/inbox"] {
+        assert_eq!(
+            fixture.send(target, post()).await.unwrap_err(),
+            Error::Denied
+        );
+    }
+    assert!(fixture.log.dials.lock().unwrap().is_empty());
+    fixture
+        .send(
+            "https://peer.test/users/jo?x=%2F+y",
+            Request::SignedGet {
+                signer: signer.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let inbox = "https://peer.test:8443/inbox?user=jo";
+    fixture.send(inbox, post()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1050)).await;
+    fixture.send(inbox, post()).await.unwrap();
+    let requests = fixture.log.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].method(), Method::GET);
+    assert_eq!(requests[0].uri(), "/users/jo?x=%2F+y");
+    assert_eq!(requests[0].headers()["accept"], discovery::ACCEPT);
+    for req in &requests[1..] {
+        assert_eq!(req.method(), Method::POST);
+        assert_eq!(req.body(), &body);
+    }
+    assert_eq!(requests[1].headers()["host"], "peer.test:8443");
+    assert_ne!(
+        requests[1].headers()["signature"],
+        requests[2].headers()["signature"]
+    );
+    let mut peer = Command::new("docker")
+        .args([
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "-i",
+            "--entrypoint",
+            "ruby",
+            "ghcr.io/mastodon/mastodon:v5.0.4",
+            "-e",
+            include_str!("../../docs/experiments/mastodon-signatures.rb"),
+        ])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = peer.stdin.take().unwrap();
+    for req in requests.iter() {
+        let headers = req
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.to_str().unwrap()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let capture = json!({
+            "key":doc["publicKey"], "verb":req.method().as_str().to_lowercase(),
+            "target":req.uri().to_string(), "headers":headers,
+            "body":std::str::from_utf8(req.body()).unwrap()
+        });
+        writeln!(input, "{capture}").unwrap();
+    }
+    drop(input);
+    assert!(peer.wait().unwrap().success());
 }
