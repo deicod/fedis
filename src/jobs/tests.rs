@@ -984,3 +984,97 @@ async fn live_readers() -> Result<(), sqlx::Error> {
         .await
         .expect("readers stalled")
 }
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn search_records() -> Result<(), sqlx::Error> {
+    let (_cluster, mut admin, pool) = setup().await?;
+    sqlx::raw_sql(
+        "INSERT INTO fedis.account_ids VALUES (70000,'https://one.test/a'),(70001,'https://two.test/b');
+         INSERT INTO fedis.accounts(id,kind,username) VALUES(70000,'local','a'),(70001,'remote','b');
+         INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
+            audience,source_text,content_html,spoiler_text)
+         SELECT n,70000,'post'||n,'url',now(),now(),
+            CASE n WHEN 80001 THEN 'direct' WHEN 80002 THEN 'unlisted'
+                WHEN 80003 THEN 'followers' ELSE 'public' END,'first','rendered','warning'
+         FROM generate_series(80000,80064) n;
+         INSERT INTO fedis.post_quotes VALUES(80000,'post80001',80001,NULL,'pending');
+         UPDATE fedis.posts SET source_text='private' WHERE id=80001;
+         INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,audience,content_html)
+            VALUES(90000,70001,'remote','url',now(),now(),'public','<p>remote</p>');
+         DO $$ BEGIN
+            ASSERT (SELECT count(*) FROM fedis.post_search)=65;
+            ASSERT NOT EXISTS (SELECT FROM fedis.public_search);
+            INSERT INTO fedis.interactions(account_id,post_id,kind) VALUES(70000,90000,'bookmark');
+            INSERT INTO fedis.remote_documents VALUES(90000,1,'[{\"name\":\"caption\"}]');
+            ASSERT (SELECT terms=to_tsvector('simple','remote caption') FROM fedis.post_search WHERE post_id=90000);
+            UPDATE fedis.posts SET spoiler_text=repeat('word ',30000) WHERE id=90000;
+            ASSERT (SELECT oversized AND terms=''::tsvector FROM fedis.post_search WHERE post_id=90000);
+            DELETE FROM fedis.interactions WHERE post_id=90000;
+            ASSERT NOT EXISTS (SELECT FROM fedis.post_search WHERE post_id=90000);
+         END $$;
+         UPDATE fedis.accounts SET indexable=true WHERE id=70000;"
+    ).execute(&mut admin).await?;
+    let run = async |job: &Lease| {
+        job.finish(&pool, "one.test", async |tx| {
+            process_batch("search", job, tx).await
+        })
+        .await
+    };
+    let next = async || {
+        claim(&pool, "one.test", "search", 1)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+    };
+    assert!(run(&next().await).await?);
+    sqlx::raw_sql(
+        "DO $$ BEGIN
+            ASSERT (SELECT count(*) FROM fedis.public_search)=61;
+            ASSERT NOT EXISTS (SELECT FROM fedis.public_search WHERE terms @@ to_tsquery('simple','private'));
+            ASSERT (SELECT terms=to_tsvector('simple','warning first') FROM fedis.public_search WHERE post_id=80000);
+         END $$;
+         BEGIN;
+         INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
+            audience,source_text,content_html)
+         SELECT n,70000,'post'||n,'url',now(),now(),'public','ordinary','ordinary'
+         FROM generate_series(91000,93000) n;
+         SELECT gin_clean_pending_list('fedis.public_search_terms');
+         ANALYZE fedis.posts; ANALYZE fedis.post_search; ANALYZE fedis.accounts;"
+    ).execute(&mut admin).await?;
+    let plan: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN SELECT post_id FROM fedis.public_search WHERE terms @@ plainto_tsquery('simple','rare')"
+    ).fetch_all(&mut admin).await?;
+    assert!(
+        plan.iter().any(|line| line.contains("public_search_terms")),
+        "{plan:?}"
+    );
+    let stale = next().await;
+    sqlx::raw_sql(
+        "ROLLBACK;
+         UPDATE fedis.accounts SET indexable=false WHERE id=70000;
+         DO $$ BEGIN
+            ASSERT EXISTS (SELECT FROM fedis.post_search WHERE public_entry);
+            ASSERT NOT EXISTS (SELECT FROM fedis.public_search);
+         END $$;
+         UPDATE fedis.posts SET source_text='edited',version=2 WHERE id=80064;
+         SELECT fedis.set_poll(80064,'{\"options\":[\"yes\",\"no\"],\"multiple\":false,\"hide_totals\":false,\"expires_in\":600}');
+         UPDATE fedis.jobs SET lease_until=now() WHERE kind='search' AND lease_until IS NOT NULL;"
+    ).execute(&mut admin).await?;
+    assert!(!run(&stale).await?);
+    for _ in 0..3 {
+        assert!(run(&next().await).await?);
+    }
+    sqlx::raw_sql(
+        "DO $$ BEGIN
+            ASSERT NOT EXISTS (SELECT FROM fedis.search_batches);
+            ASSERT NOT EXISTS (SELECT FROM fedis.post_search WHERE public_entry);
+            ASSERT (SELECT terms=to_tsvector('simple','warning edited yes no') FROM fedis.post_search WHERE post_id=80064);
+            UPDATE fedis.posts SET deleted_at=now(),version=3,url=NULL,published_at=NULL,received_at=NULL,
+                source_text=NULL,content_html=NULL,spoiler_text=NULL,sensitive=NULL,audience=NULL WHERE id=80064;
+            ASSERT NOT EXISTS (SELECT FROM fedis.post_search WHERE post_id=80064);
+         END $$;"
+    ).execute(&mut admin).await?;
+    Ok(())
+}

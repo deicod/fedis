@@ -5114,6 +5114,16 @@ async fn post_media_revisions() {
         &[200],
     );
     mutate("PUT", id, 1, "status=four", &[200]);
+    let terms = |id: &str| {
+        sqlx::query_scalar::<_, Vec<String>>(
+            "SELECT tsvector_to_array(terms) FROM fedis.post_search WHERE post_id=$1",
+        )
+        .bind(id.parse::<i64>().unwrap())
+    };
+    assert_eq!(
+        terms(id).fetch_one(&mut admin).await.unwrap(),
+        ["four", "new", "original"]
+    );
     let history = read(&format!("{id}/history"), 0, 200);
     assert_eq!(history[1]["media_attachments"][0]["type"], "gifv");
     assert_eq!(
@@ -5139,6 +5149,7 @@ async fn post_media_revisions() {
         &[200],
     );
     assert_eq!(read(id, 0, 200)["media_attachments"], serde_json::json!([]));
+    assert_eq!(terms(id).fetch_one(&mut admin).await.unwrap(), ["remove"]);
     assert!(create(1, r#""2""#)["error"].is_string());
     let plain = create(1, "");
     let id = plain["id"].as_str().unwrap();

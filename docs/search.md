@@ -48,7 +48,8 @@ one local library. Treat it as sensitive data, including in backups.
 CREATE TABLE post_search (
     post_id bigint PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE,
     public_entry boolean NOT NULL,
-    terms tsvector NOT NULL
+    terms tsvector NOT NULL,
+    oversized boolean NOT NULL CHECK (NOT oversized OR NOT public_entry)
 );
 CREATE INDEX public_search_terms ON post_search USING gin (terms) WHERE public_entry;
 ```
@@ -71,6 +72,14 @@ CREATE INDEX public_search_terms ON post_search USING gin (terms) WHERE public_e
   Reconcile the author's documents in bounded [jobs](jobs.md#claiming-and-finishing-work)
   using current consent and content. Opt-in can take time to backfill.
   A stale job must never restore old content or an old permission.
+
+Migration 0077 keeps `fedis.post_search` and the live candidate view
+`fedis.public_search` private. The view still needs reader authorization.
+`accounts.indexable` defaults to false for all authors. The `search`
+queue processes up to 64 posts per lease for migration backfill and each
+consent change. Documents over 128 KiB of combined UTF-8 input or beyond
+PostgreSQL vector limits retain only an empty vector marked `oversized`
+outside the public index. A subsequent smaller edit restores indexing.
 
 ## Mastodon client contract
 
