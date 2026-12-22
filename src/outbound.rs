@@ -271,6 +271,56 @@ impl Transport {
         format: SignatureFormat,
         authorize: &impl Fn() -> F,
     ) -> Result<Response<Bytes>, Error> {
+        let outgoing = build(request, url, format, operation);
+        self.exchange(actor, operation, url, outgoing, async || {
+            authorize().await?;
+            Ok(None)
+        })
+        .await
+    }
+
+    pub(crate) async fn push(
+        &self,
+        url: &Url,
+        authorization: HeaderValue,
+        body: Bytes,
+        authorize: impl AsyncFnOnce() -> Result<Option<i32>, Error>,
+    ) -> Result<Response<Bytes>, Error> {
+        if url.fragment().is_some() || url.as_str().len() > MAX_URL {
+            return Err(Error::Denied);
+        }
+        let outgoing = http::Request::post(&url[Position::BeforePath..Position::AfterQuery])
+            .header(
+                header::HOST,
+                &url[Position::BeforeHost..Position::AfterPort],
+            )
+            .header(header::AUTHORIZATION, authorization)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CONTENT_ENCODING, "aes128gcm")
+            .body(Full::new(body))
+            .map_err(|_| Error::InvalidRequest)?;
+        timeout(
+            self.deadline,
+            self.exchange(
+                url,
+                Operation::Federation,
+                url,
+                async { Ok(outgoing) },
+                authorize,
+            ),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+
+    async fn exchange(
+        &self,
+        actor: &Url,
+        operation: Operation,
+        url: &Url,
+        outgoing: impl Future<Output = Result<http::Request<Full<Bytes>>, Error>>,
+        authorize: impl AsyncFnOnce() -> Result<Option<i32>, Error>,
+    ) -> Result<Response<Bytes>, Error> {
         let check = || {
             self.policy
                 .try_read()
@@ -286,8 +336,7 @@ impl Transport {
         }
         let name = ServerName::try_from(host.to_owned()).map_err(|_| Error::Denied)?;
         let slot = Slot::reserve(&self.active, host, port)?;
-        let outgoing = build(request, url, format, operation).await?;
-
+        let mut outgoing = outgoing.await?;
         let (slot, first) = self.resolve_public(slot).await?;
         check()?;
         let address = SocketAddr::new(first, port);
@@ -306,7 +355,9 @@ impl Transport {
             .handshake(TokioIo::new(tls))
             .await
             .map_err(|_| Error::Http)?;
-        authorize().await?;
+        if let Some(ttl) = authorize().await? {
+            outgoing.headers_mut().insert("ttl", ttl.into());
+        }
         check()?;
         let exchange = async {
             let response = client
@@ -496,7 +547,7 @@ async fn decode(response: &mut Response<Bytes>, slot: Slot) -> Result<(), Error>
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Serialize after private recipient IDs have been captured. Strip blind
 /// addressing even inside embedded objects and arrays.

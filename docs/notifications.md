@@ -209,7 +209,21 @@ the endpoint and client keys together with XChaCha20-Poly1305 bound to
 the grant digest. Missing or invalid configuration leaves cancellation
 available. Registration screens DNS without sending to the provider.
 The subscription ID is its revision. Preference updates replace the
-settings without changing that revision. Delivery remains for M8-13.
+settings without changing that revision.
+
+For M8-13, configure the worker with the same keys and
+`FEDIS_VAPID_PRIVATE_KEY`, the matching base64url-encoded P-256 secret
+scalar. Without the private key it leaves push jobs pending. Only new,
+unfiltered inbox rows queue sends. The worker checks the lease, grant,
+subscription, settings and member-visible inbox before connecting and
+again before writing the request. The transport pins fresh DNS and
+never follows redirects. It sends a one-hour ES256 VAPID token for the
+endpoint origin with the instance URL as contact. Mozilla ECE encrypts
+the generic alert using aes128gcm. The instance icon is `/push/icon.svg`.
+English is the default until user locale preferences exist.
+Failures currently leave work for lease recovery within the 48-hour
+lifetime. Provider-specific scheduling and response handling follow in
+M8-14.
 
 1. Validate HTTPS endpoints at registration and again on every send under
    the [outbound policy](federation.md#request-signatures-and-remote-fetches).
