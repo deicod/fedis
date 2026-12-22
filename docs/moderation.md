@@ -116,8 +116,8 @@ POST to the same case path with one of these suffixes.
 - `/resolve` closes an open case without sanction. `/reopen` restores a
   closed case. Both require `resolve_report` and preserve assignment.
   Open cases hold evidence indefinitely. Resolution sets a minimum
-  30-day hold. Reopening clears the deadline. No expiry job runs yet.
-  Future cleanup must lock and recheck the case and pending appeals.
+  30-day hold. Reopening clears the deadline. See the [appeal hold](#appeal-inbox-and-review) before
+  releasing evidence.
 
 Send the displayed revision in `X-Report-Revision` on writes. Stale or
 invalid transitions return 409. Successful writes return only case ID,
@@ -203,7 +203,7 @@ M9-07 accepts form or JSON fields `type`, optional `report_id` and private
 and additionally `warn` for `none`. The response contains the decision
 `id` as a decimal string. To lift one decision, send `type=reverse` with
 its `decision_id` to the same endpoint under the same permissions.
-Report resolution is independent. Notices and appeals belong to M9-09.
+Report resolution is independent of [appeal review](#appeal-inbox-and-review).
 
 Silence filters account, tag and post searches, public and tag feeds,
 tag subscriptions and alerts unless the viewer is the author or an active
@@ -263,6 +263,41 @@ and [30-day suspension retention](https://docs.joinmastodon.org/admin/moderation
 Pause irreversible cleanup during a pending appeal. Record approval or
 rejection once. Approval reverses only the original decision where possible.
 Never recreate severed follows, deleted data or revoked credentials implicitly.
+
+### Appeal inbox and review
+
+Migration 0099 delivers new local decisions to a private inbox at commit.
+A freeze goes only to that login. A profile decision goes to the owners
+at the time of the decision who still hold those owner memberships.
+Each notice gives the action, target, reason code (case category or
+`moderation`), case rules, deadline and submission route. Staff text,
+reporter and report comment stay private. Older decisions have no backfill.
+
+Send JSON to `POST /appeals` without a session or OAuth grant.
+
+1. Send `{"action":"link","email":"alice@one.test"}`. The response is 204
+   even for unknown addresses. The isolated harness uses
+   `LocalMail::take_appeal` to collect a fresh 15-minute proof. A new
+   proof replaces the previous one and grants no ordinary access.
+2. Send `{"action":"inbox","proof":"…"}` for up to ten notices, newest
+   first. Use the last decimal string ID as `before` for the next page.
+3. Send `{"action":"submit","proof":"…","id":"12","message":"…"}`
+   with up to 2,000 characters before 480 hours have elapsed. Success
+   returns 204. All recipients share one submission per decision.
+
+Use `POST /api/v1/admin/appeals/12` with JSON `{"action":"read_appeal"}`,
+`approve` or `reject`. Require `admin:write:appeals` or `admin:write` with
+`review_appeal` on the target and every profile in a confirmed freeze.
+Reads and outcomes are audited. Only one outcome commits. Approval
+reverses the specific profile decision or returns the frozen login to
+its previous state without issuing credentials.
+
+The maintenance owner can call `SELECT fedis.expire_evidence(42)` for one
+report in a read committed transaction. Cleanup locks the case and checks
+resolution, its hold deadline, 720 hours since each linked local decision
+and any pending appeals. It removes only retained post snapshots and
+their media pins. Existing media cleanup handles newly unpinned files.
+There is no scheduled purge or production mail transport.
 
 ## Domain rules
 

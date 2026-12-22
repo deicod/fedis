@@ -17,10 +17,11 @@ const BUSY: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
 #[derive(Clone, Default)]
 pub(super) struct Service {
-    mail: LocalMail,
+    pub(super) mail: LocalMail,
     codes: Attempts,
     links: Attempts,
     attempts: Attempts,
+    pub(super) appeals: Attempts,
 }
 
 impl Service {
