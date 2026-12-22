@@ -80,8 +80,10 @@ cost with current roles. The [provisional targets](operations.md#recovery-object
 allow 15 minutes of loss and four hours to reopen. The PostgreSQL 19.0
 [backup drill](operations.md#recovery-set-drill) restored through
 `0/04000390` on one Docker host. Missing WAL stopped replay and a missing
-key or held object blocked verification. [Replacement-host recovery](tasks/m9.md#m9-20)
-must time safe reopening, including later access changes.
+key or held object blocked verification. The [replacement VM drill](operations.md#small-host-replacement-drill)
+lost one application rename over a 0.20–0.22 s window and reopened
+locally in 1.11–1.17 s. Missing revocation history prevented reopening.
+These VMs share physical hardware and use a tiny synthetic dataset.
 
 **Large instance.** The [target](operations.md#recovery-objectives) is zero
 lost acknowledged writes and 15 minutes to recover a primary. The

@@ -1,0 +1,143 @@
+#!/bin/bash
+set -euo pipefail
+# Only run inside the diskless test VM, as init or its unprivileged child.
+[[ $0 == /init && -x /tools/fedis && ( $$ == 1 || $PPID == 1 ) ]]
+export PATH=/usr/lib/postgresql/19/bin:/usr/sbin:/usr/bin
+tool() {
+    /tools/ld-linux-x86-64.so.2 --library-path /tools "/tools/$1" "${@:2}"
+}
+
+if [[ $$ == 1 ]]; then
+    mount -t devtmpfs devtmpfs /dev
+    exec </dev/console >/dev/console 2>&1
+    mount -t proc proc /proc
+    mount -t sysfs sysfs /sys
+    tool ip link set lo up
+    chmod 1777 /tmp
+    chown postgres /dev/vda
+    if [[ -b /dev/vdb ]]; then chown postgres /dev/vdb; fi
+    if setpriv --reuid=postgres --regid=postgres --init-groups /init; then
+        echo "PASS $MODE"
+    else
+        tail /tmp/server.log || true
+    fi
+    echo b >/proc/sysrq-trigger
+fi
+
+cd /tmp
+export PGDATA=/tmp/db PGHOST=/tmp PGDATABASE=postgres FEDIS_DOMAIN=one.test
+sql() {
+    psql -P pager=off -XqAt -v ON_ERROR_STOP=1 "$@"
+}
+start() {
+    pg_ctl -l /tmp/server.log -o '-k /tmp' -w start >/dev/null
+}
+inventory() {
+    sha256sum target domain key media/object revoked | sha256sum | cut -d' ' -f1
+}
+grant="SELECT count(*) FROM fedis.verify_token(sha256(repeat('a',64)::bytea))"
+if [[ $MODE == source ]]; then
+    mkdir -m 700 wal media
+    echo synthetic >media/object
+    echo "$FEDIS_DOMAIN" >domain
+    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >key
+    initdb --no-locale --encoding=UTF8 --auth-local=peer --auth-host=scram-sha-256 >/dev/null
+    cat >>db/postgresql.conf <<'CONF'
+listen_addresses = '127.0.0.1'
+archive_mode = on
+archive_command = 'cp %p /tmp/wal/%f.tmp && mv /tmp/wal/%f.tmp /tmp/wal/%f'
+CONF
+    start
+    sql <<'SQL'
+SHOW server_version;
+CREATE ROLE fedis_migrator LOGIN PASSWORD 'fixture';
+CREATE ROLE fedis_runtime NOLOGIN;
+CREATE ROLE fedis_operator NOLOGIN;
+CREATE SCHEMA fedis AUTHORIZATION fedis_migrator;
+SQL
+    export DATABASE_URL=postgres://fedis_migrator:fixture@127.0.0.1/postgres
+    tool fedis migrate
+    sql -c 'ALTER ROLE fedis_migrator NOLOGIN PASSWORD NULL'
+    pg_basebackup -D base -X stream -c fast
+    sql <<'SQL'
+INSERT INTO fedis.account_ids VALUES (70000,'https://one.test/users/a');
+INSERT INTO fedis.accounts(id,kind,username) VALUES (70000,'local','a');
+INSERT INTO fedis.users(email,state) VALUES ('a@one.test','active');
+INSERT INTO fedis.account_memberships(account_id,user_id,role) VALUES (70000,1,'owner');
+INSERT INTO fedis.oauth_applications(client_id,secret_digest,name,callbacks,scopes)
+VALUES ('test',sha256('client'),'original','{https://client.test}','{read}');
+INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,
+    grant_generation,callback,scopes)
+VALUES (sha256(repeat('a',64)::bytea),sha256('used'),1,1,0,'https://client.test','{read}');
+SQL
+    [[ $(sql -c "$grant") == 1 ]]
+    echo Point
+    sql -c "SELECT pg_create_restore_point('covered')" >target
+    segment=$(sql -c "SELECT pg_walfile_name('$(cat target)')")
+    sql -c 'SELECT pg_switch_wal()' >/dev/null
+    until [[ -s wal/$segment ]]; do sleep .05; done
+    tar -cf /dev/vda base wal target domain key media
+    # The only two later changes. Keep the restriction on independent storage.
+    [[ $(sql -c "UPDATE fedis.oauth_applications SET name='later' WHERE id=1 RETURNING name") == later ]]
+    sql -c "SET ROLE fedis_runtime; SELECT fedis.revoke_app_token('test',sha256(repeat('a',64)::bytea))"
+    [[ $(sql -c "$grant") == 0 ]]
+    sql -c "SELECT id FROM fedis.users WHERE id=1 AND NOT EXISTS (SELECT FROM fedis.user_tokens)" >revoked
+    tar -cf /dev/vdb revoked
+    sync
+    digest=$(inventory)
+    echo "Inventory $digest"
+    echo Loss
+    exit 0
+fi
+
+tar -xf /dev/vda
+pg_verifybackup base
+mv base db
+cat >>db/postgresql.conf <<'CONF'
+archive_mode = off
+restore_command = 'cp /tmp/wal/%f %p'
+recovery_target_timeline = 'current'
+recovery_target_name = 'covered'
+recovery_target_action = 'pause'
+CONF
+touch db/recovery.signal
+start
+until [[ $(sql -c "SELECT pg_get_wal_replay_pause_state()") == paused ]]; do sleep .05; done
+[[ $(sql -c 'SELECT pg_last_wal_replay_lsn()') == "$(cat target)" ]]
+[[ $(sql -c 'SELECT domain FROM fedis.instance') == "$(cat domain)" ]]
+[[ $(sql -c 'SELECT name FROM fedis.oauth_applications') == original ]]
+[[ $(sql -c "$grant") == 1 ]]
+echo "Reached $(cat target), one lost rename, stale grant present"
+export DATABASE_URL=postgres://fedis_runtime:fixture@127.0.0.1/postgres
+if [[ ! -b /dev/vdb ]]; then
+    [[ $(sql -c "SELECT pg_is_in_recovery() AND NOT rolcanlogin FROM pg_roles WHERE rolname='fedis_runtime'") == t ]]
+    if sql "$DATABASE_URL" -c 'SELECT 1' 2>/tmp/error; then exit 1; fi
+    grep -q 'not permitted to log in\|password authentication failed' /tmp/error
+    echo 'History withheld, replay paused, runtime login refused'
+    [[ $MODE == withheld ]]
+    exit 0
+fi
+
+tar -xf /dev/vdb
+digest=$(inventory)
+[[ $digest == "$EXPECTED" && $(cat revoked) == 1 ]]
+sql -c 'SELECT pg_wal_replay_resume()'
+until [[ $(sql -c 'SELECT pg_is_in_recovery()') == f ]]; do sleep .05; done
+sql -c 'SET ROLE fedis_operator; SELECT fedis.disable_user(1)'
+[[ $(sql -c "$grant") == 0 ]]
+[[ $(sql -c 'SELECT count(*) FROM fedis.jobs') == 0 ]]
+pg_basebackup -D new -X stream -c fast
+pg_verifybackup new
+sql -c "ALTER ROLE fedis_runtime LOGIN PASSWORD 'fixture'"
+export FEDIS_ACTOR_KEY FEDIS_MEDIA_ROOT=/tmp/media
+FEDIS_ACTOR_KEY=$(cat key)
+tool fedis serve &
+server=$!
+http() {
+    tool curl -s -o /dev/null -w '%{http_code}' -H 'Host: one.test' "http://127.0.0.1:8080/$1" "${@:2}"
+}
+until [[ $(http ready) == 200 ]]; do kill -0 "$server"; sleep .05; done
+[[ $(http api/v1/accounts/verify_credentials -H "Authorization: Bearer $(printf 'a%.0s' {1..64})") == 401 ]]
+echo 'HTTP ready 200, revoked bearer 401'
+echo Ready
+[[ $MODE == complete ]]

@@ -181,6 +181,54 @@ or production key custody. The database owner and Docker administrator
 are trusted. Keep the [audit export](moderation.md#audit-recovery-drill)
 independent and reconcile later restrictions before reopening.
 
+### Small-host replacement drill
+
+Run [`bash tests/replacement/run.sh`](../tests/replacement/run.sh) from
+the repository root on x86-64 Linux. Use Docker with postgres:19, Cargo,
+GNU tar, cpio, binutils, glibc, ip, curl, QEMU and KVM. Set `KERNEL` to an
+absolute kernel path if it differs from `/boot/vmlinuz-linux`. The kernel
+needs built-in virtio PCI and block drivers, serial console, devtmpfs,
+initramfs and SysRq. The harness packs the debug build and PostgreSQL
+userspace into a temporary initramfs. Each VM gets two CPUs, 2 GiB RAM,
+a fresh root filesystem and no network adapter. Only loopback is available.
+
+The [guest](../tests/replacement/init) migrates a fresh cluster. The
+source writes a physical base, WAL, domain, synthetic media object and
+actor wrapping key to a host-backed disk. After the recovery point the
+only writer commits an application rename and revokes a bearer. It saves
+the affected user ID on another disk and passes an inventory checksum to
+the harness over the serial console. Source RAM and database disappear
+on reset. Replacement VMs can only read the supplied disks.
+
+Both restores verified the base and paused at `covered` on timeline 1
+at `0/030DF728`. The rename was gone and the bearer still valid in SQL.
+With complete history, the replacement verified the inventory, resumed
+replay, disabled the affected user pending recovery and checked that
+the grant and all jobs were absent. A fresh base passed `pg_verifybackup`.
+Only then did the guest enable runtime login and start `fedis serve`.
+With the history disk withheld, replay stayed paused, runtime login
+failed and Fedis stayed offline.
+
+The harness sampled host uptime at serial markers just before the restore
+point, at simulated loss before source reset and after local HTTP probes
+returned 200 for `/ready` and 401 for the revoked bearer. Recovery time
+includes replacement boot. The VM image and off-host disks were available
+at loss. Two runs of server code at `38cbc12` with rustc 1.100.1,
+PostgreSQL 19.0, QEMU 11.2.0 and Linux 7.3.9 gave these results.
+
+| Run | Lost acknowledged changes | Loss window (target 15 min) | Safe local service (target 4 h) |
+| --- | --- | ---: | ---: |
+| 1 | One rename | 0.22 s | 1.11 s |
+| 2 | One rename | 0.20 s | 1.17 s |
+
+Both samples met the provisional targets. They test separate virtual
+hosts on one physical machine with memory-backed databases. They exclude
+hardware provisioning, remote transfer and production volumes. The
+trusted fixture knows every access change. Its disposable disks contain
+synthetic data in plaintext. It has no signed actors, attached uploads,
+pending sends or external caches. Use the [rollback drill](#fedis-rollback-drill)
+for more complex reconciliation.
+
 ## Database failure
 
 1. Stop admitting writes and pause jobs when the primary is unreachable.
