@@ -1,0 +1,8 @@
+{
+  "notification_id": 1,
+  "notification_type": "mention",
+  "preferred_locale": "en",
+  "title": "New notification",
+  "body": "Open Fedis to view it.",
+  "icon": "https://one.test/push/icon.svg"
+}

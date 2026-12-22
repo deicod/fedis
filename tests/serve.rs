@@ -6598,3 +6598,74 @@ async fn live_notifications() -> Result<(), sqlx::Error> {
         .unwrap();
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn notification_clients() -> Result<(), sqlx::Error> {
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, [alice, bob, _]) = local_accounts().await;
+    sqlx::query("UPDATE fedis.oauth_applications SET scopes=array_append(scopes,'push')")
+        .execute(&mut db)
+        .await?;
+    grant(&mut db, alice, 1, "push").await;
+    grant(&mut db, alice, 2, "read:notifications").await;
+    grant(&mut db, alice, 3, "write").await;
+    sqlx::query(
+        "UPDATE fedis.user_tokens SET scopes=ARRAY['read','write'] WHERE scopes=ARRAY['write']",
+    )
+    .execute(&mut db)
+    .await?;
+    sqlx::query("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
+            audience,source_text,content_html) VALUES(65536,$1,'https://one.test/secret','https://one.test/secret',now(),now(),'direct','private text','private text')")
+        .bind(bob).execute(&mut db).await?;
+    sqlx::query(
+        "INSERT INTO fedis.post_recipients(post_id,account_id,mentioned) VALUES(65536,$1,true)",
+    )
+    .bind(alice)
+    .execute(&mut db)
+    .await?;
+    sqlx::query("INSERT INTO fedis.notifications(recipient_id,kind,source_event_id,sender_id,post_id)
+        SELECT account_id,'mention',mention_event,$1,post_id FROM fedis.post_recipients WHERE post_id=65536")
+        .bind(bob).execute(&mut db).await?;
+    let payload: serde_json::Value = serde_json::from_str(include_str!(
+        "../docs/experiments/notification-mention.json"
+    ))
+    .unwrap();
+    let id = payload["notification_id"].to_string();
+    let path = format!("/api/v1/notifications/{id}");
+    let auth = |key: u8| format!("Authorization: Bearer {key:064x}\r\n");
+    let web = post_with_headers(
+        "/api/web/push_subscriptions",
+        "application/json",
+        r#"{"subscription":{"standard":true}}"#,
+        &auth(1),
+    );
+    assert!(web.starts_with("HTTP/1.1 404 "), "{web}");
+    feed(&path, 0, 401);
+    feed(&path, 1, 403);
+    let detail = feed(&path, 2, 200).1;
+    assert_eq!(detail["id"], id);
+    assert_eq!(detail["type"], payload["notification_type"]);
+    assert_eq!(detail["status"]["id"], "65536");
+    assert_eq!(feed("/api/v1/notifications", 2, 200).1[0], detail);
+    for query in [
+        "",
+        "?grouped_types[]=favourite",
+        "?types[]=mention&supported_types[]=mention",
+    ] {
+        let page = feed(&format!("/api/v2/notifications{query}"), 2, 200).1;
+        assert_eq!(page["notification_groups"][0]["type"], "mention");
+        assert_eq!(page["statuses"][0]["id"], detail["status"]["id"]);
+        assert_eq!(page["accounts"][0]["id"], detail["account"]["id"]);
+    }
+    for (key, code) in [(1, 403), (2, 403), (3, 200)] {
+        let result = post_with_headers(
+            "/api/v1/statuses/65536/favourite",
+            "application/json",
+            "{}",
+            &auth(key),
+        );
+        assert!(result.starts_with(&format!("HTTP/1.1 {code} ")), "{result}");
+    }
+    Ok(())
+}
