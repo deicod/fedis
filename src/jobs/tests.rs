@@ -701,6 +701,7 @@ async fn home_batches() -> Result<(), sqlx::Error> {
         )
     };
     assert_eq!(counts().fetch_one(&mut admin).await?, (0, 0));
+    let started = std::time::Instant::now();
     assert!(
         first
             .finish(&pool, "one.test", async |tx| process_batch(
@@ -708,6 +709,10 @@ async fn home_batches() -> Result<(), sqlx::Error> {
             )
             .await)
             .await?
+    );
+    eprintln!(
+        "home batch (64 scanned, 60 inserted): {:?}",
+        started.elapsed()
     );
     assert_eq!(counts().fetch_one(&mut admin).await?, (60, 1));
     let drain = async || {
@@ -739,7 +744,7 @@ async fn home_batches() -> Result<(), sqlx::Error> {
     );
     sqlx::raw_sql(
         "INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,source_text,content_html,audience)
-         SELECT n,70000,'https://one.test/'||n,'url',now(),now(),'text','text','public'
+         SELECT n,70000,'https://one.test/'||n,'url',now(),now()-interval '1 day','text','text','public'
          FROM generate_series(80000,80253) n;
          INSERT INTO fedis.home_entries SELECT 70006,n FROM generate_series(80000,80253) n;"
     ).execute(&mut admin).await?;
@@ -753,6 +758,27 @@ async fn home_batches() -> Result<(), sqlx::Error> {
         .await?,
         (256, 80001)
     );
+    // A burst crosses the write budget, then decays into the dead band.
+    let mode =
+        || sqlx::query_scalar::<_, bool>("SELECT pull FROM fedis.home_authors WHERE author=70000");
+    sqlx::query("UPDATE fedis.posts SET received_at=now() WHERE id BETWEEN 80000 AND 80059")
+        .execute(&mut admin)
+        .await?;
+    publish(400).execute(&mut admin).await?;
+    drain().await?;
+    assert!(mode().fetch_one(&mut admin).await?);
+    assert_eq!(counts().fetch_one(&mut admin).await?, (195 + 253, 0));
+    sqlx::query("UPDATE fedis.posts SET received_at=now()-interval '1 day' WHERE id BETWEEN 80040 AND 80059")
+        .execute(&mut admin).await?;
+    publish(500).execute(&mut admin).await?;
+    drain().await?;
+    assert!(mode().fetch_one(&mut admin).await?);
+    sqlx::query("UPDATE fedis.posts SET received_at=now()-interval '1 day' WHERE id BETWEEN 80000 AND 80039")
+        .execute(&mut admin).await?;
+    publish(600).execute(&mut admin).await?;
+    drain().await?;
+    assert!(!mode().fetch_one(&mut admin).await?);
+    assert_eq!(counts().fetch_one(&mut admin).await?, (260 + 252, 0));
     // A tombstone removes the same post from both pages, including readers
     // who have since unfollowed and would be missed by another follower scan.
     sqlx::raw_sql(
@@ -763,6 +789,6 @@ async fn home_batches() -> Result<(), sqlx::Error> {
          SELECT fedis.enqueue('home',fedis.record_post_event(id)) FROM fedis.posts WHERE deleted_at IS NOT NULL;"
     ).execute(&mut admin).await?;
     drain().await?;
-    assert_eq!(counts().fetch_one(&mut admin).await?, (130 + 253, 0));
+    assert_eq!(counts().fetch_one(&mut admin).await?, (195 + 252, 0));
     Ok(())
 }

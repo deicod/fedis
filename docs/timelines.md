@@ -113,6 +113,43 @@ threshold alone would miss important costs.
   immediately on reads. An edit keeps its position. Hide deleted posts and
   dependent boosts immediately, then remove stale entries asynchronously.
 
+### Switching and rebuilding in M6-04
+
+Migration 0050 samples active local follows and the last minute of
+non-direct posts at the first worker batch. Active follows bound the
+potential writes from above, before membership and block checks.
+At 1,024 readers per post or 4,096 estimated writes per minute
+(readers times posts), switch to indexed reads. Resume preparation
+when both measures fall to half those limits or below. In-flight batches
+can finish. Deletions and direct addressing keep their bounded workers.
+Remote imports have no home job and use reader-driven preparation.
+
+These are initial budgets. Five local PostgreSQL 19 runs of
+`cargo test --locked --lib home_batches -- --ignored --nocapture`
+measured 22.4–23.5 ms (median 23.0 ms) per leased batch of 64 scans
+and 60 inserts into empty feeds, including commit, excluding claim.
+At 25 ms per batch the burst budget is 400 ms of worker time and
+the sustained budget is 1.6 seconds per author per minute. Measure
+production queue delay, full-feed trims and concurrent load before tuning.
+
+Each post insertion increments its author's generation in the same
+transaction. An active follow with a missing or stale checkpoint reads
+from the author index immediately, as does a switched author. Prepared
+entries remain candidates throughout. One extra query per request
+(seven total for one scan) calls `rebuild_home`. It refreshes one stale
+follow, preferring never rebuilt and then least recently rebuilt follows.
+It saves the observed generation with up to 256 IDs and trims the
+shared window under the same reader lock as the worker. A racing
+publication leaves the checkpoint stale. The next request resumes
+from committed checkpoints, including after a process restart.
+
+The first omitted ID and subsequent evictions bound the range that
+still needs indexed reads. This also covers holes from explicit deletion
+of cached rows. A new generation refreshes the window. HTTP 206 signals
+that regeneration has more follows to process or the reader lock was
+busy. Indexed fallback still fills the page under the M6-03 scan budget.
+Normal reads return 200. Frequent posts can keep readers on fallback.
+
 ## Other timelines and Mastodon compatibility
 
 Mastodon v5.0.4 [batches distribution](https://github.com/mastodon/mastodon/blob/v5.0.4/app/services/fan_out_on_write_service.rb#L101-L117)

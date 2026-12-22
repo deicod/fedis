@@ -2659,23 +2659,6 @@ async fn mixed_home() {
     grant(&mut admin, alice, 1, "write").await;
     grant(&mut admin, bob, 2, "write").await;
     grant(&mut admin, bob, 3, "read:statuses").await;
-    let home = |query: &str, key: u8, code: u16| {
-        let mut socket = TcpStream::connect(HTTP).unwrap();
-        socket.set_read_timeout(Some(LIMIT)).unwrap();
-        write!(socket,"GET /api/v1/timelines/home{query} HTTP/1.1\r\nHost: one.test\r\nAuthorization: Bearer {key:064x}\r\nConnection: close\r\n\r\n").unwrap();
-        let mut response = String::new();
-        socket.read_to_string(&mut response).unwrap();
-        assert!(
-            response.starts_with(&format!("HTTP/1.1 {code} ")),
-            "{response}"
-        );
-        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
-        assert!(headers.contains("cache-control: no-store"));
-        (
-            headers.to_owned(),
-            serde_json::from_str::<serde_json::Value>(body).unwrap(),
-        )
-    };
     home("", 1, 403);
     home("", 9, 401);
     home("?limit=41", 3, 400);
@@ -2740,4 +2723,118 @@ async fn mixed_home() {
     send(&format!("/api/v1/accounts/{bob}/follow"), 1, "", "again");
     send(&format!("/api/v1/accounts/{alice}/block"), 2, "", "block");
     assert_eq!(home("", 4, 200).1, serde_json::json!([expected[3]]));
+}
+
+fn home(query: &str, key: u8, code: u16) -> (String, serde_json::Value) {
+    let mut socket = TcpStream::connect(HTTP).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    write!(socket,"GET /api/v1/timelines/home{query} HTTP/1.1\r\nHost: one.test\r\nAuthorization: Bearer {key:064x}\r\nConnection: close\r\n\r\n").unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    assert!(
+        response.starts_with(&format!("HTTP/1.1 {code} ")),
+        "{response}"
+    );
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.contains("cache-control: no-store"));
+    (
+        headers.to_owned(),
+        serde_json::from_str::<serde_json::Value>(body).unwrap(),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn switching_home() {
+    use status_http::send;
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, server, mut admin, [alice, bob, _]) = local_accounts().await;
+    defer_home(&mut admin).await;
+    grant(&mut admin, alice, 1, "read").await;
+    grant(&mut admin, bob, 2, "write").await;
+    sqlx::raw_sql(
+        "INSERT INTO fedis.account_ids VALUES (75000,'https://peer.test/actor');
+        INSERT INTO fedis.accounts(id,kind,username) VALUES(75000,'remote','peer')",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO fedis.local_follows(follower,followed,active) VALUES($1,$2,true),($1,75000,true)")
+        .bind(alice).bind(bob).execute(&mut admin).await.unwrap();
+    let import = |id: i64| {
+        sqlx::query("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,content_html,audience)
+        VALUES($1,75000,'https://peer.test/'||$1::bigint,'url',now(),now(),'text','public')").bind(id)
+    };
+    let publish = |name: &str| {
+        send(
+            "/api/v1/statuses",
+            2,
+            &format!("status={name}&visibility=public"),
+            name,
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let ids = |query: &str, code: u16| {
+        home(query, 1, code)
+            .1
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    import(80000).execute(&mut admin).await.unwrap();
+    let first = publish("first");
+    assert_eq!(ids("", 206), [first.as_str(), "80000"]);
+    drop(server);
+    import(79000).execute(&mut admin).await.unwrap();
+    let _server = serving(&cluster.address(5432), "one.test");
+    assert_eq!(ids("", 206), [first.as_str(), "80000", "79000"]);
+    assert_eq!(ids("", 200), [first.as_str(), "80000", "79000"]);
+    let switch = |pull: bool| {
+        sqlx::query("UPDATE fedis.home_authors SET pull=$1 WHERE author=$2")
+            .bind(pull)
+            .bind(bob)
+    };
+    switch(true).execute(&mut admin).await.unwrap();
+    let second = publish("second");
+    assert_eq!(ids("", 200), [second.as_str(), &first, "80000", "79000"]);
+    switch(false).execute(&mut admin).await.unwrap();
+    let third = publish("third");
+    import(79500).execute(&mut admin).await.unwrap();
+    for code in [206, 200] {
+        assert_eq!(
+            ids("", code),
+            [third.as_str(), &second, &first, "80000", "79500", "79000"]
+        );
+    }
+    sqlx::query("DELETE FROM fedis.home_entries WHERE account_id=$1")
+        .bind(alice)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(
+        ids("", 200),
+        [third.as_str(), &second, &first, "80000", "79500", "79000"]
+    );
+    sqlx::query("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,content_html,audience)
+        SELECT n,75000,'https://peer.test/'||n,'url',now(),now(),'text','public' FROM generate_series(81000,81259) n").execute(&mut admin).await.unwrap();
+    assert_eq!(
+        ids("?max_id=81002&limit=5", 200),
+        ["81001", "81000", "80000", "79500", "79000"]
+    );
+    assert_eq!(
+        ids("?min_id=79500&limit=3", 200),
+        ["81001", "81000", "80000"]
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.home_entries WHERE account_id=$1")
+            .bind(alice)
+            .fetch_one(&mut admin)
+            .await
+            .unwrap(),
+        256
+    );
 }
