@@ -1,0 +1,379 @@
+//! Shared HTTPS transport for federation. One new, pinned connection per hop.
+
+use crate::domain_policy::{Operation, Policy};
+use axum::{
+    body::Bytes,
+    http::{self, HeaderMap, HeaderValue, Method, Response, header},
+};
+use flate2::bufread::GzDecoder;
+use http_body_util::{BodyExt, Full};
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
+use std::{
+    collections::HashSet,
+    io::{self, Read},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    sync::{Arc, Mutex, RwLock},
+    time::Duration,
+};
+use tokio::{net::TcpStream, task::spawn_blocking, time::timeout};
+use tokio_rustls::{
+    TlsConnector,
+    rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
+};
+use url::{Position, Url};
+
+const MAX_ACTIVE: usize = 16;
+const MAX_BODY: usize = 1024 * 1024;
+const MAX_HEADERS: usize = 32 * 1024;
+const MAX_URL: usize = 8192;
+const MAX_REDIRECTS: usize = 3;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Denied,
+    InvalidRequest,
+    Busy,
+    Timeout,
+    Resolution,
+    Connection,
+    Tls,
+    Http,
+    Redirect,
+    Encoding,
+    TooLarge,
+}
+
+/// Only an unsigned read with an Accept header can follow a redirect.
+/// Signed requests carry headers for exactly one target. The transport
+/// supplies Host (the URL authority), encoding negotiation and framing.
+pub enum Request {
+    Get { accept: HeaderValue },
+    SignedGet { headers: HeaderMap },
+    Post { headers: HeaderMap, body: Bytes },
+}
+
+type Active = Arc<Mutex<HashSet<(String, u16)>>>;
+type Resolver = dyn Fn(&str) -> io::Result<Vec<IpAddr>> + Send + Sync;
+
+struct Slot {
+    active: Active,
+    origin: (String, u16),
+}
+
+impl Slot {
+    fn reserve(active: &Active, host: &str, port: u16) -> Result<Self, Error> {
+        let origin = (host.to_owned(), port);
+        let mut slots = active.lock().unwrap();
+        if slots.len() >= MAX_ACTIVE || !slots.insert(origin.clone()) {
+            return Err(Error::Busy);
+        }
+        Ok(Self {
+            active: active.clone(),
+            origin,
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.active.lock().unwrap().remove(&self.origin);
+    }
+}
+
+/// Share one instance across workers so a slow origin holds at most one slot.
+pub struct Transport {
+    active: Active,
+    policy: Arc<RwLock<Policy>>,
+    resolve: Arc<Resolver>,
+    tls: TlsConnector,
+    deadline: Duration,
+    #[cfg(test)]
+    route: Option<Box<dyn Fn(SocketAddr) -> SocketAddr + Send + Sync>>,
+}
+
+impl Transport {
+    pub fn new(policy: Arc<RwLock<Policy>>) -> Self {
+        Self {
+            active: Active::default(),
+            policy,
+            // Absolute names avoid local search domains.
+            resolve: Arc::new(|host| {
+                Ok((format!("{host}."), 0)
+                    .to_socket_addrs()?
+                    .map(|a| a.ip())
+                    .collect())
+            }),
+            tls: connector(RootCertStore::from_iter(
+                webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+            )),
+            deadline: Duration::from_secs(10),
+            #[cfg(test)]
+            route: None,
+        }
+    }
+
+    pub async fn send(
+        &self,
+        actor: &Url,
+        operation: Operation,
+        destination: &Url,
+        request: Request,
+    ) -> Result<Response<Bytes>, Error> {
+        if destination.as_str().len() > MAX_URL || actor.as_str().len() > MAX_URL {
+            return Err(Error::InvalidRequest);
+        }
+        timeout(self.deadline, async {
+            let mut url = destination.clone();
+            for hop in 0..=MAX_REDIRECTS {
+                let response = self.attempt(actor, operation, &url, &request).await?;
+                if !response.status().is_redirection() {
+                    return Ok(response);
+                }
+                if hop == MAX_REDIRECTS
+                    || !matches!(request, Request::Get { .. })
+                    || !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308)
+                {
+                    return Err(Error::Redirect);
+                }
+                let mut locations = response.headers().get_all(header::LOCATION).iter();
+                let (Some(location), None) = (locations.next(), locations.next()) else {
+                    return Err(Error::Redirect);
+                };
+                url = url
+                    .join(location.to_str().map_err(|_| Error::Redirect)?)
+                    .map_err(|_| Error::Redirect)?;
+            }
+            Err(Error::Redirect)
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+
+    async fn attempt(
+        &self,
+        actor: &Url,
+        operation: Operation,
+        url: &Url,
+        request: &Request,
+    ) -> Result<Response<Bytes>, Error> {
+        let check = || {
+            self.policy
+                .try_read()
+                .map_err(|_| Error::Busy)?
+                .check(actor, url, operation)
+                .map_err(|_| Error::Denied)
+        };
+        check()?;
+        let host = url.domain().ok_or(Error::Denied)?.trim_end_matches('.');
+        let port = url.port().unwrap_or(443);
+        if port == 0 || url.as_str().len() > MAX_URL {
+            return Err(Error::InvalidRequest);
+        }
+        let name = ServerName::try_from(host.to_owned()).map_err(|_| Error::Denied)?;
+        let slot = Slot::reserve(&self.active, host, port)?;
+        let outgoing = build(request, url)?;
+
+        // Keep the reservation in blocking work, even if its caller times out.
+        let resolve = self.resolve.clone();
+        let (slot, addresses) = spawn_blocking(move || {
+            let answers = resolve(&slot.origin.0);
+            (slot, answers)
+        })
+        .await
+        .map_err(|_| Error::Resolution)?;
+        let addresses = addresses.map_err(|_| Error::Resolution)?;
+        let first = *addresses.first().ok_or(Error::Resolution)?;
+        if !addresses.into_iter().all(public) {
+            return Err(Error::Denied);
+        }
+
+        check()?;
+        let address = SocketAddr::new(first, port);
+        #[cfg(test)]
+        let address = self.route.as_ref().map_or(address, |route| route(address));
+        let stream = TcpStream::connect(address)
+            .await
+            .map_err(|_| Error::Connection)?;
+        let tls = self
+            .tls
+            .connect(name, stream)
+            .await
+            .map_err(|_| Error::Tls)?;
+        let (mut client, connection) = http1::Builder::new()
+            .max_buf_size(MAX_HEADERS)
+            .handshake(TokioIo::new(tls))
+            .await
+            .map_err(|_| Error::Http)?;
+        check()?;
+        let exchange = async {
+            let response = client
+                .send_request(outgoing)
+                .await
+                .map_err(|_| Error::Http)?;
+            receive(response).await
+        };
+        // Drive the connection inline. Cancellation drops the socket as well.
+        tokio::pin!(exchange);
+        let mut response = tokio::select! {
+            response = &mut exchange => response?,
+            _ = connection => exchange.await?,
+        };
+        if !response.status().is_redirection() {
+            decode(&mut response, slot).await?;
+        }
+        Ok(response)
+    }
+}
+
+fn connector(roots: RootCertStore) -> TlsConnector {
+    TlsConnector::from(Arc::new(
+        ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ))
+}
+
+// Conservatively exclude IANA special-purpose networks, including translation
+// and transition prefixes, and the Azure platform virtual address.
+fn public(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(ip) => !matches!(
+            ip.octets(),
+            [0 | 10 | 127 | 224..=255, ..]
+                | [100, 64..=127, ..]
+                | [168, 63, 129, 16]
+                | [169, 254, ..]
+                | [172, 16..=31, ..]
+                | [192, 0, 0 | 2, _]
+                | [192, 31, 196, _]
+                | [192, 52, 193, _]
+                | [192, 88, 99, _]
+                | [192, 168, ..]
+                | [192, 175, 48, _]
+                | [198, 18 | 19, ..]
+                | [198, 51, 100, _]
+                | [203, 0, 113, _]
+        ),
+        IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            matches!(segments[0], 0x2000..=0x3fff)
+                && !matches!(
+                    segments,
+                    [0x2001, 0..=0x1ff | 0xdb8, ..]
+                        | [0x2002, ..]
+                        | [0x2620, 0x4f, 0x8000, ..]
+                        | [0x3fff, 0..=0xfff, ..]
+                )
+        }
+    }
+}
+
+fn build(request: &Request, url: &Url) -> Result<http::Request<Full<Bytes>>, Error> {
+    let (method, body) = match request {
+        Request::Post { body, .. } => (Method::POST, body.clone()),
+        _ => (Method::GET, Bytes::new()),
+    };
+    if body.len() > MAX_BODY {
+        return Err(Error::TooLarge);
+    }
+    let mut builder = http::Request::builder()
+        .method(method)
+        .uri(&url[Position::BeforePath..Position::AfterQuery])
+        .header(
+            header::HOST,
+            &url[Position::BeforeHost..Position::AfterPort],
+        )
+        .header(header::ACCEPT_ENCODING, "gzip");
+    match request {
+        Request::Get { accept } => {
+            if accept.len() > MAX_HEADERS {
+                return Err(Error::TooLarge);
+            }
+            builder = builder.header(header::ACCEPT, accept);
+        }
+        Request::SignedGet { headers } | Request::Post { headers, .. } => {
+            let mut remaining = MAX_HEADERS;
+            for (name, value) in headers {
+                if !matches!(
+                    name.as_str(),
+                    "accept"
+                        | "content-type"
+                        | "date"
+                        | "signature"
+                        | "signature-input"
+                        | "digest"
+                        | "content-digest"
+                        | "authorization"
+                ) {
+                    return Err(Error::InvalidRequest);
+                }
+                remaining = remaining
+                    .checked_sub(name.as_str().len() + value.len() + 4)
+                    .ok_or(Error::TooLarge)?;
+                builder = builder.header(name, value);
+            }
+        }
+    }
+    builder
+        .body(Full::new(body))
+        .map_err(|_| Error::InvalidRequest)
+}
+
+async fn receive(response: Response<hyper::body::Incoming>) -> Result<Response<Bytes>, Error> {
+    let (parts, mut body) = response.into_parts();
+    let mut bytes = Vec::new();
+    if !parts.status.is_redirection() {
+        while let Some(frame) = body.frame().await {
+            if let Ok(chunk) = frame.map_err(|_| Error::Http)?.into_data() {
+                if chunk.len() > MAX_BODY - bytes.len() {
+                    return Err(Error::TooLarge);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+        }
+    }
+    Ok(Response::from_parts(parts, bytes.into()))
+}
+
+async fn decode(response: &mut Response<Bytes>, slot: Slot) -> Result<(), Error> {
+    let mut encodings = response.headers().get_all(header::CONTENT_ENCODING).iter();
+    let Some(encoding) = encodings.next() else {
+        return Ok(());
+    };
+    if encodings.next().is_some() {
+        return Err(Error::Encoding);
+    }
+    if encoding.as_bytes().eq_ignore_ascii_case(b"identity") {
+        return Ok(());
+    }
+    if !encoding.as_bytes().eq_ignore_ascii_case(b"gzip") {
+        return Err(Error::Encoding);
+    }
+    let compressed = std::mem::take(response.body_mut());
+    *response.body_mut() = spawn_blocking(move || {
+        let _slot = slot;
+        let mut decoder = GzDecoder::new(compressed.as_ref());
+        let mut output = Vec::new();
+        decoder
+            .by_ref()
+            .take(MAX_BODY as u64 + 1)
+            .read_to_end(&mut output)
+            .map_err(|_| Error::Encoding)?;
+        if output.len() > MAX_BODY {
+            return Err(Error::TooLarge);
+        }
+        if !decoder.into_inner().is_empty() {
+            return Err(Error::Encoding);
+        }
+        Ok(Bytes::from(output))
+    })
+    .await
+    .map_err(|_| Error::Encoding)??;
+    response.headers_mut().remove(header::CONTENT_ENCODING);
+    response.headers_mut().remove(header::CONTENT_LENGTH);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

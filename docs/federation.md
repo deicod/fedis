@@ -79,6 +79,24 @@ redirect on reads. Never automatically redirect a signed inbox POST.
 Bound response bytes after decompression, concurrent requests and time per
 origin. Reserve capacity for healthy peers.
 
+Share one `outbound::Transport` across workers. It admits 16 requests,
+one per HTTPS origin, and returns `Busy` instead of queuing. A 10-second
+deadline covers resolution through body decoding, including up to three
+redirects for unsigned reads. Blocking DNS or decoding keeps its slot
+until it finishes even if the caller times out. Signed reads and all
+POSTs reject redirects. The caller supplies signatures for the exact URL.
+
+For each hop, check both domains and resolve the absolute DNS name.
+Reject the whole answer if any address is forbidden. Exclude special
+ranges from the IANA [IPv4](https://www.iana.org/assignments/iana-ipv4-special-registry/)
+and [IPv6](https://www.iana.org/assignments/iana-ipv6-special-registry/)
+registries and the [Azure platform address](https://learn.microsoft.com/en-us/azure/virtual-network/what-is-ip-address-168-63-129-16).
+Limit IPv6 to global unicast in `2000::/3`. Open a fresh HTTP/1.1 connection
+to the first approved address with the URL host for TLS and HTTP. Enforce
+1 MiB each for POST bodies, received body bytes and decoded output.
+Accept identity or a single gzip member. Larger media will need a separate
+size budget under the same destination policy.
+
 ## Who can change what
 
 Use separate [activity and object URIs](identifiers.md#one-post-on-two-servers).

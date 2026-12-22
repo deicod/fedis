@@ -9,6 +9,7 @@ pub mod database;
 pub mod domain_policy;
 mod jobs;
 pub use jobs::run_worker;
+pub mod outbound;
 mod passkey;
 mod password;
 pub mod posts;
