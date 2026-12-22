@@ -442,6 +442,56 @@ application writes. A database owner can still alter it. For independent
 export events to separately controlled, write-once storage and monitor gaps.
 Set retention and test restoration before promising audit guarantees.
 
+### Audit recovery drill
+
+Run `docs/experiments/audit-export.sh` with Docker. It creates two isolated
+PostgreSQL 19 containers and destroys both and the private temporary files
+on exit. Only use synthetic data. The source uses migration 0091's event
+table and a dedicated SELECT login with statement logging. The archive has
+its own owner. Its collector may read and append. The drill verifies denial
+of UPDATE, DELETE and TRUNCATE on history. The host controls both servers
+and local connections use trust inside each container. This tests role
+separation, not protection against the host, archive administrator, forged
+inserts or a compromised exporter. It provides no production WORM storage.
+
+For one source and one collector, take a fresh full snapshot each run.
+Compare every transferred event against its ID and SHA-256 digest of the
+UTC JSON from a separate pass in the same snapshot. Require a final count.
+Compare the resulting archive with the snapshot in both directions before
+committing additions and a coverage receipt (verification time, count,
+maximum ID) together. The maximum is diagnostic. Aborted transactions burn
+IDs and earlier allocations can commit late. Keep the whole source history
+for this method. Cost grows with history size. The digest checks transfer
+consistency only. No check can recover an event removed before capture or
+authenticate the source.
+
+The drill cuts the stream before its footer, omits committed IDs 4–5,
+checks that neither failure advances coverage, then replays twice without
+duplicates. After restoring an older logical dump it detects missing IDs
+4–7 and rejects different events under reused IDs. It compares all six
+archived rows byte for byte before and after the restore and failed exports.
+
+For a retained deployment, use a separate archive per instance and recovery
+generation. Restrict and log reads on both sides. Retain immutable events,
+receipts and reconciliation records for at least 365 days and through the
+last dependent backup expiry and any holds. Review expiry before retiring
+a sealed generation. Never prune an active generation. Schedule a fresh
+capture every five minutes. Alert immediately on any failed run or range
+mismatch and independently if no receipt arrives within ten minutes,
+including at startup. Check the scheduler and capture time as well as receipt
+time since replaying a stale file can renew a receipt on unchanged history.
+The drill exercises synchronous errors only.
+
+After rollback, fence writes and delivery, seal the old archive and compare
+the restored snapshot against it by ID, request UUID and full event content.
+Record the restore point, last verified coverage, missing, changed and
+source-only IDs and any unverified tail in an independently retained incident
+record. Investigate unexpected differences before reopening. Review later
+revocations and restrictions and reapply necessary decisions through normal
+audited controls before resuming service. Never replay audit rows as commands
+or overwrite the old history. Start a new generation linked to that record,
+verify a full baseline and record operator sign-off before lifting the fence.
+
 ## PostgreSQL 19 experiment
 
 Run [`bash docs/experiments/moderation.sh`](experiments/moderation.sh) with

@@ -113,7 +113,7 @@ all three. A recent database backup alone cannot establish the instance RPO.
 Protect [encrypted offline copies](https://www.cisa.gov/sites/default/files/2023-10/StopRansomware-Guide-508C-v3_1.pdf#page=5)
 with independent credentials. Test restoration without the original host
 or its secret store. Keep application roles unable to delete backup history.
-Restrict and log backup access. Preserve the [audit export](moderation.md#audit-trail)
+Restrict and log backup access. Preserve the [audit export](moderation.md#audit-recovery-drill)
 separately from the database rollback boundary.
 
 Use [continuous archiving](https://www.postgresql.org/docs/19/continuous-archiving.html)
