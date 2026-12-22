@@ -1,15 +1,15 @@
 use super::Lease;
 use crate::media::{
     Key, Object, Storage, Store, UPLOAD_LIMIT,
-    images::{Failure, Png, normalize},
+    images::{Failure, Png, normalize, wav},
 };
 use sqlx::PgPool;
 use std::{io::Read, sync::Arc};
 
 struct File {
     object: Object,
-    width: i32,
-    height: i32,
+    dimensions: Option<(i32, i32)>,
+    millis: Option<i64>,
 }
 
 fn save(store: &Store, png: Png) -> std::io::Result<File> {
@@ -19,14 +19,14 @@ fn save(store: &Store, png: Png) -> std::io::Result<File> {
             png.bytes.as_slice(),
             png.bytes.len() as u64,
         )?,
-        width: png.width as i32,
-        height: png.height as i32,
+        dimensions: Some((png.width as i32, png.height as i32)),
+        millis: None,
     })
 }
 
-async fn process(store: Arc<Store>, source: String, size: i64) -> Result<[File; 2], Failure> {
+async fn read(store: Arc<Store>, source: String, size: i64) -> Result<Vec<u8>, Failure> {
     let reader = store.clone();
-    let input = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let key = Key::parse(&source)?;
         let mut bytes = Vec::new();
         if !(1..=UPLOAD_LIMIT as i64).contains(&size) {
@@ -42,13 +42,43 @@ async fn process(store: Arc<Store>, source: String, size: i64) -> Result<[File; 
     .await
     .ok()
     .flatten()
-    .ok_or(Failure::Unavailable)?;
+    .ok_or(Failure::Unavailable)
+}
+
+enum Full {
+    Image(Png),
+    Audio(Vec<u8>, i64),
+}
+
+async fn process(store: Arc<Store>, draft: &Input) -> Result<Vec<File>, Failure> {
+    let input = read(store.clone(), draft.1.clone(), draft.2).await?;
     let executable = std::env::current_exe().map_err(|_| Failure::Unavailable)?;
-    let images = normalize(&executable, &input).await?;
+    let (full, preview) = if input.starts_with(b"RIFF") {
+        let (bytes, ms) = wav(&executable, &input).await?;
+        let preview = if let (Some(key), Some(size)) = (&draft.3, draft.4) {
+            let thumb = read(store.clone(), key.clone(), size).await?;
+            Some(normalize(&executable, &thumb).await?.preview)
+        } else {
+            None
+        };
+        (Full::Audio(bytes, ms), preview)
+    } else {
+        let images = normalize(&executable, &input).await?;
+        (Full::Image(images.full), Some(images.preview))
+    };
     tokio::task::spawn_blocking(move || {
-        let full = save(&store, images.full).ok()?;
-        match save(&store, images.preview) {
-            Ok(preview) => Some([full, preview]),
+        let full = match full {
+            Full::Image(png) => save(&store, png).ok()?,
+            Full::Audio(bytes, ms) => File {
+                object: store
+                    .write(Storage::Durable, bytes.as_slice(), UPLOAD_LIMIT)
+                    .ok()?,
+                dimensions: None,
+                millis: Some(ms),
+            },
+        };
+        match preview.map(|png| save(&store, png)).transpose() {
+            Ok(preview) => Some(std::iter::once(full).chain(preview).collect()),
             Err(_) => {
                 let _ = store.delete(&full.object.key);
                 None
@@ -61,7 +91,7 @@ async fn process(store: Arc<Store>, source: String, size: i64) -> Result<[File; 
     .ok_or(Failure::Unavailable)
 }
 
-type Input = (i64, String, i64, Option<String>);
+type Input = (i64, String, i64, Option<String>, Option<i64>);
 
 pub(super) async fn run(
     job: Lease,
@@ -80,8 +110,8 @@ pub(super) async fn run(
             .fetch_optional(&mut *conn)
             .await?
     };
-    let files = if let Some((_, key, size, _)) = &input {
-        match process(store.clone(), key.clone(), *size).await {
+    let files = if let Some(draft) = &input {
+        match process(store.clone(), draft).await {
             Ok(files) => Some(files),
             Err(Failure::Invalid) => None,
             Err(Failure::Unavailable) => {
@@ -96,21 +126,25 @@ pub(super) async fn run(
     let committed = job
         .finish(pool, domain, async |tx| {
             let mut query = sqlx::query_scalar(
-                "SELECT fedis.publish_image($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+                "SELECT fedis.publish_media($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
             )
             .bind(job.id)
             .bind(job.generation)
             .bind(input.as_ref().map(|i| i.0))
             .bind(input.as_ref().map(|i| &i.1));
             for index in 0..2 {
-                let file = files.as_ref().map(|pair| &pair[index]);
+                let file = files.as_ref().and_then(|pair| pair.get(index));
                 query = query
                     .bind(file.map(|f| f.object.key.as_str()))
                     .bind(file.map(|f| f.object.bytes as i64))
-                    .bind(file.map(|f| f.width))
-                    .bind(file.map(|f| f.height));
+                    .bind(file.and_then(|f| f.dimensions.map(|d| d.0)))
+                    .bind(file.and_then(|f| f.dimensions.map(|d| d.1)));
             }
-            outcome = query.fetch_one(&mut **tx).await?;
+            outcome = query
+                .bind(input.as_ref().and_then(|i| i.3.as_deref()))
+                .bind(files.as_ref().and_then(|f| f[0].millis))
+                .fetch_one(&mut **tx)
+                .await?;
             Ok((outcome == "changed").then_some(1))
         })
         .await?;
@@ -125,7 +159,7 @@ pub(super) async fn run(
         }
         if committed
             && matches!(outcome.as_str(), "ready" | "failed")
-            && let Some((_, source, _, thumb)) = input
+            && let Some((_, source, _, thumb, _)) = input
         {
             for key in [Some(source), thumb].into_iter().flatten() {
                 if let Some(key) = Key::parse(&key) {

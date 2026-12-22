@@ -43,6 +43,13 @@ pub(crate) fn configured_store() -> io::Result<Option<Arc<Store>>> {
         .transpose()
 }
 impl Service {
+    pub fn configuration(&self, mut config: serde_json::Value) -> serde_json::Value {
+        if self.store.is_some() {
+            config["media_attachments"] = crate::media::limits();
+        }
+        config
+    }
+
     pub fn configured() -> io::Result<Self> {
         let store = configured_store()?;
         Ok(Self {
@@ -357,6 +364,8 @@ type StatusRow = (
     Option<i32>,
     Option<i32>,
     Option<i32>,
+    String,
+    Option<i64>,
 );
 
 pub(super) async fn poll(
@@ -366,7 +375,7 @@ pub(super) async fn poll(
 ) -> Result<Response, Response> {
     let profile = verification::profile(&instance, headers, &["write", "write:media"]).await?;
     let id = id.parse::<i64>().map_err(|_| error(Status::NOT_FOUND))?;
-    let (state, version, description, x, y, w, h, pw, ph): StatusRow =
+    let (state, version, description, x, y, w, h, pw, ph, kind, millis): StatusRow =
         sqlx::query_as("SELECT * FROM fedis.poll_media($1,$2)")
             .bind(profile.digest.as_slice())
             .bind(id)
@@ -382,13 +391,18 @@ pub(super) async fn poll(
     let (status, kind, url, preview) = match state.as_str() {
         "processing" => (Status::PARTIAL_CONTENT, "unknown", None, None),
         "ready" => {
-            meta["original"] = json!({"width":w,"height":h});
-            meta["small"] = json!({"width":pw,"height":ph});
+            meta["original"] = match millis {
+                Some(ms) => json!({"duration":ms as f64/1000.0}),
+                None => json!({"width":w,"height":h}),
+            };
+            if pw.is_some() {
+                meta["small"] = json!({"width":pw,"height":ph});
+            }
             (
                 Status::OK,
-                "image",
+                kind.as_str(),
                 Some(format!("{base}/full")),
-                Some(format!("{base}/preview")),
+                pw.map(|_| format!("{base}/preview")),
             )
         }
         _ => return Err(error(INVALID)),

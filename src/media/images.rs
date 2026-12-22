@@ -1,4 +1,4 @@
-//! One fresh, single-threaded process per image. No database or object-store access.
+//! One fresh, single-threaded process per input. No database or object-store access.
 use image::{
     DynamicImage, ImageDecoder, ImageEncoder, ImageFormat,
     codecs::{
@@ -50,6 +50,19 @@ pub enum Failure {
 /// Pass the trusted Fedis executable and the bounded staged input.
 /// Only a complete, successful attempt returns publishable bytes.
 pub async fn normalize(executable: &Path, input: &[u8]) -> Result<Images, Failure> {
+    if input.starts_with(b"RIFF") {
+        return Err(Failure::Invalid);
+    }
+    unpack(run(executable, input).await?).ok_or(Failure::Unavailable)
+}
+
+pub(crate) async fn wav(executable: &Path, input: &[u8]) -> Result<(Vec<u8>, i64), Failure> {
+    let output = run(executable, input).await?;
+    let ms = super::audio::validate(&output).ok_or(Failure::Unavailable)?;
+    Ok((output, ms))
+}
+
+async fn run(executable: &Path, input: &[u8]) -> Result<Vec<u8>, Failure> {
     if input.is_empty() || input.len() > INPUT {
         return Err(Failure::Invalid);
     }
@@ -59,7 +72,7 @@ pub async fn normalize(executable: &Path, input: &[u8]) -> Result<Images, Failur
         .map_err(|_| Failure::Unavailable)?
 }
 
-async fn attempt(executable: &Path, input: &[u8]) -> Result<Images, Failure> {
+async fn attempt(executable: &Path, input: &[u8]) -> Result<Vec<u8>, Failure> {
     let mut child = Command::new(executable)
         .arg("--image-child")
         .env_clear()
@@ -95,11 +108,13 @@ async fn attempt(executable: &Path, input: &[u8]) -> Result<Images, Failure> {
     if !status.success() {
         return Err(Failure::Unavailable);
     }
-    unpack(output).ok_or(Failure::Unavailable)
+    Ok(output)
 }
 
 fn valid(width: u32, height: u32) -> bool {
-    (1..=8192).contains(&width) && (1..=8192).contains(&height) && width * height <= 4_194_304
+    (1..=super::MAX_AXIS).contains(&width)
+        && (1..=super::MAX_AXIS).contains(&height)
+        && width * height <= super::PIXELS
 }
 
 fn unpack(mut bytes: Vec<u8>) -> Option<Images> {
@@ -220,7 +235,12 @@ pub fn child() -> ExitCode {
     {
         return ExitCode::FAILURE;
     }
-    let Some(output) = process(&bytes) else {
+    let output = if bytes.starts_with(b"RIFF") {
+        super::audio::normalize(&bytes)
+    } else {
+        process(&bytes)
+    };
+    let Some(output) = output else {
         return INVALID.into();
     };
     let mut stdout = io::stdout().lock();

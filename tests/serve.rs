@@ -80,6 +80,10 @@ fn probe(path: &str, status: u16) {
 }
 
 fn probe_response(path: &str, status: u16) -> String {
+    probe_instance_response(path, status, false)
+}
+
+fn probe_instance_response(path: &str, status: u16, uploads: bool) -> String {
     let start = Instant::now();
     let mut socket = TcpStream::connect(HTTP).unwrap();
     socket.set_read_timeout(Some(LIMIT)).unwrap();
@@ -108,7 +112,7 @@ fn probe_response(path: &str, status: u16) -> String {
                 .lines()
                 .any(|line| line.eq_ignore_ascii_case("content-type: application/json"))
         );
-        let expected = match status {
+        let mut expected = match status {
             200 => serde_json::json!({
                 "domain": "one.test",
                 "title": "one.test",
@@ -120,6 +124,12 @@ fn probe_response(path: &str, status: u16) -> String {
             503 => serde_json::json!({"error": "Service unavailable"}),
             _ => panic!("unexpected instance status"),
         };
+        if uploads {
+            expected["configuration"]["media_attachments"] = serde_json::json!({"supported_mime_types":["image/jpeg","image/png","audio/wav"],
+                "image_size_limit":8388608,"image_matrix_limit":4194304,"image_max_dimension":8192,
+                "audio_size_limit":8388608,"audio_duration_limit":60,
+                "video_size_limit":0,"video_frame_rate_limit":0,"video_matrix_limit":0});
+        }
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(body).unwrap(),
             expected
@@ -4674,7 +4684,7 @@ async fn publish_media() {
     let job:i64=sqlx::query_scalar("UPDATE fedis.jobs SET generation=1,lease_until=now()+interval '1 minute' WHERE kind='media' AND work_id=$1 RETURNING id").bind(id).fetch_one(&mut admin).await.unwrap();
     let stale = || {
         sqlx::query_scalar::<_, String>(
-            "SELECT fedis.publish_image($1,1,1,$2,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)",
+            "SELECT fedis.publish_media($1,1,1,$2,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)",
         )
         .bind(job)
         .bind(source.key.as_str())
@@ -4724,6 +4734,7 @@ async fn publish_media() {
         "serve",
         &[("FEDIS_MEDIA_ROOT", root.path().to_str().unwrap())],
     ));
+    probe_instance_response("/api/v2/instance", 200, true);
     let poll = |draft: i64, key: u8, status: u16| {
         let mut socket = TcpStream::connect(HTTP).unwrap();
         socket.set_read_timeout(Some(LIMIT)).unwrap();
@@ -4769,4 +4780,71 @@ async fn publish_media() {
     assert!(!response.contains(source.key.as_str()));
     poll(*id, 2, 404);
     assert!(sqlx::query_scalar::<_,bool>("SELECT count(*)=2 AND bool_and(media_id=$1 AND version=2 AND content_type='image/png' AND width=2 AND height=1) FROM fedis.media_files WHERE rendition IN ('full','preview')").bind(id).fetch_one(&mut admin).await.unwrap());
+    fn wave(frames: u32) -> Vec<u8> {
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend((36 + 16 + frames * 2).to_le_bytes());
+        bytes.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        bytes.extend(8000_u32.to_le_bytes());
+        bytes.extend(16000_u32.to_le_bytes());
+        bytes.extend(b"\x02\0\x10\0LIST\x08\0\0\0GPS_heredata");
+        bytes.extend((frames * 2).to_le_bytes());
+        bytes.resize(bytes.len() + frames as usize * 2, 0);
+        bytes
+    }
+    for (audio, thumbnail, status) in [
+        (wave(480000), Some(png.as_slice()), 200),
+        (wave(8000), None, 200),
+        (wave(480001), None, 422),
+        (b"RIFFinvalid".to_vec(), None, 422),
+        (wave(1), Some(b"broken".as_slice()), 422),
+    ] {
+        let id:i64=sqlx::query_scalar("INSERT INTO fedis.media(account_id,uploader) SELECT account_id,id FROM fedis.account_memberships WHERE account_id=$1 RETURNING id").bind(alice).fetch_one(&mut admin).await.unwrap();
+        let mut keys = Vec::new();
+        for (role, data) in [
+            ("input", Some(audio.as_slice())),
+            ("thumbnail_input", thumbnail),
+        ] {
+            if let Some(data) = data {
+                let file = store.write(Storage::Staging, data, 8388608).unwrap();
+                sqlx::query("INSERT INTO fedis.media_files(object_key,media_id,version,rendition,byte_count,content_type) VALUES($1,$2,1,$3,$4,'application/octet-stream')").bind(file.key.as_str()).bind(id).bind(role).bind(file.bytes as i64).execute(&mut admin).await.unwrap();
+                keys.push(file.key);
+            }
+        }
+        sqlx::query("SELECT fedis.enqueue('media',$1)")
+            .bind(id)
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        let deadline = Instant::now() + LIMIT;
+        while keys.iter().any(|k| root.path().join(k.as_str()).exists()) {
+            assert!(Instant::now() < deadline);
+            sleep(Duration::from_millis(10));
+        }
+        let response = poll(id, 1, status);
+        for key in keys {
+            assert!(!response.contains(key.as_str()));
+        }
+        let files:Vec<(String,String)>=sqlx::query_as("SELECT object_key,content_type FROM fedis.media_files WHERE media_id=$1 ORDER BY rendition").bind(id).fetch_all(&mut admin).await.unwrap();
+        if status == 422 {
+            assert!(files.is_empty());
+            continue;
+        }
+        let body: serde_json::Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["type"], "audio");
+        assert_eq!(
+            body["meta"]["original"]["duration"],
+            if thumbnail.is_some() { 60.0 } else { 1.0 }
+        );
+        assert_eq!(body["preview_url"].is_string(), thumbnail.is_some());
+        assert_eq!(files.len(), 1 + usize::from(thumbnail.is_some()));
+        assert_eq!(files[0].1, "audio/wav");
+        let normalized = std::fs::read(root.path().join(&files[0].0)).unwrap();
+        assert_eq!(normalized.len(), audio.len() - 16);
+        assert!(!normalized.windows(8).any(|s| s == b"GPS_here"));
+        if thumbnail.is_some() {
+            assert_eq!(files[1].1, "image/png");
+            assert_eq!(body["meta"]["small"]["width"], 2);
+        }
+    }
 }
