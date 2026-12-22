@@ -348,6 +348,19 @@ Compare repeated authorizations and app revocation against the reference.
 Store indexed digests of random tokens, codes and session IDs. Redact secrets
 from requests, redirects, traces and logs.
 
+### Authorization server discovery
+
+Both discovery documents require the same database and domain check as
+`/ready`. The issuer matches userinfo’s `iss` (`https://one.test/` for
+`one.test`). The configured domain determines every endpoint URL even
+when Host and forwarding headers disagree.
+
+Advertise code responses via query, S256, the `login` prompt and both
+token grants with Basic and form authentication. Only `read`,
+`read:accounts` and `profile` have protected resources today. Clients can
+register applications, but account signup remains closed, including
+through OAuth (`registrations.oauth` is false).
+
 ### Pending authorization requests
 
 `GET /oauth/authorize` accepts a code request with an exact registered

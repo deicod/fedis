@@ -58,24 +58,50 @@ async fn readiness(State(instance): State<Instance>) -> StatusCode {
     }
 }
 
-async fn discovery(State(instance): State<Instance>) -> (StatusCode, Json<Value>) {
-    if !instance.ready().await {
-        return (
+type Discovery = Result<Json<Value>, (StatusCode, Json<Value>)>;
+
+async fn discovery_ready(instance: &Instance) -> Result<(), (StatusCode, Json<Value>)> {
+    if instance.ready().await {
+        Ok(())
+    } else {
+        Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error": "Service unavailable"})),
-        );
+        ))
     }
-    (
-        StatusCode::OK,
-        Json(json!({
-            "domain": instance.domain,
-            "title": instance.domain,
-            "version": VERSION,
-            "registrations": {"enabled": false},
-            "configuration": {},
-            "api_versions": {}
-        })),
-    )
+}
+
+async fn discovery(State(instance): State<Instance>) -> Discovery {
+    discovery_ready(&instance).await?;
+    Ok(Json(json!({
+        "domain": instance.domain,
+        "title": instance.domain,
+        "version": VERSION,
+        "registrations": {"enabled": false, "oauth": false},
+        "configuration": {},
+        "api_versions": {}
+    })))
+}
+
+async fn oauth_metadata(State(instance): State<Instance>) -> Discovery {
+    discovery_ready(&instance).await?;
+    let origin = format!("https://{}", instance.domain);
+    Ok(Json(json!({
+        "issuer": format!("{origin}/"),
+        "app_registration_endpoint": format!("{origin}/api/v1/apps"),
+        "authorization_endpoint": format!("{origin}/oauth/authorize"),
+        "token_endpoint": format!("{origin}/oauth/token"),
+        "userinfo_endpoint": format!("{origin}/oauth/userinfo"),
+        "revocation_endpoint": format!("{origin}/oauth/revoke"),
+        "response_types_supported": ["code"],
+        "response_modes_supported": ["query"],
+        "grant_types_supported": ["authorization_code", "client_credentials"],
+        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
+        "code_challenge_methods_supported": ["S256"],
+        "prompt_values_supported": ["login"],
+        // Only advertise scopes backed by protected resources.
+        "scopes_supported": ["read", "read:accounts", "profile"]
+    })))
 }
 
 /// Serve the instance API on a pre-bound loopback listener.
@@ -161,6 +187,10 @@ pub async fn serve_with_factors(
         .route("/health", health)
         .route("/ready", ready)
         .route("/api/v2/instance", instance)
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(oauth_metadata).head(reject).fallback(reject),
+        )
         .route(
             "/api/v1/apps",
             axum::routing::post(registration::register)
