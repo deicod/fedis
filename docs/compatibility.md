@@ -25,10 +25,22 @@ Bob's request is pending.
 | C02 | [Register an app](https://docs.joinmastodon.org/methods/apps/#create) and request a `read` token with `client_credentials` | App verification returns `200` and the same app ID without client credentials. Account verification returns `422`. | Intentional enrollment difference. [Verification](#c02-app-verification) matches statuses and credential omissions but lacks three metadata fields. |
 | C03 | [Revoke](https://docs.joinmastodon.org/methods/oauth/#revoke) the app token twice | Each revocation returns `200` and `{}`. App verification returns `401` after each attempt. | Matched after enrollment. |
 | C04 | Resolve Alice with [WebFinger](https://docs.joinmastodon.org/spec/webfinger/) and fetch the advertised actor without a signature | WebFinger returns `200` in both runs. With `AUTHORIZED_FETCH=actors` the actor request returns `401`. With `none` it returns `200`, the same actor URI and `manuallyApprovesFollowers=true`. | Pending |
-| C05 | [Publish](https://docs.joinmastodon.org/methods/statuses/#create) with `visibility=private` and repeat with the same `Idempotency-Key` | Both responses identify the same status by its decimal string ID. Before approval, Bob, Carol and anonymous readers receive `404` on direct lookup. | Pending |
-| C06 | Alice [approves Bob](https://docs.joinmastodon.org/methods/follow_requests/) | Bob can read the existing post. Carol still receives `404`. | Pending |
+| C05 | [Publish](https://docs.joinmastodon.org/methods/statuses/#create) with `visibility=private` and repeat with the same `Idempotency-Key` | Both responses identify the same status by its decimal string ID. Before approval, Bob, Carol and anonymous readers receive `404` on direct lookup. | [Matched lookup](#c05-and-c06-local-status-lookup). Publish response is partial. |
+| C06 | Alice [approves Bob](https://docs.joinmastodon.org/methods/follow_requests/) | Bob can read the existing post. Carol still receives `404`. | [Matched](#c05-and-c06-local-status-lookup). |
 | C07 | Alice edits the post. Bob and Carol request [history](https://docs.joinmastodon.org/methods/statuses/#history). | ID and visibility stay unchanged. Bob sees the edited text and both versions oldest first. Carol receives `404` for history. | Pending |
 | C08 | Bob unfollows. Alice deletes the post. | Bob loses access to both post and history immediately on unfollow. After deletion Alice also receives `404` on both reads. | Pending |
+
+### C05 and C06 local status lookup
+
+Run `cargo test --locked --test serve status_visibility -- --ignored`
+at `621bce3` with Docker and port 8080 free. The local HTTP/1.1 socket
+client in [serve.rs](../tests/serve.rs) queries Fedis 0.1.0 with PostgreSQL
+19 and synthetic user grants. Compared with the [Mastodon v5.0.4 assertions](experiments/mastodon.sh),
+the private retry returned the same decimal string ID. Fedis returns only
+the ID on publish, so check visibility on lookup. Pending Bob, Carol and
+anonymous readers received 404. After approval Bob received the original
+ID, private visibility and first version while Carol still received 404.
+The [status representation](posts.md#reading-local-statuses) is partial.
 
 ### C01 partial comparison
 
