@@ -332,6 +332,24 @@ withdrawal reaches a terminal delivery outcome. This also covers an Undo
 still awaiting expansion. Other ready deliveries to that inbox can proceed.
 As with other activities, exhausted retries leave remote state uncertain.
 
+### Polls in M7-08
+
+Migration 0064 uses the post URI for a Question. It carries two to four
+ordered Note options under `oneOf` or `anyOf`, with `name` and a replies
+Collection per option. Use `closed` or `endTime` for expiry. Omit
+`totalItems` for hidden choices until expiry. Never export personal votes.
+The same author, audience, replay and origin checks apply as for Notes.
+An authenticated tally refresh replaces counts without creating a text
+revision. Changed choices, order or mode replace the local poll ID.
+A replay of the original Create cannot overwrite newer totals.
+
+Imported polls are read-only pending M7-08a. Mastodon v5.0.4's
+[VoteSerializer](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/activitypub/vote_serializer.rb)
+addresses a Create and its Note to the author. The Note names the choice
+and uses the status URI as `inReplyTo`. Neither a version nor a timestamp
+identifies the poll generation. Matching a retained option by name alone
+could apply an old ballot to a replacement.
+
 ## Sending a post
 
 Save the activity ID, version and audience with the post. Expand eligible
