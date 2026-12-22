@@ -2441,8 +2441,10 @@ async fn actor_fetch_policy() {
         response
     };
     let address = cluster.address(5432);
+    let application = "/.well-known/webfinger?resource=acct%3Aone.test%40one.test";
     {
         let _server = serving(&address, "one.test");
+        probe(application, 404);
         assert!(fetch("/users/alice", "").starts_with("HTTP/1.1 404 "));
     }
     for mode in ["actors", "none"] {
@@ -2455,6 +2457,32 @@ async fn actor_fetch_policy() {
                 ("FEDIS_AUTHORIZED_FETCH", mode),
             ],
         ));
+        let jrd = probe_response(application, 200);
+        let doc: serde_json::Value =
+            serde_json::from_str(jrd.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(
+            doc,
+            serde_json::json!({
+                "subject":"acct:one.test@one.test",
+                "links":[{"rel":"self","type":"application/activity+json","href":"https://one.test/actor"}]
+            })
+        );
+        probe(
+            "/.well-known/webfinger?resource=acct:other.test@one.test",
+            404,
+        );
+        probe(
+            "/.well-known/webfinger?resource=acct:other.test@other.test",
+            404,
+        );
+        probe(&format!("{application}&resource=acct:alice@one.test"), 400);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.actor_keys")
+                .fetch_one(&mut admin)
+                .await
+                .unwrap(),
+            0
+        );
         let jrd = probe_response("/.well-known/webfinger?resource=acct:alice@one.test", 200);
         let doc: serde_json::Value =
             serde_json::from_str(jrd.split_once("\r\n\r\n").unwrap().1).unwrap();

@@ -241,6 +241,7 @@ async fn serve_configured(
     let ready = get(readiness).head(reject).fallback(reject);
     let instance = get(discovery).head(reject).fallback(reject);
     let (federation, _verifier) = incoming::routes(pool.clone(), domain.clone())?;
+    let actor_enabled = _verifier.is_some();
     let (stop, stopping) = tokio::sync::watch::channel(());
     use statuses::interactions::{change, saved};
     let app = notifications::routes()
@@ -406,7 +407,10 @@ async fn serve_configured(
             "/api/v1/statuses/{id}/history",
             get(statuses::history).head(reject),
         )
-        .route("/.well-known/webfinger", get(webfinger::lookup))
+        .route(
+            "/.well-known/webfinger",
+            get(move |state, query| webfinger::lookup(state, query, actor_enabled)),
+        )
         .route(
             "/.well-known/oauth-authorization-server",
             get(oauth_metadata).head(reject).fallback(reject),

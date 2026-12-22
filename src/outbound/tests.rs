@@ -479,6 +479,52 @@ async fn bounds_both_encoded_and_decoded_bytes() {
 }
 
 #[tokio::test]
+async fn sender_key_during_signed_discovery() {
+    let _guard = TEST_SIGNER.lock().await;
+    let fixture = Fixture::start().await;
+    let signer = Signer::fixture();
+    let peer = url("https://peer.test/actor");
+    let kid = "https://peer.test/actor#main-key";
+    let pem = openssl::rsa::Rsa::generate(2048)
+        .unwrap()
+        .public_key_to_pem()
+        .unwrap();
+    let pem = String::from_utf8(pem).unwrap();
+    fixture.log.documents.lock().unwrap().insert(
+        "/actor".into(),
+        (
+            "application/activity+json",
+            serde_json::json!({
+                "id":peer.as_str(), "type":"Application", "preferredUsername":"peer.test",
+                "inbox":"https://peer.test/actor/inbox",
+                "publicKey":{"id":kid, "owner":peer.as_str(), "publicKeyPem":pem}
+            }),
+        ),
+    );
+    // The peer waits for its signed GET of our actor before returning a profile.
+    let pending = fixture.send(
+        "https://peer.test/stall",
+        Request::SignedGet {
+            signer: signer.clone(),
+        },
+    );
+    tokio::select! {
+        result = pending => panic!("profile returned before verification: {result:?}"),
+        () = async {
+            fixture.log.stalled.notified().await;
+            let key = discovery::sender_key(&fixture.transport, &peer, signer).await.unwrap();
+            assert_eq!(key, (kid.into(), pem));
+            assert_eq!(fixture.send(peer.as_str(), get()).await.unwrap_err(), Error::Busy);
+            let log = fixture.log.requests.lock().unwrap();
+            assert_eq!(log.len(), 2);
+            assert_eq!(log[1].uri(), "/actor");
+            assert!(log[1].headers().contains_key("signature"));
+        } => {}
+    }
+    assert!(fixture.transport.active.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn slow_peer_leaves_capacity_and_releases_slot_on_timeout() {
     let mut fixture = Fixture::start().await;
     fixture.transport.deadline = Duration::from_secs(1);
@@ -494,9 +540,18 @@ async fn slow_peer_leaves_capacity_and_releases_slot_on_timeout() {
         );
         fixture.send("https://next.test/", get()).await.unwrap();
         let active = &fixture.transport.active;
-        let _slots: Vec<_> = (1..MAX_ACTIVE)
-            .map(|i| Slot::reserve(active, &format!("{i}.test"), 443).unwrap())
+        let _verification = Slot::reserve(active, "peer.test", 443, SlotKind::SenderKey).unwrap();
+        assert!(matches!(
+            Slot::reserve(active, "peer.test", 443, SlotKind::SenderKey),
+            Err(Error::Busy)
+        ));
+        let _slots: Vec<_> = (2..MAX_ACTIVE)
+            .map(|i| Slot::reserve(active, &format!("{i}.test"), 443, SlotKind::Regular).unwrap())
             .collect();
+        assert!(matches!(
+            Slot::reserve(active, "next.test", 443, SlotKind::SenderKey),
+            Err(Error::Busy)
+        ));
         assert_eq!(
             fixture.send("https://next.test/", get()).await.unwrap_err(),
             Error::Busy

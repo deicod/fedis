@@ -176,6 +176,8 @@ async fn mixed_peer() -> Result<(), sqlx::Error> {
             .unwrap();
     }
     let pool = PgPool::connect_with(options.username("fedis_runtime")).await?;
+    // Discovery and incoming verification share admission in the HTTP service.
+    let discovery_transport = transport(peer);
     if role != "worker" {
         let listener = TcpListener::bind((ip, 3000)).await.unwrap();
         tokio::spawn(crate::serve(
@@ -189,7 +191,7 @@ async fn mixed_peer() -> Result<(), sqlx::Error> {
             domain.into(),
             key.clone(),
             true,
-            transport(peer),
+            discovery_transport.clone(),
         );
         let listener = TcpListener::bind((ip, 3001)).await.unwrap();
         tokio::spawn(async move { axum::serve(listener, federation).await.unwrap() });
@@ -198,13 +200,13 @@ async fn mixed_peer() -> Result<(), sqlx::Error> {
         seed(&mut admin, domain, name).await?;
         let signer = Signer::load(
             &mut *pool.acquire().await?,
-            &format!("https://{domain}/users/{name}"),
+            &format!("https://{domain}/actor"),
             &key,
         )
         .await
         .unwrap()
         .unwrap();
-        let transport = transport(peer);
+        let transport = discovery_transport;
         let remote = discovery::resolve(&pool, &transport, address, &signer)
             .await
             .unwrap();
