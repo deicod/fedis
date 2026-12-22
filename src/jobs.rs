@@ -19,9 +19,9 @@ pub(crate) async fn enqueue(
 }
 
 pub(crate) struct Lease {
-    id: i64,
+    pub(crate) id: i64,
     pub work_id: i64,
-    generation: i64,
+    pub(crate) generation: i64,
 }
 
 /// Claim up to 64 free slots in one autocommitted statement.
@@ -259,6 +259,11 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let mut cleanup = media::Cleanup::default();
+    let mail = crate::mail::Sender::configured()?.map(std::sync::Arc::new);
+    let mut next_clean = tokio::time::Instant::now();
+    if mail.is_some() {
+        queues.push("mail");
+    }
     if push.is_some() {
         queues.push("push");
     }
@@ -289,6 +294,12 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
         {
             eprintln!("media cleanup failed");
         }
+        if tokio::time::Instant::now() >= next_clean {
+            next_clean = tokio::time::Instant::now() + Duration::from_secs(10);
+            if crate::mail::cleanup(&pool, &domain).await.is_err() {
+                eprintln!("mail cleanup failed");
+            }
+        }
         // Spend at most one free slot on a short, lease-free live batch
         // before rotating through the leased queues.
         let published = publish_live_batch(&pool, &domain)
@@ -317,8 +328,17 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
                     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                     let store = media_store.clone();
                     let sender = push.clone();
+                    let mail = mail.clone();
                     let policy = policy.clone();
                     active.spawn(async move {
+                        if kind == "mail"
+                            && let Some(sender) = mail
+                        {
+                            if sender.deliver(&pool, &domain, &job).await.is_err() {
+                                eprintln!("mail job failed");
+                            }
+                            return;
+                        }
                         if kind == "push"
                             && let Some(sender) = sender
                         {

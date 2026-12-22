@@ -11,6 +11,7 @@ Apply current policy on every read and write while background jobs clean up.
 
 | Authority | Scope |
 | --- | --- |
+| Instance administrator | All listed staff actions across the instance. Operator credentials are still required to manage appointments. |
 | Account member | Report content the member may read. Mutes, blocks and personal domain blocks affect the acting profile. |
 | Report reviewer | Read, assign and resolve cases. Inspect only the evidence needed for the case. |
 | Moderator | Apply permitted post or account actions and issue warnings. |
@@ -29,7 +30,15 @@ The operator calls `fedis.set_staff(user_id, membership_id, actions, targets)`
 to replace one appointment with up to 1,024 exact action and target pairs.
 Use the canonical decimal ID of the affected account, or the canonical
 domain for `manage_domain`. For staff audit events, `read_audit` targets
-the decimal user ID of the appointment holder. There are no wildcard grants. A null membership
+the decimal user ID of the appointment holder. Scoped grants never interpret
+a target as a wildcard.
+The explicit `instance_admin` action with target `instance` covers the listed
+staff operations on every account, domain and audit subject. It preserves
+the same active user, designated membership, unsuspended profile, session
+freshness and OAuth scope checks. The [operator CLI](administration.md)
+appoints the original owner membership. `POST /admin/appointment` uses the
+browser session, Origin and CSRF header with JSON `{"user":"1"}` to inspect
+the latest appointment through `read_audit`. A null membership
 withdraws the appointment. Replacement clears admin codes and tokens on
 the old and new memberships. The staff session is the combination of a
 live appointment and a browser login verified after appointment within
@@ -297,7 +306,8 @@ report in a read committed transaction. Cleanup locks the case and checks
 resolution, its hold deadline, 720 hours since each linked local decision
 and any pending appeals. It removes only retained post snapshots and
 their media pins. Existing media cleanup handles newly unpinned files.
-There is no scheduled purge or production mail transport.
+Evidence purge remains manual. [SMTP delivery](administration.md#mail-delivery)
+covers appeal confirmations even for disabled users.
 
 ## Domain rules
 

@@ -36,6 +36,11 @@ Run `fedis serve` as `fedis_runtime` with the same domain on 127.0.0.1:8080.
   credentials. The initial parser accepts a single TCP host and database
   without query parameters or fragments.
 
+For a new instance with signup disabled, [configure SMTP and create the
+first administrator](docs/administration.md) with a separate operator login.
+The guide covers Docker Compose, browser passkey enrollment, user management
+and recovery if the last administrator loses access.
+
 ## Tagged releases
 
 The [release workflow](.github/workflows/release.yml) runs only when a new

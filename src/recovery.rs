@@ -1,6 +1,6 @@
 //! Lost-factor proofs. Redemption never authenticates the browser.
 use crate::{
-    Instance, LocalMail, database::applications::random_value, passkey::Attempts, session,
+    Instance, database::applications::random_value, mail::Mail, passkey::Attempts, session,
 };
 use axum::{
     Json,
@@ -17,7 +17,7 @@ const BUSY: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
 #[derive(Clone, Default)]
 pub(super) struct Service {
-    pub(super) mail: LocalMail,
+    pub(super) mail: Mail,
     codes: Attempts,
     links: Attempts,
     attempts: Attempts,
@@ -25,7 +25,7 @@ pub(super) struct Service {
 }
 
 impl Service {
-    pub(super) fn new(mail: LocalMail) -> Self {
+    pub(super) fn new(mail: Mail) -> Self {
         Self {
             mail,
             ..Default::default()
@@ -95,16 +95,18 @@ pub(super) async fn handle(
             let email = login(email)?;
             limits.links.admit(&email)?;
             let link = generate()?;
+            let mut tx = pool.begin().await.map_err(|_| BUSY)?;
             let deliver: bool = sqlx::query_scalar("SELECT fedis.send_recovery($1,$2,$3)")
-                .bind(digest)
+                .bind(&digest)
                 .bind(&email)
                 .bind(session::digest(&link))
-                .fetch_one(pool)
+                .fetch_one(&mut *tx)
                 .await
                 .map_err(|_| DENIED)?;
-            if deliver {
-                limits.mail.deliver(email, link);
-            }
+            limits
+                .mail
+                .commit(tx, "recover", email, link, Some(&digest), deliver)
+                .await?;
             Ok(StatusCode::NO_CONTENT.into_response())
         }
         Request::Redeem { email, link, code } => {
