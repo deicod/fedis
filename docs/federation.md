@@ -253,6 +253,20 @@ Use personal inboxes for other followers and for direct or limited messages.
 Resolve blind recipients before removing `bto` and `bcc` from wire payloads.
 Never expand a restricted audience on retry.
 
+Migration 0039 captures a local Create at the first post event. Its URI
+is the object URI plus `/activity`. Explicit grants (including blind ones)
+must be resolved into post recipients before recording the event. They
+always use personal inboxes. `outbound::wire_payload` removes blind fields
+recursively before serialization. The public API still accepts only local
+recipient IDs. M5-17 will build the addressed Create and Note.
+
+The event stores a PostgreSQL snapshot and an upper follower ID to avoid
+copying every follower at publication. Each follow activation records its
+top-level transaction ID. Expansion requires an active edge whose activation
+was visible in the snapshot. Withdrawal and reapproval cannot restore that
+eligibility. Senders must recheck the original grants, current block state,
+exact endpoint and post version for the recipients behind each delivery.
+
 The [delivery queue](jobs.md#keeping-slow-peers-isolated) schedules by origin
 and deduplicates sends by activity and inbox. Sign each attempt afresh with
 the same activity ID. A successful response records acceptance by the peer.

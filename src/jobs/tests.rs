@@ -131,19 +131,14 @@ async fn bounded_restart_and_drain() -> Result<(), sqlx::Error> {
         let (stop, shutdown) = watch::channel(false);
         let gate = gate.clone();
         let started = started.clone();
-        let task = tokio::spawn(run_test_queue(
-            pool,
-            "one.test".into(),
-            shutdown,
-            move |id| {
-                let gate = gate.clone();
-                let started = started.clone();
-                async move {
-                    started.send(id).unwrap();
-                    gate.acquire().await.unwrap().forget();
-                }
-            },
-        ));
+        let task = tokio::spawn(run_queues(pool, "one.test".into(), shutdown, move |id| {
+            let gate = gate.clone();
+            let started = started.clone();
+            async move {
+                started.send(id).unwrap();
+                gate.acquire().await.unwrap().forget();
+            }
+        }));
         (stop, task)
     };
     let limit = Duration::from_secs(5);
@@ -291,5 +286,130 @@ async fn concurrent_create_receipts() -> Result<(), sqlx::Error> {
             .await?,
         1
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn expand_creates() -> Result<(), sqlx::Error> {
+    let (_cluster, mut admin, pool) = setup().await?;
+    sqlx::raw_sql(
+        "INSERT INTO fedis.account_ids SELECT n,'https://peer.test/'||n FROM generate_series(70000,70070) n;
+         INSERT INTO fedis.accounts(id,kind,username)
+            SELECT n,CASE WHEN n=70000 THEN 'local' ELSE 'remote' END,'user'||n
+            FROM generate_series(70000,70070) n;
+         INSERT INTO fedis.remote_actors(account_id,key_id,public_pem,inbox,shared_inbox)
+            SELECT n,'key','pem','https://peer.test/inbox/'||n,
+                CASE WHEN n=70065 THEN NULL WHEN n=70064 THEN 'https://peer.test/shared?A'
+                     ELSE 'https://peer.test/shared?a' END
+            FROM generate_series(70001,70070) n;
+         INSERT INTO fedis.local_follows(follower,followed,active)
+            SELECT n,70000,n<>70069 FROM generate_series(70001,70069) n;"
+    ).execute(&mut admin).await?;
+    let create = || {
+        sqlx::query_scalar::<_,i64>(
+        "SELECT fedis.record_post_event(fedis.insert_text_post(70000,100,'test','test','',false,
+            NULL,$1,$2,ARRAY[false,false]))")
+    };
+    // A replacement follow started earlier but committed after publication.
+    let mut concurrent = connect(&_cluster.primary()).await.unwrap();
+    let mut pending = concurrent.begin().await?;
+    sqlx::raw_sql("DELETE FROM fedis.local_follows WHERE follower=70066;
+                   INSERT INTO fedis.local_follows(follower,followed,active) VALUES(70066,70000,true)")
+        .execute(&mut *pending).await?;
+    let event = create()
+        .bind("followers")
+        .bind([70001_i64, 70002])
+        .fetch_one(&mut admin)
+        .await?;
+    pending.commit().await?;
+    let next = || claim(&pool, "one.test", "expand", 1);
+    let first = next().await?.pop().unwrap();
+    assert_eq!(first.work_id, event);
+    let mut tx = pool.begin().await?;
+    assert_eq!(expand(&first, &mut tx).await?, Some(0));
+    tx.rollback().await?;
+    assert!(
+        first
+            .finish(&pool, "one.test", async |tx| expand(&first, tx).await)
+            .await?
+    );
+    sqlx::raw_sql(
+        "DELETE FROM fedis.local_follows WHERE follower IN (70067,70068);
+         INSERT INTO fedis.local_follows(follower,followed,active) VALUES
+            (70068,70000,true),(70070,70000,true);
+         UPDATE fedis.local_follows SET active=true WHERE follower=70069;",
+    )
+    .execute(&mut admin)
+    .await?;
+    let finish = async || -> Result<(), sqlx::Error> {
+        let job = next().await?.pop().unwrap();
+        assert!(
+            job.finish(&pool, "one.test", async |tx| expand(&job, tx).await)
+                .await?
+        );
+        Ok(())
+    };
+    finish().await?;
+    // Even replay from the beginning keeps existing deliveries and routes.
+    sqlx::raw_sql(
+        "UPDATE fedis.outbound_creates SET after_id=0,complete=false;
+                   SELECT fedis.enqueue('expand',event) FROM fedis.outbound_creates;",
+    )
+    .execute(&mut admin)
+    .await?;
+    finish().await?;
+    finish().await?;
+    let routes = || {
+        sqlx::query_as::<_, (String, i64)>(
+            "SELECT inbox,count(*) FROM fedis.deliveries d JOIN fedis.delivery_recipients r
+         ON d.id=r.delivery WHERE event=$1 GROUP BY d.id ORDER BY inbox",
+        )
+    };
+    assert_eq!(
+        routes().bind(event).fetch_all(&mut admin).await?,
+        [
+            ("https://peer.test/inbox/70001".into(), 1),
+            ("https://peer.test/inbox/70002".into(), 1),
+            ("https://peer.test/inbox/70065".into(), 1),
+            ("https://peer.test/shared?A".into(), 1),
+            ("https://peer.test/shared?a".into(), 61),
+        ]
+    );
+    let direct = create()
+        .bind("direct")
+        .bind([70003_i64, 70004])
+        .fetch_one(&mut admin)
+        .await?;
+    sqlx::query("DELETE FROM fedis.post_recipients WHERE account_id=70004")
+        .execute(&mut admin)
+        .await?;
+    finish().await?;
+    assert_eq!(
+        routes().bind(direct).fetch_all(&mut admin).await?,
+        [("https://peer.test/inbox/70003".into(), 1),]
+    );
+    let stale = create()
+        .bind("direct")
+        .bind([70005_i64, 70006])
+        .fetch_one(&mut admin)
+        .await?;
+    let lease = next().await?.pop().unwrap();
+    assert_eq!(lease.work_id, stale);
+    sqlx::query(
+        "WITH edited AS (UPDATE fedis.posts SET version=2 WHERE id=(
+        SELECT post_id FROM fedis.post_events WHERE id=$1) RETURNING id,version)
+        INSERT INTO fedis.post_events(post_id,version) SELECT * FROM edited",
+    )
+    .bind(stale)
+    .execute(&mut admin)
+    .await?;
+    assert!(
+        !lease
+            .finish(&pool, "one.test", async |tx| expand(&lease, tx).await)
+            .await?
+    );
+    assert!(routes().bind(stale).fetch_all(&mut admin).await?.is_empty());
+    assert!(next().await?.is_empty());
     Ok(())
 }

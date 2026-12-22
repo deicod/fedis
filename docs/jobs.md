@@ -80,7 +80,10 @@ the same activity URI. [ActivityPub inbox deduplication](https://www.w3.org/TR/a
 uses this ID. Fedis cannot guarantee exactly one remote side effect.
 
 Each `fedis serve` or `fedis worker` process runs up to four handlers.
-Only the synthetic `worker_test` kind is claimed and completed as a no-op.
+Workers claim `expand` jobs first and fall back to the synthetic
+`worker_test` no-op queue. Each expansion commits up to 64 candidates
+with its cursor and lease completion. A full page schedules another claim
+immediately. A delivery row alone does not initiate a network request.
 Each claim and completion rechecks the instance binding and migration
 history on its database connection. Empty polls and claim failures back
 off from 100–199 milliseconds to 1–2 seconds with jitter. A successful
