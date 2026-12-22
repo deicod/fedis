@@ -5502,3 +5502,97 @@ async fn retire_media() {
     assert_eq!(sweep().fetch_all(&mut admin).await.unwrap().len(), 3);
     assert!(sweep().fetch_all(&mut admin).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn search_library() -> Result<(), sqlx::Error> {
+    use sha2::{Digest, Sha256};
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, _server, mut admin, [team, jo, author]) = local_accounts().await;
+    grant(&mut admin, team, 1, "read").await;
+    grant(&mut admin, jo, 2, "read").await;
+    grant(&mut admin, team, 3, "read:statuses").await;
+    sqlx::raw_sql("DO $$
+        DECLARE
+            team_id bigint := (SELECT id FROM fedis.accounts WHERE username='alice');
+            jo_id bigint := (SELECT id FROM fedis.accounts WHERE username='bob');
+            author_id_value bigint := (SELECT id FROM fedis.accounts WHERE username='carol');
+        BEGIN
+        WITH member AS (
+            INSERT INTO fedis.account_memberships(account_id,user_id,role)
+            SELECT team_id,user_id,'editor' FROM fedis.account_memberships WHERE account_id=jo_id
+            RETURNING id
+        )
+        UPDATE fedis.user_tokens SET membership_id=(SELECT id FROM member)
+        WHERE membership_id IN (SELECT id FROM fedis.account_memberships WHERE account_id=jo_id);
+        UPDATE fedis.accounts SET indexable=true WHERE id=author_id_value;
+        INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
+            audience,source_text,content_html)
+        SELECT n,CASE WHEN n IN (80007,80008) THEN team_id ELSE author_id_value END,
+            'post'||n,'url',now(),now(),
+            CASE n WHEN 80003 THEN 'followers' WHEN 80006 THEN 'limited'
+                WHEN 80007 THEN 'direct' WHEN 80008 THEN 'limited'
+                WHEN 80001 THEN 'public' WHEN 80002 THEN 'public' ELSE 'unlisted' END,
+            'word','word' FROM generate_series(80000,80009) n;
+        UPDATE fedis.posts SET source_text='secret',content_html='secret' WHERE id>=80006 AND id<=80008;
+        INSERT INTO fedis.local_follows VALUES(team_id,author_id_value,true);
+        INSERT INTO fedis.post_recipients VALUES(80006,team_id,false),(80005,team_id,true);
+        INSERT INTO fedis.interactions(account_id,post_id,kind) VALUES
+            (team_id,80002,'bookmark'),(team_id,80002,'favourite'),
+            (team_id,80003,'bookmark'),(team_id,80004,'favourite');
+        INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
+            audience,content_html,boost_of_id)
+        VALUES(81000,team_id,'boost','url',now(),now(),'public','',80000);
+        INSERT INTO fedis.polls(post_id,options,multiple,hidden,expires_at,counts)
+        VALUES(80009,ARRAY['a','b'],false,false,now(),ARRAY[0,0]);
+        INSERT INTO fedis.ballots SELECT id,team_id,ARRAY[0] FROM fedis.polls;
+    END $$;").execute(&mut admin).await?;
+    let pool = sqlx::PgPool::connect_with(cluster.primary().username("fedis_runtime")).await?;
+    let page = async |key: u8, scope: &str, words: &str, amount: i32, offset: i32| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT (payload::json->>'id')::bigint FROM fedis.search_page($1,$2,$3,$4,$5)",
+        )
+        .bind(Sha256::digest(format!("{key:064x}")).as_slice())
+        .bind(scope)
+        .bind(words)
+        .bind(amount)
+        .bind(offset)
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(page(1, "public", "word", 40, 0).await, [80002, 80001]);
+    assert_eq!(
+        page(1, "library", "word", 40, 0).await,
+        [80009, 80005, 80004, 80003, 80002, 80000]
+    );
+    assert_eq!(
+        page(1, "both", "word", 40, 0).await,
+        [80009, 80005, 80004, 80003, 80002, 80001, 80000]
+    );
+    assert_eq!(page(1, "library", "secret", 40, 0).await, [80008, 80007]);
+    assert!(page(2, "both", "secret", 40, 0).await.is_empty());
+    assert_eq!(page(2, "library", "", 1, 0).await, [80005]);
+    assert!(page(2, "library", "", 1, 1).await.is_empty());
+    for key in [0, 3] {
+        assert!(page(key, "both", "word", 40, 0).await.is_empty());
+    }
+    sqlx::raw_sql(
+        "DELETE FROM fedis.local_follows;
+        DELETE FROM fedis.interactions WHERE kind='favourite';
+        UPDATE fedis.posts SET deleted_at=now(),version=version+1,url=NULL,published_at=NULL,
+            received_at=NULL,content_html=NULL,spoiler_text=NULL,sensitive=NULL,audience=NULL WHERE id=81000;
+        DELETE FROM fedis.ballots;
+        UPDATE fedis.accounts SET indexable=false;",
+    )
+    .execute(&mut admin)
+    .await?;
+    assert_eq!(page(1, "both", "word", 40, 0).await, [80005, 80002]);
+    sqlx::query("INSERT INTO fedis.local_blocks VALUES($1,$2)")
+        .bind(author)
+        .bind(team)
+        .execute(&mut admin)
+        .await?;
+    assert!(page(1, "both", "word", 40, 0).await.is_empty());
+    Ok(())
+}

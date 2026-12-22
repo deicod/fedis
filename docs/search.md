@@ -34,6 +34,22 @@ authored the post. Check access again when loading results if that happens
 in a later statement. Never expose unfiltered totals or snippets. Keep
 personal responses out of shared caches and redact queries from logs.
 
+### Library pages in M8-03
+
+Migration 0078 adds `fedis.search_page(digest, scope, words, amount, skipped)`
+for user tokens with `read`. Scope is `library`, `public` or `both`. A member
+needs `manage_interactions` to qualify through favourites, bookmarks, boosts
+or votes, consistent with the visibility of saved lists and ballot choices.
+Authorship and active mentions remain independent. Check `visible_posts`
+before applying offset and limit, then hydrate through `status_batch` in
+the same statement. Return no total, vectors or reasons for inclusion.
+
+This database entry point matches plain words or allows an empty library
+query. M8-06 still needs to connect typed predicates, request budgets and
+`read:search` to the API. There are currently no stored mutes or domain
+rules available to the read policy. Apply those exclusions before paging
+when available.
+
 ## Storage and changes
 
 Build a [`tsvector`](https://www.postgresql.org/docs/19/textsearch-controls.html)
