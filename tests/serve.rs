@@ -6826,6 +6826,52 @@ async fn local_reports() -> Result<(), sqlx::Error> {
         .fetch_one(&mut db)
         .await?
     );
+    // A write-only token can report a boost. Preserve both revisions,
+    // but return only the supplied status ID.
+    grant(&mut db, bob, 6, "write").await;
+    sqlx::query(
+        "UPDATE fedis.user_tokens SET scopes=ARRAY['read','write']
+        WHERE code_digest=$1",
+    )
+    .bind(vec![6u8; 32])
+    .execute(&mut db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO fedis.media(account_id,uploader,kind,state)
+        SELECT account_id,id,'image','ready' FROM fedis.account_memberships WHERE account_id=$1",
+    )
+    .bind(alice)
+    .execute(&mut db)
+    .await?;
+    sqlx::query("INSERT INTO fedis.media_files(object_key,media_id,version,rendition,byte_count,content_type)
+        VALUES('d'||repeat('2',64),2,1,'full',10,'image/png')").execute(&mut db).await?;
+    let original = send(
+        "/api/v1/statuses",
+        1,
+        "status=original&visibility=public&media_ids[]=2",
+        "boost",
+    );
+    let source = original["id"].as_str().unwrap();
+    let boost = mutate("POST", &format!("{source}/reblog"), 6, "", &[200]);
+    let wrapper = boost["id"].as_str().unwrap();
+    let case = submit(4, report(bob, wrapper), 200);
+    assert_eq!(case["status_ids"], json!([wrapper]));
+    mutate("DELETE", source, 1, "", &[200]);
+    sqlx::query("SELECT fedis.retire_media()")
+        .execute(&mut db)
+        .await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT e.evidence->>'content'
+        FROM fedis.report_posts e JOIN fedis.report_media m USING(report_id,post_id)
+        JOIN fedis.media_files f ON f.media_id=m.media_id AND f.version=m.file_version
+        WHERE e.report_id::text=$1 AND NOT e.selected"
+        )
+        .bind(case["id"].as_str().unwrap())
+        .fetch_all(&mut db)
+        .await?,
+        ["<p>original</p>"]
+    );
     sqlx::query("INSERT INTO fedis.membership_permissions SELECT id,'submit_reports',false FROM fedis.account_memberships WHERE account_id=$1").bind(bob).execute(&mut db).await?;
     grant(&mut db, bob, 5, "write").await;
     submit(5, account, 403);

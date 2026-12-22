@@ -91,7 +91,8 @@ reportable collections yet. Forwarding requests return 422 until supported.
 
 Maintenance populates `fedis.report_rules` with current IDs, revisions and
 descriptions. Submission snapshots matching rules, the selected posts
-and their local media versions. Deleting a post leaves the case copy and
+and their local media versions. For boosts this includes the accessible
+original. Only the submitted IDs appear in the response. Deleting a post leaves the case copy and
 durable renditions protected from retirement. Remote documents retain
 metadata only. Submission never fetches or pins disposable cache files.
 There is no case reader or expiry job yet. Future release of one case's

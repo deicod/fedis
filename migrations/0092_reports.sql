@@ -27,6 +27,7 @@ CREATE TABLE fedis.report_posts (
     report_id bigint REFERENCES fedis.reports,
     post_id bigint,
     revision bigint NOT NULL,
+    selected boolean NOT NULL,
     evidence jsonb NOT NULL,
     PRIMARY KEY (report_id,post_id)
 );
@@ -50,7 +51,9 @@ RETURNS TABLE(code integer, payload text)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp SET lock_timeout='1s' AS $$
 DECLARE
     member bigint;
-    locked_count bigint;
+    visible_count bigint;
+    evidence_ids bigint[];
+    report_scope text;
     actor bigint;
     saved fedis.reports;
     selected_rules jsonb;
@@ -61,13 +64,13 @@ BEGIN
     JOIN fedis.users u ON u.id=m.user_id
     JOIN fedis.accounts p ON p.id=m.account_id
     WHERE t.token_digest=digest FOR SHARE;
-    IF member IS NULL OR NOT EXISTS (
-        SELECT FROM fedis.verify_token(digest) v
+    SELECT CASE WHEN 'write'=ANY(v.scopes) THEN 'write' ELSE 'write:reports' END
+        INTO report_scope FROM fedis.verify_token(digest) v
         JOIN fedis.account_memberships m ON m.account_id=v.account_id AND m.id=member
         CROSS JOIN LATERAL fedis.permission_inputs(m.user_id,m.id,actor,'submit_reports') perm
         WHERE v.scopes && ARRAY['write','write:reports']
-          AND coalesce(perm.allowed,perm.role IN ('manager','owner'))
-    ) THEN RETURN QUERY SELECT 403,NULL::text; RETURN; END IF;
+          AND coalesce(perm.allowed,perm.role IN ('manager','owner'));
+    IF NOT FOUND THEN RETURN QUERY SELECT 403,NULL::text; RETURN; END IF;
 
     IF (cardinality(statuses)<=20 AND cardinality(rules_requested)<=20
         AND length(reason)<=1000 AND kind IN ('other','legal','spam','violation')) IS NOT TRUE
@@ -86,22 +89,28 @@ BEGIN
 
     -- Check before locking to avoid waiting on inaccessible posts. Recheck
     -- with a fresh snapshot once edits and deletion are excluded.
-    PERFORM FROM fedis.posts p JOIN fedis.visible_posts(statuses,digest,'write:reports') v
-        ON p.id=v.post_id WHERE v.author=subject ORDER BY p.id FOR SHARE OF p;
-    GET DIAGNOSTICS locked_count = ROW_COUNT;
-    IF locked_count<>cardinality(statuses) OR (SELECT count(*) FROM fedis.visible_posts(statuses,digest,'write:reports')
+    -- visible_posts also authorizes the public or unlisted original of a
+    -- boost. Lock both together in ID order, keeping target checks on wrappers.
+    SELECT count(*), statuses || array_agg(p.boost_of_id) FILTER (WHERE p.boost_of_id IS NOT NULL)
+    INTO visible_count,evidence_ids
+    FROM fedis.posts p JOIN fedis.visible_posts(statuses,digest,report_scope) v
+        ON p.id=v.post_id WHERE v.author=subject;
+    IF visible_count<>cardinality(statuses)
+    THEN RETURN QUERY SELECT 404,NULL::text; RETURN; END IF;
+    PERFORM FROM fedis.posts WHERE id=ANY(evidence_ids) ORDER BY id FOR SHARE;
+    IF (SELECT count(*) FROM fedis.visible_posts(statuses,digest,report_scope)
         WHERE author=subject)<>cardinality(statuses)
     THEN RETURN QUERY SELECT 404,NULL::text; RETURN; END IF;
 
     INSERT INTO fedis.reports(reporter,membership_id,target,comment,category,rules)
     VALUES(actor,member,subject,reason,kind,selected_rules) RETURNING * INTO saved;
     INSERT INTO fedis.report_posts
-    SELECT saved.id,p.id,p.version,jsonb_build_object('uri',p.object_uri,'content',p.content_html,
+    SELECT saved.id,p.id,p.version,p.id=ANY(statuses),jsonb_build_object('uri',p.object_uri,'content',p.content_html,
         'warning',p.spoiler_text,'audience',p.audience,'poll',q.options,'documents',d.documents,
         'boost_of_id',p.boost_of_id)
     FROM fedis.posts p LEFT JOIN fedis.polls q ON q.post_id=p.id
     LEFT JOIN fedis.remote_documents d ON d.post_id=p.id AND d.revision=p.version
-    WHERE p.id=ANY(statuses);
+    WHERE p.id=ANY(evidence_ids);
     INSERT INTO fedis.report_media
     SELECT saved.id,m.post_id,m.position,m.media_id,m.file_version,m.description
     FROM fedis.post_media m JOIN fedis.report_posts e ON e.report_id=saved.id
