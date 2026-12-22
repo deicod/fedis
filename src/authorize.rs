@@ -1,9 +1,10 @@
 use crate::{Instance, database::applications::random_value, registration, session};
 use axum::{
     Json,
-    extract::{RawQuery, State},
+    body::Bytes,
+    extract::{Path, RawQuery, State},
     http::{HeaderMap, StatusCode, header::*},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Redirect, Response},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::json;
@@ -65,11 +66,18 @@ fn parse(query: &str) -> Result<Request, &'static str> {
         }
         _ => return Err(INVALID),
     };
+    let callback = get("redirect_uri").ok_or(INVALID)?.to_owned();
+    if let Some((_, query)) = callback.split_once('?')
+        && url::form_urlencoded::parse(query.as_bytes())
+            .any(|(key, _)| matches!(key.as_ref(), "code" | "state" | "error"))
+    {
+        return Err(INVALID);
+    }
     Ok(Request {
         scopes: registration::scopes(get("scope").unwrap_or("read")).ok_or(SCOPE)?,
         login: force || get("prompt").is_some(),
         client: fields.remove("client_id").ok_or(INVALID)?,
-        callback: fields.remove("redirect_uri").ok_or(INVALID)?,
+        callback,
         state: fields.remove("state"),
         challenge,
     })
@@ -111,7 +119,15 @@ async fn store(
         "limit" => return Err("temporarily_unavailable"),
         _ => return Err(SERVER),
     }
-    let mut response = Json(json!({"interaction":handle})).into_response();
+    let mut response = if headers
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/html"))
+    {
+        Redirect::to(&format!("/oauth/consent/{handle}")).into_response()
+    } else {
+        Json(json!({"interaction":handle})).into_response()
+    };
     if new_session {
         if !instance.sessions.admit(Instant::now()) {
             return Err("temporarily_unavailable");
@@ -146,4 +162,180 @@ pub(super) async fn begin(
         .headers_mut()
         .insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     response
+}
+
+const DENIED: StatusCode = StatusCode::FORBIDDEN;
+const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn page(body: String) -> Response {
+    (
+        [
+            (
+                CONTENT_SECURITY_POLICY,
+                "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+            ),
+            (REFERRER_POLICY, "strict-origin"),
+            (CACHE_CONTROL, "no-store"),
+        ],
+        Html(format!(
+            "<!doctype html><meta charset=utf-8><title>Authorize application</title>{body}"
+        )),
+    )
+        .into_response()
+}
+
+pub(super) async fn show(
+    State(instance): State<Instance>,
+    headers: HeaderMap,
+    Path(handle): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Result<Response, StatusCode> {
+    let id = session::session_id(&headers, &instance.domain)?.ok_or(DENIED)?;
+    let after = match query {
+        Some(q) => q
+            .strip_prefix("after=")
+            .ok_or(DENIED)?
+            .parse()
+            .map_err(|_| DENIED)?,
+        None => 0,
+    };
+    consent(&instance, id, handle, None, None, after).await
+}
+
+pub(super) async fn decide(
+    State(instance): State<Instance>,
+    headers: HeaderMap,
+    Path(handle): Path<String>,
+    body: Bytes,
+) -> Result<Response, StatusCode> {
+    if session::single(&headers, CONTENT_TYPE)? != "application/x-www-form-urlencoded" {
+        return Err(DENIED);
+    }
+    let (mut csrf, mut member, mut approve) = (None, None, None);
+    for (key, value) in url::form_urlencoded::parse(&body) {
+        match key.as_ref() {
+            "csrf" if csrf.is_none() => csrf = Some(value),
+            "membership" if member.is_none() => member = Some(value.parse().map_err(|_| DENIED)?),
+            "decision" if approve.is_none() => {
+                approve = Some(match value.as_ref() {
+                    "approve" => true,
+                    "deny" => false,
+                    _ => return Err(DENIED),
+                })
+            }
+            _ => return Err(DENIED),
+        }
+    }
+    if approve.ok_or(DENIED)? != member.is_some() {
+        return Err(DENIED);
+    }
+    let id = session::protected(&headers, &instance.domain, &csrf.ok_or(DENIED)?)?;
+    consent(&instance, id, handle, approve, member, 0).await
+}
+
+async fn consent(
+    instance: &Instance,
+    id: String,
+    handle: String,
+    approve: Option<bool>,
+    member: Option<i64>,
+    after: i64,
+) -> Result<Response, StatusCode> {
+    if handle.len() != 64 || !handle.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(DENIED);
+    }
+    let code = if approve == Some(true) {
+        Some(random_value().map_err(|_| UNAVAILABLE)?)
+    } else {
+        None
+    };
+    let mut tx = instance.pool.begin().await.map_err(|_| UNAVAILABLE)?;
+    let (user, _) = session::current(&mut tx, &id).await?;
+    let (name, callback, scopes, state, login): (
+        String,
+        String,
+        Vec<String>,
+        Option<String>,
+        bool,
+    ) = sqlx::query_as("SELECT * FROM fedis.consent($1,$2,$3,$4,$5)")
+        .bind(session::digest(&id))
+        .bind(session::digest(&handle))
+        .bind(approve)
+        .bind(member)
+        .bind(code.as_deref().map(session::digest))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| UNAVAILABLE)?
+        .ok_or(DENIED)?;
+    if login {
+        return Ok(page(
+            "<p>Sign in again in this browser, then reload this page to continue.</p>".into(),
+        ));
+    }
+    let response = if approve.is_some() {
+        finish(&callback, state.as_deref(), code.as_deref())?
+    } else {
+        let profiles: Vec<(i64,String)> = sqlx::query_as(
+            "SELECT membership_id, username FROM fedis.active_memberships($1) WHERE membership_id > $2 ORDER BY membership_id LIMIT 101")
+            .bind(user).bind(after).fetch_all(&mut *tx).await.map_err(|_| UNAVAILABLE)?;
+        let mut options = String::new();
+        for (membership, username) in profiles.iter().take(100) {
+            options.push_str(&format!(r#"<label><input required type="radio" name="membership" value="{membership}">@{}</label><br>"#,escape(username)));
+        }
+        if profiles.len() > 100 {
+            options.push_str(&format!(
+                r#"<a href="?after={}">More profiles</a>"#,
+                profiles[99].0
+            ));
+        }
+        let csrf = session::csrf(&id);
+        page(format!(
+            r#"<h1>Authorize <bdi>{}</bdi>?</h1>
+<p>Callback <bdi>{}</bdi></p><p>Requested scopes {}</p>
+<form method="post"><input type="hidden" name="csrf" value="{csrf}">
+<fieldset><legend>Choose a profile</legend>{options}</fieldset>
+<button name="decision" value="approve">Approve</button></form>
+<form method="post"><input type="hidden" name="csrf" value="{csrf}">
+<button name="decision" value="deny">Deny</button></form>"#,
+            escape(&name),
+            escape(&callback),
+            escape(&scopes.join(" "))
+        ))
+    };
+    tx.commit().await.map_err(|_| UNAVAILABLE)?;
+    Ok(response)
+}
+
+fn finish(callback: &str, state: Option<&str>, code: Option<&str>) -> Result<Response, StatusCode> {
+    let result = code.map_or(("error", "access_denied"), |c| ("code", c));
+    if callback == "urn:ietf:wg:oauth:2.0:oob" {
+        return Ok(page(format!(
+            "<p>{} <code>{}</code></p>{}",
+            result.0,
+            result.1,
+            state.map_or_else(String::new, |s| format!("<pre>state {}</pre>", escape(s)))
+        )));
+    }
+    let mut params = url::form_urlencoded::Serializer::new(String::new());
+    params.append_pair(result.0, result.1);
+    if let Some(state) = state {
+        params.append_pair("state", state);
+    }
+    let separator = if callback.contains('?') { '&' } else { '?' };
+    let location = format!("{callback}{separator}{}", params.finish());
+    Ok((
+        StatusCode::SEE_OTHER,
+        [
+            (LOCATION, location),
+            (CACHE_CONTROL, "no-store".into()),
+            (REFERRER_POLICY, "no-referrer".into()),
+        ],
+    )
+        .into_response())
 }

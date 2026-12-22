@@ -334,14 +334,28 @@ and `code_challenge_method=S256`. Only enrolled confidential clients may
 omit both. The query limit is 16 KiB. Duplicate fields, `invite_code`,
 unsupported prompts and invalid requests fail locally without a redirect.
 
-For M3-12 the JSON response contains only an opaque `interaction` handle.
+HTML browsers receive a 303 to `/oauth/consent/{handle}`. Other clients
+receive JSON containing only the opaque `interaction` handle. Callback
+query parameters named `code`, `state` or `error` are rejected to prevent
+ambiguous responses.
 PostgreSQL links its digest to a browser session and saves the application
 generation, callback, display flag, scopes, state and decoded challenge.
 A session holds up to 16 live requests, each lasting five minutes. Requests
-follow cookie rotation and disappear on logout. M3-13 must check the handle
-and live session together, enforce expiry and require a login after request
-creation for `prompt=login` or `force_login=true` (also `1`). Check current
-enrollment before relying on any confidential-client exemption.
+follow cookie rotation and disappear on logout.
+
+Open `GET /oauth/consent/{handle}` in the same session. If prompted,
+complete login using the existing authentication endpoints in this browser,
+then reload the form. For `prompt=login` or `force_login=true` (also `1`),
+login must follow request creation. The selector shows the app, callback,
+scopes and live profiles, 100 per page. Submit one form to the same URL
+with the session CSRF proof, same-origin Origin and `decision=deny` or
+`decision=approve` with the selected `membership`.
+
+A decision consumes the interaction. Approval rechecks enrollment and
+membership, and saves only the digest of a random one-minute code with
+the grant details. A 303 carries `code` or `error=access_denied` and any
+caller state. The out-of-band flow displays the result locally instead.
+Code exchange and replay detection at the token endpoint belong to M3-14.
 
 ### Public application registration
 

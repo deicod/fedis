@@ -146,6 +146,13 @@ pub async fn serve_with_factors(
             axum::routing::post(team::handle).layer(axum::extract::DefaultBodyLimit::max(2048)),
         )
         .route("/oauth/authorize", get(authorize::begin).head(reject))
+        .route(
+            "/oauth/consent/{handle}",
+            get(authorize::show)
+                .post(authorize::decide)
+                .head(reject)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
         .route("/session", get(session::show).head(reject))
         .route(
             "/logout",
