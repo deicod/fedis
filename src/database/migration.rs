@@ -257,6 +257,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0031_status_edits.sql")),
             false,
         ),
+        Migration::new(
+            32,
+            "status deletion".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0032_status_deletion.sql")),
+            false,
+        ),
     ]
 }
 
@@ -444,7 +451,8 @@ mod tests {
                 (28, true),
                 (29, true),
                 (30, true),
-                (31, true)
+                (31, true),
+                (32, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")

@@ -200,6 +200,7 @@ pub async fn serve_with_factors(
             "/api/v1/statuses/{id}",
             get(statuses::show)
                 .put(statuses::edit)
+                .delete(statuses::delete)
                 .head(reject)
                 .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
         )
