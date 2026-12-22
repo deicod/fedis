@@ -1,5 +1,7 @@
 //! Shared HTTPS transport for federation. One new, pinned connection per hop.
 
+mod delivery;
+pub use delivery::deliver_one;
 pub mod discovery;
 
 use crate::actors::Signer;
@@ -143,6 +145,18 @@ impl Transport {
         destination: &Url,
         request: Request,
     ) -> Result<Response<Bytes>, Error> {
+        self.send_checked(actor, operation, destination, request, || async { Ok(()) })
+            .await
+    }
+
+    async fn send_checked<F: Future<Output = Result<(), Error>>>(
+        &self,
+        actor: &Url,
+        operation: Operation,
+        destination: &Url,
+        request: Request,
+        authorize: impl Fn() -> F,
+    ) -> Result<Response<Bytes>, Error> {
         if destination.as_str().len() > MAX_URL || actor.as_str().len() > MAX_URL {
             return Err(Error::InvalidRequest);
         }
@@ -152,7 +166,7 @@ impl Transport {
                 let configured = self.formats.get(&url.origin()).copied();
                 let format = configured.unwrap_or(SignatureFormat::Cavage);
                 let mut response = self
-                    .attempt(actor, operation, &url, &request, format)
+                    .attempt(actor, operation, &url, &request, format, &authorize)
                     .await?;
                 // One signed negotiation attempt for unknown peers, inside the
                 // original deadline. Ambiguous delivery failures go to the caller.
@@ -161,7 +175,14 @@ impl Transport {
                     && matches!(response.status().as_u16(), 400 | 401)
                 {
                     response = self
-                        .attempt(actor, operation, &url, &request, SignatureFormat::Rfc9421)
+                        .attempt(
+                            actor,
+                            operation,
+                            &url,
+                            &request,
+                            SignatureFormat::Rfc9421,
+                            &authorize,
+                        )
                         .await?;
                 }
                 if !response.status().is_redirection() {
@@ -187,13 +208,14 @@ impl Transport {
         .map_err(|_| Error::Timeout)?
     }
 
-    async fn attempt(
+    async fn attempt<F: Future<Output = Result<(), Error>>>(
         &self,
         actor: &Url,
         operation: Operation,
         url: &Url,
         request: &Request,
         format: SignatureFormat,
+        authorize: &impl Fn() -> F,
     ) -> Result<Response<Bytes>, Error> {
         let check = || {
             self.policy
@@ -243,6 +265,7 @@ impl Transport {
             .handshake(TokioIo::new(tls))
             .await
             .map_err(|_| Error::Http)?;
+        authorize().await?;
         check()?;
         let exchange = async {
             let response = client

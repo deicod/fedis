@@ -132,7 +132,7 @@ and retain a bounded failure record for inspection and deliberate replay.
 
 [Migration 0040](../migrations/0040_delivery.sql) schedules existing and
 new deliveries using the authority of each canonical HTTPS inbox. Claim
-with `fedis.claim_deliveries(slots)` and commit before simulation. Each row
+with `fedis.claim_deliveries(slots)` and commit before HTTP. Each row
 returns the job ID, generation token and delivery ID. Pass the first two
 to `fedis.finish_delivery(job, token, result, retry_after)` with a delay
 in seconds (default zero). Generic claims and completions exclude this queue.
@@ -145,8 +145,16 @@ in seconds (default zero). Generic claims and completions exclude this queue.
 - Six claims exhaust one delivery, including abandoned attempts. Recovery
   after the last lease expires records exhaustion without another send.
 
-These are initial simulation settings. The worker does not claim delivery
-jobs until signed transport and authorization checks are connected.
+`outbound::deliver_one` claims one origin and signs the stored Create with
+the local author's key. It checks [the route](../migrations/0041_delivery_target.sql)
+before signing and again before each HTTP write, including signature
+negotiation. It releases the database connection for network I/O and caps
+the transport deadline at the remaining lease less 250 ms. A 2xx records
+peer acceptance only. A stale lease cannot commit the result.
+
+The publisher must supply `outbound_creates.payload` before expansion.
+Missing or mismatched payloads and ineligible routes fail permanently.
+M5-17 will supply addressed Creates and enable polling from the worker.
 
 Bound pending work as well as running tasks. Pause expansion for backlogged
 destinations without blocking healthy ones. If the remaining durable storage
