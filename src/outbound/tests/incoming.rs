@@ -751,3 +751,121 @@ async fn owner(admin: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
     ).execute(admin).await?;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn quote_responses() -> Result<(), sqlx::Error> {
+    let (_cluster, mut admin, pool) = local_database().await;
+    owner(&mut admin).await?;
+    let other = "https://peer.test/users/carol";
+    for (name, actor) in [("bob", ACTOR), ("carol", other)] {
+        sqlx::query(
+            "SELECT fedis.cache_actor($1,$2,'peer.test',$1 || '#key','pem',$1 || '/inbox',NULL)",
+        )
+        .bind(actor)
+        .bind(name)
+        .execute(&pool)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO fedis.local_follows(follower, followed, active)
+        SELECT a.id,b.id,true FROM fedis.accounts a CROSS JOIN fedis.accounts b
+        WHERE a.kind='local' AND b.kind='remote'",
+    )
+    .execute(&mut admin)
+    .await?;
+    let mut store = async |sender: &str, doc: &serde_json::Value| {
+        sqlx::query_scalar::<_, i64>(
+            "INSERT INTO fedis.inbox(sender,key_id,target,body)
+             VALUES($1,$1 || '#key','https://local.test/inbox',$2) RETURNING id",
+        )
+        .bind(sender)
+        .bind(doc.to_string().into_bytes())
+        .fetch_one(&mut admin)
+        .await
+    };
+    let target = "https://peer.test/n";
+    let doc = json!({"type":"Create","actor":ACTOR,"id":"https://peer.test/create",
+        "object":{"type":"Note","attributedTo":ACTOR,"id":target,
+        "content":"first","to":["https://www.w3.org/ns/activitystreams#Public"]}});
+    let post: i64 = sqlx::query_scalar("SELECT fedis.import_note($1)")
+        .bind(store(ACTOR, &doc).await?)
+        .fetch_one(&pool)
+        .await?;
+    let apply = async |work: i64| {
+        sqlx::query_scalar::<_, bool>("SELECT fedis.record_quote_response($1)")
+            .bind(work)
+            .fetch_one(&pool)
+            .await
+    };
+    for early in [false, true] {
+        let quote: i64 = sqlx::query_scalar(
+            "SELECT fedis.publish(repeat('b',32)::bytea,NULL,'comment','',
+            false,'en','public','{}',NULL,$1)",
+        )
+        .bind(post)
+        .fetch_one(&pool)
+        .await?;
+        let read = async || {
+            let raw: String =
+                sqlx::query_scalar("SELECT payload FROM fedis.status_lookup($1,NULL)")
+                    .bind(quote)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap()
+        };
+        let uri = read().await["uri"].as_str().unwrap().to_owned();
+        let proof = format!("https://peer.test/auth/{quote}");
+        let accept = json!({"id":format!("{proof}#accept"),"type":"Accept","actor":ACTOR,"result":proof,
+            "object":{"id":format!("{uri}/quote-request"),"type":"QuoteRequest",
+                "actor":"https://local.test/users/alice","instrument":uri,"object":target}});
+        let delete = json!({"id":format!("{proof}#delete"),"type":"Delete","actor":ACTOR,
+            "object":{"id":proof,"type":"QuoteAuthorization","attributedTo":ACTOR,
+                "interactingObject":uri,"interactionTarget":target}});
+        assert!(!apply(store(other, &accept).await?).await?);
+        for path in [
+            "/actor",
+            "/object/id",
+            "/object/object",
+            "/object/actor",
+            "/object/instrument",
+            "/result",
+        ] {
+            let mut bad = accept.clone();
+            *bad.pointer_mut(path).unwrap() = "https://wrong.test/x".into();
+            assert!(!apply(store(ACTOR, &bad).await?).await?);
+        }
+        let mut forged = accept.clone();
+        forged["actor"] = other.into();
+        assert!(!apply(store(other, &forged).await?).await?);
+        assert!(read().await["quote"]["quoted_status"].is_null());
+        if early {
+            assert!(apply(store(ACTOR, &delete).await?).await?);
+        }
+        assert!(apply(store(ACTOR, &accept).await?).await?);
+        if !early {
+            let mut bad = delete.clone();
+            bad["object"]["id"] = "https://peer.test/other".into();
+            assert!(!apply(store(ACTOR, &bad).await?).await?);
+            assert_eq!(read().await["quote"]["quoted_status"]["uri"], target);
+            assert!(apply(store(ACTOR, &delete).await?).await?);
+        }
+        assert!(!apply(store(ACTOR, &accept).await?).await?);
+        assert_eq!(read().await["quote"]["state"], "revoked");
+        assert!(read().await["quote"]["quoted_status"].is_null());
+        sqlx::query("SELECT fedis.delete_status($1,repeat('b',32)::bytea)")
+            .bind(quote)
+            .execute(&pool)
+            .await?;
+    }
+    let retired: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM fedis.deliveries d
+        JOIN fedis.deliveries prior ON prior.id=d.previous
+        WHERE d.retirement IS NOT NULL AND prior.quote_request IS NOT NULL AND d.inbox=prior.inbox",
+    )
+    .fetch_one(&mut admin)
+    .await?;
+    assert_eq!(retired, 2);
+    Ok(())
+}

@@ -194,3 +194,21 @@ parent_path = "statuses/#{parent.fetch('id')}"
     end
   end
 end
+
+if FEDIS_READER
+  comment = SecureRandom.hex
+  quote = api(BOB, 'statuses', :Post, { visibility: 'public', status: comment, quoted_status_id: parent_id })
+  path = "statuses/#{quote.fetch('id')}"
+  measure('Quote acceptance') do
+    -> { api(CAROL, path).dig('quote', 'quoted_status', 'id') == parent_id }
+  end
+  remote = api(ALICE, "#{parent_path}/quotes").find { |item| item.fetch('content').include?(comment) }
+  api(ALICE, "#{parent_path}/quotes/#{remote.fetch('id')}/revoke", :Post)
+  measure('Quote withdrawal') do
+    lambda do
+      current = api(CAROL, path)
+      current.fetch('content').include?(comment) && current.dig('quote', 'state') == 'revoked' &&
+        current.dig('quote', 'quoted_status').nil?
+    end
+  end
+end

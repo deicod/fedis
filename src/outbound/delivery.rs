@@ -101,6 +101,7 @@ async fn send(
                     | "Delete"
                     | "Follow"
                     | "Like"
+                    | "QuoteRequest"
                     | "Announce"
                     | "Undo"
                     | "Accept"

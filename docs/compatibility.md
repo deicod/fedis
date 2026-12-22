@@ -513,3 +513,20 @@ workflow is incompatible.
 - Report the Fedis version and only [verified API capabilities](https://docs.joinmastodon.org/entities/Instance/#api_versionsmastodon).
   Copying the reference's API level would invite clients to use untested
   functionality. Track new reference releases alongside the original results.
+
+### M7-06 Quote authorization
+
+With `bash docs/experiments/mastodon-pair.sh reader`, Fedis Bob quoted a
+public Mastodon v5.0.4 Note by Alice. After her server accepted, Carol
+read the embedded Note using its Fedis ID. Alice revoked through
+`POST /api/v1/statuses/{target}/quotes/{quote}/revoke` with Mastodon's
+IDs. Carol then saw the same commentary with state `revoked` and a null
+target. See [the request and proof checks](posts.md#remote-quote-requests-in-m7-06).
+
+This covers the requester role and direct signed responses in the pair
+worker. Production inbox dispatch remains open. Fedis does not issue
+remote authorizations, dereference third-party proofs, accept forwarded
+proofs or handle URI-only request echoes and withdrawals. Ordinary Note
+delivery carries commentary only. This experiment does not establish
+third-party rendering or exchange with peers that already cached the
+commentary. The local decision endpoint and policy remain Fedis extensions.
