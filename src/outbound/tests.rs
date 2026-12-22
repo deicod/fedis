@@ -29,22 +29,22 @@ fn get() -> Request {
 }
 
 #[derive(Default)]
-struct Log {
+pub(crate) struct Log {
     documents: Mutex<std::collections::HashMap<String, (&'static str, serde_json::Value)>>,
     dials: Mutex<Vec<SocketAddr>>,
-    requests: Mutex<Vec<http::Request<Bytes>>>,
+    pub(crate) requests: Mutex<Vec<http::Request<Bytes>>>,
     stalled: Notify,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     resume: Notify,
 }
 
-struct Fixture {
-    transport: Transport,
-    log: Arc<Log>,
+pub(crate) struct Fixture {
+    pub(crate) transport: Transport,
+    pub(crate) log: Arc<Log>,
 }
 
 impl Fixture {
-    async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         let cert = rcgen::generate_simple_self_signed(vec!["peer.test".into(), "next.test".into()])
             .unwrap();
         let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());

@@ -657,6 +657,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0087_push_subscriptions.sql")),
             false,
         ),
+        Migration::new(
+            88,
+            "push_attempts".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0088_push_attempts.sql")),
+            false,
+        ),
     ]
 }
 
@@ -895,6 +902,7 @@ mod tests {
                 ("posts".into(), "fedis_migrator".into()),
                 ("provisioning_history".into(), "fedis_migrator".into()),
                 ("publish_keys".into(), "fedis_migrator".into()),
+                ("push_attempts".into(), "fedis_migrator".into()),
                 ("push_subscriptions".into(), "fedis_migrator".into()),
                 ("quote_policies".into(), "fedis_migrator".into()),
                 ("recovery_interactions".into(), "fedis_migrator".into()),
@@ -1006,7 +1014,8 @@ mod tests {
                 (84, true),
                 (85, true),
                 (86, true),
-                (87, true)
+                (87, true),
+                (88, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -1059,6 +1068,7 @@ mod tests {
             "DELETE FROM fedis.remote_actors",
             "DELETE FROM fedis.jobs",
             "SELECT * FROM fedis.notifications",
+            "SELECT * FROM fedis.push_attempts",
             "DELETE FROM fedis.notification_progress",
             "SELECT fedis.add_alert(1,2,'follow',1,NULL)",
             "SELECT * FROM fedis.interactions",

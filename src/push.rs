@@ -33,12 +33,27 @@ struct Service {
     keys: Option<(XChaCha20Poly1305, String)>,
 }
 
-pub(super) fn routes() -> Router<Instance> {
-    let keys = crate::totp::parse_key(std::env::var("FEDIS_PUSH_KEY").ok())
+pub(crate) mod delivery;
+
+fn configured_keys() -> Option<(XChaCha20Poly1305, String)> {
+    crate::totp::parse_key(std::env::var("FEDIS_PUSH_KEY").ok())
         .zip(std::env::var("FEDIS_VAPID_PUBLIC_KEY").ok())
         .filter(|(_, key)| valid_key(key, &[0; 16]))
-        .map(|(key, public)| (XChaCha20Poly1305::new(&key.into()), public));
+        .map(|(key, public)| (XChaCha20Poly1305::new(&key.into()), public))
+}
+
+const ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+    <rect width="64" height="64" rx="14" fill="#243754"/>
+    <path fill="white" d="M17 12h32v9H27v8h17v9H27v15H17z"/>
+</svg>"##;
+
+pub(super) fn routes() -> Router<Instance> {
+    let keys = configured_keys();
     Router::new()
+        .route(
+            "/push/icon.svg",
+            get(async || ([(header::CONTENT_TYPE, "image/svg+xml")], ICON)),
+        )
         .route(
             "/api/v1/push/subscription",
             get(handle).post(handle).put(handle).delete(handle),
@@ -207,6 +222,15 @@ impl Service {
         Ok([nonce.as_slice(), &ciphertext].concat())
     }
 
+    fn open(&self, digest: &[u8], sealed: &[u8]) -> Result<Device, Status> {
+        let (cipher, _) = self.keys.as_ref().ok_or(BUSY)?;
+        let (nonce, msg) = sealed.split_at_checked(24).ok_or(BUSY)?;
+        let bytes = cipher
+            .decrypt(nonce.into(), Payload { msg, aad: digest })
+            .map_err(|_| BUSY)?;
+        serde_json::from_slice(&bytes).map_err(|_| BUSY)
+    }
+
     fn response(
         &self,
         digest: &[u8],
@@ -214,12 +238,8 @@ impl Service {
         sealed: &[u8],
         settings: &str,
     ) -> Result<Value, Status> {
-        let (cipher, public) = self.keys.as_ref().ok_or(BUSY)?;
-        let (nonce, msg) = sealed.split_at_checked(24).ok_or(BUSY)?;
-        let bytes = cipher
-            .decrypt(nonce.into(), Payload { msg, aad: digest })
-            .map_err(|_| BUSY)?;
-        let device: Device = serde_json::from_slice(&bytes).map_err(|_| BUSY)?;
+        let (_, public) = self.keys.as_ref().ok_or(BUSY)?;
+        let device = self.open(digest, sealed)?;
         let data: Value = serde_json::from_str(settings).map_err(|_| BUSY)?;
         Ok(
             json!({"id":id.to_string(),"endpoint":device.endpoint,"standard":true,

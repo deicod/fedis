@@ -228,6 +228,7 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
     slots: usize,
     handle: impl Fn(i64) -> F,
 ) -> Result<(), &'static str> {
+    let push = crate::push::delivery::Sender::configured()?.map(std::sync::Arc::new);
     let mut queues = Vec::from([
         "expand",
         "home",
@@ -250,6 +251,9 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let mut cleanup = media::Cleanup::default();
+    if push.is_some() {
+        queues.push("push");
+    }
     let mut active = JoinSet::new();
     let mut delay = 100u64;
     while !*shutdown.borrow() && shutdown.has_changed().is_ok() {
@@ -301,7 +305,18 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
                     let work = (kind == "worker_test").then(|| handle(job.work_id));
                     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                     let store = media_store.clone();
+                    let sender = push.clone();
                     active.spawn(async move {
+                        if kind == "push"
+                            && let Some(sender) = sender
+                            && sender
+                                .run(&pool, &domain, job.id, job.generation)
+                                .await
+                                .is_err()
+                        {
+                            eprintln!("push delivery failed");
+                            return;
+                        }
                         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                         if kind == "media"
                             && let Some(store) = store

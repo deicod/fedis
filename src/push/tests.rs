@@ -60,9 +60,7 @@ async fn validation_and_storage() {
     );
 }
 
-#[tokio::test]
-#[ignore = "requires local Docker with postgres:19"]
-async fn grant_and_revision() -> Result<(), sqlx::Error> {
+async fn database_fixture() -> Result<(Cluster, sqlx::PgConnection, Instance), sqlx::Error> {
     let cluster = Cluster::start(19);
     let mut db = database::connect(&cluster.primary()).await.unwrap();
     sqlx::raw_sql(
@@ -83,6 +81,7 @@ async fn grant_and_revision() -> Result<(), sqlx::Error> {
         INSERT INTO fedis.account_memberships(account_id,user_id,role)
         SELECT a.account_id,b.user_id,'editor' FROM fedis.account_memberships a
         CROSS JOIN fedis.account_memberships b WHERE a.id<b.id;
+        INSERT INTO fedis.membership_permissions SELECT id,'read_direct',true FROM fedis.account_memberships WHERE role='editor';
         INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
         SELECT sha256(convert_to(lpad(i::text,64,'0'),'UTF8')),sha256(convert_to(i::text,'UTF8')),m.id,a.id,
         a.grant_generation,'https://app.test',ARRAY[CASE WHEN i=3 THEN 'read' ELSE 'push' END]
@@ -100,6 +99,13 @@ async fn grant_and_revision() -> Result<(), sqlx::Error> {
         registrations: Default::default(),
         sessions: Default::default(),
     };
+    Ok((cluster, db, instance))
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
+async fn grant_and_revision() -> Result<(), sqlx::Error> {
+    let (_cluster, mut db, instance) = database_fixture().await?;
     let (service, device) = fixture();
     let call = async |token: u8, method: Method, body: Value, status: u16| {
         let mut headers = HeaderMap::new();
@@ -194,4 +200,122 @@ fn nested_form() {
         preferences(&body).unwrap(),
         json!({"alerts":{"mention":false},"policy":"followed"})
     );
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
+async fn private_alert() -> Result<(), sqlx::Error> {
+    use p256::ecdsa::{Signature, SigningKey, signature::Verifier};
+
+    let (_cluster, mut db, instance) = database_fixture().await?;
+    let receiver = crate::outbound::tests::Fixture::start().await;
+    let signing = SigningKey::from_slice(&[42; 32]).unwrap();
+    let public = URL_SAFE_NO_PAD.encode(signing.verifying_key().to_sec1_point(false).as_bytes());
+    let sender = delivery::Sender {
+        service: Service {
+            keys: Some((XChaCha20Poly1305::new(&[1; 32].into()), public.clone())),
+            transport: receiver.transport,
+        },
+        signing,
+    };
+    let (key, auth) = ece::generate_keypair_and_auth_secret().unwrap();
+    let digest = Sha256::digest(format!("{:064x}", 1));
+    let sealed=sender.service.seal(&digest,json!({"standard":true,"endpoint":"https://peer.test/device-secret",
+        "keys":{"auth":URL_SAFE_NO_PAD.encode(auth),"p256dh":URL_SAFE_NO_PAD.encode(key.pub_as_raw().unwrap())}})).await.unwrap();
+    let register = async || {
+        sqlx::query("SELECT * FROM fedis.push_subscription($1,'POST',$2,'{\"policy\":\"all\",\"alerts\":{\"mention\":true}}')")
+            .bind(digest.as_slice()).bind(&sealed).execute(&instance.pool).await.unwrap();
+    };
+    register().await;
+    sqlx::raw_sql("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,source_text,content_html,audience)
+        SELECT 65536,id,'https://one.test/secret','https://one.test/secret',now(),now(),'private text','attachment','direct'
+        FROM fedis.accounts WHERE username='bob';
+        INSERT INTO fedis.post_recipients(post_id,account_id,mentioned) SELECT 65536,id,true FROM fedis.accounts WHERE username='alice';
+        INSERT INTO fedis.notifications(recipient_id,kind,source_event_id,sender_id,post_id)
+        SELECT r.account_id,'mention',r.mention_event,p.author_id,p.id FROM fedis.posts p JOIN fedis.post_recipients r ON r.post_id=p.id;")
+        .execute(&mut db).await?;
+    let (job, generation): (i64, i64) =
+        sqlx::query_as("SELECT job_id,generation FROM fedis.claim_jobs('push',1)")
+            .fetch_one(&instance.pool)
+            .await?;
+    let send = async || {
+        sender
+            .run(&instance.pool, "one.test", job, generation)
+            .await
+            .unwrap()
+    };
+    send().await;
+    {
+        let requests = receiver.log.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let req = &requests[0];
+        assert_eq!(req.method(), Method::POST);
+        assert_eq!(req.uri(), "/device-secret");
+        assert_eq!(req.headers()[header::CONTENT_ENCODING], "aes128gcm");
+        assert!(
+            (1..=172800).contains(
+                &req.headers()["ttl"]
+                    .to_str()
+                    .unwrap()
+                    .parse::<i32>()
+                    .unwrap()
+            )
+        );
+        let jwt = req.headers()[header::AUTHORIZATION]
+            .to_str()
+            .unwrap()
+            .strip_prefix("vapid t=")
+            .unwrap()
+            .strip_suffix(&format!(", k={public}"))
+            .unwrap();
+        let (signed, sig) = jwt.rsplit_once('.').unwrap();
+        sender
+            .signing
+            .verifying_key()
+            .verify(
+                signed.as_bytes(),
+                &Signature::from_slice(&decode(sig).unwrap()).unwrap(),
+            )
+            .unwrap();
+        let claims: Value =
+            serde_json::from_slice(&decode(signed.split_once('.').unwrap().1).unwrap()).unwrap();
+        assert_eq!(claims["aud"], "https://peer.test");
+        let body = ece::decrypt(&key.raw_components().unwrap(), &auth, req.body()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({
+                "notification_id":1,"notification_type":"mention","preferred_locale":"en",
+                "title":"New notification","body":"Open Fedis to view it.","icon":"https://one.test/push/icon.svg"
+            })
+        );
+    }
+    for change in [
+        "INSERT INTO fedis.notification_dismissals SELECT id,1 FROM fedis.account_memberships WHERE role='editor'",
+        "DELETE FROM fedis.notification_dismissals; UPDATE fedis.push_subscriptions SET preferences='{\"policy\":\"follower\",\"alerts\":{\"mention\":true}}'",
+        "UPDATE fedis.push_subscriptions SET preferences='{\"policy\":\"all\",\"alerts\":{\"mention\":false}}'",
+    ] {
+        sqlx::raw_sql(change).execute(&mut db).await?;
+        send().await;
+    }
+    register().await;
+    send().await;
+    sqlx::query(
+        "INSERT INTO fedis.notifications(recipient_id,kind,source_event_id,sender_id,post_id)
+        SELECT recipient_id,kind,source_event_id+1,sender_id,post_id FROM fedis.notifications",
+    )
+    .execute(&mut db)
+    .await?;
+    let (job, generation): (i64, i64) =
+        sqlx::query_as("SELECT job_id,generation FROM fedis.claim_jobs('push',1)")
+            .fetch_one(&instance.pool)
+            .await?;
+    sqlx::query("UPDATE fedis.membership_permissions SET allowed=false")
+        .execute(&mut db)
+        .await?;
+    sender
+        .run(&instance.pool, "one.test", job, generation)
+        .await
+        .unwrap();
+    assert_eq!(receiver.log.requests.lock().unwrap().len(), 1);
+    Ok(())
 }
