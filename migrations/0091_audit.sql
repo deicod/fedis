@@ -43,6 +43,9 @@ DECLARE
     prior jsonb;
 BEGIN
     PERFORM 1 FROM fedis.users WHERE id = person FOR UPDATE;
+    -- Membership removal locks the profile, not necessarily its user.
+    -- Take a fresh snapshot after any wait for its cascade to commit.
+    PERFORM 1 FROM fedis.staff_profiles WHERE user_id = person FOR UPDATE;
     prior := fedis.staff_state(person);
     PERFORM fedis.replace_staff(person, member, actions, targets);
     INSERT INTO fedis.audit_events(actor_login,target_user_id,action,reason_code,old_state,new_state)

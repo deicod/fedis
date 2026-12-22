@@ -696,6 +696,8 @@ async fn staff_authority_is_personal_and_locked_until_commit() {
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19"]
 async fn staff_audit_is_atomic_and_private() {
+    use sqlx::Connection;
+
     let (_cluster, mut admin, mut op, mut runtime) = staff_fixture().await;
 
     for statement in [
@@ -768,10 +770,28 @@ async fn staff_audit_is_atomic_and_private() {
         .execute(&mut admin)
         .await
         .unwrap();
+    let mut removal = runtime.begin().await.unwrap();
     sqlx::query("SELECT fedis.change_membership(sha256('owner'),65536,1,'remove')")
-        .execute(&mut runtime)
+        .execute(&mut *removal)
         .await
         .unwrap();
+    let mut withdrawal = Box::pin(sqlx::query(REMOVE).execute(&mut op));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut withdrawal)
+            .await
+            .is_err()
+    );
+    removal.commit().await.unwrap();
+    withdrawal.await.unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT action='remove_staff' AND reason_code='operator' AND old_state IS NULL
+         AND new_state IS NULL FROM fedis.audit_events ORDER BY id DESC LIMIT 1"
+        )
+        .fetch_one(&mut admin)
+        .await
+        .unwrap()
+    );
     assert!(
         sqlx::query_scalar::<_, bool>(
             "SELECT actor_user_id=3 AND target_user_id=1 AND old_state->>'membership'='1'
