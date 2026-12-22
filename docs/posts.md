@@ -86,6 +86,21 @@ keeps rendering and the calls to the private insert, event and enqueue
 helpers inside one authorized database function. Only home and
 notifications work is queued.
 
+### Reading local statuses
+
+`GET /api/v1/statuses/{id}` accepts a decimal ID. Omit authorization for
+anonymous access to public and unlisted posts. Supplied credentials require
+a user token with `read` or `read:statuses`. A missing or hidden post returns
+404. Both success and denial use `Cache-Control: no-store`.
+
+Migration 0030 restricts the runtime database role and returns current
+reader facts with the post in one snapshot. Keep its visibility filter in
+sync with `posts::can_read`, which runs before HTTP serialization. The M4
+response includes ID, URI, URL, account ID and username, publication and
+edit times, HTML, warning, sensitivity, language and API visibility. Only
+authenticated readers receive `favourited` and `reblogged`, both false
+until interactions exist. Omit composition source and silent recipients.
+
 ### Version and deletion records
 
 Lock the live row and recheck authority on each mutation. In one transaction
@@ -122,7 +137,7 @@ of remote replay markers remain open. M4 has no remote ingestion or delivery.
 ### Expected local checks
 
 These are [compatibility targets](compatibility.md#first-compatibility-matrix)
-for the example, pending execution against Fedis.
+for the example. See the matrix for current Fedis results.
 
 | Case | Expected result |
 | --- | --- |
