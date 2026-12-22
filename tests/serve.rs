@@ -4323,3 +4323,146 @@ async fn reaction_deliveries() {
     assert!(deliver(&mut db).await.is_null());
     assert!(deliver(&mut db).await.is_null());
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn local_polls() {
+    use status_http::{mutate, read};
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
+    for (account, key) in [(alice, 1), (bob, 2), (carol, 3)] {
+        grant(&mut admin, account, key, "write").await;
+    }
+    sqlx::query(
+        "UPDATE fedis.user_tokens SET scopes=ARRAY['read','write'] WHERE scopes=ARRAY['write']",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let post = |path: &str, key: u8, body: &str| {
+        post_with_headers(
+            path,
+            "application/json",
+            body,
+            &format!("Authorization: Bearer {key:064x}\r\n"),
+        )
+    };
+    let create = |extra: &str| {
+        post(
+            "/api/v1/statuses",
+            1,
+            &format!(
+                r#"{{"status":"pick","visibility":"public","poll":{{"options":["a","b"],"hide_totals":true,"expires_in":600}}{extra}}}"#
+            ),
+        )
+    };
+    assert!(create(r#","media_ids":["1"]"#).starts_with("HTTP/1.1 422 "));
+    let response = create("");
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    let status: serde_json::Value =
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let id = status["id"].as_str().unwrap();
+    let path = || {
+        format!(
+            "/api/v1/polls/{}",
+            read(id, 0, 200)["poll"]["id"].as_str().unwrap()
+        )
+    };
+    let first = path();
+    assert_eq!(status["poll"], read(id, 1, 200)["poll"]);
+    let vote = |url: &str, key, choices: &str| {
+        post(
+            &format!("{url}/votes"),
+            key,
+            &format!(r#"{{"choices":{choices}}}"#),
+        )
+    };
+    for invalid in ["[]", "[0,1]", "[2]", "[-1]", "[0,0]"] {
+        let response = vote(&first, 2, invalid);
+        assert!(response.starts_with("HTTP/1.1 422 "), "{response}");
+    }
+    std::thread::scope(|s| {
+        let other = s.spawn(|| vote(&first, 2, "[1]"));
+        let mut responses = [vote(&first, 2, "[1]"), other.join().unwrap()];
+        responses.sort();
+        assert!(responses[0].starts_with("HTTP/1.1 200 "), "{responses:?}");
+        assert!(responses[1].starts_with("HTTP/1.1 422 "));
+    });
+    let poll = feed(&first, 2, 200).1;
+    assert_eq!(poll["votes_count"], 1);
+    assert_eq!(poll["own_votes"], serde_json::json!([1]));
+    assert!(poll["options"][1]["votes_count"].is_null());
+    assert!(feed(&first, 0, 200).1.get("own_votes").is_none());
+    mutate("PUT", id, 1, "status=new", &[200]);
+    assert_eq!(feed(&first, 2, 200).1["votes_count"], 1);
+    let edited = mutate(
+        "PUT",
+        id,
+        1,
+        r#"{"status":"new","poll":{"options":["a","b"],"multiple":true,"expires_in":300}}"#,
+        &[200],
+    );
+    let second = path();
+    assert_eq!(edited["poll"], read(id, 1, 200)["poll"]);
+    assert_eq!(edited["poll"]["votes_count"], 0);
+    assert_ne!(first, second);
+    assert!(vote(&first, 3, "[0]").starts_with("HTTP/1.1 404 "));
+    assert_eq!(feed(&second, 2, 200).1["votes_count"], 0);
+    assert!(vote(&second, 2, "[1,1]").starts_with("HTTP/1.1 422 "));
+    assert!(vote(&second, 2, "[0,1]").starts_with("HTTP/1.1 200 "));
+    let poll = feed(&second, 2, 200).1;
+    assert_eq!(poll["votes_count"], 2);
+    assert_eq!(poll["voters_count"], 1);
+    assert_eq!(poll["options"][0]["votes_count"], 1);
+    mutate(
+        "PUT",
+        id,
+        1,
+        r#"{"status":"new","poll":{"options":["b","c"],"multiple":true,"expires_in":300,"hide_totals":true}}"#,
+        &[200],
+    );
+    let third = path();
+    assert_ne!(second, third);
+    let history = read(&format!("{id}/history"), 2, 200);
+    assert_eq!(history[0]["poll"]["options"][0]["title"], "a");
+    assert_eq!(history[3]["poll"]["options"][0]["title"], "b");
+    assert!(history[0]["poll"].get("own_votes").is_none());
+    assert!(vote(&third, 2, "[1]").starts_with("HTTP/1.1 200 "));
+    sqlx::query("BEGIN").execute(&mut admin).await.unwrap();
+    sqlx::query("SELECT id FROM fedis.posts WHERE id=$1 FOR UPDATE")
+        .bind(id.parse::<i64>().unwrap())
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let endpoint = format!("{third}/votes");
+    let pending = std::thread::spawn(move || post(&endpoint, 3, r#"{"choices":[0]}"#));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    sqlx::query("UPDATE fedis.polls SET expires_at=clock_timestamp()")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    sqlx::query("COMMIT").execute(&mut admin).await.unwrap();
+    assert!(pending.join().unwrap().starts_with("HTTP/1.1 422 "));
+    let poll = feed(&third, 0, 200).1;
+    assert_eq!(poll["expired"], true);
+    assert_eq!(poll["votes_count"], 1);
+    assert_eq!(poll["options"][1]["votes_count"], 1);
+    sqlx::query("INSERT INTO fedis.local_blocks(blocker,blocked) VALUES ($1,$2)")
+        .bind(alice)
+        .bind(bob)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    feed(&third, 2, 404);
+    assert!(vote(&third, 2, "[1]").starts_with("HTTP/1.1 404 "));
+    mutate("DELETE", id, 1, "", &[200]);
+    feed(&third, 0, 404);
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT NOT EXISTS (SELECT FROM fedis.polls) AND NOT EXISTS (SELECT FROM fedis.ballots)"
+        )
+        .fetch_one(&mut admin)
+        .await
+        .unwrap()
+    );
+}

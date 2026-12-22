@@ -476,6 +476,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0062_quote_exchange.sql")),
             false,
         ),
+        Migration::new(
+            63,
+            "polls".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0063_polls.sql")),
+            false,
+        ),
     ]
 }
 
@@ -600,6 +607,7 @@ mod tests {
                 ("announce_routes".into(), "fedis_migrator".into()),
                 ("app_tokens".into(), "fedis_migrator".into()),
                 ("authorization_codes".into(), "fedis_migrator".into()),
+                ("ballots".into(), "fedis_migrator".into()),
                 ("browser_sessions".into(), "fedis_migrator".into()),
                 ("client_enrollment_history".into(), "fedis_migrator".into()),
                 ("deleted_notes".into(), "fedis_migrator".into()),
@@ -639,6 +647,7 @@ mod tests {
                 ("passkey_challenges".into(), "fedis_migrator".into()),
                 ("passkeys".into(), "fedis_migrator".into()),
                 ("pending_authorizations".into(), "fedis_migrator".into()),
+                ("polls".into(), "fedis_migrator".into()),
                 ("post_events".into(), "fedis_migrator".into()),
                 ("post_quotes".into(), "fedis_migrator".into()),
                 ("post_recipients".into(), "fedis_migrator".into()),
@@ -726,7 +735,8 @@ mod tests {
                 (59, true),
                 (60, true),
                 (61, true),
-                (62, true)
+                (62, true),
+                (63, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -742,6 +752,10 @@ mod tests {
             "DELETE FROM fedis._sqlx_migrations",
             "SELECT * FROM fedis.reserve_account_id('https://one.test/a', 1)",
             "DELETE FROM fedis.account_ids",
+            "SELECT * FROM fedis.ballots",
+            "UPDATE fedis.polls SET votes=1",
+            "SELECT fedis.poll_view(1,1)",
+            "SELECT fedis.set_poll(1,'{}')",
             "DELETE FROM fedis.deliveries",
             "DELETE FROM fedis.deleted_notes",
             "DELETE FROM fedis.outbound_deletes",
