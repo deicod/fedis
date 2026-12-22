@@ -504,6 +504,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0066_private_media.sql")),
             false,
         ),
+        Migration::new(
+            67,
+            "media uploads".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0067_media_uploads.sql")),
+            false,
+        ),
     ]
 }
 
@@ -711,6 +718,7 @@ mod tests {
                 ("local_follows".into(), "fedis_migrator".into()),
                 ("media".into(), "fedis_migrator".into()),
                 ("media_files".into(), "fedis_migrator".into()),
+                ("media_reservations".into(), "fedis_migrator".into()),
                 ("membership_history".into(), "fedis_migrator".into()),
                 ("membership_permissions".into(), "fedis_migrator".into()),
                 ("oauth_applications".into(), "fedis_migrator".into()),
@@ -813,7 +821,8 @@ mod tests {
                 (63, true),
                 (64, true),
                 (65, true),
-                (66, true)
+                (66, true),
+                (67, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -831,6 +840,7 @@ mod tests {
             "DELETE FROM fedis.account_ids",
             "SELECT * FROM fedis.media",
             "SELECT * FROM fedis.media_files",
+            "SELECT * FROM fedis.media_reservations",
             "SELECT * FROM fedis.vote_notes",
             "SELECT * FROM fedis.ballots",
             "UPDATE fedis.polls SET votes=1",

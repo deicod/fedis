@@ -67,6 +67,24 @@ without deleting files or transferring access to a later membership.
    attachment references with the [post](posts.md#edits-media-and-polls).
    Changing alt text or order requires no new encoding.
 
+### Initial v2 upload limits
+
+On Unix, set `FEDIS_MEDIA_ROOT` to the private store directory before
+starting `serve`. An unset root disables upload storage (503). Each server
+accepts four concurrent transfers with a 60-second deadline. File and
+optional thumbnail share 8 MiB. The entire multipart body may use another
+64 KiB for framing and fields. Descriptions allow 1,500 Unicode scalar
+values and focus is a pair of finite coordinates in [-1, 1].
+
+Before reading the body, reserve the full 8 MiB against 64 MiB per account
+and 1 GiB per instance. Count all referenced local file bytes plus live
+reservations. A successful transfer replaces the reservation with actual
+bytes and queues `media` work keyed by draft ID. Failed transfers cancel
+the reservation before deleting staged files. If the commit outcome is
+unknown, keep any files whose reservation cannot be cancelled. Abandoned
+reservations expire after two minutes and are reclaimed on the next
+reservation. Orphan file reconciliation remains part of M7-18.
+
 ## Mastodon client contract
 
 Follow the [media API](https://docs.joinmastodon.org/methods/media/) and test

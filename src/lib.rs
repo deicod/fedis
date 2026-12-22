@@ -13,6 +13,8 @@ mod jobs;
 pub mod live;
 #[cfg(unix)]
 pub mod media;
+#[cfg(unix)]
+mod uploads;
 pub use jobs::run_worker;
 pub mod outbound;
 pub mod pagination;
@@ -120,7 +122,7 @@ async fn oauth_metadata(State(instance): State<Instance>) -> Discovery {
         "code_challenge_methods_supported": ["S256"],
         "prompt_values_supported": ["login"],
         // Only advertise scopes backed by protected resources.
-        "scopes_supported": ["read", "read:accounts","read:statuses", "profile", "write:statuses", "write:follows","write:blocks", "write", "follow"]
+        "scopes_supported": ["read", "read:accounts","read:statuses", "profile", "write:statuses", "write:follows","write:blocks","write:media", "write", "follow"]
     })))
 }
 
@@ -172,7 +174,12 @@ pub async fn serve_with_factors(
     let federation = incoming::routes(pool.clone(), domain.clone())?;
     let (stop, stopping) = tokio::sync::watch::channel(());
     use statuses::interactions::{change, saved};
-    let app = Router::new()
+    let app = Router::new();
+    #[cfg(unix)]
+    let app = app
+        .route("/api/v2/media", axum::routing::post(uploads::create))
+        .layer(axum::Extension(uploads::Service::configured()?));
+    let app = app
         .route(
             "/api/v1/polls/{id}",
             get(statuses::polls::show).head(reject),

@@ -884,7 +884,7 @@ fn metadata() -> serde_json::Value {
             "token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"],
             "code_challenge_methods_supported":["S256"],
             "prompt_values_supported":["login"],
-            "scopes_supported":["read","read:accounts","read:statuses","profile","write:statuses","write:follows","write:blocks","write","follow"]
+            "scopes_supported":["read","read:accounts","read:statuses","profile","write:statuses","write:follows","write:blocks","write:media","write","follow"]
         })
     );
     data
@@ -1469,7 +1469,7 @@ async fn local_accounts() -> (Cluster, Server, sqlx::PgConnection, [i64; 3]) {
     let _server = serving(&cluster.address(5432), "one.test");
     register(
         "application/json",
-        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read read:statuses write follow write:follows write:blocks write:statuses"}"#,
+        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read read:statuses write follow write:follows write:blocks write:media write:statuses"}"#,
         200,
     );
     let mut ids = vec![];
@@ -2540,7 +2540,7 @@ async fn remote_note() -> Result<(), sqlx::Error> {
     use status_http::read;
     let output = Command::new("bash")
         .args(["docs/experiments/mastodon-create.sh", "publish"])
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -4465,4 +4465,164 @@ async fn local_polls() {
         .await
         .unwrap()
     );
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn bounded_uploads() {
+    use std::os::unix::fs::PermissionsExt;
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, server, mut admin, [alice, _, _]) = local_accounts().await;
+    drop(server);
+    let root = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let store = fedis::media::Store::open(root.path()).unwrap();
+    grant(&mut admin, alice, 1, "write:media").await;
+    grant(&mut admin, alice, 2, "read").await;
+    grant(&mut admin, alice, 3, "write").await;
+    let _server = wait_for_server(configured(
+        &cluster.address(5432),
+        "one.test",
+        "serve",
+        &[("FEDIS_MEDIA_ROOT", root.path().to_str().unwrap())],
+    ));
+    let media = "multipart/form-data; boundary=example";
+    let part = |name: &str, data: &str| {
+        format!("--example\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{data}\r\n")
+    };
+    let file = part("file", "private");
+    let end = "--example--\r\n";
+    let body = format!(
+        "{file}{}{}{}{end}",
+        part("thumbnail", "tiny"),
+        part("description", "trees"),
+        part("focus", "0.25,-1")
+    );
+    let auth = |key: u8| format!("Authorization: Bearer {key:064x}\r\n");
+    let send = |key, data: &str, status: u16| {
+        let response = post_with_headers("/api/v2/media", media, data, &auth(key));
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "expected {status} got {response}"
+        );
+        response
+    };
+    send(0, &body, 401);
+    send(2, &body, 403);
+    send(1, &file, 422);
+    send(1, &format!("{file}{file}{end}"), 422);
+    send(1, &format!("{file}{}{end}", part("focus", "NaN,0")), 422);
+    send(
+        1,
+        &format!("{file}{}{end}", part("thumbnail", &"a".repeat(8388608 - 6))),
+        413,
+    );
+    assert_eq!(store.usage().unwrap().staging, 0);
+
+    let mut socket = TcpStream::connect(HTTP).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    write!(socket,"POST /api/v2/media HTTP/1.1\r\nHost: one.test\r\n{}Content-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{file}--example\r\n",auth(3),body.len()).unwrap();
+    let deadline = Instant::now() + LIMIT;
+    while store.usage().unwrap().staging != 7 {
+        assert!(Instant::now() < deadline);
+        sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.media_reservations")
+            .fetch_one(&mut admin)
+            .await
+            .unwrap(),
+        1
+    );
+    // Stall readiness at the schema check. All eight pool connections
+    // must reach this lock while the upload waits for its next field.
+    sqlx::raw_sql("BEGIN; LOCK TABLE fedis._sqlx_migrations IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let mut probes = vec![];
+    for _ in 0..8 {
+        let mut probe = TcpStream::connect(HTTP).unwrap();
+        probe
+            .write_all(b"GET /ready HTTP/1.1\r\nHost: one.test\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        probes.push(probe);
+    }
+    while sqlx::query_scalar::<_,i64>("SELECT count(*) FROM pg_locks WHERE relation='fedis._sqlx_migrations'::regclass AND NOT granted").fetch_one(&mut admin).await.unwrap()!=8{
+        assert!(Instant::now()<deadline);
+        sleep(Duration::from_millis(5));
+    }
+    sqlx::query("COMMIT").execute(&mut admin).await.unwrap();
+    drop(probes);
+    sqlx::query("INSERT INTO fedis.membership_permissions SELECT id,'upload_media',false FROM fedis.account_memberships WHERE account_id=$1").bind(alice).execute(&mut admin).await.unwrap();
+    socket
+        .write_all(&body.as_bytes()[file.len() + "--example\r\n".len()..])
+        .unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
+    grant(&mut admin, alice, 1, "write:media").await;
+    send(1, &body, 403);
+    sqlx::query("DELETE FROM fedis.membership_permissions")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(store.usage().unwrap().staging, 0);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.media_reservations")
+            .fetch_one(&mut admin)
+            .await
+            .unwrap(),
+        0
+    );
+    grant(&mut admin, alice, 1, "write:media").await;
+    grant(&mut admin, alice, 3, "write").await;
+    let response = send(1, &body, 202);
+    let json: serde_json::Value =
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(json["url"], serde_json::Value::Null);
+    assert_eq!(json["description"], "trees");
+    assert_eq!(json["meta"]["focus"]["x"], 0.25);
+    let id = json["id"].as_str().unwrap();
+    assert_eq!(store.usage().unwrap().staging, 11);
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT count(*)=2 AND sum(f.byte_count)=11
+        FROM fedis.media m JOIN fedis.media_files f ON f.media_id=m.id
+        JOIN fedis.jobs j ON j.kind='media' AND j.work_id=m.id
+        WHERE m.id::text=$1 AND m.account_id=$2 AND m.state='processing'
+        AND m.description='trees' AND m.focus_x=0.25 AND m.focus_y=-1
+        AND NOT EXISTS (SELECT FROM fedis.media_reservations)"
+        )
+        .bind(id)
+        .bind(alice)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap()
+    );
+    let post = post_with_headers(
+        "/api/v1/statuses",
+        "application/json",
+        &format!(r#"{{"status":"test","visibility":"public","media_ids":["{id}"]}}"#),
+        &auth(3),
+    );
+    assert!(post.starts_with("HTTP/1.1 422 "), "{post}");
+    sqlx::query("INSERT INTO fedis.media_reservations(account_id,uploader) SELECT account_id,uploader FROM fedis.media CROSS JOIN generate_series(1,7)").execute(&mut admin).await.unwrap();
+    send(1, &body, 507);
+    sqlx::raw_sql(
+        "DELETE FROM fedis.media_reservations;
+        INSERT INTO fedis.media_reservations(account_id,uploader)
+        SELECT -i, i FROM generate_series(1,127) i",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    send(1, &body, 507);
+    sqlx::query("UPDATE fedis.media_reservations SET expires_at=now()")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    send(3, &body, 202);
 }
