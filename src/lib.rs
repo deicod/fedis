@@ -42,6 +42,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone)]
 struct Instance {
+    live: live::websocket::Service,
     pool: sqlx::PgPool,
     domain: String,
     passkeys: passkey::Service,
@@ -167,6 +168,10 @@ pub async fn serve_with_factors(
     let instance = get(discovery).head(reject).fallback(reject);
     let federation = incoming::routes(pool.clone(), domain.clone())?;
     let app = Router::new()
+        .route(
+            "/api/v1/streaming",
+            get(live::websocket::upgrade).head(reject),
+        )
         .route(
             "/recovery",
             axum::routing::post(recovery::handle).layer(axum::extract::DefaultBodyLimit::max(1024)),
@@ -314,6 +319,7 @@ pub async fn serve_with_factors(
                 .fallback(reject),
         )
         .with_state(Instance {
+            live: Default::default(),
             pool,
             passwords: Default::default(),
             recovery: recovery::Service::new(mail.clone()),

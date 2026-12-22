@@ -114,7 +114,7 @@ impl Store {
 pub struct Router {
     store: Store,
     registry: Arc<Mutex<Registry>>,
-    sequence: u64,
+    sequence: std::sync::atomic::AtomicU64,
 }
 
 pub struct Writer {
@@ -138,18 +138,20 @@ impl Router {
         Self {
             store: Store { pool, domain },
             registry: Default::default(),
-            sequence: 0,
+            sequence: Default::default(),
         }
     }
 
-    pub async fn connect(&mut self, grant: Grant) -> Result<(Connection, Writer), Error> {
+    pub async fn connect(&self, grant: Grant) -> Result<(Connection, Writer), Error> {
         let member = self
             .store
             .view(grant, Channel::Home, None)
             .await?
             .try_get("member")?;
-        self.sequence += 1;
-        let id = Connection(self.sequence);
+        let sequence = self
+            .sequence
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = Connection(sequence);
         let (queue, rx) = mpsc::channel(QUEUE);
         let (channels, subscriptions) = watch::channel(Channels::new());
         let mut registry = self.registry.lock().unwrap();
@@ -179,7 +181,7 @@ impl Router {
         ))
     }
 
-    pub async fn subscribe(&mut self, id: Connection, channel: Channel) -> Result<(), Error> {
+    pub async fn subscribe(&self, id: Connection, channel: Channel) -> Result<(), Error> {
         let grant = self
             .registry
             .lock()
@@ -197,14 +199,16 @@ impl Router {
         if client.channels.borrow().len() >= MAX_CHANNELS {
             return Err(Error::Protocol("subscription limit".into()));
         }
-        self.sequence += 1;
+        let sequence = self
+            .sequence
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         client.channels.send_modify(|map| {
-            map.insert(channel, self.sequence);
+            map.insert(channel, sequence);
         });
         Ok(())
     }
 
-    pub fn unsubscribe(&mut self, id: Connection, channel: Channel) {
+    pub fn unsubscribe(&self, id: Connection, channel: Channel) {
         if let Some(client) = self.registry.lock().unwrap().clients.get_mut(&id) {
             client.channels.send_modify(|map| {
                 if let Some(old) = map.remove(&channel) {
@@ -228,7 +232,7 @@ impl Router {
     }
 
     /// Serialize batches from one Reader. Never await a socket or queue slot.
-    pub async fn route(&mut self, update: Update) {
+    pub async fn route(&self, update: Update) {
         let Update::Batch(changes) = update else {
             *self.registry.lock().unwrap() = Registry::default();
             return;

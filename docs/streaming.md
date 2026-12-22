@@ -121,7 +121,25 @@ An invisible post is skipped. A deletion requires a current tombstone,
 a successful write of that post on the same subscription and no current
 block. A new subscription has no delivery history, even on the same socket.
 Refresh REST views on reconnect. These limits are initial bounds pending
-load tests. The router has no wire transport yet.
+load tests.
+
+### WebSockets in M6-11
+
+[`GET /api/v1/streaming`](../src/live/websocket.rs) starts one shared
+reader lazily before accepting the first socket. Use exactly one credential
+location from Mastodon v5.0.4's `streaming/index.js` (`accountFromRequest`).
+Send a bearer Authorization header, an `access_token` query parameter or
+the token as the sole WebSocket subprotocol. Fedis negotiates that
+subprotocol when supplied. Exclude query strings and both request and
+response credential headers from proxy logs. Fedis does not log them.
+
+Connect without a stream or with `?stream=user` or `?stream=list&list=7`.
+Both require `read` or `read:statuses`. Only the list owner may subscribe.
+Send text such as `{"type":"subscribe","stream":"list","list":"7"}` or
+`{"type":"unsubscribe","stream":"user"}`. Commands have a 4 KiB limit.
+Invalid or unauthorized commands disconnect the socket. Only the home
+and list status events above are implemented. Discovery and HTTP event
+streams remain for M6-12.
 
 ## Recovering from a gap
 
