@@ -1,0 +1,330 @@
+"""M10-05. Run with uv run --with playwright tests/elk.py IMAGE ELK_CHECKOUT."""
+
+import hashlib
+import http.client
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import traceback
+from contextlib import ExitStack
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+import admin
+from playwright.sync_api import expect
+
+REVISION = "ace6a4c43a8d13c753a4bbd72a03adecbab250dc"
+ELK = "https://elk.test"
+FEDIS = "https://one.test"
+CALLBACK = ELK + "/api/one.test/oauth/https%3A%2F%2Felk.test"
+HOME = FEDIS + "/api/v1/timelines/home"
+VERIFY = FEDIS + "/api/v1/accounts/verify_credentials"
+
+
+class Proxy(admin.Proxy):
+    intercept_consent = False
+    do_OPTIONS = admin.Proxy.do_GET
+
+    def write_response(self, res):
+        if self.path == "/api/v1/apps" and self.command == "POST":
+            self.server.registrations.append(res.status)
+        if self.path == "/api/one.test/login":
+            body = res.read()
+            self.server.logins.append((res.status, body))
+            self.wfile.write(body)
+        else:
+            super().write_response(res)
+
+    def upstream(self):
+        if self.headers["Host"] == "one.test":
+            return super().upstream()
+        assert self.headers["Host"] == "elk.test"
+        self.headers.replace_header("Accept-Encoding", "identity")
+        conn = http.client.HTTPConnection("elk.test")
+        conn.sock = socket.socket(socket.AF_UNIX)
+        conn.sock.settimeout(10)
+        conn.sock.connect(str(self.server.elk))
+        return conn
+
+
+def start_elk(stack, work, proxy, checkout):
+    # No external network. Nitro listens on a Unix socket. A separate TCP
+    # relay carries Node's TLS connections to the same proxy as Chromium.
+    shared = work / "shared"
+    shared.mkdir(mode=0o700)
+    proxy.elk = shared / "elk.sock"
+    relay = subprocess.Popen(
+        [
+            "socat",
+            f"UNIX-LISTEN:{shared}/fed.sock,fork",
+            f"TCP:127.0.0.1:{proxy.server_port}",
+        ],
+        stderr=subprocess.DEVNULL,
+    )
+    stack.callback(relay.wait)
+    stack.callback(relay.terminate)
+    node = admin.docker(
+        "run",
+        "-d",
+        "--network=none",
+        "--log-driver=none",
+        "--user",
+        f"{os.getuid()}:{os.getgid()}",
+        "--add-host=one.test:127.0.0.1",
+        "-v",
+        f"{checkout}/.output:/elk/.output:ro",
+        "-v",
+        f"{shared}:/data",
+        "-v",
+        f"{work}/ca.pem:/ca.pem:ro",
+        "-e",
+        "NODE_EXTRA_CA_CERTS=/ca.pem",
+        "-e",
+        "NUXT_PUBLIC_DEFAULT_SERVER=one.test",
+        "-e",
+        "NUXT_STORAGE_FS_BASE=/data/cache",
+        "-e",
+        "NITRO_UNIX_SOCKET=/data/elk.sock",
+        "-w",
+        "/elk",
+        "node:24-bookworm",
+        "sh",
+        "-ec",
+        """umask 077
+        node -e 'const net = require("node:net");
+          net.createServer(s => {
+            const peer = net.connect("/data/fed.sock");
+            s.on("error", () => peer.destroy());
+            peer.on("error", () => s.destroy());
+            s.pipe(peer).pipe(s);
+          }).listen(443, "127.0.0.1")' &
+        exec node .output/server/index.mjs""",
+    )
+    stack.callback(admin.docker, "rm", "-fv", node)
+    admin.wait_for(proxy.elk.exists)
+    return shared / "cache"
+
+
+def drill(stack):
+    checkout = Path(sys.argv[2]).resolve()
+    assert (
+        subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=checkout, text=True
+        ).strip()
+        == REVISION
+    )
+    subprocess.run(["git", "diff", "--quiet", "HEAD"], cwd=checkout, check=True)
+    assert REVISION in (checkout / ".output/server/chunks/nitro/nitro.mjs").read_text()
+    work, proxy, _, sql, _, _, run, service = admin.fixture(stack, Proxy, ELK)
+    # Never print a proxy traceback for a cancelled navigation.
+    proxy.handle_error = lambda *args: None
+    proxy.logins = []
+    proxy.registrations = []
+    cache = start_elk(stack, work, proxy, checkout)
+    handoff = run(
+        "admin", "create", "--username", "alex", "--email", "alex@one.test"
+    ).splitlines()[-1]
+    service("serve")
+    service("worker")
+    nss = work / ".pki/nssdb"
+    nss.mkdir(parents=True)
+    subprocess.run(
+        ["certutil", "-N", "-d", f"sql:{nss}", "--empty-password"], check=True
+    )
+    subprocess.run(
+        [
+            "certutil",
+            "-A",
+            "-d",
+            f"sql:{nss}",
+            "-n",
+            "test",
+            "-t",
+            "C,,",
+            "-i",
+            work / "ca.pem",
+        ],
+        check=True,
+    )
+    rules = f"MAP one.test:443 127.0.0.1:{proxy.server_port}, MAP elk.test:443 127.0.0.1:{proxy.server_port}, MAP * ~NOTFOUND"
+    page, _, _ = admin.browser_page(stack, rules, home=work)
+    page.set_default_timeout(10000)
+    page.context.route(
+        "**/*",
+        lambda route: (
+            route.continue_()
+            if route.request.url.startswith((ELK + "/", FEDIS + "/"))
+            else route.abort()
+        ),
+    )
+    print("Enrolling", flush=True)
+    page.goto(FEDIS + "/enroll")
+    page.fill("#email", "alex@one.test")
+    page.fill("#handoff", handoff)
+    admin.stages.put("ok")
+    with page.expect_response("**/passkeys") as req:
+        page.click("#send")
+    assert req.value.status == 204
+    page.fill("#confirmation", admin.received.get(timeout=15)[1])
+    page.click("#register")
+    expect(page.locator("#status")).to_contain_text("Passkey created")
+    sql("""INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,content_html,audience,source_text)
+        SELECT 65536+n,id,'https://one.test/post/'||n,'https://one.test/post/'||n,
+        now(),now(),'<p>FixturePost'||n||'</p>','public','FixturePost'||n
+        FROM fedis.accounts CROSS JOIN generate_series(1,45) n WHERE username='alex';
+        INSERT INTO fedis.home_entries SELECT author_id,id FROM fedis.posts;""")
+    authorize(page, cache, sql, proxy)
+    print("Elk callback, profile and both home pages passed")
+
+
+def authorize(page, cache, sql, proxy):
+    print("Checking public registration", flush=True)
+    logins = proxy.logins
+    requests = []
+    pages = []
+
+    def observe(response):
+        if response.url == ELK + "/api/one.test/login":
+            requests.append(response.request.post_data)
+        if response.url.startswith(HOME + "?") and response.request.method == "GET":
+            pages.append(response)
+
+    page.on("response", observe)
+
+    def login():
+        page.goto(ELK)
+        with page.expect_response(FEDIS + "/oauth/authorize?*") as auth:
+            page.get_by_role("button", name="Sign in", exact=True).first.click()
+            server = page.locator("input[inputmode=url]")
+            server.fill("one.test")
+            server.press("Enter")
+        query = parse_qs(urlsplit(auth.value.url).query)
+        assert "code_challenge" not in query and query["redirect_uri"] == [CALLBACK]
+        if auth.value.status == 400:
+            assert auth.value.json()["error"] == "invalid_request"
+        return auth.value.status, query["client_id"][0]
+
+    status, client = login()
+    assert status == 400
+    (entry,) = cache.rglob("elk-test.json")
+    app = json.loads(entry.read_text())
+    assert app["client_id"] == client and re.fullmatch("[a-f0-9]{64}", client)
+    assert app["redirect_uris"] == [CALLBACK]
+    assert entry.stat().st_mode & 0o077 == 0
+    secret = app["client_secret"]
+    assert proxy.registrations == [200]
+    assert logins[0][0] == 200 and secret.encode() not in logins[0][1]
+    assert secret not in requests[0]
+    digest = hashlib.sha256(secret.encode()).hexdigest()
+    assert (
+        sql(f"""SELECT count(*) FROM fedis.oauth_applications WHERE client_id='{client}'
+        AND callbacks=ARRAY['{CALLBACK}'] AND NOT confidential AND encode(secret_digest,'hex')='{digest}'""")
+        == "1"
+    )
+    sql(f"SET ROLE fedis_operator; SELECT fedis.enroll_client('{client}')")
+    assert login() == (303, client)
+    print("Checking denial", flush=True)
+    page.click("#login")
+    page.get_by_role("button", name="Deny").click()
+    page.wait_for_url(CALLBACK + "?*")
+    assert parse_qs(urlsplit(page.url).query)["error"] == ["access_denied"]
+    assert (
+        sql(
+            "SELECT (SELECT count(*) FROM fedis.authorization_codes)+count(*) FROM fedis.user_tokens"
+        )
+        == "0"
+    )
+    assert login() == (303, client)
+    print("Checking approval", flush=True)
+    page.get_by_label("@alex").check()
+    with (
+        page.expect_response(VERIFY + "*") as verified,
+        page.expect_response(CALLBACK + "?*") as callback,
+    ):
+        page.get_by_role("button", name="Approve").click()
+    assert callback.value.status == 302 and "code" in parse_qs(
+        urlsplit(callback.value.url).query
+    )
+    assert urlsplit(callback.value.headers["location"]).path == "/signin/callback"
+    account = verified.value.json()
+    assert account["username"] == "alex" and account["id"] == sql(
+        "SELECT id FROM fedis.accounts WHERE username='alex'"
+    )
+    page.wait_for_url(ELK + "/home")
+    check_home(page, pages, account["id"])
+    assert proxy.registrations == [200]
+    assert len(logins) == len(requests) == 3
+    assert all(secret.encode() not in body for _, body in logins)
+    assert all(secret not in data for data in requests)
+    sql(f"SET ROLE fedis_operator; SELECT fedis.withdraw_client('{client}')")
+
+
+def check_home(page, pages, account):
+    print("Checking virtualized home timeline", flush=True)
+    # Elk removes cards outside the viewport. Walk overlapping windows and
+    # require every seeded card in order, including across the cursor.
+    posts = page.get_by_text(re.compile(r"^FixturePost[0-9]+$"))
+    expect(posts.first).to_have_text("FixturePost45", timeout=15000)
+    seen = 0
+    for _ in range(50):
+        window = posts.all_text_contents()
+        if window:
+            start = 45 - int(window[0].removeprefix("FixturePost"))
+            assert 0 <= start <= seen
+            assert window == [
+                f"FixturePost{45 - i}" for i in range(start, start + len(window))
+            ]
+            seen = max(seen, start + len(window))
+        if seen >= 45:
+            break
+        page.mouse.move(640, 480)
+        page.mouse.wheel(0, 400)
+        page.wait_for_timeout(150)
+    assert seen == 45
+
+    # Hydration can restart the initial fetch. Check the actual pair
+    # immediately around the first cursor, before issuing any direct probe.
+    index = next(
+        i for i, r in enumerate(pages) if "max_id" in parse_qs(urlsplit(r.url).query)
+    )
+    assert index > 0
+    first, second = pages[index - 1 : index + 1]
+    assert first.ok and second.ok
+    initial, following = first.json(), second.json()
+    assert initial and following
+    items = initial + following
+    assert [item["id"] for item in items] == [str(65536 + n) for n in range(45, 0, -1)]
+    assert all(item["account"]["id"] == account for item in items)
+    # Read the header in the browser's CORS context, not through DevTools.
+    link = page.evaluate(
+        """async ([url,authorization]) => {
+        const response=await fetch(url,{headers:{authorization},redirect:"error"});
+        return response.headers.get("Link");
+    }""",
+        [first.url, first.request.header_value("authorization")],
+    )
+    assert link == first.headers["link"]
+    assert f'<{second.url}>; rel="next"' in link
+    print("Verified page sizes", len(initial), len(following))
+
+
+if __name__ == "__main__":
+    if not __debug__ or os.getenv("DEBUG") or os.getenv("PWDEBUG"):
+        sys.exit("Run with assertions enabled and debugging disabled")
+    try:
+        with ExitStack() as stack:
+            drill(stack)
+    except Exception as error:  # noqa: BLE001 - redact every failure
+        # Playwright exceptions can include credentials and callback URLs.
+        print(
+            type(error).__name__,
+            [
+                f.lineno
+                for f in traceback.extract_tb(error.__traceback__)
+                if f.filename == __file__
+            ],
+        )
+        sys.exit(1)
