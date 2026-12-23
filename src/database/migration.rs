@@ -904,6 +904,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             )),
             false,
         ),
+        Migration::new(
+            123,
+            "public post reach".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0123_public_post_reach.sql")),
+            false,
+        ),
     ]
 }
 
@@ -1203,6 +1210,7 @@ mod tests {
                 ("profile_fields".into(), "fedis_migrator".into()),
                 ("profile_history".into(), "fedis_migrator".into()),
                 ("provisioning_history".into(), "fedis_migrator".into()),
+                ("public_poll_routes".into(), "fedis_migrator".into()),
                 ("publish_keys".into(), "fedis_migrator".into()),
                 ("push_attempts".into(), "fedis_migrator".into()),
                 ("push_providers".into(), "fedis_migrator".into()),
@@ -1363,7 +1371,8 @@ mod tests {
                 (119, true),
                 (120, true),
                 (121, true),
-                (122, true)
+                (122, true),
+                (123, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -1418,6 +1427,9 @@ mod tests {
             "SELECT * FROM fedis.outbound_creates",
             "DELETE FROM fedis.remote_actors",
             "DELETE FROM fedis.jobs",
+            "SELECT * FROM fedis.public_poll_routes",
+            "SELECT * FROM fedis.public_contacts",
+            "SELECT * FROM fedis.public_ballot_routes",
             "SELECT * FROM fedis.notifications",
             "SELECT * FROM fedis.push_attempts",
             "SELECT * FROM fedis.push_providers",

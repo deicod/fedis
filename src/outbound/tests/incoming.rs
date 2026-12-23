@@ -981,6 +981,13 @@ async fn quote_responses() -> Result<(), sqlx::Error> {
                     .unwrap();
             serde_json::from_str::<serde_json::Value>(&raw).unwrap()
         };
+        if !early {
+            sqlx::query(
+                "SELECT fedis.finish_delivery(job,token,'sent',0) FROM fedis.claim_deliveries(1)",
+            )
+            .execute(&pool)
+            .await?;
+        }
         let uri = read().await["uri"].as_str().unwrap().to_owned();
         let proof = format!("https://peer.test/auth/{quote}");
         let accept = json!({"id":format!("{proof}#accept"),"type":"Accept","actor":ACTOR,"result":proof,
@@ -1015,6 +1022,26 @@ async fn quote_responses() -> Result<(), sqlx::Error> {
             bad["object"]["id"] = "https://peer.test/other".into();
             assert!(!apply(store(ACTOR, &bad).await?).await?);
             assert_eq!(read().await["quote"]["quoted_status"]["uri"], target);
+            sqlx::query("SELECT fedis.edit_status($1,repeat('b',32)::bytea,'corrected')")
+                .bind(quote)
+                .execute(&pool)
+                .await?;
+            assert_eq!(sqlx::query_scalar::<_,bool>(
+                "SELECT fedis.expand_create(job_id,generation) FROM fedis.claim_jobs('expand',1)")
+                .fetch_optional(&pool).await?,Some(false));
+            let (job, token, item): (i64, i64, i64) =
+                sqlx::query_as("SELECT * FROM fedis.claim_deliveries(1)")
+                    .fetch_one(&pool)
+                    .await?;
+            let (inbox, body): (String, String) =
+                sqlx::query_as("SELECT inbox,payload FROM fedis.delivery_target($1,$2,$3)")
+                    .bind(job)
+                    .bind(token)
+                    .bind(item)
+                    .fetch_one(&pool)
+                    .await?;
+            assert_eq!(inbox, format!("{ACTOR}/inbox"));
+            assert!(body.contains("corrected"));
             assert!(apply(store(ACTOR, &delete).await?).await?);
         }
         assert!(!apply(store(ACTOR, &accept).await?).await?);
@@ -3053,5 +3080,240 @@ async fn federation_inbox_worker() -> Result<(), sqlx::Error> {
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn public_copy_delivery() -> Result<(), sqlx::Error> {
+    let (_cluster, mut admin, pool) = local_database().await;
+    owner(&mut admin).await?;
+    let bob: i64 = sqlx::query_scalar(
+        "SELECT fedis.cache_actor($1,'bob','peer.test',$2,'pem',$1 || '/inbox','https://peer.test/inbox')",
+    ).bind(ACTOR).bind(KID).fetch_one(&pool).await?;
+    let publish = async |scope: &str| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT fedis.publish(repeat('b',32)::bytea,NULL,'original','',false,'en',$1,'{}')",
+        )
+        .bind(scope)
+        .fetch_one(&pool)
+        .await
+    };
+    let receive = async |queue: &str, doc: serde_json::Value| {
+        sqlx::query("SELECT fedis.accept_inbox($1,$2,'https://local.test/inbox',$3)")
+            .bind(ACTOR)
+            .bind(KID)
+            .bind(doc.to_string().as_bytes())
+            .execute(&pool)
+            .await?;
+        sqlx::query(
+            "SELECT * FROM fedis.claim_jobs($1,1) j,
+             LATERAL fedis.inbox_step(j.job_id,j.generation,NULL,NULL)",
+        )
+        .bind(queue)
+        .execute(&pool)
+        .await
+    };
+    let react = async |post: i64, kind: &str| {
+        receive(
+            "incoming_activity",
+            json!({"id":format!("{ACTOR}/{kind}/{post}"),"actor":ACTOR,"type":kind,
+            "object":format!("https://local.test/users/alice/statuses/{post}"),
+            "to":["https://www.w3.org/ns/activitystreams#Public"]}),
+        )
+        .await
+    };
+    let expand = async || {
+        for _ in 0..10 {
+            let more: Option<bool> = sqlx::query_scalar(
+                "SELECT fedis.finish_job(job_id,generation,
+                    CASE WHEN fedis.expand_create(job_id,generation) THEN 0 END)
+                 FROM fedis.claim_jobs('expand',1)",
+            )
+            .fetch_optional(&pool)
+            .await?;
+            match more {
+                None => return Ok::<_, sqlx::Error>(()),
+                Some(done) => assert!(done),
+            }
+        }
+        panic!("expansion did not finish")
+    };
+    let next = async || {
+        sqlx::query_as::<_, (i64, i64, i64)>("SELECT * FROM fedis.claim_deliveries(1)")
+            .fetch_optional(&pool)
+            .await
+    };
+    let target = async |(job, token, item): (i64, i64, i64)| {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT inbox,payload FROM fedis.delivery_target($1,$2,$3)",
+        )
+        .bind(job)
+        .bind(token)
+        .bind(item)
+        .fetch_optional(&pool)
+        .await
+    };
+    let post = publish("public").await?;
+    react(post, "Like").await?;
+    expand().await?;
+    assert!(next().await?.is_none());
+    sqlx::query("SELECT fedis.edit_status($1,repeat('b',32)::bytea,'revised')")
+        .bind(post)
+        .execute(&pool)
+        .await?;
+    expand().await?;
+    let edit = next()
+        .await?
+        .expect("a remote favourite without a follow needs the edit");
+    let (inbox, doc) = target(edit).await?.unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&doc).unwrap();
+    assert_eq!(inbox, "https://peer.test/inbox");
+    assert_eq!(doc["type"], "Update");
+    assert!(
+        doc["object"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("revised")
+    );
+    assert!(!doc.to_string().contains(ACTOR));
+    sqlx::query(
+        "INSERT INTO fedis.local_blocks SELECT id,$1 FROM fedis.accounts WHERE kind='local'",
+    )
+    .bind(bob)
+    .execute(&mut admin)
+    .await?;
+    assert!(target(edit).await?.is_none());
+
+    let finish = async |(job, token, _): (i64, i64, i64)| {
+        assert!(
+            sqlx::query_scalar::<_, bool>("SELECT fedis.finish_delivery($1,$2,'sent',0)")
+                .bind(job)
+                .bind(token)
+                .fetch_one(&pool)
+                .await?
+        );
+        Ok::<_, sqlx::Error>(())
+    };
+    sqlx::query("DELETE FROM fedis.local_blocks")
+        .execute(&mut admin)
+        .await?;
+    finish(edit).await?;
+    let delete = async |id: i64| {
+        sqlx::query("SELECT fedis.delete_status($1,repeat('b',32)::bytea)")
+            .bind(id)
+            .execute(&pool)
+            .await?;
+        expand().await
+    };
+    // Delete without any previous delivery, then with both a prior
+    // Update and a Like at the same endpoint. Expect exactly one per post.
+    let other = publish("unlisted").await?;
+    react(other, "Like").await?;
+    for id in [other, post] {
+        delete(id).await?;
+        let removal = next()
+            .await?
+            .expect("a remote favourite needs a Delete even without an Update");
+        let (inbox, wire) = target(removal).await?.unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(inbox, "https://peer.test/inbox");
+        assert_eq!(doc["type"], "Delete");
+        assert_eq!(
+            doc["object"],
+            json!({"type":"Tombstone","id":format!("https://local.test/users/alice/statuses/{id}")})
+        );
+        assert!(!wire.contains("original") && !wire.contains("revised"));
+        finish(removal).await?;
+        assert!(next().await?.is_none());
+    }
+
+    for kind in ["Announce", "Reply"] {
+        let id = publish("public").await?;
+        if kind == "Reply" {
+            let doc = json!({"id":"https://peer.test/comment","actor":ACTOR,"type":"Create",
+                "object":{"type":"Note","content":"reply","attributedTo":ACTOR,
+                    "published":"2026-01-01T00:00:00Z","id":"https://peer.test/note",
+                    "to":["https://www.w3.org/ns/activitystreams#Public"],
+                    "inReplyTo":format!("https://local.test/users/alice/statuses/{id}")}});
+            receive("incoming_note", doc).await?;
+        } else {
+            react(id, kind).await?;
+        }
+        sqlx::query("SELECT fedis.edit_status($1,repeat('b',32)::bytea,'also revised')")
+            .bind(id)
+            .execute(&pool)
+            .await?;
+        expand().await?;
+        let edit = next()
+            .await?
+            .unwrap_or_else(|| panic!("missing Update after {kind}"));
+        assert!(target(edit).await?.unwrap().1.contains("also revised"));
+        finish(edit).await?;
+        assert!(next().await?.is_none());
+    }
+    // Hidden results never had a public tally delivery. Deletion erases
+    // ballots immediately but still has to reach the remote voter.
+    let poll:i64=sqlx::query_scalar(
+        "SELECT fedis.publish(repeat('b',32)::bytea,NULL,'pick','',false,NULL,'public','{}',
+            spec => '{\"options\":[\"red\",\"green\"],\"multiple\":false,\"hide_totals\":true,\"expires_in\":600}')",
+    ).fetch_one(&pool).await?;
+    let alice = "https://local.test/users/alice";
+    let doc = json!({"id":"https://peer.test/pick","type":"Create","actor":ACTOR,"to":alice,
+        "object":{"type":"Note","attributedTo":ACTOR,"id":"https://peer.test/selection",
+            "name":"red","inReplyTo":format!("{alice}/statuses/{poll}"),"to":alice}});
+    receive("incoming_activity", doc).await?;
+    delete(poll).await?;
+    let removal = next()
+        .await?
+        .expect("missing Delete for a public poll voter");
+    let wire = target(removal).await?.unwrap().1;
+    assert!(wire.contains("Tombstone") && !wire.contains("red"));
+    finish(removal).await?;
+
+    // Two pages of contacts share one inbox. Keep the final recipient
+    // usable if the first page is suspended between expansion and send.
+    let popular = publish("public").await?;
+    sqlx::raw_sql(
+        "INSERT INTO fedis.account_ids SELECT n,'https://many.test/u/'||n FROM generate_series(70001,70065) n;
+         INSERT INTO fedis.accounts(id,kind,username) SELECT n,'remote','u'||n FROM generate_series(70001,70065) n;
+         INSERT INTO fedis.remote_actors(account_id,key_id,public_pem,inbox,shared_inbox)
+            SELECT n,'key','pem','https://many.test/u/'||n||'/inbox','https://many.test/inbox'
+            FROM generate_series(70001,70065) n;",
+    ).execute(&mut admin).await?;
+    sqlx::query(
+        "INSERT INTO fedis.interactions(account_id,post_id,kind)
+        SELECT n,$1,'favourite' FROM generate_series(70001,70065) n",
+    )
+    .bind(popular)
+    .execute(&mut admin)
+    .await?;
+    delete(popular).await?;
+    sqlx::query("UPDATE fedis.accounts SET suspended=true WHERE id BETWEEN 70001 AND 70064")
+        .execute(&mut admin)
+        .await?;
+    let removal = next().await?.unwrap();
+    assert_eq!(target(removal).await?.unwrap().0, "https://many.test/inbox");
+    sqlx::query("UPDATE fedis.accounts SET suspended=true WHERE id=70065")
+        .execute(&mut admin)
+        .await?;
+    assert!(target(removal).await?.is_none());
+    finish(removal).await?;
+    assert!(next().await?.is_none());
+
+    // A follower joining late may legitimately like a protected post.
+    // The Like cannot extend the original distribution snapshot.
+    let limited = publish("followers").await?;
+    sqlx::query("INSERT INTO fedis.local_follows(follower,followed,active) SELECT $1,id,true FROM fedis.accounts WHERE kind='local'")
+        .bind(bob).execute(&mut admin).await?;
+    react(limited, "Like").await?;
+    sqlx::query("SELECT fedis.edit_status($1,repeat('b',32)::bytea,'private')")
+        .bind(limited)
+        .execute(&pool)
+        .await?;
+    expand().await?;
+    assert!(next().await?.is_none());
+    delete(limited).await?;
+    assert!(next().await?.is_none());
     Ok(())
 }
