@@ -270,6 +270,23 @@ pub async fn resolve(
     cache(pool, transport, &url, &actor, name, host).await
 }
 
+/// Derive both URLs from the same canonical remote status path. Inbox
+/// delivery and public profile history must accept the same origin shapes.
+pub(crate) fn boost_source(uri: &str, local: &str) -> Option<(Url, Url)> {
+    let (actor, number) = uri.rsplit_once("/statuses/")?;
+    crate::statuses::status_id(number)?;
+    let author = endpoint(actor).ok()?;
+    if author.domain() == Some(local) || author.port().is_some() || author.query().is_some() {
+        return None;
+    }
+    match author.path().split('/').collect::<Vec<_>>().as_slice() {
+        ["", "users", name] if !name.is_empty() => (),
+        ["", "ap", "users", id] if crate::statuses::status_id(id).is_some() => (),
+        _ => return None,
+    }
+    Some((author, endpoint(&format!("{uri}/activity")).ok()?))
+}
+
 /// A boosted post names its author by URI. Verify that author's document
 /// and canonical handle independently of the server announcing the post.
 pub(crate) async fn boost_author(
