@@ -100,8 +100,13 @@ class Proxy(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    intercept_consent = True
+
+    def upstream(self):
+        return http.client.HTTPConnection(HOST, self.server.app_port, timeout=5)
+
     def do_GET(self):
-        conn = http.client.HTTPConnection(HOST, self.server.app_port, timeout=5)
+        conn = self.upstream()
         conn.request(
             self.command,
             self.path,
@@ -110,7 +115,11 @@ class Proxy(http.server.BaseHTTPRequestHandler):
         )
         res = conn.getresponse()
         # Capture the app handoff before desktop Chromium tries to launch it.
-        if res.status == 303 and self.path.startswith("/oauth/consent/"):
+        if (
+            self.intercept_consent
+            and res.status == 303
+            and self.path.startswith("/oauth/consent/")
+        ):
             redirects.put(
                 (
                     res.getheader("Location"),
@@ -129,8 +138,11 @@ class Proxy(http.server.BaseHTTPRequestHandler):
         # A reverse proxy can append this even when Fedis set a policy.
         self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
-        self.wfile.write(res.read())
+        self.write_response(res)
         conn.close()
+
+    def write_response(self, res):
+        self.wfile.write(res.read())
 
     do_POST = do_GET
 
@@ -378,7 +390,7 @@ def android_login(page, port, signup=None):
     )
 
 
-def drill(stack):
+def fixture(stack, proxy_handler=Proxy, origin=None):
     image = sys.argv[1]
     work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
     ca = work / "ca.pem"
@@ -413,7 +425,9 @@ def drill(stack):
         "-out",
         "server.csr",
     )
-    (work / "san").write_text("subjectAltName=DNS:smtp.test,DNS:one.test\n")
+    (work / "san").write_text(
+        "subjectAltName=DNS:smtp.test,DNS:one.test,DNS:elk.test\n"
+    )
     openssl(
         "x509",
         "-req",
@@ -436,7 +450,7 @@ def drill(stack):
     with socket.socket() as sock:
         sock.bind((HOST, 0))
         port = sock.getsockname()[1]
-    proxy = http.server.ThreadingHTTPServer((HOST, 0), Proxy)
+    proxy = http.server.ThreadingHTTPServer((HOST, 0), proxy_handler)
     proxy.app_port = port
     smtp = socketserver.ThreadingTCPServer((HOST, 0), Receiver)
     smtp.daemon_threads = True
@@ -510,6 +524,8 @@ pg_ctl -o "-k /tmp -h 0.0.0.0" -l /tmp/server.log -w start""",
         "FEDIS_SMTP_CA": "/ca.pem",
         "FEDIS_LISTEN_ADDR": f"{HOST}:{port}",
     }
+    if origin:
+        config["FEDIS_ELK_ORIGIN"] = origin
     services = []
 
     def run(*args, role="operator", fail=False):
@@ -522,6 +538,7 @@ pg_ctl -o "-k /tmp -h 0.0.0.0" -l /tmp/server.log -w start""",
             env.update(config)
             flags = [
                 "-d",
+                *(["--log-driver=none"] if origin else []),
                 "--add-host",
                 "smtp.test:127.0.0.1",
                 "-v",
@@ -554,23 +571,21 @@ pg_ctl -o "-k /tmp -h 0.0.0.0" -l /tmp/server.log -w start""",
             wait_for(ready)
         return container
 
-    create = ("admin", "create", "--username", "alex", "--email", "alex@one.test")
-    run(*create, role="fedis_runtime", fail=True)
-    handoff = run(*create).splitlines()[-1]
-    run(*create, fail=True)
-    assert "pending\talex\ttrue" in run("admin", "list")
-    print("Operator checks passed", flush=True)
-    web = service("serve")
+    return work, proxy, db, sql, config, services, run, service
+
+
+def browser_page(stack, rules, *, home=None):
     playwright = stack.enter_context(sync_playwright())
     browser = playwright.chromium.launch(
         executable_path="/usr/bin/chromium",
+        env={**os.environ, "HOME": str(home)} if home else None,
         args=[
             "--no-proxy-server",
-            f"--host-resolver-rules=MAP one.test:443 127.0.0.1:{proxy.server_port}",
+            f"--host-resolver-rules={rules}",
         ],
     )
     stack.callback(browser.close)
-    page = browser.new_page(ignore_https_errors=True)
+    page = browser.new_page(ignore_https_errors=home is None)
     cdp = page.context.new_cdp_session(page)
     cdp.send("WebAuthn.enable")
     authenticator = cdp.send(
@@ -586,6 +601,21 @@ pg_ctl -o "-k /tmp -h 0.0.0.0" -l /tmp/server.log -w start""",
             }
         },
     )
+    return page, cdp, authenticator
+
+
+def drill(stack):
+    _, proxy, db, sql, config, services, run, service = fixture(stack)
+    rules = f"MAP one.test:443 127.0.0.1:{proxy.server_port}"
+    port = proxy.app_port
+    create = ("admin", "create", "--username", "alex", "--email", "alex@one.test")
+    run(*create, role="fedis_runtime", fail=True)
+    handoff = run(*create).splitlines()[-1]
+    run(*create, fail=True)
+    assert "pending\talex\ttrue" in run("admin", "list")
+    print("Operator checks passed", flush=True)
+    web = service("serve")
+    page, cdp, authenticator = browser_page(stack, rules)
     page.goto("https://one.test/enroll")
     page.fill("#email", "alex@one.test")
     page.fill("#handoff", handoff)

@@ -283,6 +283,27 @@ editor and a public draft for the unlocked profile. Each draft started
 with an empty language and sensitivity off. Explicit direct replies
 stayed direct. The probe did not sign in or submit through Elk.
 
+### M10-05 Elk login and home
+
+The [browser drill](administration.md#elk-browser-drill) ran unmodified
+Elk v1.0.1 (`ace6a4c`, masto.js 7.10.0, Node 24) at `https://elk.test`
+against Fedis 0.3.5 (`7b7d344`, PostgreSQL 19) at `https://one.test`.
+Playwright 1.66.1 drove Chromium 159.0.8154.112 with a virtual passkey.
+
+Elk registered once (200). Its request without S256 returned 400
+`invalid_request` until the operator enrolled that cached ID. Denying
+consent returned `access_denied` and left no code or user token. Elk's
+callback displayed a 422 for the missing code. A fresh login with the
+same ID and approval for `@alex` reached the real Elk callback, redirected
+to sign-in completion and verified Alex's account ID.
+
+Elk sometimes fetched the initial page twice during startup. The browser
+could read the first page's `Link` and Elk requested its next URL. The two
+consecutive pages contained 30 and 15 posts. All 45 seeded IDs and the
+rendered cards appeared in descending order without gaps or duplicates.
+Push subscription and followed tags returned 404 without blocking home.
+Publishing and streaming remain unverified in this drill.
+
 ### Android profile editing baseline
 
 [Mastodon for Android v2.13.8](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/api/requests/accounts/UpdateAccountCredentials.java#L27-L87)
