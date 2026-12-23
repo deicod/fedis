@@ -908,6 +908,7 @@ def choose(world, page, other):
     you = page.get_by_role("navigation").get_by_role("button")
     theirs = other.get_by_role("navigation").get_by_role("button")
     at(page, "/home", "Choose a profile")
+    at(other, "/search", "Choose a profile")
     inspect(page)
     page.reload()
     at(page, "/home", "Choose a profile")
@@ -985,8 +986,11 @@ def rehearse(world, browser):
     assert readable(world, page) == public
 
     alex, sam = world.people["alex"], world.people["sam"]
-    code = stumble(page, alex)
+    # A tab of the visitor learns of the sign-in by itself.
     other = context.new_page()
+    other.goto(FEDIS + "/search")
+    at(other, "/search", "Sign in")
+    code = stumble(page, alex)
     choose(world, page, other)
     choice = act(page)
     assert "access_token" not in choice and len(choice["profiles"]) == 2

@@ -6,13 +6,22 @@ import { notices } from "./notices.svelte.ts";
 
 const KEY = "fedis-profile";
 let browser: Map<string, string>;
+/** What the browser tells the other tabs. It skips a value that stays. */
+let events: StorageEvent[];
 let assign: ReturnType<typeof vi.fn>;
 let reload: ReturnType<typeof vi.fn>;
 
-const storage = (stored: Map<string, string>) => ({
+const changed = (newValue: string | null, key = KEY) =>
+  ({ key, newValue }) as StorageEvent;
+const storage = (stored: Map<string, string>, told: StorageEvent[] = []) => ({
   getItem: (key: string) => stored.get(key) ?? null,
-  setItem: (key: string, value: string) => stored.set(key, value),
-  removeItem: (key: string) => stored.delete(key),
+  setItem: (key: string, value: string) => {
+    if (stored.get(key) !== value) told.push(changed(value, key));
+    stored.set(key, value);
+  },
+  removeItem: (key: string) => {
+    if (stored.delete(key)) told.push(changed(null, key));
+  },
 });
 
 /** Continue in another tab. All share what the browser stores. */
@@ -23,9 +32,10 @@ function useTab(stored = new Map<string, string>()): Map<string, string> {
 
 beforeEach(() => {
   browser = new Map();
+  events = [];
   assign = vi.fn();
   reload = vi.fn();
-  vi.stubGlobal("localStorage", storage(browser));
+  vi.stubGlobal("localStorage", storage(browser, events));
   vi.stubGlobal("location", { assign, reload });
   useTab();
   notices.close();
@@ -47,8 +57,6 @@ const twoProfiles = () =>
       ? opened("bearer", membership)
       : empty(404);
   });
-const changed = (newValue: string | null, key = KEY) =>
-  ({ key, newValue }) as StorageEvent;
 const shown = (persisted: boolean) => ({ persisted }) as PageTransitionEvent;
 
 test("the choice of a profile lasts and each tab keeps its own", async () => {
@@ -88,7 +96,9 @@ test("a profile out of reach leads back to the choice", async () => {
   await enter(api);
   expect(api.session!.acting).toBeUndefined();
   expect(asked(calls)).toEqual(["9", undefined]);
-  expect(browser).toHaveLength(0);
+  expect(browser.get(KEY)).toBe("undecided");
+  await enter(api);
+  expect(asked(calls)).toEqual(["9", undefined, undefined]);
 
   const [profile] = api.session!.profiles;
   await act(api, { ...profile!, membership: "9" });
@@ -167,6 +177,35 @@ test("a visitor's tab joins a sign-in but no tab follows a profile", async () =>
   follow(visitor, changed(null));
   expect(visitor.session!.acting!.membership).toBe("3");
   expect(calls).toHaveLength(1);
+});
+
+test("every sign-in reaches the tabs of visitors", async () => {
+  for (const [stored, membership] of [
+    ["", undefined],
+    ["undecided", undefined],
+    ["1", "1"],
+  ] as const) {
+    browser.set(KEY, stored);
+    useTab();
+    const visitor = new Connection();
+    serve(() => empty(204));
+    await enter(visitor);
+    twoProfiles();
+    events.length = 0;
+    await enter(new Connection(), true);
+    expect(events.length).toBeGreaterThan(0);
+
+    useTab();
+    const told = events.splice(0);
+    told.forEach((event) => follow(visitor, event));
+    await vi.waitFor(() => expect(visitor.session).toBeDefined());
+    expect(visitor.session!.acting?.membership).toBe(membership);
+    // They do not answer each other.
+    expect(events).toHaveLength(0);
+    // The page of a past visit still matches.
+    comeBack(visitor, shown(true));
+    expect(reload).not.toHaveBeenCalled();
+  }
 });
 
 test("a browser without storage asks in each tab", async () => {

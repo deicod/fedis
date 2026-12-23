@@ -137,7 +137,7 @@
   /** The page behind the sign-in takes the place of this one. */
   async function stay(options: { signal: AbortSignal }) {
     await signIn.remember(options);
-    await enter(api);
+    await enter(api, true);
   }
 
   const submit = {

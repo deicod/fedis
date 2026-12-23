@@ -11,19 +11,29 @@ import { notices } from "./notices.svelte.ts";
  * An empty value means that somebody signed this browser out.
  */
 const KEY = "fedis-profile";
+/** Signed in, but the choice among several profiles is still open */
+const UNDECIDED = "undecided";
 
 /** The profile this tab probably opens with */
-export const last = (): string | undefined =>
-  read("sessionStorage") || read("localStorage") || undefined;
+export function last(): string | undefined {
+  const membership = read("sessionStorage") || read("localStorage");
+  return membership && membership !== UNDECIDED ? membership : undefined;
+}
 
-/** Open with the profile last used. Without one, people with several choose. */
-export async function enter(api: Connection): Promise<void> {
+/**
+ * Open with the profile last used. Without one, people with several choose.
+ * Announce a new sign-in to the other tabs.
+ */
+export async function enter(api: Connection, announce = false): Promise<void> {
   const membership = last();
   const session = await api.open(membership).catch((error: unknown) => {
     if (membership && isFailure(error, "missing")) return api.open();
     throw error;
   });
-  if (session) keep(session.acting?.membership);
+  if (!session) return;
+  // Other tabs hear nothing of a value that stays the same.
+  if (announce) write("localStorage", undefined);
+  keep(session.acting?.membership ?? UNDECIDED);
 }
 
 export async function act(
@@ -73,9 +83,10 @@ export function comeBack(api: Connection, event: PageTransitionEvent): void {
   location.reload();
 }
 
-function keep(membership: string | undefined): void {
-  write("sessionStorage", membership || undefined);
-  write("localStorage", membership);
+function keep(value: string): void {
+  const chosen = value !== "" && value !== UNDECIDED;
+  write("sessionStorage", chosen ? value : undefined);
+  write("localStorage", value);
 }
 
 type Storages = "localStorage" | "sessionStorage";
