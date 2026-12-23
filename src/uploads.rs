@@ -36,8 +36,8 @@ const LARGE: Status = Status::PAYLOAD_TOO_LARGE;
 
 #[derive(Clone)]
 pub(super) struct Service {
-    store: Option<Arc<Store>>,
-    slots: Arc<Semaphore>,
+    pub(super) store: Option<Arc<Store>>,
+    pub(super) slots: Arc<Semaphore>,
 }
 
 pub(crate) fn configured_store() -> io::Result<Option<Arc<Store>>> {
@@ -239,7 +239,7 @@ fn database_error(e: sqlx::Error) -> Status {
     }
 }
 
-async fn connection(
+pub(super) async fn connection(
     instance: &Instance,
 ) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>, Status> {
     let mut conn = instance.pool.acquire().await.map_err(database_error)?;

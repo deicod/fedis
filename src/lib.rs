@@ -307,6 +307,8 @@ async fn serve_configured(
     #[cfg(not(unix))]
     let limit = statuses::ComposerLimits::new(false);
     #[cfg(unix)]
+    let uploads = uploads::Service::new(store);
+    #[cfg(unix)]
     let app = app
         .route(
             "/api/v1/media/{id}",
@@ -321,7 +323,10 @@ async fn serve_configured(
             "/media/{id}/{version}/{variant}",
             get(uploads::files::serve).layer(axum::Extension(_verifier.clone())),
         )
-        .layer(axum::Extension(uploads::Service::new(store)));
+        .layer(axum::Extension(uploads.clone()));
+    let update = axum::routing::patch(verification::update);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let update = update.layer(axum::Extension(uploads));
     let app = app
         .route(
             "/api/v1/polls/{id}",
@@ -571,11 +576,7 @@ async fn serve_configured(
             "/api/v1/accounts/verify_credentials",
             get(verification::account).head(reject).fallback(reject),
         )
-        .route(
-            "/api/v1/accounts/update_credentials",
-            axum::routing::patch(verification::update)
-                .layer(axum::extract::DefaultBodyLimit::max(32 * 1024)),
-        )
+        .route("/api/v1/accounts/update_credentials", update)
         .route(
             "/api/v1/announcements",
             get(verification::announcements)

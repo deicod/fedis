@@ -9184,3 +9184,207 @@ async fn android_profile_settings() -> Result<(), sqlx::Error> {
     assert_eq!(read(3), other);
     Ok(())
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn android_profile_images() -> Result<(), sqlx::Error> {
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+    use serde_json::Value;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn png(color: u8, size: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = PngEncoder::new(&mut bytes);
+        encoder
+            .set_exif_metadata(b"private-location".to_vec())
+            .unwrap();
+        encoder
+            .write_image(
+                &vec![color; 3 * size as usize * size as usize],
+                size,
+                size,
+                ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        bytes
+    }
+    fn patch(key: u8, name: &str, images: &[(&str, &[u8])], status: u16) -> Value {
+        let fields = [("display_name", name)];
+        let mut body = profile_form(if name.is_empty() { &[] } else { &fields })
+            .trim_end_matches("--android--\r\n")
+            .as_bytes()
+            .to_vec();
+        for (slot, file) in images {
+            write!(body,"--android\r\nContent-Disposition: form-data; name=\"{slot}\"; filename=\"photo.png\"\r\nContent-Type: image/png\r\nContent-Length: {}\r\n\r\n",file.len()).unwrap();
+            body.extend_from_slice(file);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"--android--\r\n");
+        let mut socket = TcpStream::connect(HTTP).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        write!(socket,"PATCH /api/v1/accounts/update_credentials HTTP/1.1\r\nHost: one.test\r\nAuthorization: Bearer {key:064x}\r\nContent-Type: multipart/form-data; boundary=android\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
+        socket.write_all(&body).unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        let result: Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        if status != 200 {
+            assert!(result["error"].is_string());
+        }
+        result
+    }
+    fn fetch(url: &Value, color: Option<u8>) {
+        let path = url
+            .as_str()
+            .unwrap()
+            .strip_prefix("https://one.test")
+            .unwrap();
+        let mut socket = TcpStream::connect(HTTP).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(
+            socket,
+            "GET {path} HTTP/1.1\r\nHost: one.test\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).unwrap();
+        let Some(color) = color else {
+            assert!(response.starts_with(b"HTTP/1.1 404"));
+            return;
+        };
+        let end = memchr::memmem::find(&response, b"\r\n\r\n").unwrap();
+        let headers = std::str::from_utf8(&response[..end]).unwrap();
+        assert!(
+            headers.starts_with("HTTP/1.1 200") && headers.contains("content-type: image/png"),
+            "{headers}"
+        );
+        let bytes = &response[end + 4..];
+        assert!(!bytes.windows(4).any(|w| w == b"eXIf"));
+        let pixels = image::load_from_memory(bytes).unwrap().to_rgb8();
+        assert_eq!(pixels.dimensions(), (3, 3));
+        assert_eq!(pixels.into_raw(), vec![color; 27]);
+    }
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, server, mut admin, [alice, _, _]) = local_accounts().await;
+    grant(&mut admin, alice, 1, "write").await;
+    grant(&mut admin, alice, 2, "read").await;
+    grant(&mut admin, alice, 3, "write:accounts").await;
+    grant(&mut admin, alice, 4, "write:media").await;
+    let read = || feed("/api/v1/accounts/verify_credentials", 2, 200).1;
+    let public = || feed(&format!("/api/v1/accounts/{alice}"), 0, 200).1;
+    let initial = read();
+    let a = png(10, 3);
+    let b = png(20, 3);
+    patch(1, "missing", &[("avatar", &a)], 503);
+    assert_eq!(read(), initial);
+    drop(server);
+    let root = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let start = || {
+        wait_for_server(configured(
+            &cluster.address(5432),
+            "one.test",
+            "serve",
+            &[("FEDIS_MEDIA_ROOT", root.path().to_str().unwrap())],
+        ))
+    };
+    let server = start();
+    for key in [3, 4] {
+        patch(key, "denied", &[("avatar", &a)], 403);
+    }
+    sqlx::query("UPDATE fedis.user_tokens SET scopes=ARRAY['write:accounts','write:media'] WHERE scopes=ARRAY['write:accounts']")
+        .execute(&mut admin).await?;
+    let first = patch(3, "Alice", &[("avatar", &a), ("header", &b)], 200);
+    assert_eq!(first, read());
+    fetch(&first["avatar"], Some(10));
+    fetch(&first["header"], Some(20));
+    let second = patch(1, "", &[("avatar", &b)], 200);
+    assert_eq!(second["display_name"], "Alice");
+    assert_eq!(second["header"], first["header"]);
+    let last = patch(1, "B", &[("header", &a)], 200);
+    assert_eq!(last["avatar"], second["avatar"]);
+    drop(server);
+    sqlx::query("UPDATE fedis.media SET created_at=now()-interval '2 days'")
+        .execute(&mut admin)
+        .await?;
+    let _server = start();
+    assert_eq!(read(), last);
+    let card = public();
+    let lookup = feed("/api/v1/accounts/lookup?acct=alice", 0, 200).1;
+    sqlx::query(
+        "SELECT fedis.publish(token_digest,NULL,'body','',false,NULL,'public','{}')
+        FROM fedis.user_tokens WHERE scopes=ARRAY['write']",
+    )
+    .execute(&mut admin)
+    .await?;
+    let timeline = feed("/api/v1/timelines/public", 0, 200).1;
+    let author = &timeline[0]["account"];
+    assert_eq!(author["id"], last["id"]);
+    for (slot, color) in [("avatar", 20), ("header", 10)] {
+        assert_eq!(author[slot], last[slot]);
+        assert_eq!(author[format!("{slot}_static")], last[slot]);
+        assert_eq!(lookup[slot], last[slot]);
+        assert_eq!(card[slot], last[slot]);
+        assert_eq!(last[format!("{slot}_static")], last[slot]);
+        fetch(&first[slot], None);
+        fetch(&last[slot], Some(color));
+    }
+    let store = fedis::media::Store::open(root.path()).unwrap();
+    let deadline = Instant::now() + LIMIT;
+    while root.path().read_dir().unwrap().count() != 2 {
+        assert!(Instant::now() < deadline);
+        sleep(Duration::from_millis(10));
+    }
+    patch(1, "bad", &[("avatar", &a), ("header", b"broken")], 422);
+    patch(1, "duplicate", &[("avatar", &a), ("avatar", &b)], 400);
+    patch(1, "large", &[("header", &vec![0; 8388609])], 413);
+    assert_eq!(read(), last);
+    assert_eq!(root.path().read_dir().unwrap().count(), 2);
+    assert_eq!(store.usage().unwrap().staging, 0);
+
+    let one = std::thread::spawn(|| patch(1, "one", &[("avatar", &png(30, 3))], 200));
+    let two = patch(1, "two", &[("avatar", &png(40, 3))], 200);
+    let one = one.join().unwrap();
+    let winner = read();
+    let (loser, color) = if winner == one {
+        (two, 30)
+    } else {
+        assert_eq!(winner, two);
+        (one, 40)
+    };
+    fetch(&loser["avatar"], None);
+    fetch(&winner["avatar"], Some(color));
+    let before = public();
+    // Observe the committed reservation while the isolated decoder is busy.
+    let large = png(50, 1500);
+    let pending = std::thread::spawn(move || patch(1, "race", &[("header", &large)], 401));
+    let deadline = Instant::now() + LIMIT;
+    while !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM fedis.media_reservations)")
+        .fetch_one(&mut admin)
+        .await?
+    {
+        assert!(Instant::now() < deadline);
+        sleep(Duration::from_millis(2));
+    }
+    sqlx::query("INSERT INTO fedis.membership_permissions SELECT id,'upload_media',false FROM fedis.account_memberships WHERE account_id=$1").bind(alice).execute(&mut admin).await?;
+    pending.join().unwrap();
+    grant(&mut admin, alice, 5, "write").await;
+    patch(5, "", &[("header", &a)], 403);
+    sqlx::query("UPDATE fedis.membership_permissions SET permission='edit_profile' WHERE permission='upload_media'")
+        .execute(&mut admin).await?;
+    grant(&mut admin, alice, 6, "write").await;
+    patch(6, "", &[("header", &a)], 403);
+    assert_eq!(public(), before);
+    assert_eq!(root.path().read_dir().unwrap().count(), 4);
+    fetch(&winner["header"], Some(10));
+    Ok(())
+}
