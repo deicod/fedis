@@ -168,8 +168,11 @@ Remaining differences against the v5.0.4 serializers keep C01 partial.
   `message` and `min_age`. [`configuration.urls.streaming`](streaming.md#server-sent-events-in-m6-12)
   is present. Configured upload storage also enables
   [`configuration.media_attachments`](media.md#audio-processing).
-  Fedis omits other URLs, `vapid`, `accounts`,
-  `statuses`, `polls`, `translation`, `timelines_access`,
+  [Composer limits](#m10-03-composer-limits) include statuses and polls.
+  Fedis omits `statuses.characters_reserved_per_url` because short URLs
+  keep their actual length. Poll expiry ranges from one second to 30 days
+  versus Mastodon's five minutes to one month. Fedis also omits other
+  URLs, `vapid`, `accounts`, `translation`, `timelines_access`,
   `limited_federation` and `collections`.
 - [OAuth](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/oauth_metadata_serializer.rb)
   lacks `service_documentation` in Fedis. The [advertised subset](authentication.md#authorization-server-discovery)
@@ -240,6 +243,29 @@ On `elk.test`, Elk's `mastoLogin` with masto.js 7.10.0 verified the
 account. The probe stubbed Nuxt state and storage. Full navigation through
 Elk remains for M10-05. The Android request replay in `tests/admin.py`
 also passed, including JSON revocation.
+
+### M10-03 composer limits
+
+Run `cargo test --locked --test serve composer_limits -- --ignored` with
+Docker and port 8080 free. On PostgreSQL 19, both User-Agent variants
+returned the same limits with each storage configuration. The test
+compares [text and URL boundaries](posts.md#edits-media-and-polls),
+polls and [attachment limits](media.md#audio-processing) with HTTP results.
+
+In Chromium at `https://elk.test`, a probe replayed both instance responses
+at `https://one.test` through masto.js 7.10.0's `v2.instance.fetch()`.
+It ran the Elk v1.0.1 counter and publish checks with plain text and
+stubbed editor and Vue state. The counter accepted 500 fox emoji and
+476 letters followed by a space and a long HTTPS URL. It flagged 501
+letters. Four choices with a 100-character first option passed and
+101 characters disabled publishing.
+
+Elk uses `string-length` for text, discounts remote mentions and adds the
+warning to the same budget. Its option check uses UTF-16 code units.
+These can differ from Fedis for combined characters, mentions, warnings
+and emoji. Its upload picker falls back to four for a zero limit and
+expects media metadata. This probe did not exercise the picker or publish
+from Elk.
 
 ### Android profile editing baseline
 

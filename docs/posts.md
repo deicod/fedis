@@ -348,7 +348,16 @@ and a poll. Allow one poll per post and one ballot per voting account per
 poll. Validate the selected choices against the mode and expiry. Changing
 options or single/multiple choice mode [resets votes](https://docs.joinmastodon.org/methods/statuses/#edit).
 
-For local media, send up to four distinct string IDs in JSON `media_ids`
+Instance discovery reports a 500-character limit for local status text
+on creation and edit. Count Unicode scalar values, including whitespace
+and combining marks. A whitespace-delimited token starting with lowercase
+`http://`, `https://` or `xmpp:` counts as at most 23 scalars, including
+any trailing punctuation. Mentions count in full. A warning has its own
+500-scalar limit without link discounts. Poll choices also count scalars
+literally. The 16 KiB request cap applies separately to the entire encoded
+body, even when a long URL fits the character budget.
+
+With upload storage, send up to four distinct string IDs in JSON `media_ids`
 with nonempty status text. Creation also accepts repeated `media_ids[]`
 form fields. Images and `gifv` can mix. Audio and video each stand alone.
 Supply optional JSON `media_attributes` entries for listed IDs, for example

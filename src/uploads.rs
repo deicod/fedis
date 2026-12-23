@@ -52,13 +52,6 @@ pub(crate) fn configured_store() -> io::Result<Option<Arc<Store>>> {
         .transpose()
 }
 impl Service {
-    pub fn configuration(&self, mut config: serde_json::Value) -> serde_json::Value {
-        if self.store.is_some() {
-            config["media_attachments"] = crate::media::limits();
-        }
-        config
-    }
-
     pub fn new(store: Option<Arc<Store>>) -> Self {
         Self {
             store,

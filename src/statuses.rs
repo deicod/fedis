@@ -21,6 +21,64 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
 
+const MAX_CHARACTERS: usize = 500;
+const URL_LENGTH: usize = 23;
+
+#[derive(Clone, Copy)]
+pub(super) struct ComposerLimits {
+    max_media_attachments: usize,
+}
+
+impl ComposerLimits {
+    pub(super) fn new(uploads: bool) -> Self {
+        Self {
+            max_media_attachments: if uploads { 4 } else { 0 },
+        }
+    }
+
+    pub(super) fn configuration(self, domain: &str) -> Value {
+        let config = json!({
+            "urls": {"streaming": format!("wss://{domain}")},
+            "statuses": {
+                "max_characters": MAX_CHARACTERS,
+                "max_media_attachments": self.max_media_attachments,
+            },
+            "polls": {
+                "max_options": polls::MAX_OPTIONS,
+                "max_characters_per_option": polls::MAX_OPTION_CHARS,
+                "min_expiration": polls::MIN_EXPIRATION,
+                "max_expiration": polls::MAX_EXPIRATION,
+            },
+        });
+        #[cfg(unix)]
+        if self.max_media_attachments > 0 {
+            let mut config = config;
+            config["media_attachments"] = crate::media::limits();
+            return config;
+        }
+        config
+    }
+}
+
+fn valid_status(text: &str) -> bool {
+    if text.trim().is_empty() || text.contains('\0') {
+        return false;
+    }
+    // Count each whitespace separator, including repeated spaces and newlines.
+    let length: usize = text
+        .split_inclusive(char::is_whitespace)
+        .map(|part| {
+            let word = part.trim_end();
+            let count = word.chars().count();
+            let link = ["https://", "http://", "xmpp:"]
+                .iter()
+                .any(|prefix| word.starts_with(prefix));
+            usize::from(word.len() != part.len()) + if link { count.min(URL_LENGTH) } else { count }
+        })
+        .sum();
+    length <= MAX_CHARACTERS
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
@@ -51,6 +109,7 @@ struct Attribute {
 }
 
 fn attachments(
+    limit: ComposerLimits,
     ids: Option<Vec<String>>,
     attributes: Vec<Attribute>,
     poll: bool,
@@ -58,7 +117,7 @@ fn attachments(
     let Some(ids) = ids else {
         return attributes.is_empty().then_some(None);
     };
-    if ids.len() > 4 || (!ids.is_empty() && poll) {
+    if ids.len() > limit.max_media_attachments || (!ids.is_empty() && poll) {
         return None;
     }
     let mut items = Vec::new();
@@ -101,7 +160,7 @@ pub(crate) fn valid_language(tag: &str) -> bool {
         })
 }
 
-fn parse(media: &str, body: &[u8]) -> Option<Publication> {
+fn parse(limit: ComposerLimits, media: &str, body: &[u8]) -> Option<Publication> {
     let input: Input = if media.eq_ignore_ascii_case("application/json") {
         if body.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
             return None;
@@ -134,8 +193,8 @@ fn parse(media: &str, body: &[u8]) -> Option<Publication> {
     } else {
         return None;
     };
-    if input.status.trim().is_empty()
-        || input.status.contains('\0')
+    if !valid_status(&input.status)
+        || input.spoiler_text.chars().count() > MAX_CHARACTERS
         || input.spoiler_text.contains('\0')
         || input.recipient_ids.len() > 64
     {
@@ -165,6 +224,7 @@ fn parse(media: &str, body: &[u8]) -> Option<Publication> {
     };
     Some(Publication {
         attachments: attachments(
+            limit,
             input.media_ids,
             input.media_attributes,
             input.poll.is_some(),
@@ -203,6 +263,7 @@ pub(super) fn error(status: StatusCode) -> Response {
 }
 
 pub(super) async fn create(
+    axum::Extension(limit): axum::Extension<ComposerLimits>,
     State(instance): State<Instance>,
     headers: HeaderMap,
     body: Bytes,
@@ -227,7 +288,7 @@ pub(super) async fn create(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split(';').next())
         .ok_or_else(invalid)?;
-    let post = parse(media.trim(), &body).ok_or_else(invalid)?;
+    let post = parse(limit, media.trim(), &body).ok_or_else(invalid)?;
     crate::abuse::Attempt::post(&post.source, post.recipients.len())
         .local(&instance, &profile.digest)
         .await?;
@@ -332,16 +393,17 @@ fn edit_text(headers: &HeaderMap, body: &[u8]) -> Option<Edit> {
     } else {
         return None;
     };
-    (!edit.status.trim().is_empty() && !edit.status.contains('\0')).then_some(edit)
+    valid_status(&edit.status).then_some(edit)
 }
 
 pub(super) async fn edit(
+    axum::Extension(limit): axum::Extension<ComposerLimits>,
     State(instance): State<Instance>,
     axum::extract::Path(raw): axum::extract::Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
-    mutate(instance, raw, headers, Some(body)).await
+    mutate(instance, raw, headers, Some((limit, body))).await
 }
 
 pub(super) async fn delete(
@@ -356,19 +418,24 @@ async fn mutate(
     instance: Instance,
     raw: String,
     headers: HeaderMap,
-    edit: Option<Bytes>,
+    edit: Option<(ComposerLimits, Bytes)>,
 ) -> Result<Response, Response> {
     let profile =
         verification::profile(&instance, headers.clone(), &["write", "write:statuses"]).await?;
     let id = status_id(&raw).ok_or_else(|| error(StatusCode::NOT_FOUND))?;
-    let query = if let Some(body) = edit {
+    let query = if let Some((limit, body)) = edit {
         let edit =
             edit_text(&headers, &body).ok_or_else(|| error(StatusCode::UNPROCESSABLE_ENTITY))?;
         crate::abuse::Attempt::post(&edit.status, 0)
             .local(&instance, &profile.digest)
             .await?;
-        let files = attachments(edit.media_ids, edit.media_attributes, edit.poll.is_some())
-            .ok_or_else(|| error(StatusCode::UNPROCESSABLE_ENTITY))?;
+        let files = attachments(
+            limit,
+            edit.media_ids,
+            edit.media_attributes,
+            edit.poll.is_some(),
+        )
+        .ok_or_else(|| error(StatusCode::UNPROCESSABLE_ENTITY))?;
         sqlx::query_scalar::<_, Option<String>>(
             "SELECT fedis.edit_status($1,$2,$3,$4::text::jsonb,$5::text::jsonb)",
         )
@@ -1046,6 +1113,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn count_scalars_and_whitespace() {
+        let text = "e\u{301}".repeat(249);
+        assert!(valid_status(&format!("{text} \n")));
+        assert!(!valid_status(&format!("{text} \n ")));
+        let warning = |n| {
+            let body = json!({"status":"x","visibility":"public","spoiler_text":"🦊".repeat(n)});
+            parse(
+                ComposerLimits::new(false),
+                "application/json",
+                body.to_string().as_bytes(),
+            )
+        };
+        assert!(warning(500).is_some());
+        assert!(warning(501).is_none());
+    }
+
+    #[test]
     fn bounded_poll_options() {
         for poll in [
             r#"{"options":["a"],"expires_in":30}"#,
@@ -1056,7 +1140,14 @@ mod tests {
             r#"{"options":["a","b"],"expires_in":2592001}"#,
         ] {
             let input = format!(r#"{{"status":"x","visibility":"public","poll":{poll}}}"#);
-            assert!(parse("application/json", input.as_bytes()).is_none());
+            assert!(
+                parse(
+                    ComposerLimits::new(false),
+                    "application/json",
+                    input.as_bytes()
+                )
+                .is_none()
+            );
         }
     }
 
@@ -1070,9 +1161,16 @@ mod tests {
             r#"{"status":"x","visibility":"unlisted","poll":{}}"#,
             r#"{"status":"x","visibility":"private","recipient_ids":["1","1"]}"#,
         ] {
-            assert!(parse("application/json", body.as_bytes()).is_none());
+            assert!(
+                parse(
+                    ComposerLimits::new(false),
+                    "application/json",
+                    body.as_bytes()
+                )
+                .is_none()
+            );
         }
-        let post = parse("application/x-www-form-urlencoded",
+        let post = parse(ComposerLimits::new(false), "application/x-www-form-urlencoded",
             b"status=+x+&visibility=direct&recipient_ids[]=12&language=en-US&sensitive=true&spoiler_text=warn").unwrap();
         assert_eq!(post.source, " x ");
         assert_eq!(post.recipients, [12]);

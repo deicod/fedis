@@ -154,7 +154,11 @@ Without one, omit small dimensions and return a null preview URL.
 With upload storage configured, instance discovery publishes
 `configuration.media_attachments` including the shared upload byte cap,
 image pixel and axis limits, supported MIME types and the Fedis extension
-`audio_duration_limit` in seconds.
+`audio_duration_limit` in seconds. With a store,
+`configuration.statuses.max_media_attachments` is four. Without one it
+is zero, discovery omits `media_attachments` under `configuration`, and
+creation and edits reject nonempty media ID lists. Omitting the list on
+edit still preserves previously attached files.
 
 ### Video and animation processing
 

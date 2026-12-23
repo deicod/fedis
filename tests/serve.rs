@@ -119,7 +119,12 @@ fn probe_instance_response(path: &str, status: u16, uploads: bool) -> String {
                 "description": "",
                 "version": env!("CARGO_PKG_VERSION"),
                 "registrations": {"enabled": false, "oauth": false},
-                "configuration": {"urls": {"streaming":"wss://one.test"}},
+                "configuration": {
+                    "urls": {"streaming":"wss://one.test"},
+                    "statuses": {"max_characters":500,"max_media_attachments": if uploads {4} else {0}},
+                    "polls": {"max_options":4,"max_characters_per_option":100,
+                              "min_expiration":1,"max_expiration":2592000}
+                },
                 "api_versions": {}
             }),
             503 => serde_json::json!({"error": "Service unavailable"}),
@@ -937,22 +942,7 @@ async fn authorization_tabs() {
         .unwrap();
     let server = serving(&cluster.address(5432), "one.test");
     let data = metadata();
-    for (agent, expected) in [
-        ("MastodonAndroid/2.13.8", serde_json::json!({"mastodon":3})),
-        ("OtherMastodonAndroid/1", serde_json::json!({})),
-    ] {
-        let mut socket = TcpStream::connect(HTTP).unwrap();
-        socket.set_read_timeout(Some(LIMIT)).unwrap();
-        write!(socket, "GET /api/v2/instance HTTP/1.1\r\nHost: one.test\r\nUser-Agent: {agent}\r\nConnection: close\r\n\r\n").unwrap();
-        let mut response = String::new();
-        socket.read_to_string(&mut response).unwrap();
-        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
-        assert!(headers.contains("vary: User-Agent"));
-        assert!(headers.contains("cache-control: no-store"));
-        let instance: serde_json::Value = serde_json::from_str(body).unwrap();
-        assert_eq!(instance["api_versions"], expected);
-        assert!(instance["description"].is_string());
-    }
+    check_discovery(false);
     // Route the configured HTTPS origin to our isolated loopback listener.
     let path = |key: &str| {
         data[key]
@@ -1703,6 +1693,136 @@ async fn defer_home(admin: &mut sqlx::PgConnection) {
     .execute(admin)
     .await
     .unwrap();
+}
+
+fn check_discovery(uploads: bool) -> serde_json::Value {
+    let response = probe_instance_response("/api/v2/instance", 200, uploads);
+    let instance: serde_json::Value =
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let configuration = instance["configuration"].clone();
+    for (agent, expected) in [
+        ("MastodonAndroid/2.13.8", serde_json::json!({"mastodon":3})),
+        ("OtherMastodonAndroid/1", serde_json::json!({})),
+    ] {
+        let mut socket = TcpStream::connect(HTTP).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(socket, "GET /api/v2/instance HTTP/1.1\r\nHost: one.test\r\nUser-Agent: {agent}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("vary: User-Agent"));
+        assert!(headers.contains("cache-control: no-store"));
+        let instance: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(instance["api_versions"], expected);
+        assert_eq!(instance["configuration"], configuration);
+    }
+    configuration
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn composer_limits() {
+    use serde_json::json;
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, server, mut admin, [alice, _, _]) = local_accounts().await;
+    grant(&mut admin, alice, 1, "write").await;
+    let limits = check_discovery(false);
+    let submit = |body: serde_json::Value, code: u16| {
+        let response = post_with_headers(
+            "/api/v1/statuses",
+            "application/json",
+            &body.to_string(),
+            &format!("Authorization: Bearer {:064x}\r\n", 1),
+        );
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {code} ")),
+            "{response}"
+        );
+        response
+    };
+    let max = limits["statuses"]["max_characters"].as_u64().unwrap() as usize;
+    let text = "🦊".repeat(max);
+    let response = submit(json!({"visibility":"public","status":text}), 200);
+    let status: serde_json::Value =
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let id = status["id"].as_str().unwrap();
+    submit(
+        json!({"visibility":"public","status":format!("{text}é")}),
+        422,
+    );
+    status_http::mutate("PUT", id, 1, &format!("status={}", "é".repeat(max)), &[200]);
+    status_http::mutate("PUT", id, 1, &format!("status={text}x"), &[422]);
+    let url = |n| format!("{} https://one.test/{}", "a".repeat(n), "b".repeat(80));
+    submit(json!({"visibility":"public","status":url(max-24)}), 200);
+    submit(json!({"visibility":"public","status":url(max-23)}), 422);
+    submit(
+        json!({"visibility":"public","status":format!("https://one.test/{}", "b".repeat(16384))}),
+        413,
+    );
+    let polls = &limits["polls"];
+    let min = polls["min_expiration"].as_u64().unwrap();
+    let max = polls["max_expiration"].as_u64().unwrap();
+    let chars = polls["max_characters_per_option"].as_u64().unwrap() as usize;
+    let mut options = vec!["é".repeat(chars), "b".into(), "c".into(), "d".into()];
+    let poll = |options: &[String], expiry, code| {
+        submit(
+            json!({"visibility":"public","status":"pick","poll":{"options":options,"expires_in":expiry}}),
+            code,
+        );
+    };
+    poll(&options, min, 200);
+    poll(&options, max, 200);
+    poll(&options, min - 1, 422);
+    poll(&options, max + 1, 422);
+    options.push("e".into());
+    poll(&options, max, 422);
+    options.pop();
+    options[0].push('é');
+    poll(&options, max, 422);
+
+    sqlx::query(
+        "INSERT INTO fedis.media(account_id,uploader,kind,state)
+        SELECT account_id,id,'image','ready' FROM fedis.account_memberships
+        CROSS JOIN generate_series(1,5) WHERE account_id=$1",
+    )
+    .bind(alice)
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let media = |ids: &[&str], code| {
+        submit(
+            json!({"visibility":"public","status":"images","media_ids":ids}),
+            code,
+        );
+    };
+    media(&["1"], 422);
+    status_http::mutate(
+        "PUT",
+        id,
+        1,
+        r#"{"status":"images","media_ids":["1"]}"#,
+        &[422],
+    );
+    drop(server);
+    let (_root, _server) = serve_with_store(&cluster);
+    check_discovery(true);
+    media(&["1", "2", "3", "4", "5"], 422);
+    media(&["1", "2", "3", "4"], 200);
+}
+
+fn serve_with_store(cluster: &Cluster) -> (tempfile::TempDir, Server) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let server = wait_for_server(configured(
+        &cluster.address(5432),
+        "one.test",
+        "serve",
+        &[("FEDIS_MEDIA_ROOT", root.path().to_str().unwrap())],
+    ));
+    (root, server)
 }
 
 #[tokio::test]
@@ -5359,7 +5479,9 @@ async fn manage_drafts() {
 async fn post_media_revisions() {
     use status_http::{mutate, read};
     let _port = HTTP_PORT.lock().await;
-    let (_cluster, _server, mut admin, [alice, bob, _]) = local_accounts().await;
+    let (cluster, server, mut admin, [alice, bob, _]) = local_accounts().await;
+    drop(server);
+    let (_root, _server) = serve_with_store(&cluster);
     grant(&mut admin, alice, 1, "write").await;
     grant(&mut admin, bob, 2, "write").await;
     sqlx::query("UPDATE fedis.user_tokens SET scopes=ARRAY['read','write']")
@@ -7012,7 +7134,9 @@ async fn notification_clients() -> Result<(), sqlx::Error> {
 async fn local_reports() -> Result<(), sqlx::Error> {
     use status_http::{mutate, read, send};
     let _port = HTTP_PORT.lock().await;
-    let (_cluster, _server, mut db, [alice, bob, carol]) = local_accounts().await;
+    let (cluster, server, mut db, [alice, bob, carol]) = local_accounts().await;
+    drop(server);
+    let (_root, _server) = serve_with_store(&cluster);
     defer_home(&mut db).await;
     grant(&mut db, alice, 1, "write").await;
     grant(&mut db, bob, 2, "write:reports").await;
@@ -7391,7 +7515,9 @@ async fn forward_reports() -> Result<(), sqlx::Error> {
 async fn account_restrictions() -> Result<(), sqlx::Error> {
     use status_http::{read, send};
     let _port = HTTP_PORT.lock().await;
-    let (_cluster, _server, mut db, [alice, bob, carol]) = local_accounts().await;
+    let (cluster, server, mut db, [alice, bob, carol]) = local_accounts().await;
+    drop(server);
+    let (_root, _server) = serve_with_store(&cluster);
     defer_home(&mut db).await;
     grant(&mut db, alice, 1, "write").await;
     grant(&mut db, bob, 2, "write").await;
@@ -7694,7 +7820,9 @@ async fn suspend_profile() -> Result<(), sqlx::Error> {
     use sha2::{Digest, Sha256};
     use status_http::{read, send};
     let _port = HTTP_PORT.lock().await;
-    let (cluster, _server, mut db, [alice, bob, carol]) = local_accounts().await;
+    let (cluster, server, mut db, [alice, bob, carol]) = local_accounts().await;
+    drop(server);
+    let (_root, _server) = serve_with_store(&cluster);
     let digest = |key: u8| -> [u8; 32] { Sha256::digest(format!("{key:064x}")).into() };
     sqlx::query("UPDATE fedis.oauth_applications SET scopes=scopes||ARRAY['admin:write','push']")
         .execute(&mut db)
