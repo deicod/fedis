@@ -62,7 +62,7 @@ export async function post(
       keepAll([received.body], received);
     });
   } catch (error) {
-    if (isFailure(error, "missing")) store.removePost(id);
+    if (isFailure(error, "missing")) store.removePost(id, error.asOf);
     throw error;
   }
 }

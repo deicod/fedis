@@ -57,24 +57,35 @@ export class Store {
               state: quote.state,
               quoted_status: quote.quoted_status?.id ?? null,
             }
-          : (known?.quote ?? null),
-        card: core.card ?? known?.card ?? null,
+          : quote === undefined
+            ? (known?.quote ?? null)
+            : null,
+        // Null means that Fedis withholds the card.
+        card: core.card === undefined ? (known?.card ?? null) : core.card,
       },
     });
     return true;
   }
 
-  /** Forget a post and its boosts. Only a later request can bring it back. */
-  removePost(id: string): void {
-    this.#removed.set(id, tick());
+  /**
+   * Forget a post and its boosts. Only a later request can bring it back.
+   * A missing post counts from its request, an event from its arrival.
+   */
+  removePost(id: string, asOf = tick()): void {
+    const kept = this.#posts.get(id);
+    if (kept && asOf < kept.asOf) return;
+    this.#removed.set(id, Math.max(asOf, this.#removed.get(id) ?? 0));
     this.#posts.delete(id);
     const boosts = [...this.#posts].filter(([, { value }]) => {
       return value.reblog === id;
     });
-    for (const [boost] of boosts) this.removePost(boost);
+    for (const [boost] of boosts) this.removePost(boost, asOf);
   }
 
-  /** A post carries only part of a remote profile. `whole` replaces it. */
+  /**
+   * A post can lack the texts of a remote profile. `whole` replaces it.
+   * Images count as sent, because Fedis withholds them for some people.
+   */
   keepAccount(account: Account, asOf: number, whole = false): void {
     const kept = this.#accounts.get(account.id);
     if (kept && asOf < kept.asOf) return;
@@ -85,8 +96,6 @@ export class Store {
             ...old,
             ...account,
             note: account.note || old.note,
-            header: account.header || old.header,
-            header_static: account.header_static || old.header_static,
             fields: account.fields.length ? account.fields : old.fields,
           }
         : account;

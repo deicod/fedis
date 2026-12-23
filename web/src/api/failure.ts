@@ -17,6 +17,8 @@ export class Failure extends Error {
   readonly kind: Kind;
   /** Seconds to wait according to the server */
   readonly retryAfter: number | undefined;
+  /** The store's number for the request that failed */
+  asOf: number | undefined;
 
   constructor(kind: Kind, retryAfter?: number) {
     super(kind);

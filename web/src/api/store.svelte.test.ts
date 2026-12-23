@@ -80,6 +80,12 @@ test("a quoted copy keeps the quote and card of the post", () => {
     quote: { state: "accepted", quoted_status: "5" },
     card,
   });
+  // Fedis withholds the card of a restricted author without an edit.
+  store.keepPost(quoting(status("6", { card: null })), tick());
+  expect(store.post("6")).toMatchObject({
+    quote: { quoted_status: "5" },
+    card: null,
+  });
   // After an edit the old card may be wrong. A direct read removes both.
   store.keepPost(quoting(status("6", { edited_at: at(12) })), tick());
   expect(store.post("6")).toMatchObject({ quote: null, card: null });
@@ -98,7 +104,12 @@ test("a post never erases what the profile page knows", () => {
   store.keepAccount(full, tick(), true);
   const part = person("2", { acct: "carol@peer.test", display_name: "Carol" });
   store.keepPost(status("7", { account: part }), tick());
-  expect(store.account("2")).toEqual({ ...full, display_name: "Carol" });
+  // An empty image can mean that Fedis withholds it.
+  expect(store.account("2")).toEqual({
+    ...full,
+    display_name: "Carol",
+    header: "",
+  });
   store.keepAccount(part, tick(), true);
   expect(store.account("2")).toEqual(part);
   // Fedis always sends local profiles in full.

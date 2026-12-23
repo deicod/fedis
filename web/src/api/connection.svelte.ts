@@ -162,6 +162,7 @@ export class Connection {
         keep({ ...answer, store: scope.store, asOf }),
       );
     } catch (error) {
+      if (error instanceof Failure) error.asOf = asOf;
       // Another request may have renewed it already.
       if (isFailure(error, "expired") && scope.bearer?.token === bearer) {
         scope.bearer = undefined;

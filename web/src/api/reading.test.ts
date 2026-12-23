@@ -91,6 +91,40 @@ test("a post is edited, then deleted, and older answers change nothing", async (
   expect(api.store.post("9")).toBeUndefined();
 });
 
+test("a late 404 does not remove what a later request loaded", async () => {
+  const [gone, between] = [held(), held()];
+  const boost = status("9", { reblog: status("7") });
+  const answers = [gone.reply, between.reply, json([boost])];
+  serve(() => answers.shift()!);
+  const api = new Connection();
+  const missing = reading.post(api, "7").catch((error: unknown) => error);
+  const slow = reading.home(api);
+  // Access returned before the second request.
+  await reading.home(api);
+  gone.release(empty(404));
+  expect(await missing).toHaveProperty("kind", "missing");
+  expect(api.store.post("7")).toBeDefined();
+  expect(api.store.post("9")).toBeDefined();
+  between.release(json([status("7")]));
+  expect((await slow).ids).toEqual(["7"]);
+});
+
+test("a 404 leaves requests alone that were sent after it", async () => {
+  const [gone, later] = [held(), held()];
+  const answers = [json([status("7")]), gone.reply, later.reply];
+  serve(() => answers.shift()!);
+  const api = new Connection();
+  await reading.home(api);
+  const missing = reading.post(api, "7").catch((error: unknown) => error);
+  const slow = reading.home(api);
+  gone.release(empty(404));
+  await missing;
+  expect(api.store.post("7")).toBeUndefined();
+  later.release(json([status("7")]));
+  expect((await slow).ids).toEqual(["7"]);
+  expect(api.store.post("7")).toBeDefined();
+});
+
 test("each route has its address", async () => {
   const calls = serve(({ path }) => {
     if (path.includes("/relationships")) {
