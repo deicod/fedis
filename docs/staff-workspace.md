@@ -140,7 +140,9 @@ The workspace always sends it.
   of one kind. The workspace can lift one of them.
 - **Freezing names a login.** A shared profile has several. `disable`
   without `user_id` succeeds only for a profile with a single member who
-  has no other profile.
+  has no other profile. `enable` ends a freeze that staff imposed. A login
+  [disabled by an operator](administration.md#operator-commands-and-recovery)
+  stays disabled. Sessions and apps never come back.
 
 ## Acting on one post
 

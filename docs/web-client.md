@@ -242,9 +242,9 @@ Convert still images in the browser to JPEG, or to PNG if they are
 transparent, within the published [limits](media.md#initial-v2-upload-limits).
 Members can then send any format their browser can decode, uploads shrink
 and the location stored in a photo never leaves the device. Pass animated
-GIF and WAV files through unchanged. Refuse other video with an explanation, because Fedis
-stores only [short raw clips](media.md#video-and-animation-processing) that
-browsers cannot play.
+GIF and WAV files through unchanged. Refuse other video with an
+explanation, because Fedis stores only [short raw clips](media.md#video-and-animation-processing)
+that browsers cannot play.
 
 In the prototype a rotated JPEG with 48 megapixels and 10 MB became an
 upright one with 4.2 megapixels, less than 2 MB and no metadata in all
