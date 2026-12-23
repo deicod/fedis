@@ -7,6 +7,7 @@ mod abuse;
 pub mod actors;
 mod authorize;
 pub mod config;
+mod cors;
 pub mod database;
 pub mod domain_policy;
 mod enroll;
@@ -546,7 +547,12 @@ async fn serve_configured(
             get(verification::userinfo)
                 .post(verification::userinfo)
                 .head(reject)
-                .fallback(reject),
+                .fallback(|| async {
+                    (
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        [(header::ALLOW, "GET, POST")],
+                    )
+                }),
         )
         .with_state(Instance {
             shutdown: stopping,
@@ -561,6 +567,7 @@ async fn serve_configured(
             sessions: Default::default(),
         })
         .merge(federation);
+    let app = cors::configured(app)?;
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),

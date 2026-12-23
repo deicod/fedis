@@ -8145,3 +8145,6 @@ async fn android_profile() -> Result<(), sqlx::Error> {
     feed(&path, 0, 404);
     Ok(())
 }
+
+#[path = "serve/cors.rs"]
+mod cors;
