@@ -88,7 +88,40 @@ test("a quoted copy keeps the quote and card of the post", () => {
   });
   // After an edit the old card may be wrong. A direct read removes both.
   store.keepPost(quoting(status("6", { edited_at: at(12) })), tick());
-  expect(store.post("6")).toMatchObject({ quote: null, card: null });
+  expect(store.post("6")?.edited_at).toBe(at(12));
+  expect(store.post("6")?.quote).toBeUndefined();
+  expect(store.post("6")?.card).toBeUndefined();
+});
+
+test("a slow full answer completes a copy that came first", () => {
+  const store = new Store();
+  const [oldest, early, late] = [tick(), tick(), tick()];
+  const card = { url: "https://peer.test/" } as never;
+  const quote = { state: "accepted", quoted_status: status("5") } as const;
+  const copy = status("6", { favourites_count: 2 });
+  store.keepPost(
+    status("7", { quote: { state: "accepted", quoted_status: copy } }),
+    late,
+  );
+  store.keepPost(status("6", { quote, card }), early);
+  store.keepPost(status("6", { card: null }), oldest);
+  expect(store.post("6")).toMatchObject({
+    quote: { quoted_status: "5" },
+    card,
+    favourites_count: 2,
+  });
+
+  const carol = (more: object) =>
+    person("2", { acct: "carol@peer.test", ...more });
+  const fields = [{ name: "Web", value: "carol.test", verified_at: null }];
+  const part = carol({ display_name: "Carol", locked: true });
+  store.keepPost(status("8", { account: part }), late);
+  store.keepAccount(carol({ note: "Hello", fields }), early, true);
+  store.keepAccount(carol({ note: "Outdated" }), oldest, true);
+  expect(store.account("2")).toEqual({ ...part, note: "Hello", fields });
+  // The next full answer replaces both, even with an empty bio.
+  store.keepAccount(carol({}), tick(), true);
+  expect(store.account("2")).toEqual(carol({}));
 });
 
 test("a post never erases what the profile page knows", () => {

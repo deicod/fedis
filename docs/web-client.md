@@ -230,9 +230,13 @@ Routes are plain functions that take it, so each area loads only its own.
 The [store](../web/src/api/store.ts) numbers requests and removals in order.
 A slow answer cannot undo a later edit or bring back a post removed after
 it was requested. A late 404 cannot remove what a later request has loaded.
-Access may return, so a later request brings a post back. Posts can lack
-the bio and fields of a remote profile and never erase them. An empty image
-or a `null` card counts, because Fedis withholds both for restricted authors.
+Access may return, so a later request brings a post back.
+
+Some copies lack parts. A quoted post comes without its own quote and card
+and a post without the bio and fields of a remote author. The store keeps the
+last complete answer next to the last copy and fills the gaps, whichever
+arrived first. An empty image or a `null` card is no gap, because Fedis
+withholds both for restricted authors.
 
 ## Keeping the place
 

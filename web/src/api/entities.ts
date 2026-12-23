@@ -109,14 +109,15 @@ type QuoteState =
 export interface Status extends StatusCore {
   account: Account;
   reblog: Status | null;
-  quote?: { state: QuoteState; quoted_status: Status | null } | null;
+  quote?: { state: QuoteState; quoted_status: Status | null };
 }
 
 /** A status in the store. It names other entities by ID. */
 export interface Post extends StatusCore {
   account: string;
   reblog: string | null;
-  quote: { state: QuoteState; quoted_status: string | null } | null;
+  /** Absent if there is none or if only a quoted copy is known */
+  quote?: { state: QuoteState; quoted_status: string | null };
 }
 
 export interface Revision {

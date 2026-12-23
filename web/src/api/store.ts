@@ -5,9 +5,18 @@ let ticks = 0;
 /** Orders requests and events. Take one before sending or on arrival. */
 export const tick = () => ++ticks;
 
-interface Kept<T> {
+interface Dated<T> {
   value: T;
   asOf: number;
+}
+
+/**
+ * The last complete entity and the last copy inside another one. A copy can
+ * lack parts. `value` combines both and `asOf` is the latest of them.
+ */
+interface Kept<T> extends Dated<T> {
+  whole?: Dated<T> | undefined;
+  copy?: Dated<T> | undefined;
 }
 
 /**
@@ -17,7 +26,7 @@ interface Kept<T> {
 export class Store {
   #posts = new SvelteMap<string, Kept<Post>>();
   #accounts = new SvelteMap<string, Kept<Account>>();
-  #relationships = new SvelteMap<string, Kept<Relationship>>();
+  #relationships = new SvelteMap<string, Dated<Relationship>>();
   #removed = new Map<string, number>();
 
   post(id: string): Post | undefined {
@@ -40,30 +49,27 @@ export class Store {
     if (quote?.quoted_status) this.keepPost(quote.quoted_status, asOf, true);
     this.keepAccount(account, asOf);
 
-    const kept = this.#posts.get(status.id);
-    const old = kept?.value;
-    const newer = old ? edited(status) - edited(old) : 1;
-    if (newer < 0 || (newer === 0 && asOf < kept!.asOf)) return true;
-    // Fedis leaves the quote and card out of a post that is itself quoted.
-    const known = quoted && newer === 0 ? old : undefined;
-    this.#posts.set(status.id, {
-      asOf,
-      value: {
-        ...core,
-        account: account.id,
-        reblog: reblog?.id ?? null,
-        quote: quote
-          ? {
-              state: quote.state,
-              quoted_status: quote.quoted_status?.id ?? null,
-            }
-          : quote === undefined
-            ? (known?.quote ?? null)
-            : null,
-        // Null means that Fedis withholds the card.
-        card: core.card === undefined ? (known?.card ?? null) : core.card,
-      },
-    });
+    const value: Post = {
+      ...core,
+      account: account.id,
+      reblog: reblog?.id ?? null,
+      ...(quote && {
+        quote: {
+          state: quote.state,
+          quoted_status: quote.quoted_status?.id ?? null,
+        },
+      }),
+    };
+    this.#posts.set(
+      status.id,
+      combine(this.#posts.get(status.id), { value, asOf }, !quoted, {
+        later: (a, b) => edited(a.value) - edited(b.value) || a.asOf - b.asOf,
+        // Fedis leaves the quote and mostly the card out of a quoted post. A
+        // null card is withheld and counts as sent.
+        fill: (whole, copy) =>
+          edited(whole) === edited(copy) ? { ...whole, ...copy } : copy,
+      }),
+    );
     return true;
   }
 
@@ -83,23 +89,27 @@ export class Store {
   }
 
   /**
-   * A post can lack the texts of a remote profile. `whole` replaces it.
-   * Images count as sent, because Fedis withholds them for some people.
+   * Fedis always sends local profiles in full. A post can lack the bio and
+   * fields of a remote one. Images count as sent, because Fedis withholds
+   * them for some people.
    */
-  keepAccount(account: Account, asOf: number, whole = false): void {
-    const kept = this.#accounts.get(account.id);
-    if (kept && asOf < kept.asOf) return;
-    const old = kept?.value;
-    const value =
-      old && !whole && account.acct.includes("@")
-        ? {
-            ...old,
-            ...account,
-            note: account.note || old.note,
-            fields: account.fields.length ? account.fields : old.fields,
-          }
-        : account;
-    this.#accounts.set(account.id, { asOf, value });
+  keepAccount(
+    account: Account,
+    asOf: number,
+    whole = !account.acct.includes("@"),
+  ): void {
+    this.#accounts.set(
+      account.id,
+      combine(this.#accounts.get(account.id), { value: account, asOf }, whole, {
+        later: (a, b) => a.asOf - b.asOf,
+        fill: (whole, copy) => ({
+          ...whole,
+          ...copy,
+          note: copy.note || whole.note,
+          fields: copy.fields.length ? copy.fields : whole.fields,
+        }),
+      }),
+    );
   }
 
   keepRelationship(relationship: Relationship, asOf: number): void {
@@ -114,6 +124,34 @@ export class Store {
     this.#relationships.clear();
     this.#removed.clear();
   }
+}
+
+function combine<T>(
+  kept: Kept<T> | undefined,
+  next: Dated<T>,
+  whole: boolean,
+  {
+    later,
+    fill,
+  }: {
+    /** Positive if the first is later */
+    later: (a: Dated<T>, b: Dated<T>) => number;
+    /** Complete a copy that is later than the whole. */
+    fill: (whole: T, copy: T) => T;
+  },
+): Kept<T> {
+  const latest = (old: Dated<T> | undefined) =>
+    old && later(old, next) > 0 ? old : next;
+  const both = whole
+    ? { whole: latest(kept?.whole), copy: kept?.copy }
+    : { whole: kept?.whole, copy: latest(kept?.copy) };
+  const value =
+    both.whole && both.copy
+      ? later(both.whole, both.copy) >= 0
+        ? both.whole.value
+        : fill(both.whole.value, both.copy.value)
+      : (both.whole ?? both.copy ?? next).value;
+  return { ...both, value, asOf: Math.max(kept?.asOf ?? 0, next.asOf) };
 }
 
 const edited = ({ edited_at }: { edited_at: string | null }) =>
