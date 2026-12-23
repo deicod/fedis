@@ -361,8 +361,9 @@ Set `FEDIS_ELK_ORIGIN` to one serialized HTTPS origin, for example
 An invalid value prevents startup. Leave it unset to disable CORS.
 
 The policy covers `/api/v1/` and `/api/v2/` except their `admin/` subtrees,
-`/.well-known/oauth-authorization-server`, `/oauth/token`, `/oauth/revoke`
-and `/oauth/userinfo`. Keep session, login, consent and operator handlers
+`/.well-known/oauth-authorization-server`, `/oauth/token`, `/oauth/revoke`,
+`/oauth/userinfo` and `/nodeinfo/2.0`. Elk can read the 404 from its optional
+NodeInfo probe. Keep session, login, consent and operator handlers
 outside these client routes. Use explicit bearer headers and omit cookie
 credentials. Fedis never grants credentialed CORS. Session origin and CSRF
 checks still apply.

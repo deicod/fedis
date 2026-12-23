@@ -390,7 +390,7 @@ def android_login(page, port, signup=None):
     )
 
 
-def fixture(stack, proxy_handler=Proxy, origin=None):
+def fixture(stack, proxy_handler=Proxy, origin=None, *, media_volume=None):
     image = sys.argv[1]
     work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
     ca = work / "ca.pem"
@@ -526,6 +526,8 @@ pg_ctl -o "-k /tmp -h 0.0.0.0" -l /tmp/server.log -w start""",
     }
     if origin:
         config["FEDIS_ELK_ORIGIN"] = origin
+    if media_volume:
+        config["FEDIS_MEDIA_ROOT"] = "/media/files"
     services = []
 
     def run(*args, role="operator", fail=False):
@@ -543,6 +545,7 @@ pg_ctl -o "-k /tmp -h 0.0.0.0" -l /tmp/server.log -w start""",
                 "smtp.test:127.0.0.1",
                 "-v",
                 f"{ca}:/ca.pem:ro",
+                *(["-v", f"{media_volume}:/media"] if media_volume else []),
             ]
         return docker(
             "run",

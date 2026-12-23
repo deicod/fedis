@@ -92,6 +92,7 @@ async fn client_cors() {
         "/admin/appointment",
         "/appeals",
         "/ready",
+        "/nodeinfo/2.1",
     ] {
         assert!(!request("GET", path, origin).contains("access-control-allow-"));
         assert!(!preflight(path, "POST", "Content-Type").contains("access-control-allow-"));
@@ -102,6 +103,9 @@ async fn client_cors() {
         assert!(reply.contains("vary: user-agent") && reply.contains("vary: origin"));
         assert_eq!(reply.contains(allowed), headers == origin);
     }
+    let probe = request("GET", "/nodeinfo/2.0", origin);
+    assert!(probe.starts_with("http/1.1 404") && probe.contains(allowed));
+    assert!(!request("GET", "/nodeinfo/2.0", "Origin: null\r\n").contains(allowed));
     grant(&mut admin, alice, 1, "read").await;
     grant(&mut admin, alice, 2, "write").await;
     let read = format!("{origin}Authorization: Bearer {:064x}\r\n", 1);

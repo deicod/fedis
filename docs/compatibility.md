@@ -405,6 +405,41 @@ thumbnail, languages, invite policy, contact account, rules, featured tag
 limits and `characters_reserved_per_url`. Both versions omit media limits
 without storage and report zero attachment capacity in that case.
 
+### M10-13 Complete Elk workflow
+
+Two fresh [browser drills](administration.md#elk-browser-drill) passed
+with Fedis 0.3.5 (`206ec7a` plus M10-13, image `sha256:a6ee27955fe2f12091e0d2ece1fe69026ee5aebebf2a415e5ab77dbff4fe8508`),
+PostgreSQL 19.0 and local media storage. Elk v1.0.1 (`ace6a4c`,
+locked masto.js 7.10.0) built with Node 24.24.0 and pnpm 11.6.0 and ran
+on Node 24.23.0. Playwright 1.66.1 drove Chromium 159.0.8154.112.
+
+**In Elk.** After operator enrollment and passkey approval, Alex saw
+45 posts across pages of 30 and 15, the followed café tag and a list
+title. A followers-only post and two poll choices survived reload.
+Pasting a 32 × 32 PNG returned 200 and exposed the attachment removal
+control. Selecting 😀 inserted it into the editor. On home, Elk's user
+stream delivered Carol's private update and a favourite notification.
+Opening new items showed the matching post and the notification badge
+changed. The signed-in composer raised no uncaught error. Chromium
+reported no CORS failures after allowing Elk to read the optional
+`/nodeinfo/2.0` probe's 404.
+
+**Separate probes.** The fixture set up follows and list membership,
+checked keyed replay and reader permissions, read the uploaded media
+metadata and matched the live notification ID to the REST inbox.
+An unrelated reader received 404 for the private posts. Server-side
+`POST /oauth/revoke` returned 200, Elk's socket closed and its bearer
+returned 401 on account verification. A separate fixture grant for
+Alex still verified and received Carol's next private post over a
+browser WebSocket.
+
+**Gaps.** The upload check covers paste and the attachment control.
+Native file selection, draft image rendering and publishing media remain
+unverified. The isolated browser reported pre-login fetch failures.
+The signed-in check excludes two observed exceptions outside the editor,
+an unavailable language model and Elk reading `lastReadId` on a missing
+notification marker. The second grant bypassed interactive login.
+
 ### Android profile editing baseline
 
 [Mastodon for Android v2.13.8](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/api/requests/accounts/UpdateAccountCredentials.java#L27-L87)
