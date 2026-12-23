@@ -64,21 +64,28 @@ export async function signOut(api: Connection): Promise<void> {
   notices.show(shell().signedOut);
 }
 
-/** Follow a sign-in or sign-out in another tab, but never its profile. */
+/**
+ * Follow a sign-in or sign-out in another tab, but never its profile. Call it
+ * once this tab has opened, because the next `open` cancels the first.
+ */
 export function follow(api: Connection, event: StorageEvent): void {
   if (event.key !== KEY) return;
-  if (api.session && event.newValue === "") {
+  if (event.newValue === "" && (api.session || api.changing)) {
     write("sessionStorage", undefined);
     api.end();
-  } else if (!api.session && event.newValue) {
+  } else if (event.newValue && !api.session && !api.changing) {
     // The page of a visitor still works if this fails.
     enter(api).catch(() => {});
   }
 }
 
-/** The back button may show a page from before a sign-in or sign-out. */
+/** The back button may show a page of another profile or a signed-out person. */
 export function comeBack(api: Connection, event: PageTransitionEvent): void {
-  if (!event.persisted || !api.session === !read("localStorage")) return;
+  if (!event.persisted) return;
+  const { session } = api;
+  const mine = session?.acting?.membership ?? null;
+  if (!session === !read("localStorage") && mine === read("sessionStorage"))
+    return;
   api.end();
   location.reload();
 }

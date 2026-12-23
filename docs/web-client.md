@@ -223,7 +223,7 @@ lists answers and limits. `elevate` follows in [M14-01](tasks/m14.md#m14-01).
   keeps its own through a reload, and a new tab starts with the last choice.
   Signing out clears it, so people with several profiles choose again.
 - Signing out reaches every open tab at once. A page that the back button
-  brings back from before is loaded again. A sign-in opens the other tabs of
+  brings back is loaded again if the person or the tab's profile has changed. A sign-in opens the other tabs of
   a visitor as well, even while the choice of a profile is still open.
 - End a login that is still open before asking for a passkey or a password.
   It would refuse the credentials of anybody else.

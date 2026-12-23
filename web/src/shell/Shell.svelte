@@ -42,7 +42,11 @@
 
 <svelte:window
   onkeydown={listen(shortcuts)}
-  onstorage={(event) => follow(api, event)}
+  onstorage={(event) =>
+    started.then(
+      () => follow(api, event),
+      () => {},
+    )}
   onpageshow={(event) => comeBack(api, event)}
 />
 

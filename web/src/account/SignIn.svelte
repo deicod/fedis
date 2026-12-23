@@ -56,7 +56,8 @@
     try {
       await work({ signal });
     } catch (error) {
-      if (signal.aborted) return;
+      // The person left, chose another way or signed out in another tab.
+      if (signal.aborted || (error as Error).name === "AbortError") return;
       const denied = isFailure(error, "denied");
       if (denied) {
         problem = { text: texts.denied, refused: texts.refused ?? false };

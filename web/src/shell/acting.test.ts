@@ -1,6 +1,14 @@
 import { beforeEach, expect, test, vi } from "vitest";
 import { Connection } from "../api/connection.svelte.ts";
-import { type Call, empty, json, lost, opened, serve } from "../api/testing.ts";
+import {
+  type Call,
+  empty,
+  held,
+  json,
+  lost,
+  opened,
+  serve,
+} from "../api/testing.ts";
 import { act, comeBack, enter, follow, signOut } from "./acting.ts";
 import { notices } from "./notices.svelte.ts";
 
@@ -206,6 +214,50 @@ test("every sign-in reaches the tabs of visitors", async () => {
     comeBack(visitor, shown(true));
     expect(reload).not.toHaveBeenCalled();
   }
+});
+
+test("news from another tab waits for no answer and spoils none", async () => {
+  const api = new Connection();
+  let answer = held();
+  serve(() => answer.reply);
+  const started = enter(api);
+  // The answer on its way already knows the sign-in.
+  follow(api, changed("1"));
+  answer.release(opened("bearer"));
+  await started;
+  expect(api.session!.acting!.membership).toBe("1");
+  expect(api.changing).toBe(false);
+
+  api.end();
+  answer = held();
+  serve(() => answer.reply);
+  const late = enter(api).catch((error: Error) => error.name);
+  follow(api, changed(""));
+  answer.release(opened("bearer"));
+  expect(await late).toBe("AbortError");
+  expect(api.session).toBeUndefined();
+  expect(api.changing).toBe(false);
+});
+
+test("the back button brings no other profile back", async () => {
+  twoProfiles();
+  const before = new Connection();
+  await enter(before);
+  const [one, three] = before.session!.profiles;
+  await act(before, one!);
+  comeBack(before, shown(true));
+  // Another tab may act for whom it likes.
+  browser.set(KEY, "3");
+  comeBack(before, shown(true));
+  expect(reload).not.toHaveBeenCalled();
+
+  // Without the Navigation API the next page has its own connection.
+  const after = new Connection();
+  await enter(after);
+  await act(after, three!);
+  comeBack(before, shown(true));
+  expect(before.session).toBeUndefined();
+  expect(reload).toHaveBeenCalledOnce();
 });
 
 test("a browser without storage asks in each tab", async () => {

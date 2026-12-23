@@ -898,8 +898,15 @@ def stumble(page, person):
     press(form, "Back")
     enter_password(page, person.email, person.password)
     code = one_time_code(person)
+    # This tab still waits for its first answer when it hears of the sign-in.
+    late, held = page.context.new_page(), []
+    late.route(FEDIS + "/browser", held.append, times=1)
+    late.goto(FEDIS + "/home")
     enter_code(page, code)
     signed_in(page)
+    held[0].fulfill(status=204)
+    at(late, "/home", "Choose a profile")
+    late.close()
     return code
 
 
