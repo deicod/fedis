@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
+mod update;
+pub(super) use update::update;
+
 pub(super) struct Profile {
     pub(super) digest: [u8; 32],
     username: String,
@@ -161,10 +164,20 @@ async fn credential_account(
 ) -> Result<Value, Response> {
     let identity = authenticate(instance, headers, true).await?;
     let profile = checked_profile(identity, accepted)?;
-    let unavailable = || StatusCode::SERVICE_UNAVAILABLE.into_response();
-    let mut account: Value = profile
-        .details
-        .as_deref()
+    credential_details(profile.details.as_deref())
+}
+
+fn unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"error":"server_error"})),
+    )
+        .into_response()
+}
+
+fn credential_details(details: Option<&str>) -> Result<Value, Response> {
+    let mut account: Value = details
         .and_then(|details| serde_json::from_str(details).ok())
         .ok_or_else(unavailable)?;
     // Use the lock state from the same snapshot as the verified membership.

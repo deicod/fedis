@@ -205,7 +205,7 @@ async fn oauth_metadata(State(instance): State<Instance>) -> Discovery {
         "code_challenge_methods_supported": ["S256"],
         "prompt_values_supported": prompts,
         // Only advertise scopes backed by protected resources.
-        "scopes_supported": ["read", "read:accounts","read:follows","read:statuses","read:search","read:filters","read:notifications","write:notifications","profile", "write:statuses", "write:follows","write:blocks","write:media","write:reports", "write", "follow"]
+        "scopes_supported": ["read", "read:accounts","read:follows","read:statuses","read:search","read:filters","read:notifications","write:notifications","profile", "write:accounts", "write:statuses", "write:follows","write:blocks","write:media","write:reports", "write", "follow"]
     })))
 }
 
@@ -570,6 +570,11 @@ async fn serve_configured(
         .route(
             "/api/v1/accounts/verify_credentials",
             get(verification::account).head(reject).fallback(reject),
+        )
+        .route(
+            "/api/v1/accounts/update_credentials",
+            axum::routing::patch(verification::update)
+                .layer(axum::extract::DefaultBodyLimit::max(32 * 1024)),
         )
         .route(
             "/api/v1/announcements",

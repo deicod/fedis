@@ -179,6 +179,7 @@ pub(super) fn scopes(requested: &str) -> Option<Vec<String>> {
                 | "read:notifications"
                 | "write:notifications"
                 | "write"
+                | "write:accounts"
                 | "write:statuses"
                 | "write:follows"
                 | "write:blocks"

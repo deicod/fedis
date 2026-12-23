@@ -451,12 +451,18 @@ On a disposable Fedis 0.3.5 (`cba5a45`) with PostgreSQL 19, replaying
 `display_name=Test` and `note=Bio` as separate multipart requests and
 a JSON preferences request with a dummy bearer returned 405, `Allow:
 GET,HEAD` and zero body bytes. The [account lookup route](../src/lib.rs)
-matches the path but has no PATCH handler. The app's
+matched the path without a PATCH handler. The app's
 [error parser](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/api/MastodonAPIController.java#L217-L245)
 expects an object with an `error` string. A reduced Gson 2.8.9 check
 reproduced “Error parsing an API error” for an empty response and read
-the message from `{"error":"Invalid field"}`. The [profile tasks](tasks/m10.md#m10-14)
-still need an authenticated save and a client round trip.
+the message from `{"error":"Invalid field"}`.
+
+[M10-14](tasks/m10.md#m10-14) reproduced the empty 405 on `cba2544`.
+With migration 0113, `cargo test --locked --test serve android_profile_text -- --ignored`
+replayed the v2.13.8 multipart text requests on PostgreSQL 19. Authenticated
+edits returned 200, survived a server restart and matched public and private
+reads. Invalid forms and denied edits returned JSON errors without changing
+the profile. The Android app round trip remains open for M10-18.
 
 ### C02 app verification
 
