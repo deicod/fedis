@@ -106,6 +106,14 @@ with `write:follows`, `write` or `follow`.
 - `POST /api/v1/follow_requests/:id/authorize` activates a pending request
   from that account. The corresponding `/reject` removes only a pending request.
 
+`GET /api/v1/follow_requests` requires `manage_follows` and a user
+token with `read:follows`, `read` or `follow`. [Migration 0112](../migrations/0112_follow_requests.sql)
+pages pending local and imported follows for the token's profile, independently
+of [notification filters](notifications.md#request-handling-in-m8-08).
+Follow the `Link` header for older or newer accounts (default 20, maximum 40).
+A replacement gets a new page key. The account ID identifies the requester
+and the page key is only a cursor. Neither identifies a request generation.
+
 Fedis assigns a generation per directed account pair. Retries reuse it.
 Withdrawal preserves the counter so that delayed decisions cannot apply to
 a replacement request. The requester sees the decimal string `request_id`

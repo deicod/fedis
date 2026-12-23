@@ -2012,6 +2012,57 @@ async fn publish_status() {
 
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn follow_requests() {
+    use serde_json::json;
+    use status_http::send;
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, [alice, bob, carol]) = local_accounts().await;
+    defer_home(&mut db).await;
+    for (account, key, scope) in [
+        (alice, 1, "read:follows"),
+        (alice, 2, "write:follows"),
+        (bob, 3, "follow"),
+        (carol, 4, "follow"),
+        (alice, 5, "follow"),
+    ] {
+        grant(&mut db, account, key, scope).await;
+    }
+    let path = "/api/v1/follow_requests";
+    let follow = format!("/api/v1/accounts/{alice}/follow");
+    let withdraw = format!("/api/v1/accounts/{alice}/unfollow");
+    send(&follow, 4, "", "first");
+    send(&follow, 3, "", "second");
+    feed(path, 0, 401);
+    feed(path, 2, 403);
+    feed(&format!("{path}?limit=41"), 1, 400);
+    assert_eq!(feed(path, 3, 200).1, json!([]));
+    let (headers, page) = feed(&format!("{path}?limit=1"), 1, 200);
+    assert_eq!(page.as_array().unwrap().len(), 1);
+    assert_eq!(page[0]["id"], bob.to_string());
+    let older = headers
+        .split_once("<https://one.test")
+        .unwrap()
+        .1
+        .split_once(">; rel=\"next\"")
+        .unwrap()
+        .0;
+    assert!(older.starts_with(&format!("{path}?limit=1&max_id=")));
+    send(&withdraw, 3, "", "withdraw");
+    let remaining = feed(older, 5, 200).1;
+    assert_eq!(remaining[0]["id"], carol.to_string());
+    assert_eq!(feed(path, 1, 200).1, remaining);
+    send(&follow, 3, "", "replace");
+    assert_eq!(feed(&older.replace("max_id", "since_id"), 1, 200).1, page);
+
+    sqlx::query("INSERT INTO fedis.membership_permissions SELECT id,'manage_follows',false FROM fedis.account_memberships WHERE account_id=$1")
+        .bind(alice).execute(&mut db).await.unwrap();
+    feed(path, 1, 401);
+    grant(&mut db, alice, 6, "read").await;
+    feed(path, 6, 403);
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
 async fn local_follows() {
     let _port = HTTP_PORT.lock().await;
     let (_cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
@@ -2045,11 +2096,15 @@ async fn local_follows() {
         assert_eq!(pending["requested"], true);
         assert_eq!(pending["following"], false);
     });
+    let requests = "/api/v1/follow_requests";
+    let pending = || feed(requests, 4, 200).1;
+    assert_eq!(pending()[0]["id"], bob.to_string());
     send(&approve, 3, 404);
     send(&approve, 4, 403);
     let states = || sqlx::query_scalar::<_, bool>("SELECT active FROM fedis.local_follows");
     assert_eq!(states().fetch_all(&mut admin).await.unwrap(), [false]);
     let accepted = send(&approve, 1, 200);
+    assert_eq!(pending(), serde_json::json!([]));
     assert_eq!(accepted["id"], bob.to_string());
     assert_eq!(accepted["followed_by"], true);
     assert_eq!(accepted["requested_by"], false);
@@ -2072,7 +2127,9 @@ async fn local_follows() {
     assert_eq!(request["request_id"], "2");
     send(&approve, 1, 404);
     send(&reject, 1, 404);
+    assert_eq!(pending()[0]["id"], bob.to_string());
     send(&format!("{reject}?request_id=2"), 1, 200);
+    assert_eq!(pending(), serde_json::json!([]));
     send(&format!("{approve}?request_id=2"), 1, 404);
     assert_eq!(send(&follow, 2, 200)["request_id"], "3");
     send(&format!("{approve}?request_id=2"), 1, 404);
@@ -2113,7 +2170,9 @@ async fn local_follows() {
     grant(&mut admin, alice, 6, "write:blocks").await;
     send(&unlocked, 6, 403);
     send(&format!("/api/v1/accounts/{alice}/block"), 2, 403);
+    assert_eq!(pending()[0]["id"], bob.to_string());
     assert_eq!(race(5, &block, 6)["blocking"], true);
+    assert_eq!(pending(), serde_json::json!([]));
     assert!(states().fetch_all(&mut admin).await.unwrap().is_empty());
     assert_eq!(send(&block, 6, 200)["following"], false);
     assert_eq!(send(&withdraw, 2, 200)["blocked_by"], true);
@@ -3022,9 +3081,14 @@ async fn incoming_follows() {
     assert!(!receive(&mut db, &follow(1), "https://one.test/users/bob").await);
     assert!(receive(&mut db, &follow(1), LOCAL).await);
     assert!(!receive(&mut db, &follow(1), "https://one.test").await);
+    let requests = "/api/v1/follow_requests";
+    let pending = || feed(requests, 2, 200).1;
+    assert_eq!(pending()[0]["acct"], "sam@peer.test");
+    assert_eq!(pending()[0]["id"], peer.to_string());
     decide("authorize", 1, 2, 403);
     assert!(!active().fetch_one(&mut db).await.unwrap());
     decide("authorize", 1, 1, 200);
+    assert_eq!(pending(), json!([]));
     decide("authorize", 1, 1, 404);
     let response = deliver(&mut db).await;
     assert_eq!(response["type"], "Accept");
@@ -3040,13 +3104,16 @@ async fn incoming_follows() {
     assert_eq!(active().fetch_optional(&mut db).await.unwrap(), None);
     assert!(receive(&mut db, &follow(2), "https://one.test").await);
     decide("authorize", 1, 1, 404);
+    assert_eq!(pending()[0]["id"], peer.to_string());
     decide("reject", 2, 1, 200);
+    assert_eq!(pending(), json!([]));
     let reject = deliver(&mut db).await;
     assert_eq!(reject["type"], "Reject");
     assert_eq!(reject["object"], follow(2));
     assert_eq!(active().fetch_optional(&mut db).await.unwrap(), None);
     assert!(receive(&mut db, &follow(3), LOCAL).await);
     assert!(receive(&mut db, &undo(&follow(3)["id"], 3), LOCAL).await);
+    assert_eq!(pending(), json!([]));
     decide("authorize", 3, 1, 404);
     assert_eq!(active().fetch_optional(&mut db).await.unwrap(), None);
     sqlx::query("UPDATE fedis.accounts SET locked=false")

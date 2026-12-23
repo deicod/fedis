@@ -556,6 +556,10 @@ async fn serve_configured(
             verification::relationship("block"),
         )
         .route(
+            "/api/v1/follow_requests",
+            get(statuses::follow_requests).head(reject),
+        )
+        .route(
             "/api/v1/follow_requests/{id}/authorize",
             verification::relationship("authorize"),
         )

@@ -692,6 +692,80 @@ pub(super) async fn tag(
     feed(instance, headers, query, None, Some(name), None).await
 }
 
+pub(super) async fn follow_requests(
+    State(instance): State<Instance>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    use crate::pagination::{Cursor, Request};
+
+    let profile =
+        verification::profile(&instance, headers, &["read", "read:follows", "follow"]).await?;
+    let request = Request::parse(query.as_deref().unwrap_or_default())
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST))?;
+    let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
+    let endpoint = url::Url::parse(&format!(
+        "https://{}/api/v1/follow_requests",
+        instance.domain
+    ))
+    .map_err(|_| unavailable())?;
+    let load = async {
+        let mut conn = instance
+            .pool
+            .acquire()
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        crate::database::check_session(&mut conn, &instance.domain)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let mut page = request
+            .page(async move |scan| {
+                let rows = sqlx::query_as::<_, (i64, Option<String>)>(
+                    "SELECT * FROM fedis.follow_requests($1,$2,$3,$4,$5)",
+                )
+                .bind(profile.digest.as_slice())
+                .bind(scan.above.map_or(0, Cursor::get))
+                .bind(scan.below.map(Cursor::get))
+                .bind(scan.ascending)
+                .bind(scan.limit as i32)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(|err| {
+                    match err.as_database_error().and_then(|e| e.code()).as_deref() {
+                        Some("42501") => StatusCode::FORBIDDEN,
+                        _ => StatusCode::SERVICE_UNAVAILABLE,
+                    }
+                })?;
+                rows.into_iter()
+                    .map(|(id, body)| {
+                        let failed = StatusCode::SERVICE_UNAVAILABLE;
+                        let mut account = body
+                            .as_deref()
+                            .map(serde_json::from_str)
+                            .transpose()
+                            .map_err(|_| failed)?;
+                        if let Some(value) = &mut account {
+                            crate::search::directory::complete_account(value).ok_or(failed)?;
+                        }
+                        Ok::<_, StatusCode>((Cursor::new(id).ok_or(failed)?, account))
+                    })
+                    .collect()
+            })
+            .await
+            .map_err(|err| match err {
+                crate::pagination::PageError::Source(status) => status,
+                crate::pagination::PageError::InvalidBatch => StatusCode::SERVICE_UNAVAILABLE,
+            })?;
+        crate::profiles::decorate(&instance, &mut page.items).await;
+        Ok(page)
+    };
+    let page = tokio::time::timeout(Duration::from_secs(3), load)
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(error)?;
+    page_response(page, endpoint, false)
+}
+
 pub(super) async fn followed_tags(
     State(instance): State<Instance>,
     axum::extract::RawQuery(query): axum::extract::RawQuery,
