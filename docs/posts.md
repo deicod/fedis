@@ -244,6 +244,16 @@ quotes **of the new post**. The default `manual` creates pending requests,
 rejects creation with 422. A missing row in `quote_policies` means manual.
 The reference in `post_quotes` is immutable through text edits.
 
+For [Elk drafts](compatibility.md#m10-06-elk-text-drafts), JSON and form
+creates also accept Mastodon's `quote_approval_policy`. `nobody` disables
+quotes. `public` permits automatic approval on public and unlisted posts.
+For private and direct posts this field always resolves to `nobody`, as
+Elk can send `public` even after selecting followers only. This never
+changes the audience. Using only `quote_policy` retains Fedis semantics.
+If both fields appear, their values must match. Null, conflicting or
+unsupported policies return 422 before idempotency lookup. In particular,
+Fedis cannot represent the Mastodon `followers` quote policy.
+
 The target author can POST to
 `/api/v1/statuses/{quoting_id}/quote/{action}` with `approve` or `deny`
 for a pending request, or `revoke` for an accepted one. Require read and

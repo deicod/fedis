@@ -304,6 +304,28 @@ rendered cards appeared in descending order without gaps or duplicates.
 Push subscription and followed tags returned 404 without blocking home.
 Publishing and streaming remain unverified in this drill.
 
+### M10-06 Elk text drafts
+
+The [same isolated browser drill](administration.md#elk-browser-drill)
+with Elk v1.0.1, masto.js 7.10.0 and PostgreSQL 19 captured this JSON
+from the home editor after choosing Followers only. Elk sent no
+`Idempotency-Key` on `POST /api/v1/statuses`.
+
+```json
+{"status":"FixtureDraft","quote_approval_policy":"public","visibility":"private","sensitive":false,"spoiler_text":"","language":"en","media_ids":[]}
+```
+
+Fedis 0.3.5 (`6f4c2fa`) returned 422 for the unknown policy field.
+With M10-06 the response was 200 with private visibility. The same ID
+appeared in home after reload and Elk rendered the text. A follower
+read the post (200) but could not quote it (422). An unrelated reader
+could read a public control (200) and received 404 for the draft.
+
+Direct browser requests also confirmed that `nobody` prevented quoting a
+public post. Conflicting fields and the unsupported `followers` policy
+returned 422. Replaying a separate keyed private submission returned
+the same ID and stored one post. See [policy mapping](posts.md#local-quotes-in-m7-04).
+
 ### Android profile editing baseline
 
 [Mastodon for Android v2.13.8](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/api/requests/accounts/UpdateAccountCredentials.java#L27-L87)
