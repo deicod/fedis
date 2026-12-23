@@ -1935,10 +1935,137 @@ async fn profile_updates() -> Result<(), sqlx::Error> {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn preview_instance(pool: sqlx::PgPool, domain: String) -> crate::Instance {
+    use crate::{Instance, LocalMail};
+    Instance {
+        shutdown: tokio::sync::watch::channel(()).1,
+        live: Default::default(),
+        pool,
+        passwords: Default::default(),
+        recovery: crate::recovery::Service::new(LocalMail::default().into()),
+        totp: crate::totp::Service::new(None),
+        passkeys: crate::passkey::Service::new(&domain, LocalMail::default().into()).unwrap(),
+        domain,
+        registrations: Default::default(),
+        sessions: Default::default(),
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn remote_link_cards() -> Result<(), sqlx::Error> {
+    use crate::statuses;
+    use axum::{
+        Extension,
+        extract::{Path, RawQuery, State},
+        http::HeaderMap,
+    };
+    use serde_json::Value;
+    let (_cluster, mut admin, pool) = local_database().await;
+    owner(&mut admin).await?;
+    sqlx::query("UPDATE fedis.user_tokens SET token_digest=sha256(repeat('b',64)::bytea)")
+        .execute(&mut admin)
+        .await?;
+    let author: i64 = sqlx::query_scalar(
+        "SELECT fedis.cache_actor($1,'Bob','peer.test','key','pem',$1 || '/inbox',NULL)",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO fedis.local_follows(follower, followed, active)
+        SELECT id,$1,true FROM fedis.accounts WHERE kind='local'",
+    )
+    .bind(author)
+    .execute(&mut admin)
+    .await?;
+    sqlx::query("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,content_html,audience)
+        SELECT 100000+n,$1,$2||'/statuses/'||n,$2||'/statuses/'||n,now(),now(),
+        '<p>Headline<br>https://news.test/'||n||'?at_medium=social&amp;at_campaign=feed</p>','public'
+        FROM generate_series(1,40) n")
+        .bind(author).bind(ACTOR).execute(&mut admin).await?;
+    let Fixture { transport, log } = Fixture::start().await;
+    // Mastodon rejects more than 20 IDs per request. A full home page
+    // needs both batches, each with its own remote IDs.
+    for end in [40, 20] {
+        let ids = (end - 19..=end).rev();
+        let query = ids
+            .clone()
+            .map(|n| format!("id%5B%5D={n}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        let rows: Vec<_> = ids.map(|n|json!({
+            "id":n.to_string(),"uri":format!("{ACTOR}/statuses/{n}"),"account":{"uri":ACTOR},
+            "visibility":"public","sensitive":false,"card":{"type":"link","title":format!("Story {n}"),
+            "url":format!("https://news.test/{n}?at_medium=social&at_campaign=feed"),
+            "image":"https://peer.test/picture","width":640,"height":360}
+        })).collect();
+        log.documents.lock().unwrap().insert(
+            format!("/api/v1/statuses?{query}"),
+            ("application/json", json!(rows)),
+        );
+    }
+    let instance = preview_instance(pool.clone(), "local.test".into());
+    let (_, service) = crate::incoming::build(
+        pool,
+        instance.domain.clone(),
+        [1; 32].into(),
+        true,
+        transport,
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", "b".repeat(64)).parse().unwrap(),
+    );
+    let body = async |r: axum::response::Response| -> Value {
+        serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap()
+    };
+    let home = || {
+        statuses::personal(
+            Extension(service.clone()),
+            None,
+            State(instance.clone()),
+            RawQuery(Some("limit=40".into())),
+            headers.clone(),
+        )
+    };
+    let detail = || {
+        statuses::show(
+            Extension(service.clone()),
+            State(instance.clone()),
+            Path("100001".into()),
+            headers.clone(),
+        )
+    };
+    // Concurrent loads share the requests and return the same cards.
+    let (first, second) = tokio::join!(home(), home());
+    let posts = body(first.unwrap()).await;
+    assert_eq!(body(second.unwrap()).await, posts);
+    let posts = posts.as_array().unwrap();
+    assert_eq!(posts.len(), 40);
+    for (post, n) in posts.iter().zip((1..=40).rev()) {
+        assert_eq!(post["card"]["title"], format!("Story {n}"));
+        assert_eq!(post["card"]["url"], format!("https://news.test/{n}"));
+        assert_eq!(
+            post["card"]["image"],
+            format!("https://local.test/api/v1/statuses/{}/preview", 100000 + n)
+        );
+    }
+    assert_eq!(
+        body(detail().await.unwrap()).await["card"],
+        posts[39]["card"]
+    );
+    assert_eq!(log.requests.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test]
 #[ignore = "requires Docker with postgres:19 and cargo build --locked"]
 async fn remote_profile() -> Result<(), sqlx::Error> {
-    use crate::{Instance, LocalMail, profiles, statuses};
+    use crate::{profiles, statuses};
     use axum::{
         Extension,
         extract::{Path, RawQuery, State},
@@ -1972,18 +2099,7 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
         true,
         transport,
     );
-    let instance = Instance {
-        shutdown: tokio::sync::watch::channel(()).1,
-        live: Default::default(),
-        pool: pool.clone(),
-        passwords: Default::default(),
-        recovery: crate::recovery::Service::new(LocalMail::default().into()),
-        totp: crate::totp::Service::new(None),
-        passkeys: crate::passkey::Service::new(&domain, LocalMail::default().into()).unwrap(),
-        domain,
-        registrations: Default::default(),
-        sessions: Default::default(),
-    };
+    let instance = preview_instance(pool.clone(), domain);
     let mut headers = HeaderMap::new();
     headers.insert(
         header::AUTHORIZATION,
@@ -2452,7 +2568,27 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
             headers.clone(),
         )
     };
+    // Android opens the thread using the status already returned by the profile.
+    let before = count();
+    let anonymous = timeline("exclude_reblogs=true", false).await;
+    assert!(
+        anonymous
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["card"].is_null())
+    );
+    assert_eq!(count(), before);
+    let from_profile = timeline("exclude_reblogs=true", true).await;
+    let card = &from_profile
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["uri"] == root)
+        .unwrap()["card"];
+    assert_eq!(card["title"], "Story");
     let shown = body(detail().await.unwrap()).await;
+    assert_eq!(*card, shown["card"]);
     assert_eq!(shown["reblogs_count"], 3, "{shown}");
     assert_eq!(shown["favourites_count"], 8);
     assert_eq!(shown["quotes_count"], 1);

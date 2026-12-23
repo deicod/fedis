@@ -106,7 +106,12 @@ Sensitive accounts omit both images.
 
 For authenticated home, list and single-status reads, request public
 Mastodon metadata for at most 40 public posts per origin on four origins
-within 1.2 seconds. Verify the URI, numeric ID and account URI. Use the
+within 1.2 seconds. Apply the same budget to public HTTPS links on
+authenticated profile timelines. Split each origin's requests into batches
+of at most 20 IDs to respect Mastodon's statuses index limit. Concurrent
+readers can wait for an in-flight lookup within the same deadline. Anonymous
+profile and status reads reuse cached metadata only.
+Verify the URI, numeric ID and account URI for each batch. Use the
 larger of each local and origin count to avoid counting the same reaction
 twice. Cache results in memory for two minutes and back off misses for
 30 seconds. Only display link cards for HTTPS links in the visible post.

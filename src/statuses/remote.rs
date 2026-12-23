@@ -12,9 +12,14 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
-use tokio::time::{sleep, timeout};
+use tokio::{
+    sync::watch,
+    time::{sleep, timeout},
+};
 use url::Url;
 
+// Mastodon's statuses index rejects requests for more than 20 IDs.
+const INDEX_LIMIT: usize = 20;
 const FIELDS: [&str; 4] = [
     "reblogs_count",
     "favourites_count",
@@ -25,6 +30,7 @@ const FIELDS: [&str; 4] = [
 struct Metadata {
     counts: [Option<u32>; 4],
     card: Option<Card>,
+    pending: Option<watch::Receiver<()>>,
 }
 
 struct Card {
@@ -85,21 +91,39 @@ pub(crate) struct Cache {
     entries: Mutex<HashMap<String, (Instant, Metadata)>>,
 }
 
+enum Claim {
+    New,
+    Pending(watch::Receiver<()>),
+    Skip,
+}
+
 impl Cache {
     // Limit both concurrent misses and retries after a timeout.
-    fn claim(&self, key: String) -> bool {
+    fn claim(&self, key: String, pending: Option<&watch::Receiver<()>>) -> Claim {
         let Ok(mut entries) = self.entries.lock() else {
-            return false;
+            return Claim::Skip;
         };
         let now = Instant::now();
+        if let Some((expiry, meta)) = entries.get(&key)
+            && *expiry > now
+        {
+            return match &meta.pending {
+                Some(wait) if wait.has_changed().is_ok() => Claim::Pending(wait.clone()),
+                _ => Claim::Skip,
+            };
+        }
         if entries.len() >= 4096 {
             entries.retain(|_, (expiry, _)| *expiry > now);
         }
-        if entries.len() >= 4096 || entries.get(&key).is_some_and(|(expiry, _)| *expiry > now) {
-            return false;
+        if entries.len() >= 4096 {
+            return Claim::Skip;
         }
-        entries.insert(key, (now + Duration::from_secs(30), Metadata::default()));
-        true
+        let meta = Metadata {
+            pending: pending.cloned(),
+            ..Metadata::default()
+        };
+        entries.insert(key, (now + Duration::from_secs(30), meta));
+        Claim::New
     }
 }
 
@@ -134,64 +158,98 @@ async fn get(service: &Service, url: &Url) -> Option<Value> {
     }
 }
 
-pub(super) async fn enrich(service: &Service, local: &str, posts: &mut [Value], fetch: bool) {
+async fn fetch_batch(service: &Service, local: &str, host: &str, batch: &[(&str, i64)]) {
+    let Ok(mut url) = Url::parse(&format!("{host}/api/v1/statuses")) else {
+        return;
+    };
+    for (_, id) in batch {
+        url.query_pairs_mut().append_pair("id[]", &id.to_string());
+    }
+    let Some(Value::Array(rows)) = get(service, &url).await else {
+        return;
+    };
+    for row in rows.iter().take(INDEX_LIMIT) {
+        let Some((uri, _, id)) = public_status(row, local) else {
+            continue;
+        };
+        if row["id"].as_str().and_then(status_id) != Some(id) || !batch.contains(&(uri, id)) {
+            continue;
+        }
+        let counts = FIELDS.map(|key| {
+            row[key]
+                .as_u64()
+                .and_then(|n| i32::try_from(n).ok())
+                .map(|n| n as u32)
+        });
+        if let Ok(mut entries) = service.status_cache.entries.lock()
+            && let Some(item) = entries.get_mut(uri)
+        {
+            *item = (
+                Instant::now() + Duration::from_secs(120),
+                Metadata {
+                    counts,
+                    card: Card::parse(row),
+                    pending: None,
+                },
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Fetch {
+    Cached,
+    Links,
+    All,
+}
+
+pub(super) async fn enrich(service: &Service, local: &str, posts: &mut [Value], fetch: Fetch) {
     let mut groups = HashMap::<String, Vec<(&str, i64)>>::new();
-    if fetch {
+    let (done, pending) = watch::channel(());
+    let mut waits = vec![];
+    if !matches!(fetch, Fetch::Cached) {
         for post in posts.iter().flat_map(|p| [p, &p["reblog"]]) {
+            if matches!(fetch, Fetch::Links)
+                && (post.get("card").is_some()
+                    || post["sensitive"] != false
+                    || !post["content"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("https://")))
+            {
+                continue;
+            }
             let Some((uri, actor, id)) = public_status(post, local) else {
                 continue;
             };
             let host = actor.origin().ascii_serialization();
-            if groups.len() >= 4 && !groups.contains_key(&host) {
+            if (groups.len() >= 4 && !groups.contains_key(&host))
+                || groups.get(&host).is_some_and(|batch| batch.len() >= 40)
+            {
                 continue;
             }
-            if groups.get(&host).is_none_or(|batch| batch.len() < 40)
-                && service.status_cache.claim(uri.into())
-            {
-                groups.entry(host).or_default().push((uri, id));
+            match service.status_cache.claim(uri.into(), Some(&pending)) {
+                Claim::New => groups.entry(host).or_default().push((uri, id)),
+                Claim::Pending(wait) if !wait.same_channel(&pending) => waits.push(wait),
+                _ => {}
             }
         }
     }
-    let _ = timeout(
-        Duration::from_millis(1200),
-        stream::iter(groups).for_each_concurrent(4, |(host, batch)| async move {
-            let Ok(mut url) = Url::parse(&format!("{host}/api/v1/statuses")) else {
-                return;
-            };
-            for (_, id) in &batch {
-                url.query_pairs_mut().append_pair("id[]", &id.to_string());
-            }
-            let Some(Value::Array(rows)) = get(service, &url).await else {
-                return;
-            };
-            for row in rows.iter().take(40) {
-                let Some((uri, _, id)) = public_status(row, local) else {
-                    continue;
-                };
-                if row["id"].as_str().and_then(status_id) != Some(id) || !batch.contains(&(uri, id))
-                {
-                    continue;
+    let _ = timeout(Duration::from_millis(1200), async {
+        stream::iter(groups)
+            .for_each_concurrent(4, |(host, batch)| async move {
+                for chunk in batch.chunks(INDEX_LIMIT) {
+                    fetch_batch(service, local, &host, chunk).await;
                 }
-                let counts = FIELDS.map(|key| {
-                    row[key]
-                        .as_u64()
-                        .and_then(|n| i32::try_from(n).ok())
-                        .map(|n| n as u32)
-                });
-                if let Ok(mut entries) = service.status_cache.entries.lock()
-                    && let Some(item) = entries.get_mut(uri)
-                {
-                    *item = (
-                        Instant::now() + Duration::from_secs(120),
-                        Metadata {
-                            counts,
-                            card: Card::parse(row),
-                        },
-                    );
-                }
-            }
-        }),
-    )
+            })
+            .await;
+        // A phone can open the same status from another timeline while
+        // its metadata is loading. Signal our work before waiting for others.
+        // Cancellation also drops the sender and releases all waiters.
+        drop(done);
+        for mut wait in waits {
+            let _ = wait.changed().await;
+        }
+    })
     .await;
     let Ok(entries) = service.status_cache.entries.lock() else {
         return;
@@ -281,7 +339,10 @@ pub(super) async fn replies(
     let url = actor
         .join(&format!("/api/v1/statuses/{number}/context"))
         .ok()?;
-    if !service.status_cache.claim(format!("thread:{uri}")) {
+    if !matches!(
+        service.status_cache.claim(format!("thread:{uri}"), None),
+        Claim::New
+    ) {
         return None;
     }
     let context = get(service, &url).await?;
@@ -474,7 +535,7 @@ pub(crate) async fn preview(
             &service,
             &instance.domain,
             std::slice::from_mut(&mut post),
-            true,
+            Fetch::All,
         )
         .await;
         source().await.ok_or_else(missing)?
