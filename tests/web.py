@@ -31,6 +31,8 @@ from playwright.sync_api import expect, sync_playwright
 FEDIS = "https://one.test"
 WEB = Path(__file__).resolve().parent.parent / "web"
 ENGINES = ("chromium", "firefox", "webkit")
+# The lockfile of the client pins it.
+AXE = WEB / "node_modules/axe-core/axe.min.js"
 VERSION = importlib.metadata.version("playwright")
 BROWSERS = f"mcr.microsoft.com/playwright/python:v{VERSION}-noble"
 # Paths of Vite's own modules. None of them is an address of Fedis.
@@ -56,6 +58,24 @@ CREATE = """async options => (await navigator.credentials.create({
     publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options)})).toJSON()"""
 GET = """async options => (await navigator.credentials.get({
     publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options)})).toJSON()"""
+INSPECT = """async () => {
+    const controls = [...document.querySelectorAll("a, button, input, select")]
+        .filter(node => node.checkVisibility());
+    const name = node => `${node.localName} ${node.textContent.trim()}`;
+    const small = controls
+        .filter(node => node.matches("nav > a, button, select"))
+        .filter(node => Math.min(node.offsetWidth, node.offsetHeight) < 44)
+        .map(node => `small ${name(node)}`);
+    // The page does not grow with a bar that is too wide.
+    const outside = controls.filter(node => {
+        const {left, right} = node.getBoundingClientRect();
+        return left < 0 || right > innerWidth;
+    }).map(node => `outside ${name(node)}`);
+    const wide = document.scrollingElement.scrollWidth > innerWidth;
+    const {violations} = await axe.run({preload: false, resultTypes: ["violations"]});
+    return [...small, ...outside, ...(wide ? ["scrolls sideways"] : []),
+        ...violations.map(({id, nodes}) => `${id} at ${nodes[0].target}`)];
+}"""
 
 hidden = set()
 
@@ -510,6 +530,244 @@ def home(page, bearer):
     return {status["id"] for status in answer}
 
 
+def at(page, path, title):
+    """Expect one page with its address, its window title and its heading."""
+    expect(page).to_have_url(FEDIS + path)
+    expect(page).to_have_title(title if title == "Fedis" else f"{title} · Fedis")
+    column = page.locator("#detail" if path.startswith("/@") else "#list")
+    heading = column.get_by_role("heading", level=1)
+    expect(heading).to_have_text(title)
+    expect(heading).to_be_visible()
+    return heading
+
+
+def inspect(page):
+    """Check what is on screen against WCAG 2.2 in each layout and color scheme."""
+    size = page.viewport_size
+    page.evaluate(AXE.read_text())
+    # A phone, a window of 1280 px at 200% zoom and the two columns.
+    for width, height in ((320, 568), (640, 360), (1280, 720)):
+        page.set_viewport_size({"width": width, "height": height})
+        for scheme in ("light", "dark"):
+            page.emulate_media(color_scheme=scheme, reduced_motion="reduce")
+            for direction in ("ltr", "rtl"):
+                page.evaluate("dir => { document.dir = dir; }", direction)
+                found = page.evaluate(INSPECT)
+                path = urlsplit(page.url).path
+                assert not found, f"{path} {width} {scheme} {direction}: {found}"
+    page.evaluate("() => { document.dir = ''; }")
+    page.emulate_media(color_scheme="null", reduced_motion="null")
+    page.set_viewport_size(size)
+
+
+def walk(context, kept):
+    """Move between pages. Only without the Navigation API does each one load."""
+    page = context.new_page()
+    page.goto(FEDIS + "/home")
+    at(page, "/home", "Home")
+    assert page.evaluate("'navigation' in window") == kept
+    page.evaluate("() => { window.kept = true; }")
+
+    page.get_by_role("link", name="Search").press("Enter")
+    heading = at(page, "/search", "Search")
+    assert page.evaluate("window.kept === true") == kept
+    if kept:
+        expect(heading).to_be_focused()
+    page.get_by_role("link", name="Inbox").click()
+    at(page, "/notifications", "Inbox")
+    expect(page.locator("nav [aria-current]")).to_have_text("Inbox")
+    page.go_back()
+    at(page, "/search", "Search")
+    page.go_back()
+    at(page, "/home", "Home")
+    page.go_forward()
+    at(page, "/search", "Search")
+    for gesture in ({"modifiers": ["ControlOrMeta"]}, {"button": "middle"}):
+        with context.expect_page() as opened:
+            page.get_by_role("link", name="Write").click(**gesture)
+        at(opened.value, "/publish", "Write")
+        opened.value.close()
+    at(page, "/search", "Search")
+    page.keyboard.press("g")
+    page.keyboard.press("h")
+    at(page, "/home", "Home")
+    page.goto(FEDIS + "/settings/nowhere")
+    at(page, "/settings/nowhere", "There is no page here")
+    page.get_by_role("link", name="Go to the start page").click()
+    at(page, "/", "Fedis")
+    # The server owns every other address.
+    page.evaluate("location.assign('/signup')")
+    page.wait_for_url(FEDIS + "/signup")
+    page.close()
+
+
+def open_beside(page):
+    """Open a profile next to a list that keeps its place."""
+    page.goto(FEDIS + "/settings")
+    at(page, "/settings", "Settings")
+    page.set_viewport_size({"width": 1280, "height": 300})
+    page.evaluate("scrollTo(0, 100)")
+    you = page.get_by_role("button", name="@sam")
+    you.press("Enter")
+    page.get_by_role("link", name="Profile").press("Enter")
+    place = "[scrollY, document.querySelector('#list').checkVisibility()]"
+    expect(at(page, "/@sam", "@sam")).to_be_focused()
+    assert page.evaluate(place) == [100, True]
+    page.go_back()
+    at(page, "/settings", "Settings")
+    expect(page.locator("#detail")).to_have_count(0)
+    expect(you).to_be_focused()
+    assert page.evaluate(place) == [100, True]
+    page.go_forward()
+    expect(at(page, "/@sam", "@sam")).to_be_focused()
+    assert page.evaluate(place) == [100, True]
+    moving = "getComputedStyle(document.querySelector('#detail')).animationName"
+    assert page.evaluate(moving) != "none"
+    page.emulate_media(reduced_motion="reduce")
+    assert page.evaluate(moving) == "none"
+    page.emulate_media(reduced_motion="null")
+    page.reload()
+    at(page, "/@sam", "@sam")
+    expect(page.locator("#list h1")).to_have_text("Settings")
+    # With space for one column the detail covers the list.
+    page.set_viewport_size({"width": 390, "height": 300})
+    expect(page.locator("#list")).to_be_hidden()
+    page.go_back()
+    at(page, "/settings", "Settings")
+    expect(page.locator("#detail")).to_have_count(0)
+    page.evaluate("scrollTo(0, 60)")
+    page.get_by_role("button", name="You").press("Enter")
+    page.get_by_role("link", name="Profile").press("Enter")
+    expect(at(page, "/@sam", "@sam")).to_be_focused()
+    assert page.evaluate("scrollY") == 0
+    page.go_back()
+    at(page, "/settings", "Settings")
+    page.wait_for_function("scrollY === 60")
+    page.set_viewport_size({"width": 1280, "height": 720})
+    # Without a list the detail takes the first column.
+    page.goto(FEDIS + "/@sam/42")
+    at(page, "/@sam/42", "@sam")
+    expect(page.locator("#list")).to_have_count(0)
+
+
+def use_parts(page):
+    """Operate every shared part by keyboard and check what it exposes."""
+    page.goto(FEDIS + "/settings")
+    heading = at(page, "/settings", "Settings")
+    expect(page.locator("body")).to_match_aria_snapshot("""
+        - link "Skip to the page"
+        - navigation "Main":
+          - link "Home"
+          - link "Search"
+          - link "Inbox"
+          - link "Lists"
+          - link "Write"
+          - button "@sam"
+        - main:
+          - region "Settings":
+            - heading "Settings" [level=1]
+            - combobox "Language"
+            - combobox "Colors"
+            - checkbox "Single-key shortcuts" [checked]
+        - status
+    """)
+    inspect(page)
+
+    you = page.get_by_role("button", name="@sam")
+    menu = page.get_by_role("group", name="You")
+    you.press("Enter")
+    expect(menu).to_be_visible()
+    inspect(page)
+    page.keyboard.press("Tab")
+    expect(menu.get_by_role("link", name="Profile")).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(menu).to_be_hidden()
+    expect(you).to_be_focused()
+
+    dialog = page.get_by_role("dialog", name="Keyboard shortcuts")
+    # It leaves the page a moment after it has closed.
+    gone = page.locator("dialog")
+    you.press("Enter")
+    menu.get_by_role("button", name="Keyboard shortcuts").press("Enter")
+    expect(dialog).to_be_visible()
+    inspect(page)
+    page.keyboard.press("n")
+    page.keyboard.press("Escape")
+    expect(gone).to_have_count(0)
+    expect(you).to_be_focused()
+    page.keyboard.press("?")
+    dialog.get_by_role("button", name="Close").press("Enter")
+    expect(gone).to_have_count(0)
+
+    language = page.get_by_role("combobox", name=re.compile("Language|Sprache"))
+    notice = page.get_by_role("status")
+    language.press("D")
+    expect(notice).to_have_text("Fedis spricht jetzt Deutsch.")
+    expect(page.locator("html")).to_have_attribute("lang", "de")
+    inspect(page)
+    # A letter in a field is no shortcut.
+    language.press("u")
+    expect(language).to_have_value("de")
+    page.get_by_role("button", name="Rückgängig").press("Enter")
+    expect(notice).to_be_empty()
+    expect(heading).to_have_text("Settings")
+    language.select_option("de")
+    expect(heading).to_have_text("Einstellungen")
+    heading.press("u")
+    expect(heading).to_have_text("Settings")
+
+    page.get_by_role("combobox", name="Colors").press("D")
+    page.get_by_role("checkbox").press("Space")
+    page.reload()
+    at(page, "/settings", "Settings")
+    expect(page.locator("html")).to_have_css("color-scheme", "dark")
+    expect(page.get_by_role("checkbox")).not_to_be_checked()
+    page.keyboard.press("n")
+    page.keyboard.press("?")
+    at(page, "/settings", "Settings")
+    expect(gone).to_have_count(0)
+    page.get_by_role("checkbox").press("Space")
+    page.get_by_role("combobox", name="Colors").press("S")
+
+    page.keyboard.press("Tab")
+    page.reload()
+    at(page, "/settings", "Settings")
+    page.get_by_role("link", name="Skip to the page").press("Enter")
+    expect(page.get_by_role("main")).to_be_focused()
+
+
+def lose_connection(page):
+    """Fail to load the code of a page or the profile. Both can be repeated."""
+    for path in ("/assets/Settings-*.js", "/browser"):
+        page.route(FEDIS + path, lambda route: route.abort())
+        page.goto(FEDIS + "/settings")
+        heading = page.get_by_role("heading", level=1)
+        expect(heading).to_have_text("This page didn't load")
+        inspect(page)
+        page.unroute(FEDIS + path)
+        page.get_by_role("button", name="Try again").press("Enter")
+        at(page, "/settings", "Settings")
+
+
+def explore(page):
+    """Visit the shell as a member with one profile."""
+    # WebKit would take a file it has seen from memory.
+    lose_connection(page)
+    use_parts(page)
+    open_beside(page)
+    for path, title in (
+        ("/", "Fedis"),
+        ("/home", "Home"),
+        ("/settings/nowhere", "There is no page here"),
+    ):
+        page.goto(FEDIS + path)
+        at(page, path, title)
+        inspect(page)
+    walk(page.context, kept=True)
+    page.context.add_init_script("delete window.navigation")
+    walk(page.context, kept=False)
+
+
 def rehearse(world, browser):
     """Visit, sign in, act for two profiles and leave this browser."""
     context = new_context(world, browser)
@@ -517,7 +775,8 @@ def rehearse(world, browser):
     sessions = "SELECT count(*) FROM fedis.browser_sessions"
     before = world.sql(sessions)
     page.goto(FEDIS)
-    expect(page.get_by_role("heading", level=1)).to_be_visible()
+    at(page, "/", "Fedis")
+    inspect(page)
     call(page, "POST", "/browser", {"action": "open"}, status=204)
     assert world.sql(sessions) == before and not context.cookies()
 
@@ -545,6 +804,7 @@ def rehearse(world, browser):
     # Sam has one profile and need not choose.
     bearer = act(follower)["access_token"]
     assert home(follower, bearer) == set(world.posts.values())
+    explore(follower)
     reader.close()
 
     call(other, "POST", "/browser", {"action": "forget"}, status=204)
@@ -620,6 +880,8 @@ def main():
     options = parser.parse_args()
     if not __debug__ or os.getenv("DEBUG") or os.getenv("PWDEBUG"):
         sys.exit("Run with assertions enabled and debugging disabled")
+    if not AXE.exists():
+        sys.exit("Install the client's packages with npm --prefix web ci")
     for image in (options.image,) if options.dev else (options.image, BROWSERS):
         # Show the progress of a long first download.
         if subprocess.run(

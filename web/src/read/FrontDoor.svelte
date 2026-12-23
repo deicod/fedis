@@ -1,38 +1,34 @@
 <script lang="ts">
   import license from "../parts/typeface/OFL.txt?url";
+  import Title from "../shell/Title.svelte";
+  import { frontDoor } from "../words/front-door.ts";
+  import { shell } from "../words/shell.ts";
+
+  const words = $derived(frontDoor());
 </script>
 
-<main>
-  <h1>Fedis</h1>
-  <p>Every post shows who can read it.</p>
+<div class="door">
+  <Title text="Fedis" />
+  <p>{words.promise}</p>
 
   <section>
-    <h2>Public</h2>
-    <p>Anyone can read this, with or without an account.</p>
+    <h2>{words.public}</h2>
+    <p>{words.publicText}</p>
   </section>
   <section class="closed">
-    <h2>Followers</h2>
-    <p>Only the author's followers can read this.</p>
+    <h2>{words.followers}</h2>
+    <p>{words.followersText}</p>
   </section>
 
-  <p class="hint">
-    This web client is still being built. Until it is ready, use Elk or Mastodon
-    for Android with this server.
-  </p>
-  <p class="hint"><a href={license}>License of the typeface</a></p>
-</main>
+  <p class="hint">{shell().unfinishedText}</p>
+  <p class="hint"><a href={license}>{words.license}</a></p>
+</div>
 
 <style>
-  main {
+  .door {
+    --title: var(--text-door);
     display: grid;
     gap: var(--space-4);
-    max-width: 38rem;
-    padding: var(--space-8) var(--space-4);
-  }
-
-  h1 {
-    font-size: var(--text-door);
-    line-height: 1.2;
   }
 
   h2 {

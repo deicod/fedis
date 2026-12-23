@@ -17,6 +17,7 @@
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "7.4.0",
     "@types/node": "24.19.5",
+    "axe-core": "4.14.1",
     "eslint": "10.17.0",
     "eslint-plugin-svelte": "3.24.1",
     "prettier": "3.10.3",

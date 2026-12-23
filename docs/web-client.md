@@ -47,7 +47,7 @@ on remote avatars, credentials and single posts come from the source.
 | --- | --- |
 | [Svelte 5](https://svelte.dev/docs/svelte/overview) and strict TypeScript | Components compile to small modules. Types describe the API entities. |
 | [Vite](https://vite.dev/guide/build) | Static files with hashed names and an HTML page without inline scripts |
-| Our own router on the [Navigation API](https://developer.mozilla.org/en-US/docs/Web/API/Navigation_API) and [URLPattern](https://developer.mozilla.org/en-US/docs/Web/API/URL_Pattern_API) | Current browsers handle links, history and focus themselves. In an older one each link loads a page as usual. |
+| Our own router on the [Navigation API](https://developer.mozilla.org/en-US/docs/Web/API/Navigation_API) | Current browsers handle links, history and scrolling themselves. In an older one each link loads a page as usual. |
 | Plain CSS with custom properties | The [tokens](web-design.md#color-and-type) replace a CSS framework. |
 
 SvelteKit is Svelte's [recommended framework](https://svelte.dev/docs/svelte/getting-started).
@@ -63,6 +63,7 @@ web/
 ├── package-lock.json
 └── src/
     ├── main.ts       Start the shell
+    ├── shell/        Router, navigation, preferences and shortcuts
     ├── api/          Requests, entities and the live connection
     ├── parts/        Shared interface parts and tokens
     ├── words/        English and German texts
@@ -147,6 +148,33 @@ Redirect browsers that ask for HTML at `/users/{name}` or
 target from the path alone. The answer then reveals nothing about whether
 an account or post exists. Requests for ActivityPub documents keep their
 [signature checks](federation.md#request-signatures-and-remote-fetches).
+
+## Moving between pages
+
+[`places.svelte.ts`](../web/src/shell/places.svelte.ts) maps each address to
+the code of its page. A test compares the list with
+[`src/web.rs`](../src/web.rs). Links to any other address go to the server.
+[`router.svelte.ts`](../web/src/shell/router.svelte.ts) handles the rest.
+
+- Plain links and `location.assign` are the only ways to navigate. Both
+  work with and without the Navigation API.
+- Conversations and profiles are details. A detail keeps the list it was
+  chosen from. From 72rem both are visible, below that the detail covers the
+  list. The history entry remembers the list, so a reload brings both back.
+  Without the Navigation API a detail stands alone.
+- A new page starts with the focus on its title. On return from a detail
+  the focus goes back to the link that opened it.
+- A component finds the connection with `getApi()` and its page with
+  `getPlace()`. Pass the page's `signal` to every request. It ends with
+  the page.
+- Pages wait for the first `open`. If that or the code of a page does not
+  arrive, one button loads the page again. This also helps after an update
+  has replaced the files.
+- Language, color scheme and the key switch live in `localStorage`, each
+  under its own key. Until somebody chooses, the browser's settings apply.
+
+WebKit reports the state of a history entry from before its last update as
+`destination.getState()`. The router reads it from `navigation.entries()`.
 
 ## Signing in
 
@@ -330,7 +358,8 @@ uv run --with playwright tests/web.py fedis:local
 `build` fails above the size budget. [`tests/web.py`](../tests/web.py) extends
 the [release drill](administration.md#release-drill) with a disposable
 instance, loopback HTTPS and synthetic people. It fails on a policy
-violation, an uncaught error or a request to another origin.
+violation, an uncaught error, a request to another origin or a finding of
+[axe](https://github.com/dequelabs/axe-core), which comes with the packages.
 
 The drill visits Chromium, Firefox and WebKit in turn, each with an empty
 database. Name one engine after the image to run only that. Virtual
