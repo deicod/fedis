@@ -470,13 +470,24 @@ GET and POST at `/oauth/userinfo` require `profile`
 and return `iss`, `sub`, `preferred_username` and `profile`.
 
 `PATCH /api/v1/accounts/update_credentials` accepts a multipart form up to
-32 KiB with one or both UTF-8 text parts `display_name` (256 characters)
-and `note` (4096 characters). Empty values clear the field. Omission
+32 KiB. UTF-8 text parts include `display_name` (256 characters) and
+`note` (4096 characters). An empty name or bio clears it. Omission
 preserves it. Duplicate and unsupported parts reject the whole request.
 [Migration 0113](../migrations/0113_profile_text.sql) locks the grant and
 membership, rechecks `write` or `write:accounts` and `edit_profile`, and
 returns the updated credential account with escaped `note` and raw
 `source.note`. The narrow write scope alone cannot call account verification.
+
+[Migration 0114](../migrations/0114_profile_fields.sql) extends the same
+locked update to ordered profile fields. Send both `fields_attributes[i][name]`
+and `fields_attributes[i][value]` for each consecutive index starting at zero.
+Up to four pairs replace the collection in index order. Each part allows
+255 Unicode scalar values. Names must contain non-whitespace text except
+when a single empty name and value at index zero clear the collection.
+Omitting all pairs preserves it. Credentials expose editable text in
+`source.fields`. The top-level `fields` on credentials and public profile
+cards escape HTML in both strings. `verified_at` is always null and
+cannot be submitted.
 
 Account verification adds draft defaults to the private `source` object.
 `GET /api/v1/preferences` requires a user bearer with `read` or

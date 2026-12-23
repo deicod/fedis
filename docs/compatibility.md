@@ -464,6 +464,14 @@ edits returned 200, survived a server restart and matched public and private
 reads. Invalid forms and denied edits returned JSON errors without changing
 the profile. The Android app round trip remains open for M10-18.
 
+[M10-15](tasks/m10.md#m10-15) reproduced a 400 for indexed multipart
+fields before migration 0114. On PostgreSQL 19,
+`cargo test --locked --test serve android_profile_fields -- --ignored`
+replayed additions, reordering, edits and the empty pair for clearing.
+Credential reads preserved source text. Public profile reads returned
+escaped fields in index order. Invalid pairs and verification claims
+returned JSON errors and left the account unchanged.
+
 ### C02 app verification
 
 Run both commands at `b17a3dd` with Docker and loopback port 8080 free.

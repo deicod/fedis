@@ -14,11 +14,12 @@ use std::time::Duration;
 struct Changes<'a> {
     name: Option<&'a str>,
     note: Option<&'a str>,
+    fields: Option<(Vec<&'a str>, Vec<&'a str>)>,
 }
 
 // Android sends UTF-8 text parts with optional byte lengths. Accept only
 // this subset so files, ambiguous dispositions and truncated forms fail closed.
-fn part_name(headers: &str, size: usize) -> Option<&str> {
+fn part_name(headers: &str, size: usize) -> Option<String> {
     let mut fields = HeaderMap::new();
     for line in headers.split("\r\n") {
         let (key, value) = line.split_once(':')?;
@@ -51,10 +52,10 @@ fn part_name(headers: &str, size: usize) -> Option<&str> {
     if !kind.eq_ignore_ascii_case("form-data") {
         return None;
     }
-    match param.trim() {
-        "name=\"display_name\"" | "name=display_name" => Some("display_name"),
-        "name=\"note\"" | "name=note" => Some("note"),
-        _ => None,
+    let name = param.trim().strip_prefix("name=")?;
+    match name {
+        "display_name" | "note" => Some(name.to_owned()),
+        _ => name.strip_prefix('"')?.strip_suffix('"').map(str::to_owned),
     }
 }
 
@@ -82,23 +83,56 @@ fn parse<'a>(headers: &HeaderMap, body: &'a [u8]) -> Option<Changes<'a>> {
     let mut rest = body.strip_prefix(&marker)?;
     let delimiter = format!("\r\n{marker}");
     let mut changes = Changes::default();
+    // Bound storage before looking at client indexes. Parts may arrive in any order.
+    let mut pairs = [(None, None); 4];
+    let mut count = 0;
     loop {
         let (part, tail) = rest.strip_prefix("\r\n")?.split_once(&delimiter)?;
         let (headers, value) = part.split_once("\r\n\r\n")?;
-        match part_name(headers, value.len())? {
+        match part_name(headers, value.len())?.as_str() {
             "display_name" if changes.name.is_none() && value.chars().count() <= 256 => {
                 changes.name = Some(value)
             }
             "note" if changes.note.is_none() && value.chars().count() <= 4096 => {
                 changes.note = Some(value)
             }
+            part if value.chars().count() <= 255 => {
+                let (index, key) = part.strip_prefix("fields_attributes[")?.split_once("][")?;
+                let [digit @ b'0'..=b'3'] = index.as_bytes() else {
+                    return None;
+                };
+                let i = usize::from(digit - b'0');
+                count = count.max(i + 1);
+                match key {
+                    "name]" if pairs[i].0.is_none() => pairs[i].0 = Some(value),
+                    "value]" if pairs[i].1.is_none() => pairs[i].1 = Some(value),
+                    _ => return None,
+                }
+            }
             _ => return None,
         }
         if matches!(tail, "--" | "--\r\n") {
-            return Some(changes);
+            break;
         }
         rest = tail;
     }
+    if count > 0 {
+        let mut names = Vec::new();
+        let mut values = Vec::new();
+        for &(name, value) in &pairs[..count] {
+            let (name, value) = (name?, value?);
+            if name.is_empty() && value.is_empty() && count == 1 {
+                break; // Android clears the collection with one empty pair.
+            }
+            if name.trim().is_empty() {
+                return None;
+            }
+            names.push(name);
+            values.push(value);
+        }
+        changes.fields = Some((names, values));
+    }
+    Some(changes)
 }
 
 pub(crate) async fn update(
@@ -119,10 +153,12 @@ pub(crate) async fn update(
         database::check_session(&mut conn, &instance.domain)
             .await
             .map_err(|_| unavailable())?;
-        sqlx::query_scalar::<_, Option<String>>("SELECT fedis.update_profile_text($1,$2,$3)")
+        sqlx::query_scalar::<_, Option<String>>("SELECT fedis.update_profile($1,$2,$3,$4,$5)")
             .bind(actor.digest.as_slice())
             .bind(changes.name)
             .bind(changes.note)
+            .bind(changes.fields.as_ref().map(|(names, _)| names.as_slice()))
+            .bind(changes.fields.as_ref().map(|(_, values)| values.as_slice()))
             .fetch_one(&mut *conn)
             .await
             .map_err(|e| {
