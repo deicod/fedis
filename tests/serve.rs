@@ -6370,7 +6370,13 @@ async fn authorized_media_reads() {
             "{response}"
         );
         assert_eq!(got, body);
-        assert!(headers.contains("cache-control: private, no-store"));
+        // Only the public post has the second file.
+        let policy = if path.starts_with("/media/2/") && matches!(status, 200 | 206 | 304) {
+            "cache-control: private, max-age=300"
+        } else {
+            "cache-control: private, no-store"
+        };
+        assert!(headers.contains(policy), "{method} {path}: {headers}");
         if status == 404 {
             for name in ["etag:", "content-range:", "location:", "accept-ranges:"] {
                 assert!(!headers.contains(name));
@@ -6398,8 +6404,31 @@ async fn authorized_media_reads() {
         serde_json::from_str::<serde_json::Value>(response.split_once("\r\n\r\n").unwrap().1)
             .unwrap()
     };
-    publish("public", 2);
-    request("GET", "/media/2/1/full", "", "", 200, "123456789");
+    let open = "/media/2/1/full";
+    request("GET", open, &reader, "", 404, "");
+    let public = publish("public", 2);
+    request("GET", open, "", "", 200, "123456789");
+    request("HEAD", open, "", "", 200, "");
+    request("GET", open, "", range, 206, "345");
+    request("GET", open, "", "Range: bytes=9-\r\n", 416, "");
+    let known = "If-None-Match: \"2-1-full\"\r\n";
+    request("GET", open, "", known, 304, "");
+    // A kept copy is no reason to skip the check on the next request.
+    sqlx::query("INSERT INTO fedis.local_blocks VALUES($1,$2)")
+        .bind(alice)
+        .bind(bob)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    request("GET", open, &reader, known, 404, "");
+    request("GET", open, "", known, 304, "");
+    sqlx::query("DELETE FROM fedis.local_blocks")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    request("GET", open, &reader, known, 304, "");
+    status_http::mutate("DELETE", public["id"].as_str().unwrap(), 1, "", &[200]);
+    request("GET", open, "", known, 404, "");
     let post = publish("private", 1);
     let headers = request("HEAD", full, &owner, "", 200, "");
     for name in [

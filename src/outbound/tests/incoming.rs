@@ -1540,8 +1540,15 @@ async fn remote_media_cache() -> Result<(), sqlx::Error> {
             .send_request(builder.body(Full::new(Bytes::new())).unwrap())
             .await
             .unwrap();
-        assert_eq!(response.headers()["cache-control"], "private, no-store");
         let code = response.status().as_u16();
+        assert_eq!(
+            response.headers()["cache-control"],
+            if code == 200 && id != restricted {
+                "private, max-age=300"
+            } else {
+                "private, no-store"
+            }
+        );
         if code == 200 {
             assert_eq!(response.headers()["content-type"], "image/png");
             let body = response.into_body().collect().await.unwrap().to_bytes();
@@ -1575,10 +1582,10 @@ async fn remote_media_cache() -> Result<(), sqlx::Error> {
         .fetch_one(&mut admin)
         .await?;
     assert!(temp.path().join(&old).exists());
-    // Simulate seven large, newer entries without allocating real files.
+    // Simulate eight large, newer entries without allocating real files.
     sqlx::query("INSERT INTO fedis.remote_cache(source,state,expires,bytes,full_key,full_type)
-        SELECT sha256(i::text::bytea),'ready',now()+interval '2 days',17825792,'c'||lpad(i::text,64,'0'),'image/png'
-        FROM generate_series(1,7) i").execute(&mut admin).await?;
+        SELECT sha256(i::text::bytea),'ready',now()+interval '2 days',16777216,'c'||lpad(i::text,64,'0'),'image/png'
+        FROM generate_series(1,8) i").execute(&mut admin).await?;
     assert_eq!(read(public, 1, "preview", true).await, 200);
     assert!(!temp.path().join(old).exists());
     assert!(store.read(&original.key, 0, 5).is_ok());
@@ -1605,6 +1612,11 @@ async fn remote_media_cache() -> Result<(), sqlx::Error> {
         timeout(Duration::from_secs(10), log.stalled.notified())
             .await
             .unwrap();
+        let lease: String =
+            sqlx::query_scalar("SELECT ticket::text FROM fedis.remote_cache WHERE state='pending'")
+                .fetch_one(&mut admin)
+                .await
+                .unwrap();
         let parent = change_domain(
             &pool,
             "test",
@@ -1613,18 +1625,19 @@ async fn remote_media_cache() -> Result<(), sqlx::Error> {
         )
         .await;
         log.resume.notify_one();
-        parent
+        (parent, lease)
     };
-    let (status, parent) = tokio::join!(read(public, 4, "full", false), block);
+    let (status, (parent, lease)) = tokio::join!(read(public, 4, "full", false), block);
     assert_eq!(status, 404);
     assert_eq!(read(public, 1, "full", false).await, 404);
     // Even direct stale publication with the original lease must fail.
     assert!(
         !sqlx::query_scalar::<_, bool>(
-            "SELECT fedis.finish_remote_file($1,1,4,false,NULL,ticket::text,'ready',
-        'c'||repeat('0',64),1,'image/png',NULL,0) FROM fedis.remote_cache WHERE state='pending'"
+            "SELECT fedis.finish_remote_file($1,1,4,false,NULL,$2,'ready',
+        'c'||repeat('0',64),1,'image/png',NULL,0)"
         )
         .bind(public)
+        .bind(lease)
         .fetch_one(&mut admin)
         .await?
     );
@@ -2141,6 +2154,8 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
         transport,
     );
     let instance = preview_instance(pool.clone(), domain);
+    // Without a media store pictures still work, only uncached.
+    let uploads = crate::uploads::Service::new(None);
     let mut headers = HeaderMap::new();
     headers.insert(
         header::AUTHORIZATION,
@@ -2221,6 +2236,7 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
     let image = profiles::image(
         State(instance.clone()),
         Extension(service.clone()),
+        Extension(uploads.clone()),
         Path((id.to_string(), "avatar".into())),
         HeaderMap::new(),
     )
@@ -2600,6 +2616,7 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
         profiles::image(
             State(instance.clone()),
             Extension(service.clone()),
+            Extension(uploads.clone()),
             Path((id.to_string(), "avatar".into())),
             HeaderMap::new(),
         )
@@ -2683,6 +2700,7 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
     let preview = statuses::remote::preview(
         State(instance.clone()),
         Extension(service.clone()),
+        Extension(uploads.clone()),
         Path(key.into()),
         HeaderMap::new(),
     )
@@ -2704,6 +2722,7 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
         statuses::remote::preview(
             State(instance.clone()),
             Extension(service.clone()),
+            Extension(uploads.clone()),
             Path(key.into()),
             HeaderMap::new(),
         )
@@ -3477,3 +3496,5 @@ async fn public_copy_delivery() -> Result<(), sqlx::Error> {
 }
 
 mod distribution;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod images;

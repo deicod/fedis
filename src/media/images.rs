@@ -31,6 +31,8 @@ pub(super) const PREVIEW: u32 = 400;
 const INVALID: u8 = 2;
 static VIDEO: Semaphore = Semaphore::const_new(1);
 static SLOTS: Semaphore = Semaphore::const_new(2);
+// Uploads and remote files take turns in order of arrival.
+const TURN: Duration = Duration::from_secs(5);
 
 pub struct Png {
     pub width: u32,
@@ -72,7 +74,10 @@ pub(super) async fn run(executable: &Path, input: &[u8]) -> Result<Vec<u8>, Fail
     } else {
         &SLOTS
     };
-    let _slot = slots.try_acquire().map_err(|_| Failure::Unavailable)?;
+    let _slot = timeout(TURN, slots.acquire())
+        .await
+        .map_err(|_| Failure::Unavailable)?
+        .map_err(|_| Failure::Unavailable)?;
     timeout(Duration::from_secs(12), attempt(executable, input))
         .await
         .map_err(|_| Failure::Unavailable)?
