@@ -76,6 +76,11 @@ Group code by feature as in the [Rust library](project-structure.md).
 Keep Svelte the only runtime dependency. Justify any other in the task
 result. Load each area on demand.
 
+`package.json` pins exact versions and `web/.npmrc` disables install scripts.
+TypeScript stays at 6.0 for now. `svelte-check` still calls its
+[TypeScript 7 mode](https://github.com/sveltejs/language-tools/tree/master/packages/svelte-check#typescript-7-experimental)
+experimental and `typescript-eslint` accepts versions below 6.1.
+
 ## Delivery
 
 `build.rs` embeds the built client in the binary. One file still serves
@@ -263,6 +268,12 @@ Start with these limits and adjust them with measurements from
 | API round trips in sequence before the first post | 2 |
 | [Response](https://web.dev/articles/inp) to a tap or key | 200 ms |
 | Layout shift from images with known dimensions | None |
+
+[`web/budget.ts`](../web/budget.ts) checks the first two rows in every build.
+The start is `index.html` with its static imports. An area is a dynamic
+import with whatever it adds to the start. A build above a limit
+writes no files. Once home loads on demand, count its area as part of the
+start ([M11-10](tasks/m11.md#m11-10)).
 
 ## Checks
 

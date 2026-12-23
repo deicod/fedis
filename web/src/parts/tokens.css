@@ -1,0 +1,33 @@
+/* Values and their use: docs/web-design.md#color-and-type */
+:root {
+  color-scheme: light dark;
+
+  --page: light-dark(#f6faf8, #0f1b18);
+  --sheet: light-dark(#ffffff, #182723);
+  --ink: light-dark(#14302a, #e8f2ee);
+  --quiet: light-dark(#48625c, #a7bdb6);
+  --edge: light-dark(#6d8780, #6f8c84);
+  --rule: light-dark(#d3dfdb, #2a3d38);
+  --pine: light-dark(#18574c, #94ead3);
+  --heather: light-dark(#67467c, #d2b6e6);
+  --resin: light-dark(#7d4c00, #f0c078);
+  --clay: light-dark(#a2332a, #ffaea2);
+
+  --typeface: "Atkinson Hyperlegible Next", system-ui, sans-serif;
+  --text-hint: 0.875rem;
+  --text-body: 1.0625rem;
+  --text-title: 1.375rem;
+  --text-door: 1.75rem;
+  --line: 1.5;
+  --measure: 29em; /* At most 68 characters in this typeface */
+
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+  --space-12: 3rem;
+  --round-control: 0.5rem;
+  --round-frame: 0.75rem;
+}

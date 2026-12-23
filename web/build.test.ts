@@ -1,0 +1,63 @@
+import { randomBytes } from "node:crypto";
+import { build, type Rolldown } from "vite";
+import { expect, test } from "vitest";
+import { budget } from "./budget.ts";
+
+test("the page contains no inline script, style or data address", async () => {
+  const { output } = (await build({
+    logLevel: "silent",
+    build: { write: false },
+  })) as Rolldown.RolldownOutput;
+  const text = (name: RegExp) =>
+    output
+      .filter((file) => name.test(file.fileName))
+      .map((file) => (file.type === "chunk" ? file.code : String(file.source)));
+
+  const [page] = text(/^index\.html$/);
+  expect(page).toMatch(/<script type="module"[^>]* src="\/assets\/[^"]+">/);
+  expect(page).not.toMatch(/<style|\s(style|on\w+)=|<script(?![^>]*\ssrc=)/i);
+  expect(page).not.toMatch(/<script[^>]*>[^<]/i);
+
+  const styles = text(/\.css$/);
+  expect(styles).not.toHaveLength(0);
+  expect(styles.join()).not.toMatch(/url\(["']?data:/i);
+  expect(text(/OFL.*\.txt$/)).toHaveLength(1);
+});
+
+test("the budget limits the start and each area with its imports", async () => {
+  // Hexadecimal digits compress to about half their length.
+  await expect(bundle({ start: 100, area: 80 })).resolves.toBeDefined();
+  await expect(bundle({ start: 180 })).rejects.toThrow(/Start: .* of 80 KiB/);
+  await expect(bundle({ area: 140 })).rejects.toThrow(/_area: .* of 60 KiB/);
+  await expect(bundle({ shared: 140 })).rejects.toThrow(/_area: .* of 60 KiB/);
+  await expect(bundle({ styles: 180 })).rejects.toThrow(/Start: .* of 80 KiB/);
+});
+
+type Sizes = Partial<Record<"start" | "styles" | "area" | "shared", number>>;
+
+/** Bundle one lazy area with modules of the given sizes in KiB. */
+function bundle({ start = 1, styles = 1, area = 1, shared = 1 }: Sizes) {
+  const noise = (kib: number) => randomBytes(kib * 512).toString("hex");
+  const log = (kib: number) => `console.log("${noise(kib)}");`;
+  const modules: Record<string, string> = {
+    "virtual:start": `import "virtual:styles.css"; ${log(start)}
+      import("virtual:area"); import("virtual:other");`,
+    "virtual:styles.css": `body { --noise: "${noise(styles)}"; }`,
+    "virtual:area": `import "virtual:shared"; ${log(area)}`,
+    "virtual:other": `import "virtual:shared"; ${log(1)}`,
+    "virtual:shared": log(shared),
+  };
+  return build({
+    configFile: false,
+    logLevel: "silent",
+    plugins: [
+      {
+        name: "modules",
+        resolveId: (id) => (id in modules ? id : undefined),
+        load: (id) => modules[id],
+      },
+      budget(),
+    ],
+    build: { write: false, rolldownOptions: { input: "virtual:start" } },
+  });
+}
