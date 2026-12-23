@@ -472,6 +472,15 @@ Credential reads preserved source text. Public profile reads returned
 escaped fields in index order. Invalid pairs and verification claims
 returned JSON errors and left the account unchanged.
 
+[M10-16](tasks/m10.md#m10-16) replayed multipart and JSON settings with
+`cargo test --locked --test serve android_profile_settings -- --ignored`
+on PostgreSQL 19. After restart the private draft, de-AT language and
+`nobody` quote policy matched the save. A JVM probe with Gson 2.8.9 and
+v2.13.8 Account, Source and Preferences models parsed the PATCH and
+reloaded credentials and preferences. UpdateAccountCredentialsPreferences
+serialized the same settings again. The probe stubbed Android dependencies
+and transport. The full app check remains M10-18.
+
 ### C02 app verification
 
 Run both commands at `b17a3dd` with Docker and loopback port 8080 free.

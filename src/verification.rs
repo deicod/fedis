@@ -177,19 +177,9 @@ fn unavailable() -> Response {
 }
 
 fn credential_details(details: Option<&str>) -> Result<Value, Response> {
-    let mut account: Value = details
+    details
         .and_then(|details| serde_json::from_str(details).ok())
-        .ok_or_else(unavailable)?;
-    // Use the lock state from the same snapshot as the verified membership.
-    let locked = account["locked"].as_bool().ok_or_else(unavailable)?;
-    let source = account["source"].as_object_mut().ok_or_else(unavailable)?;
-    source.insert(
-        "privacy".into(),
-        json!(if locked { "private" } else { "public" }),
-    );
-    source.insert("language".into(), Value::Null);
-    source.insert("sensitive".into(), Value::Bool(false));
-    Ok(account)
+        .ok_or_else(unavailable)
 }
 
 pub(super) async fn account(
@@ -229,6 +219,7 @@ pub(super) async fn preferences(
         [(header::CACHE_CONTROL, "no-store")],
         Json(json!({
             "posting:default:visibility": source["privacy"],
+            "posting:default:quote_policy": source["quote_policy"],
             "posting:default:language": source["language"],
             "posting:default:sensitive": source["sensitive"],
             "reading:expand:media": "default",
