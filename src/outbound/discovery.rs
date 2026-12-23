@@ -71,15 +71,16 @@ pub(crate) fn activity(media: &mime::Mime) -> bool {
                 .is_some_and(|p| p.as_str() == PROFILE))
 }
 
-pub(crate) fn account<'a>(address: &'a str, local: &str) -> Result<(&'a str, &'a str), Error> {
-    let (name, host) = address.split_once('@').ok_or(Error::Invalid)?;
-    if !(1..=64).contains(&name.len())
-        || !name
+pub(crate) fn valid_username(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-        || !crate::config::canonical_host(host)
-        || host == local
-    {
+}
+
+pub(crate) fn account<'a>(address: &'a str, local: &str) -> Result<(&'a str, &'a str), Error> {
+    let (name, host) = address.split_once('@').ok_or(Error::Invalid)?;
+    if !valid_username(name) || !crate::config::canonical_host(host) || host == local {
         return Err(Error::Invalid);
     }
     Ok((name, host))
@@ -165,6 +166,22 @@ async fn finger(
     Ok((canonical.to_owned(), href))
 }
 
+impl Key {
+    fn pem(&self) -> Result<String, Error> {
+        if self.public_key_pem.len() > 4096 {
+            return Err(Error::Invalid);
+        }
+        let public = PKey::public_key_from_pem(self.public_key_pem.as_bytes())
+            .map_err(|_| Error::Invalid)?;
+        if public.rsa().is_err() || !(2048..=8192).contains(&public.bits()) {
+            return Err(Error::Invalid);
+        }
+        // Discard any extra PEM blocks.
+        String::from_utf8(public.public_key_to_pem().map_err(|_| Error::Invalid)?)
+            .map_err(|_| Error::Invalid)
+    }
+}
+
 impl Actor {
     fn validate(&self, url: &Url, name: &str, transport: &Transport) -> Result<String, Error> {
         let types = match &self.r#type {
@@ -193,13 +210,7 @@ impl Actor {
             || Url::parse(&key.id)
                 .ok()
                 .is_none_or(|u| u.as_str() != key.id)
-            || key.public_key_pem.len() > 4096
         {
-            return Err(Error::Invalid);
-        }
-        let public =
-            PKey::public_key_from_pem(key.public_key_pem.as_bytes()).map_err(|_| Error::Invalid)?;
-        if public.rsa().is_err() || !(2048..=8192).contains(&public.bits()) {
             return Err(Error::Invalid);
         }
         let policy = transport
@@ -217,9 +228,7 @@ impl Actor {
                 return Err(Error::Invalid);
             }
         }
-        // Cache only the parsed public key, discarding any extra PEM blocks.
-        String::from_utf8(public.public_key_to_pem().map_err(|_| Error::Invalid)?)
-            .map_err(|_| Error::Invalid)
+        key.pem()
     }
 
     fn shared(&self) -> Option<&str> {
@@ -323,6 +332,7 @@ async fn cache(
 pub(crate) async fn sender_key(
     transport: &Transport,
     url: &Url,
+    key_stub: Option<&Url>,
     signer: crate::actors::Signer,
 ) -> Result<(String, String), Error> {
     // A peer may need our public key before it can answer our pending
@@ -331,6 +341,37 @@ pub(crate) async fn sender_key(
         slot_kind: super::SlotKind::SenderKey,
         ..transport.clone()
     };
+    if let Some(stub) = key_stub {
+        // A key document lacks an inbox. Never use it to create a remote
+        // account or to replace the key of a previously discovered actor.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct KeyDocument {
+            id: String,
+            preferred_username: String,
+            public_key: Key,
+            #[serde(default)]
+            suspended: bool,
+        }
+        if stub.as_str().strip_suffix("/main-key") != Some(url.as_str()) {
+            return Err(Error::Invalid);
+        }
+        let doc: KeyDocument = read(&verification, stub, Request::SignedGet { signer }).await?;
+        let key = doc.public_key;
+        if doc.suspended
+            || doc.id != url.as_str()
+            || key.owner != doc.id
+            || key.id != stub.as_str()
+            || !url
+                .path()
+                .strip_prefix("/users/")
+                .is_some_and(|name| name.eq_ignore_ascii_case(&doc.preferred_username))
+        {
+            return Err(Error::Invalid);
+        }
+        let pem = key.pem()?;
+        return Ok((key.id, pem));
+    }
     let actor: Actor = read(&verification, url, Request::SignedGet { signer }).await?;
     if actor.suspended {
         return Err(Error::Invalid);

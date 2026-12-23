@@ -17,6 +17,7 @@ use url::Url;
 pub(super) struct Proof {
     pub actor: Url,
     pub(super) key_id: String,
+    pub(super) key_stub: Option<Url>,
     policy: VerifyPolicy,
 }
 
@@ -92,10 +93,26 @@ impl Proof {
             policy.check(None, None, field("date"), now).ok()?;
             params.key_id
         };
-        let (raw, fragment) = key_id.split_once('#')?;
-        let actor = discovery::endpoint(raw).ok()?;
+        let (actor, key_stub) = if let Some((raw, fragment)) = key_id.split_once('#') {
+            if fragment.is_empty() {
+                return None;
+            }
+            (discovery::endpoint(raw).ok()?, None)
+        } else {
+            // A GoToSocial peer needs our instance key before it can serve
+            // the full actor. Its short key document can authorize only this GET.
+            if request.method() != Method::GET || request.uri().path() != "/actor" {
+                return None;
+            }
+            let stub = discovery::endpoint(&key_id).ok()?;
+            let actor = discovery::endpoint(key_id.strip_suffix("/main-key")?).ok()?;
+            let name = actor.path().strip_prefix("/users/")?;
+            if actor.query().is_some() || !discovery::valid_username(name) {
+                return None;
+            }
+            (actor, Some(stub))
+        };
         if key_id.len() > 2304
-            || fragment.is_empty()
             || Url::parse(&key_id).ok()?.as_str() != key_id
             || actor.domain()? == local
             || actor.port().is_some()
@@ -105,6 +122,7 @@ impl Proof {
         Some(Self {
             actor,
             key_id,
+            key_stub,
             policy,
         })
     }

@@ -318,7 +318,12 @@ impl Service {
 
         // Serialize only misses for the same actor. Recheck after waiting:
         // another request may have already refreshed the persistent key.
-        let slot = self.refresh_slot(actor)?;
+        // Keep short key documents separate from full actor refreshes.
+        let slot = if proof.key_stub.is_some() {
+            self.refresh_slot(&format!("stub:{actor}"))?
+        } else {
+            self.refresh_slot(actor)?
+        };
         let mut state = slot.lock().await;
         let current = self.cached(actor).await?;
         if current != cached
@@ -349,6 +354,12 @@ impl Service {
                 .await?
         };
         permitted().await?;
+        if proof.key_stub.is_some() {
+            if self.cached(actor).await? != current {
+                return Err(BUSY);
+            }
+            return permitted().await;
+        }
         if let Some(((old_id, old_pem), _)) = current {
             let updated: Option<bool> =
                 sqlx::query_scalar("SELECT fedis.refresh_sender_key($1,$2,$3,$4,$5)")
@@ -391,9 +402,14 @@ impl Service {
             .map_err(|_| BUSY)?
             .ok_or(BUSY)?
         };
-        let key = discovery::sender_key(&self.transport, &proof.actor, signer)
-            .await
-            .map_err(|_| DENIED)?;
+        let key = discovery::sender_key(
+            &self.transport,
+            &proof.actor,
+            proof.key_stub.as_ref(),
+            signer,
+        )
+        .await
+        .map_err(|_| DENIED)?;
         state.candidate = Some((observed, key.clone()));
         if !proof.matches(request, &key).await? {
             return Err(DENIED);

@@ -75,10 +75,9 @@ and full actor URI. Reject conflicting ActivityPub links. Initially require
 canonical HTTPS actor URLs on the account domain at the default port,
 same-origin inboxes and one actor-owned RSA public key identified by a
 fragment on the actor URL. Also accept the exact GoToSocial key path
-`/users/{username}/main-key` on a matching actor during discovery. Incoming
-HTTP signature verification still requires a fragment key ID.
-Keep paths and query strings intact. Delegated
-actor hosts and cross-origin inboxes remain unsupported.
+`/users/{username}/main-key` on a matching actor during discovery. Keep
+paths and query strings intact. Delegated actor hosts and cross-origin
+inboxes remain unsupported.
 
 Migration 0035 stores the current handle, public key and inboxes in
 `fedis.remote_actors`. Handle reassignment clears the old lookup while
@@ -221,6 +220,17 @@ one minute future. POSTs must also cover the matching SHA-256 digest.
 Reject duplicate headers and conflicting formats. Admit 16 requests per
 process, each with a 15-second deadline, 32 KiB of headers, an 8 KiB
 request target and at most 1 MiB of POST data. GETs require empty bodies.
+
+Fedis sends `User-Agent: Fedis/<version>` on outgoing HTTPS requests.
+For a signed `GET /actor`, also accept the [GoToSocial key ID
+format](https://docs.gotosocial.org/en/v0.22.3/federation/http_signatures/)
+`https://host/users/name/main-key`. The peer may be waiting for our instance
+key before it can return a Note or full actor. Fetch the short key document
+with a signed GET in the reserved verification slot. Check the exact actor,
+username, key ID, key owner and RSA key, then verify the original signature.
+Keep these temporary keys separate from full actor lookups. They cannot
+create accounts, replace stored keys, or authorize inbox, user or Note requests.
+All other incoming requests still require a fragment key ID.
 
 Migration 0036 limits reuse of a discovered key to one hour. On expiry
 or signature mismatch, coordinate one signed actor lookup per actor URI
