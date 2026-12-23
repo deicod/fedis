@@ -52,8 +52,13 @@ fn check_client(id: &str, secret: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-// The Android app posts JSON for code exchange and revocation. Keep these
-// shapes strict so duplicate fields and mixed authentication fail closed.
+// Only omission means no verifier. A JSON null must fail like any other non-string.
+fn present_verifier<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<String>, D::Error> {
+    serde::Deserialize::deserialize(input).map(Some)
+}
+
 fn parse_json(endpoint: Endpoint, body: &[u8]) -> Result<Request, &'static str> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -63,7 +68,11 @@ fn parse_json(endpoint: Endpoint, body: &[u8]) -> Result<Request, &'static str> 
         client_secret: String,
         redirect_uri: String,
         code: String,
-        code_verifier: String,
+        #[serde(default, deserialize_with = "present_verifier")]
+        code_verifier: Option<String>,
+        // As with forms, only the approved code determines the granted scopes.
+        #[serde(default, rename = "scope")]
+        _scope: String,
     }
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -88,7 +97,7 @@ fn parse_json(endpoint: Endpoint, body: &[u8]) -> Result<Request, &'static str> 
                 Action::Exchange {
                     code: input.code,
                     callback: input.redirect_uri,
-                    verifier: Some(input.code_verifier),
+                    verifier: input.code_verifier,
                 },
             )
         }
@@ -355,10 +364,22 @@ mod tests {
         .to_string();
         let request = parse(Endpoint::Issue, &headers, body.as_bytes()).unwrap();
         assert!(matches!(request.action, Action::Exchange { verifier:Some(v), .. } if v==verifier));
+        let elk = body.replace("code_verifier", "scope");
+        let request = parse(Endpoint::Issue, &headers, elk.as_bytes()).unwrap();
+        assert!(matches!(
+            request.action,
+            Action::Exchange { verifier: None, .. }
+        ));
         for invalid in [
             body.replacen('{', r#"{"code":"shadow","#, 1),
             body.replace("authorization_code", "client_credentials"),
-            body.replace("code_verifier", "scope"),
+            body.replace("code_verifier", "unknown"),
+            body.replacen('{', r#"{"code_verifier":"shadow","#, 1),
+            body.replacen('{', r#"{"scope":"read","scope":"write","#, 1),
+            body.replace(&format!(r#""{verifier}""#), "null"),
+            body.replace(&format!(r#""{verifier}""#), "42"),
+            body.replacen('{', r#"{"scope":null,"#, 1),
+            body.replacen('{', r#"{"scope":["read"],"#, 1),
             json!([
                 "authorization_code",
                 client,
@@ -372,7 +393,18 @@ mod tests {
             assert!(parse(Endpoint::Issue, &headers, invalid.as_bytes()).is_err());
         }
         assert!(parse(Endpoint::Revoke, &headers, body.as_bytes()).is_err());
+        let revoke = json!({"client_id":client,"client_secret":secret,"token":"token"}).to_string();
+        assert!(parse(Endpoint::Revoke, &headers, revoke.as_bytes()).is_ok());
+        for extra in [
+            r#"{"scope":"read","#,
+            r#"{"code_verifier":"v","#,
+            r#"{"token":"other","#,
+        ] {
+            let invalid = revoke.replacen('{', extra, 1);
+            assert!(parse(Endpoint::Revoke, &headers, invalid.as_bytes()).is_err());
+        }
         headers.insert(header::AUTHORIZATION, "Basic YTpi".parse().unwrap());
+        assert!(parse(Endpoint::Revoke, &headers, revoke.as_bytes()).is_err());
         assert!(parse(Endpoint::Issue, &headers, body.as_bytes()).is_err());
         headers.remove(header::AUTHORIZATION);
         headers.append(header::CONTENT_TYPE, "application/json".parse().unwrap());

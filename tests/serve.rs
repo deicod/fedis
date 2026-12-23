@@ -1305,6 +1305,109 @@ async fn authorization_tabs() {
     };
     let account = "/api/v1/accounts/verify_credentials";
     let info = path("userinfo_endpoint");
+
+    // Elk's server exchanges JSON after consent, with or without a scope hint.
+    let callback = "https://elk.test/api/one.test/oauth/https%3A%2F%2Felk.test";
+    let scopes = "read write follow push";
+    let register_elk = || {
+        let body = serde_json::json!({
+            "client_name":"Elk", "website":"https://elk.test",
+            "redirect_uris":callback, "scopes":scopes
+        });
+        register("application/json", &body.to_string(), 200)
+    };
+    let registration = register_elk();
+    let elk = registration["client_id"].as_str().unwrap();
+    let elk_secret = &registration["client_secret"];
+    let encoded = url::form_urlencoded::byte_serialize(callback.as_bytes()).collect::<String>();
+    let query = format!(
+        "response_type=code&client_id={elk}&redirect_uri={encoded}&scope=read+write+follow+push"
+    );
+    let consent = |challenge: &str| {
+        let (_, pending) = authorize(&format!("{query}{challenge}"), &live, 200);
+        let response = decide(pending["interaction"].as_str().unwrap(), &approval);
+        let code = response
+            .split_once(&format!("location: {callback}?code="))
+            .unwrap()
+            .1
+            .split_once("\r\n")
+            .unwrap()
+            .0;
+        serde_json::json!({
+            "grant_type":"authorization_code", "client_id":elk, "client_secret":elk_secret,
+            "redirect_uri":callback, "code":code
+        })
+    };
+    let redeem = |body: &serde_json::Value, status| {
+        register_at(
+            path("token_endpoint"),
+            "application/json",
+            &body.to_string(),
+            status,
+        )
+    };
+    let rejected = |body: &serde_json::Value| {
+        assert_eq!(redeem(body, 400)["error"], "invalid_grant");
+    };
+    for enrolled in [false, true] {
+        if enrolled {
+            sqlx::query("SELECT fedis.enroll_client($1)")
+                .bind(elk)
+                .execute(&mut admin)
+                .await
+                .unwrap();
+        } else {
+            assert_eq!(authorize(&query, &live, 400).1["error"], "invalid_request");
+        }
+        let mut grant = consent(&pkce);
+        rejected(&grant);
+        grant["code_verifier"] = "x".repeat(43).into();
+        rejected(&grant);
+        grant["code_verifier"] = verifier.into();
+        let issued = redeem(&grant, 200);
+        assert_eq!(issued["scope"], scopes);
+        rejected(&grant);
+    }
+    for scope in [Some(scopes), None, Some("read admin:read:reports")] {
+        let mut grant = consent("");
+        if let Some(scope) = scope {
+            grant["scope"] = scope.into();
+        }
+        let mut changed = grant.clone();
+        changed["redirect_uri"] = format!("{callback}/").into();
+        rejected(&changed);
+        let issued = redeem(&grant, 200);
+        assert_eq!(issued["scope"], scopes);
+        let bearer = issued["access_token"].as_str().unwrap();
+        verify("GET", account, bearer, 200);
+        rejected(&grant);
+        verify("GET", account, bearer, 401);
+    }
+    let pending = consent("");
+    sqlx::query("SELECT fedis.withdraw_client($1)")
+        .bind(elk)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    rejected(&pending);
+    assert_eq!(authorize(&query, &live, 400).1["error"], "invalid_request");
+    sqlx::query("SELECT fedis.enroll_client($1)")
+        .bind(elk)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    rejected(&pending);
+    let replacement = register_elk();
+    assert_eq!(
+        authorize(
+            &query.replace(elk, replacement["client_id"].as_str().unwrap()),
+            &live,
+            400
+        )
+        .1["error"],
+        "invalid_request"
+    );
+
     for (scope, status) in [("read", 200), ("read:accounts", 200), ("push", 403)] {
         let code = approve(
             scope,

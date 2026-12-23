@@ -225,6 +225,22 @@ replayed a keyed JSON status with the same returned ID and read the 401
 JSON after revocation. A third origin could not read discovery. Full Elk
 sign-in and composer behavior remain open.
 
+### M10-02 JSON code exchange
+
+On Fedis 0.3.5 with PostgreSQL 19, `tests/serve.rs` exercised both
+[Elk payloads](#elk-browser-client-baseline) after separate approvals.
+Only the enrolled registration could omit S256. Both exchanges returned
+`read write follow push`, even when a further request tried to substitute
+other scopes. Verified replay invalidated the bearer.
+
+A disposable HTTPS probe used Chromium on `one.test` for passkey login
+and consent. The harness intercepted the callback, supplied the enrolled
+registration to Elk v1.0.1's server handler and posted its JSON to Fedis.
+On `elk.test`, Elk's `mastoLogin` with masto.js 7.10.0 verified the
+account. The probe stubbed Nuxt state and storage. Full navigation through
+Elk remains for M10-05. The Android request replay in `tests/admin.py`
+also passed, including JSON revocation.
+
 ### Android profile editing baseline
 
 [Mastodon for Android v2.13.8](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/api/requests/accounts/UpdateAccountCredentials.java#L27-L87)

@@ -438,11 +438,16 @@ Authenticate with HTTP Basic or form fields `client_id` and `client_secret`.
 Include `code_verifier` exactly when the request used S256. Any supplied
 `scope` leaves the approved scopes unchanged.
 
-Android sends a JSON object with the same grant type, code, redirect URI,
-client ID, client secret and mandatory verifier. JSON revocation takes
-`client_id`, `client_secret` and `token`. Both shapes reject extra or
-duplicate fields and a simultaneous Authorization header. Form and JSON
-requests share the same secret check and grant transactions.
+For JSON, send the same grant type, code, redirect URI, client ID and
+client secret as strings in one object. Include a string `code_verifier`
+for every challenged code, including Android's. Only an enrolled server
+exchanging an unchallenged code can omit it. An optional string `scope`
+cannot narrow or expand consent. JSON null never means omission.
+JSON revocation accepts only `client_id`, `client_secret` and `token`.
+Both objects reject extra or duplicate fields and a simultaneous
+Authorization header. Form and JSON share the secret check and grant
+transaction. Missing and incorrect proofs both return `invalid_grant` in
+that transaction.
 
 `fedis.exchange_code` consumes the code and stores a fresh bearer digest in
 `fedis.user_tokens` with the membership, application generation and approved
@@ -569,6 +574,31 @@ foreign token so callers cannot distinguish those cases.
    `enroll_client` with that ID and commit. Retry with the same credentials
    and expect a `read` app token. The other registrations stay public.
 
+**Self-hosted Elk v1.0.1.** Use only an isolated HTTPS deployment you
+operate. Before starting login, disable logging of request and response
+bodies, query strings and redirect headers on both servers and their
+proxies. Elk passes a bearer in a redirect. Keep the browser disposable.
+
+1. Start login to populate [Elk's server cache](https://github.com/elk-zone/elk/blob/v1.0.1/server/utils/shared.ts#L92-L105).
+   On that host, read only the `client_id` and registered callbacks from
+   the private storage entry for this Fedis server and Elk origin. For
+   `https://elk.test` and `one.test` the logical key is
+   `servers:v4:one.test:elk-test.json`. Match the ID against the login
+   request and the callback against the Fedis registration, including
+   the encoded origin. A matching name, hostname or cache key alone
+   cannot establish custody.
+2. Check storage permissions and inspect the deployed login and callback
+   handlers. Only the server should read the secret and submit it over
+   HTTPS to Fedis. Verify in place that browser requests, responses,
+   client bundles and logs contain no client secret. Never dump the cache
+   or export a browser trace. Leave the registration public if unsure.
+3. As the database operator run `SELECT fedis.enroll_client('verified-client-id')`
+   with that ID, commit and restart login using the cached registration.
+   After the drill or on loss of custody, run
+   `SELECT fedis.withdraw_client('verified-client-id')` and commit.
+   Withdraw the old ID even if Elk has evicted its entry. A replacement
+   starts public and needs a fresh custody check and enrollment.
+
 **Withdrawal.** If control ends or disclosure is suspected, call
 `withdraw_client` for that ID. Serialize withdrawal with app token issuance
 for the client. In one transaction restore public status and revoke all
@@ -593,7 +623,7 @@ would suffice.
 | Request | Expected Fedis behavior |
 | --- | --- |
 | Public or unclassified client omits the challenge or method, submits a malformed challenge or requests `plain` | Return [`invalid_request`](https://www.rfc-editor.org/rfc/rfc7636.html#section-4.4.1) before issuing a code. Never redirect to an unvalidated callback. |
-| Bound code, missing verifier | Return [`invalid_request`](https://www.rfc-editor.org/rfc/rfc6749.html#section-5.2). Issue no token. |
+| Bound code, missing verifier | The shared grant check returns `invalid_grant`. Issue no token. |
 | Bound code, incorrect verifier | Return [`invalid_grant`](https://www.rfc-editor.org/rfc/rfc7636.html#section-4.6). Issue no token. |
 | Verifier submitted for a code with no challenge | Reject the exchange for every client type. |
 | Valid S256 exchange with the approved client, callback and membership | Issue one token with the approved scopes. Reject code reuse. |
