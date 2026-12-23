@@ -414,6 +414,15 @@ A personal delivery must go to the original author or, for Announce, a
 local follower of the sender. A shared receipt needs the same local interest.
 Never import embedded original content from an Announce.
 
+For a missing original, migration 0124 requires an active local follower
+of the announcing account before attempting discovery. Sign a GET to
+the canonical Mastodon status activity URL. Verify the original actor
+and WebFinger binding separately. Require a matching Create with a Note
+or Question and public or unlisted addressing on both layers. Recheck
+the receipt, follower and domain rules when the worker returns. Commit
+the historical original and the boost together. Only the boost generates
+a live event or alert. An unsupported status path cannot trigger a fetch.
+
 Use the activity URI on the favourite or as the wrapper's object URI.
 An Undo references that exact URI and sender. An embedded reference must
 also match the type and original. Remember an early withdrawal for that

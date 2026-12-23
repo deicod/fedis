@@ -3077,6 +3077,75 @@ async fn federation_inbox_worker() -> Result<(), sqlx::Error> {
         .await?,
         3
     );
+    // Bob boosts an unknown status from another server. Only a followed
+    // actor may trigger an origin fetch. A mismatched response is terminal.
+    let carol = "https://next.test/users/carol";
+    let carol_key = SigningKey::generate_rsa(RsaBits::Rsa2048).unwrap();
+    put(
+        "/users/carol",
+        "application/activity+json",
+        json!({
+        "id":carol,"type":"Person","preferredUsername":"carol","inbox":format!("{carol}/inbox"),
+        "publicKey":{"id":format!("{carol}#key"),"owner":carol,
+            "publicKeyPem":carol_key.verifying_key().to_pem()}}),
+    );
+    put(
+        "/.well-known/webfinger?resource=acct%3Acarol%40next.test",
+        "application/jrd+json",
+        json!({"subject":"acct:carol@next.test","links":[{"rel":"self","type":"application/activity+json","href":carol}]}),
+    );
+    let announce = |n| {
+        json!({"id":format!("{ACTOR}/statuses/{n}/activity"),"type":"Announce",
+        "actor":ACTOR,"object":format!("{carol}/statuses/{n}"),"to":[public]})
+    };
+    send(announce(41)).await;
+    drain(&mut admin).await;
+    assert!(
+        !log.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.uri().path().contains("/statuses/41"))
+    );
+    sqlx::query("INSERT INTO fedis.local_follows(follower,followed,active) SELECT a.id,b.id,true
+        FROM fedis.account_ids a CROSS JOIN fedis.account_ids b WHERE a.actor_uri=$1 AND b.actor_uri=$2")
+        .bind(alice).bind(ACTOR).execute(&mut admin).await?;
+    for n in [42, 43, 44] {
+        let src = format!("{carol}/statuses/{n}");
+        let mut create = json!({"id":format!("{src}/activity"),"type":"Create","actor":carol,"to":[public],
+            "object":{"id":src,"type":"Note","attributedTo":carol,"to":[public],"content":"verified original"}});
+        if n == 42 {
+            create["object"]["attributedTo"] = json!(ACTOR);
+        }
+        if n == 43 {
+            create["object"]["to"] = json!([ACTOR]);
+        }
+        put(
+            &format!("/users/carol/statuses/{n}/activity"),
+            "application/activity+json",
+            create,
+        );
+        send(announce(n)).await;
+    }
+    drain(&mut admin).await;
+    let originals:Vec<(String,String)>=sqlx::query_as(
+        "SELECT o.object_uri,o.content_html FROM fedis.posts b JOIN fedis.posts o ON b.boost_of_id=o.id
+         WHERE b.deleted_at IS NULL").fetch_all(&mut admin).await?;
+    assert_eq!(
+        originals,
+        [(
+            format!("{carol}/statuses/44"),
+            "<p>verified original</p>".into()
+        )]
+    );
+    assert!(
+        log.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.uri().path() == "/users/carol/statuses/44/activity"
+                && r.headers().contains_key("signature"))
+    );
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     server.abort();

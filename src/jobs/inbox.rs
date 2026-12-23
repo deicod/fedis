@@ -13,6 +13,43 @@ pub(super) struct Federation {
 }
 
 impl Federation {
+    // A booster cannot supply the original. Limit discovery to canonical
+    // Mastodon status paths, then check both layers at the original host.
+    async fn original(
+        &self,
+        pool: &PgPool,
+        domain: &str,
+        uri: &str,
+        signer: Signer,
+    ) -> Result<Option<String>, discovery::Error> {
+        let Some((author, url)) = discovery::boost_source(uri, domain) else {
+            return Ok(None);
+        };
+        let actor = author.as_str();
+        let create: serde_json::Value = discovery::read(
+            &self.transport,
+            &url,
+            Request::SignedGet {
+                signer: signer.clone(),
+            },
+        )
+        .await?;
+        let note = &create["object"];
+        if create["id"] != url.as_str()
+            || create["type"] != "Create"
+            || create["actor"] != actor
+            || note["attributedTo"] != actor
+            || !matches!(note["type"].as_str(), Some("Note" | "Question"))
+            || note["id"] != uri
+            || !crate::profiles::public_or_unlisted(&create)
+            || !crate::profiles::public_or_unlisted(note)
+        {
+            return Ok(None);
+        }
+        discovery::boost_author(pool, &self.transport, domain, &author, &signer).await?;
+        Ok(Some(create.to_string()))
+    }
+
     pub async fn process(
         &self,
         pool: &PgPool,
@@ -43,6 +80,14 @@ impl Federation {
                 .ok_or_else(|| sqlx::Error::Protocol("instance actor unavailable".into()))?;
             drop(db);
             let request = async {
+                if action == "original" {
+                    fetched = Some(
+                        self.original(pool, domain, &uri, signer)
+                            .await?
+                            .unwrap_or_else(|| "null".into()),
+                    );
+                    return Ok(());
+                }
                 let url = discovery::endpoint(&uri)?;
                 if action == "discover" {
                     discovery::boost_author(pool, &self.transport, domain, &url, &signer).await?;

@@ -268,21 +268,7 @@ impl History<'_> {
         // An Announce alone is not proof of the contents or authorship.
         // Look up the public Create at the original Mastodon status URL.
         let uri = activity["object"].as_str()?;
-        let (author, number) = uri.rsplit_once("/statuses/")?;
-        status_id(number)?;
-        let author = discovery::endpoint(author).ok()?;
-        if author.domain() == Some(self.instance.domain.as_str())
-            || author.port().is_some()
-            || author.query().is_some()
-        {
-            return None;
-        }
-        match author.path().split('/').collect::<Vec<_>>().as_slice() {
-            ["", "users", name] if !name.is_empty() => (),
-            ["", "ap", "users", id] if status_id(id).is_some() => (),
-            _ => return None,
-        }
-        let url = discovery::endpoint(&format!("{uri}/activity")).ok()?;
+        let (author, url) = discovery::boost_source(uri, &self.instance.domain)?;
         let create = self.read(&url).await?;
         let note = &create["object"];
         if create["id"] != url.as_str()
