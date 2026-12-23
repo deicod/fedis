@@ -410,13 +410,21 @@ async fn serve_configured(
                 .layer(axum::Extension(_verifier.clone())),
         )
         .route(
+            "/api/v1/accounts/{id}/lists",
+            get(statuses::lists::index).head(reject),
+        )
+        .route(
             "/api/v1/lists",
-            axum::routing::post(statuses::lists::change)
+            get(statuses::lists::index)
+                .head(reject)
+                .post(statuses::lists::change)
                 .layer(axum::extract::DefaultBodyLimit::max(8192)),
         )
         .route(
             "/api/v1/lists/{id}/accounts",
-            axum::routing::post(statuses::lists::change)
+            get(statuses::lists::members)
+                .head(reject)
+                .post(statuses::lists::change)
                 .delete(statuses::lists::change)
                 .layer(axum::extract::DefaultBodyLimit::max(8192)),
         )

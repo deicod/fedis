@@ -337,6 +337,17 @@ with PostgreSQL 19, Elk v1.0.1 (masto.js 7.10.0) fetched the empty
 catalog on the first opening of the picker. Selecting 😀 inserted
 the standard emoji into the home editor.
 
+### M10-08 List reads
+
+In the [isolated browser drill](administration.md#elk-browser-drill),
+Elk v1.0.1 with masto.js 7.10.0 displayed the title returned by
+`GET /api/v1/lists`. Direct browser requests from Elk's origin verified
+an empty index, added one followed account and read both its public card
+and the list containing it. The [members request](https://github.com/elk-zone/elk/blob/v1.0.1/app/pages/%5B%5Bserver%5D%5D/list/%5Blist%5D/index/accounts.vue#L21)
+asks for 1,000 entries. Fedis [caps the page](timelines.md#reading-lists-in-m10-08)
+at 40. The HTTP test followed member cursors. The drill did not verify
+Elk's member editor or its handling of larger lists.
+
 ### Android profile editing baseline
 
 [Mastodon for Android v2.13.8](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/api/requests/accounts/UpdateAccountCredentials.java#L27-L87)

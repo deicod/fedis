@@ -52,6 +52,15 @@ pub struct Page<T> {
 impl Request {
     /// Read pagination fields from a raw query. Other fields belong to the endpoint.
     pub fn parse(query: &str) -> Option<Self> {
+        Self::parse_limit(query, false)
+    }
+
+    // Elk requests 1000 list members. Keep the same bounded page and Link contract.
+    pub(crate) fn list_members(query: &str) -> Option<Self> {
+        Self::parse_limit(query, true)
+    }
+
+    fn parse_limit(query: &str, clamp: bool) -> Option<Self> {
         let (mut max, mut since, mut min, mut limit) = (None, None, None, None);
         for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
             let slot = match key.as_ref() {
@@ -68,6 +77,7 @@ impl Request {
             *slot = Some(Cursor::new(n)?);
         }
         let limit = limit.map_or(20, Cursor::get);
+        let limit = if clamp { limit.min(40) } else { limit };
         (limit <= 40).then_some(Self {
             scan: Scan {
                 above: min.max(since),

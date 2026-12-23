@@ -3507,18 +3507,59 @@ async fn exclusive_list() {
         (carol, 3, "write"),
         (alice, 4, "read:statuses"),
         (bob, 5, "read"),
+        (alice, 6, "read"),
     ] {
         grant(&mut admin, account, key, scope).await;
     }
     for id in [bob, carol] {
         send(&format!("/api/v1/accounts/{id}/follow"), 1, "", "follow");
     }
+    let lists = "/api/v1/lists";
+    let reverse = format!("/api/v1/accounts/{bob}/lists");
+    let other = format!("/api/v1/accounts/{carol}/lists");
+    assert_eq!(feed(lists, 6, 200).1, json!([]));
     let list = send("/api/v1/lists", 1, "title=Quiet&exclusive=true", "create");
     let id = list["id"].as_str().unwrap();
     let path = format!("/api/v1/timelines/list/{id}");
     let members = format!("/api/v1/lists/{id}/accounts");
+    let second_list = send(lists, 1, "title=Friends&replies_policy=followed", "second");
+    let second_members = format!("{lists}/{}/accounts", second_list["id"].as_str().unwrap());
+    let both = json!([second_list, list]);
+    assert_eq!(feed(lists, 6, 200).1, both);
+    assert_eq!(feed(lists, 5, 200).1, json!([]));
+    for url in [lists, &members, &reverse] {
+        feed(url, 0, 401);
+        feed(url, 1, 403);
+        feed(url, 4, 403);
+    }
+    feed(&members, 5, 404);
+    feed(&format!("{members}?limit=1&limit=2"), 6, 400);
+    assert_eq!(feed(&members, 6, 200).1, json!([]));
+    assert_eq!(feed(&reverse, 6, 200).1, json!([]));
+    send(&second_members, 1, &format!("account_ids[]={bob}"), "add");
+    assert_eq!(feed(&reverse, 6, 200).1, json!([second_list]));
     let add = format!("account_ids[]={bob}&account_ids[]={carol}");
     send(&members, 1, &add, "add");
+    assert_eq!(feed(&reverse, 6, 200).1, both);
+    assert_eq!(feed(&reverse, 5, 200).1, json!([]));
+    assert_eq!(feed(&other, 6, 200).1, json!([list]));
+    let (capped, all) = feed(&format!("{members}?limit=1000"), 6, 200);
+    assert!(capped.contains(&format!("{members}?limit=40&max_id={bob}")));
+    assert_eq!(all.as_array().unwrap().len(), 2);
+    assert_eq!(all[0]["id"], carol.to_string());
+    assert_eq!(all[1]["id"], bob.to_string());
+    assert!(all[1]["source"].is_null());
+    let (links, first_page) = feed(&format!("{members}?limit=1"), 6, 200);
+    assert!(links.contains(&format!("{members}?limit=1&max_id={carol}")));
+    assert_eq!(first_page, json!([all[0]]));
+    assert_eq!(
+        feed(&format!("{members}?limit=1&max_id={carol}"), 6, 200).1,
+        json!([all[1]])
+    );
+    assert_eq!(
+        feed(&format!("{members}?min_id={bob}"), 6, 200).1,
+        first_page
+    );
     feed(&path, 0, 401);
     feed(&path, 1, 403);
     feed(&path, 5, 404);
@@ -3565,13 +3606,31 @@ async fn exclusive_list() {
     let mut response = String::new();
     socket.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert_eq!(feed(&members, 6, 200).1, first_page);
+    assert_eq!(feed(&reverse, 6, 200).1, json!([second_list]));
+    let remaining = feed(&second_members, 6, 200).1;
+    assert_eq!(remaining.as_array().unwrap().len(), 1);
+    assert_eq!(remaining[0]["id"], bob.to_string());
+    assert_eq!(remaining[0]["statuses_count"], 1);
     let next = feed(&format!("{path}?max_id={cursor}"), 4, 200).1;
     assert_eq!(next.as_array().unwrap().len(), 1);
     assert_eq!(next[0]["id"], first["id"]);
     assert_eq!(home("", 4, 200).1[0]["id"], second["id"]);
     send(&format!("/api/v1/accounts/{carol}/unfollow"), 1, "", "stop");
+    assert_eq!(feed(&other, 6, 200).1, json!([]));
+    assert_eq!(feed(&members, 6, 200).1, json!([]));
     send(&format!("/api/v1/accounts/{carol}/follow"), 1, "", "again");
     assert_eq!(feed(&path, 4, 200).1, json!([]));
+    assert_eq!(feed(&members, 6, 200).1, json!([]));
+    assert_eq!(feed(lists, 6, 200).1, both);
+    sqlx::query("DELETE FROM fedis.user_tokens WHERE code_digest=$1")
+        .bind(vec![6u8; 32])
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    for url in [lists, &members, &reverse] {
+        feed(url, 6, 401);
+    }
 }
 
 #[tokio::test]
