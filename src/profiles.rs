@@ -415,4 +415,4 @@ pub(super) async fn image() -> Response {
 }
 
 mod history;
-pub(super) use history::{public, recent};
+pub(super) use history::{public_or_unlisted, recent};

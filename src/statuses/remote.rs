@@ -103,7 +103,7 @@ impl Cache {
     }
 }
 
-fn origin(uri: &str, local: &str) -> Option<(Url, i64)> {
+fn origin<'a>(uri: &'a str, local: &str) -> Option<(Url, &'a str)> {
     let (actor, id) = uri.rsplit_once("/statuses/")?;
     let actor = discovery::endpoint(actor).ok()?;
     if actor.domain()? == local || actor.port().is_some() || actor.query().is_some() {
@@ -114,12 +114,13 @@ fn origin(uri: &str, local: &str) -> Option<(Url, i64)> {
         ["", "ap", "users", id] if status_id(id).is_some() => (),
         _ => return None,
     }
-    Some((actor, status_id(id)?))
+    Some((actor, id))
 }
 
 fn public_status<'a>(post: &'a Value, local: &str) -> Option<(&'a str, Url, i64)> {
     let uri = post["uri"].as_str()?;
     let (actor, id) = origin(uri, local)?;
+    let id = status_id(id)?;
     (post["visibility"] == "public" && post["account"]["uri"] == actor.as_str())
         .then_some((uri, actor, id))
 }
@@ -227,6 +228,46 @@ pub(super) async fn enrich(service: &Service, local: &str, posts: &mut [Value], 
     }
 }
 
+// A Mastodon context uses numeric IDs even for replies hosted elsewhere.
+// GoToSocial exposes the Note itself under a canonical 26-character ULID.
+fn is_ulid(id: &str) -> bool {
+    id.len() == 26
+        && id.as_bytes()[0] <= b'7'
+        && id
+            .bytes()
+            .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b))
+}
+
+struct Reply<'a> {
+    author: Url,
+    url: Url,
+    src: &'a str,
+    parent: &'a str,
+}
+
+impl<'a> Reply<'a> {
+    fn new(src: &'a str, parent: &'a str, local: &str) -> Option<Self> {
+        let (author, id) = origin(src, local)?;
+        let url = if status_id(id).is_some() {
+            discovery::endpoint(&format!("{src}/activity")).ok()?
+        } else if is_ulid(id) {
+            discovery::endpoint(src).ok()?
+        } else {
+            return None;
+        };
+        Some(Self {
+            author,
+            url,
+            src,
+            parent,
+        })
+    }
+}
+
+fn readable_reply(row: &Value) -> bool {
+    matches!(row["visibility"].as_str(), Some("public" | "unlisted"))
+}
+
 pub(super) async fn replies(
     instance: &Instance,
     service: &Service,
@@ -260,7 +301,7 @@ pub(super) async fn replies(
         .ok()??;
     let mut attempts = 0;
     for child in children.iter().take(64) {
-        if child["visibility"] != "public" {
+        if !readable_reply(child) {
             continue;
         }
         let Some(parent) = child["in_reply_to_id"]
@@ -283,12 +324,12 @@ pub(super) async fn replies(
         if existing["descendants"]
             .as_array()?
             .iter()
-            .any(|row| row["uri"] == src && row["visibility"] == "public")
+            .any(|row| row["uri"] == src && readable_reply(row))
         {
             parents.insert(key, src);
             continue;
         }
-        let Some((author, _)) = origin(src, &instance.domain) else {
+        let Some(reply) = Reply::new(src, parent, &instance.domain) else {
             continue;
         };
         attempts += 1;
@@ -297,7 +338,7 @@ pub(super) async fn replies(
         }
         if timeout(
             Duration::from_secs(3),
-            import(instance, service, token, &signer, &author, src, parent),
+            import(instance, service, token, &signer, reply),
         )
         .await
         .is_ok_and(|r| r.is_some())
@@ -313,12 +354,14 @@ async fn import(
     service: &Service,
     token: &[u8; 32],
     signer: &crate::actors::Signer,
-    author: &Url,
-    src: &str,
-    parent: &str,
+    Reply {
+        author,
+        url,
+        src,
+        parent,
+    }: Reply<'_>,
 ) -> Option<()> {
-    let url = discovery::endpoint(&format!("{src}/activity")).ok()?;
-    let create: Value = discovery::read(
+    let fetched: Value = discovery::read(
         &service.transport,
         &url,
         Request::SignedGet {
@@ -327,16 +370,34 @@ async fn import(
     )
     .await
     .ok()?;
+    let create = if src == url.as_str() {
+        // Use an internal envelope for the existing Note importer. Copy
+        // addressing only from the author's Note, never from context hints.
+        let mut envelope = json!({"type":"Create","id":format!("{src}#fedis-thread"),
+            "actor":author.as_str()});
+        for key in ["to", "cc"] {
+            if let Some(value) = fetched.get(key) {
+                envelope[key] = value.clone();
+            }
+        }
+        envelope["object"] = fetched;
+        envelope
+    } else {
+        if fetched["id"] != url.as_str()
+            || fetched["actor"] != author.as_str()
+            || fetched["type"] != "Create"
+        {
+            return None;
+        }
+        fetched
+    };
     let note = &create["object"];
-    if create["id"] != url.as_str()
-        || create["actor"] != author.as_str()
-        || create["type"] != "Create"
-        || note["type"] != "Note"
+    if note["type"] != "Note"
         || note["id"] != src
         || note["attributedTo"] != author.as_str()
         || note["inReplyTo"] != parent
-        || !crate::profiles::public(&create)
-        || !crate::profiles::public(note)
+        || !crate::profiles::public_or_unlisted(&create)
+        || !crate::profiles::public_or_unlisted(note)
     {
         return None;
     }
@@ -344,7 +405,7 @@ async fn import(
         &instance.pool,
         &service.transport,
         &instance.domain,
-        author,
+        &author,
         signer,
     )
     .await

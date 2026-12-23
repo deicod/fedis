@@ -181,11 +181,15 @@ impl Actor {
             || !self.preferred_username.eq_ignore_ascii_case(name)
             || key.owner != self.id
             || key.id.len() > 2304
-            || !key
-                .id
-                .strip_prefix(&self.id)
-                .and_then(|s| s.strip_prefix('#'))
-                .is_some_and(|s| !s.is_empty())
+            || !key.id.strip_prefix(&self.id).is_some_and(|suffix| {
+                suffix.strip_prefix('#').is_some_and(|s| !s.is_empty())
+                    || (suffix == "/main-key"
+                        && url.query().is_none()
+                        && url
+                            .path()
+                            .strip_prefix("/users/")
+                            .is_some_and(|user| user.eq_ignore_ascii_case(name)))
+            })
             || Url::parse(&key.id)
                 .ok()
                 .is_none_or(|u| u.as_str() != key.id)
