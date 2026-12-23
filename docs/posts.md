@@ -292,8 +292,9 @@ History applies the same decision to every revision. No preview is saved
 with an edit. On history, `exclude_quotes=true` suppresses the quote field's
 value while retaining all revisions. On home, list, public, tag and profile
 pages it filters out quoting posts and their boosts across pagination.
-Decisions take effect on subsequent reads. They do not generate edit
-events or federate quote metadata.
+Decisions take effect on subsequent reads. A state change on public or
+unlisted local commentary queues an Update to refresh eligible copies
+without adding a revision to the text history.
 
 ### Remote quote requests in M7-06
 
@@ -312,6 +313,16 @@ If Delete arrives first, remember the proof for this post so a delayed
 Accept cannot embed the withdrawn quote. All views use the same local
 read checks above. Deleting the commentary queues a Tombstone to the
 request destination even when the target author never followed the writer.
+
+In the other direction, the worker accepts a signed QuoteRequest for a
+local public or unlisted post. Check the inline Note or fetch its URI
+from the requester's origin. Require the requesting author, a public or
+unlisted audience and the same quoted URI. The target's policy determines
+automatic approval, manual review or rejection. Send Accept or Reject to
+the requester's inbox. A live authorization can be read under
+`/users/{name}/statuses/{id}/quotes/{quoting_id}` using the usual signed
+read checks. Revocation withdraws the proof and sends a Delete for that
+authorization to the requester and known copies.
 
 ### Boosts in M7-03
 

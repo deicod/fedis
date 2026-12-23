@@ -108,3 +108,63 @@ impl Federation {
         }
     }
 }
+
+// Resolve at most one handle per lease, without holding the expansion lock
+// during I/O. Only a verified cache binding for the written handle can add a
+// recipient. A dead host must not hold up the rest of the audience forever.
+pub(super) async fn mention(
+    pool: &PgPool,
+    domain: &str,
+    job: &Lease,
+    federation: Option<&Federation>,
+) -> Result<bool, sqlx::Error> {
+    let mut db = pool.acquire().await?;
+    crate::database::check_session(&mut db, domain)
+        .await
+        .map_err(|e| sqlx::Error::Protocol(e.into()))?;
+    let Some(address) = sqlx::query_scalar::<_, Option<String>>("SELECT fedis.next_mention($1,$2)")
+        .bind(job.id)
+        .bind(job.generation)
+        .fetch_one(&mut *db)
+        .await?
+    else {
+        return Ok(false);
+    };
+    let Some(worker) = federation else {
+        drop(db);
+        job.finish(pool, domain, async |_| Ok(Some(60))).await?;
+        return Ok(true);
+    };
+    let signer = Signer::load(&mut db, &format!("https://{domain}/actor"), &worker.key)
+        .await
+        .map_err(|e| sqlx::Error::Protocol(e.into()))?
+        .ok_or_else(|| sqlx::Error::Protocol("instance actor unavailable".into()))?;
+    drop(db);
+    let lookup = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        discovery::resolve(pool, &worker.transport, &address, &signer),
+    )
+    .await;
+    if matches!(
+        lookup,
+        Err(_)
+            | Ok(Err(
+                discovery::Error::Transport(_) | discovery::Error::Database
+            ))
+    ) && job.generation <= 2
+    {
+        job.finish(pool, domain, async |_| Ok(Some(2))).await?;
+        return Ok(true);
+    }
+    job.finish(pool, domain, async |tx| {
+        sqlx::query("SELECT fedis.finish_mention($1,$2,$3)")
+            .bind(job.id)
+            .bind(job.generation)
+            .bind(&address)
+            .execute(&mut **tx)
+            .await?;
+        Ok(Some(0))
+    })
+    .await?;
+    Ok(true)
+}

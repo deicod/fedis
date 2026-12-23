@@ -236,26 +236,28 @@ pub async fn document(
         String::from_utf8(key.public_key_to_pem().ok()?).ok()
     })
     .await?;
-    let locked = if application {
-        false
-    } else {
-        let Some(locked) = sqlx::query_scalar::<_, Option<bool>>("SELECT fedis.actor_locked($1)")
-            .bind(uri)
-            .fetch_one(db)
-            .await
-            .map_err(|_| FAILED)?
-        else {
-            return Ok(None);
-        };
-        locked
-    };
-    Ok(Some(json!({
+    let mut doc = json!({
         "@context":["https://www.w3.org/ns/activitystreams","https://w3id.org/security/v1"],
         "id":uri, "type":if application {"Application"} else {"Person"},
-        "preferredUsername":handle, "manuallyApprovesFollowers":locked,
+        "preferredUsername":handle, "manuallyApprovesFollowers":false,
         "inbox":format!("{uri}/inbox"), "outbox":format!("{uri}/outbox"),
         "followers":format!("{uri}/followers"), "following":format!("{uri}/following"),
         "endpoints":{"sharedInbox":format!("https://{domain}/inbox")},
         "publicKey":{"id":format!("{uri}#main-key"),"owner":uri,"publicKeyPem":public}
-    })))
+    });
+    if !application {
+        let Some(profile) =
+            sqlx::query_scalar::<_, Option<String>>("SELECT fedis.actor_profile($1)")
+                .bind(uri)
+                .fetch_one(db)
+                .await
+                .map_err(|_| FAILED)?
+        else {
+            return Ok(None);
+        };
+        let fields: serde_json::Map<String, Value> =
+            serde_json::from_str(&profile).map_err(|_| FAILED)?;
+        doc.as_object_mut().ok_or(FAILED)?.extend(fields);
+    }
+    Ok(Some(doc))
 }

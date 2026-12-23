@@ -120,6 +120,8 @@ pub(crate) async fn process_batch(
         "incoming_response" => "SELECT fedis.apply_incoming_response($1,$2)",
         "incoming_note" => "SELECT fedis.apply_incoming_note($1,$2)",
         "expand" => "SELECT fedis.expand_create($1,$2)",
+        "poll_close" => "SELECT fedis.close_poll($1,$2)",
+        "quote_revoke" => "SELECT fedis.expand_quote_revoke($1,$2)",
         "actor_update" => "SELECT fedis.expand_actor_update($1,$2)",
         "domain_cleanup" => "SELECT fedis.cleanup_domain($1,$2)",
         "search" => "SELECT fedis.search_batch($1,$2)",
@@ -244,6 +246,8 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
         "incoming_note",
         "incoming_response",
         "actor_update",
+        "poll_close",
+        "quote_revoke",
         "domain_cleanup",
         "home",
         "search",
@@ -338,6 +342,17 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
                     let mail = mail.clone();
                     let federation = federation.clone();
                     active.spawn(async move {
+                        if kind == "expand" {
+                            match inbox::mention(&pool, &domain, &job, federation.as_deref()).await
+                            {
+                                Ok(true) => return,
+                                Ok(false) => (),
+                                Err(_) => {
+                                    eprintln!("mention lookup failed");
+                                    return;
+                                }
+                            }
+                        }
                         if matches!(kind, "incoming_activity" | "incoming_note")
                             && let Some(worker) = &federation
                         {

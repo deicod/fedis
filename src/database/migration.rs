@@ -920,6 +920,36 @@ pub(super) fn migrations() -> Vec<Migration> {
             )),
             false,
         ),
+        Migration::new(
+            125,
+            "profile federation".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0125_profile_federation.sql")),
+            false,
+        ),
+        Migration::new(
+            126,
+            "poll completion".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0126_poll_completion.sql")),
+            false,
+        ),
+        Migration::new(
+            127,
+            "remote mentions".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0127_remote_mentions.sql")),
+            false,
+        ),
+        Migration::new(
+            128,
+            "quote exchange decisions".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!(
+                "../../migrations/0128_quote_exchange_decisions.sql"
+            )),
+            false,
+        ),
     ]
 }
 
@@ -1224,6 +1254,7 @@ mod tests {
                 ("push_attempts".into(), "fedis_migrator".into()),
                 ("push_providers".into(), "fedis_migrator".into()),
                 ("push_subscriptions".into(), "fedis_migrator".into()),
+                ("quote_messages".into(), "fedis_migrator".into()),
                 ("quote_policies".into(), "fedis_migrator".into()),
                 ("recovery_interactions".into(), "fedis_migrator".into()),
                 ("remote_actors".into(), "fedis_migrator".into()),
@@ -1382,7 +1413,11 @@ mod tests {
                 (121, true),
                 (122, true),
                 (123, true),
-                (124, true)
+                (124, true),
+                (125, true),
+                (126, true),
+                (127, true),
+                (128, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -1438,6 +1473,7 @@ mod tests {
             "DELETE FROM fedis.remote_actors",
             "DELETE FROM fedis.jobs",
             "SELECT * FROM fedis.public_poll_routes",
+            "SELECT * FROM fedis.quote_messages",
             "SELECT * FROM fedis.public_contacts",
             "SELECT * FROM fedis.public_ballot_routes",
             "SELECT * FROM fedis.notifications",
