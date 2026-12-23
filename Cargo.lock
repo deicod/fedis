@@ -1135,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "fedis"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "actpub-httpsig",
  "argon2 0.5.3",
