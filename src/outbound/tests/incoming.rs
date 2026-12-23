@@ -2740,3 +2740,143 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn remote_reply_delivery() -> Result<(), sqlx::Error> {
+    let (_cluster, mut admin, pool) = local_database().await;
+    owner(&mut admin).await?;
+    let bob: i64 = sqlx::query_scalar(
+        "SELECT fedis.cache_actor($1,'bob','peer.test',$2,'pem',$1 || '/inbox','https://peer.test/inbox')",
+    ).bind(ACTOR).bind(KID).fetch_one(&pool).await?;
+    sqlx::query(
+        "INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,source_text,content_html,audience)
+         SELECT n,$1,$2||'/statuses/'||n,'url',now(),now(),'text','html',
+            CASE n WHEN 70001 THEN 'public' WHEN 70002 THEN 'unlisted' ELSE 'followers' END
+         FROM generate_series(70001,70003) n",
+    ).bind(bob).bind(ACTOR).execute(&mut admin).await?;
+    let publish = async |parent: i64, scope: &str, body: &str| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT fedis.publish(repeat('b',32)::bytea,$1,$2,'',false,'en',$3,'{}',$4)",
+        )
+        .bind(body)
+        .bind(body)
+        .bind(scope)
+        .bind(parent)
+        .fetch_one(&pool)
+        .await
+    };
+    let body = "@Bob@peer.test hello";
+    let reply = publish(70001, "public", body).await?;
+    assert_eq!(publish(70001, "public", body).await?, reply);
+    let status: String = sqlx::query_scalar("SELECT payload FROM fedis.status_lookup($1,NULL)")
+        .bind(reply)
+        .fetch_one(&pool)
+        .await?;
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    assert_eq!(
+        status["mentions"],
+        json!([{"id":bob.to_string(),"acct":"bob@peer.test","username":"bob","url":ACTOR}])
+    );
+    let expand = async || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT fedis.expand_create(job_id,generation) FROM fedis.claim_jobs('expand',1)",
+        )
+        .fetch_optional(&pool)
+        .await
+    };
+    assert_eq!(expand().await?, Some(false));
+    let (job, token, item): (i64, i64, i64) =
+        sqlx::query_as("SELECT * FROM fedis.claim_deliveries(1)")
+            .fetch_one(&pool)
+            .await?;
+    let target = async || {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT inbox,payload FROM fedis.delivery_target($1,$2,$3)",
+        )
+        .bind(job)
+        .bind(token)
+        .bind(item)
+        .fetch_optional(&pool)
+        .await
+    };
+    let (inbox, raw) = target().await?.unwrap();
+    assert_eq!(inbox, format!("{ACTOR}/inbox"));
+    let create: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let note = &create["object"];
+    assert_eq!(note["inReplyTo"], format!("{ACTOR}/statuses/70001"));
+    assert_eq!(
+        note["cc"],
+        json!(["https://local.test/users/alice/followers", ACTOR])
+    );
+    assert_eq!(create["cc"], note["cc"]);
+    assert_eq!(
+        note["tag"],
+        json!([{"type":"Mention","href":ACTOR,"name":"@bob@peer.test"}])
+    );
+    let fetched: String = sqlx::query_scalar("SELECT fedis.read_note($1,$2)")
+        .bind(note["id"].as_str().unwrap())
+        .bind(ACTOR)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&fetched).unwrap(),
+        *note
+    );
+    // A reply still reaches its parent without inventing a mention.
+    let silent = publish(70002, "unlisted", "@bob@peer.test.example hello").await?;
+    assert_eq!(expand().await?, Some(false));
+    let tagged: bool = sqlx::query_scalar(
+        "SELECT r.mentioned OR (c.payload->'object' ? 'tag') OR (c.payload->'cc' ? $2)
+         FROM fedis.post_recipients r JOIN fedis.post_events e USING(post_id)
+         JOIN fedis.outbound_creates c ON c.event=e.id JOIN fedis.deliveries d ON d.event=e.id
+         WHERE r.post_id=$1 AND r.account_id=$3",
+    )
+    .bind(silent)
+    .bind(ACTOR)
+    .bind(bob)
+    .fetch_one(&mut admin)
+    .await?;
+    assert!(!tagged);
+    publish(70001, "followers", "@bob@peer.test restricted").await?;
+    sqlx::query(
+        "INSERT INTO fedis.local_follows(follower,followed,active)
+         SELECT id,$1,true FROM fedis.accounts WHERE kind='local'",
+    )
+    .bind(bob)
+    .execute(&mut admin)
+    .await?;
+    publish(70003, "public", "@bob@peer.test protected parent").await?;
+    assert_eq!(expand().await?, None);
+    sqlx::query("UPDATE fedis.accounts SET suspended=true WHERE id=$1")
+        .bind(bob)
+        .execute(&mut admin)
+        .await?;
+    assert_eq!(target().await?, None);
+    sqlx::query("UPDATE fedis.accounts SET suspended=false WHERE id=$1")
+        .bind(bob)
+        .execute(&mut admin)
+        .await?;
+    // Edits reuse the original route even when the recipient also follows us.
+    sqlx::query(
+        "INSERT INTO fedis.local_follows(follower,followed,active)
+         SELECT $1,id,true FROM fedis.accounts WHERE kind='local'",
+    )
+    .bind(bob)
+    .execute(&mut admin)
+    .await?;
+    sqlx::query("SELECT fedis.edit_status($1,repeat('b',32)::bytea,'@bob@peer.test revised')")
+        .bind(reply)
+        .execute(&pool)
+        .await?;
+    assert_eq!(expand().await?, Some(false));
+    let updates: Vec<String> = sqlx::query_scalar(
+        "SELECT d.inbox FROM fedis.deliveries d JOIN fedis.outbound_creates c ON c.event=d.event
+         WHERE c.payload->>'type'='Update' AND c.payload->'cc' ? $1",
+    )
+    .bind(ACTOR)
+    .fetch_all(&mut admin)
+    .await?;
+    assert_eq!(updates, [format!("{ACTOR}/inbox")]);
+    Ok(())
+}
