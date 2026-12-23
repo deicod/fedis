@@ -1,0 +1,433 @@
+//! Bounded public Mastodon lookups. The origin may report aggregate counts
+//! and suggest reply URIs, but cannot speak for a third-party author.
+use super::{Instance, Read, lookup, status_id};
+use crate::{
+    incoming::Service,
+    outbound::{self, Request, discovery},
+};
+use futures_util::{StreamExt, stream};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use tokio::time::{sleep, timeout};
+use url::Url;
+
+const FIELDS: [&str; 4] = [
+    "reblogs_count",
+    "favourites_count",
+    "quotes_count",
+    "replies_count",
+];
+#[derive(Default)]
+struct Metadata {
+    counts: [Option<u32>; 4],
+    card: Option<Card>,
+}
+
+struct Card {
+    link: Url,
+    image: Url,
+    title: String,
+    description: String,
+    width: u64,
+    height: u64,
+}
+
+impl Card {
+    fn parse(row: &Value) -> Option<Self> {
+        let c = &row["card"];
+        if c["type"] != "link" || row["sensitive"] != false {
+            return None;
+        }
+        let link = discovery::endpoint(c["url"].as_str()?).ok()?;
+        let image = discovery::endpoint(c["image"].as_str()?).ok()?;
+        let text = |key: &str, limit| {
+            let raw = c[key].as_str().unwrap_or_default();
+            (raw.len() <= limit && !raw.contains('\0')).then(|| raw.to_owned())
+        };
+        let size = |key: &str| c[key].as_u64().unwrap_or_default().min(16384);
+        Some(Self {
+            link,
+            image,
+            title: text("title", 512)?,
+            description: text("description", 2048)?,
+            width: size("width"),
+            height: size("height"),
+        })
+    }
+
+    fn matches(&self, p: &Value) -> bool {
+        p.get("card").is_none()
+            && p["sensitive"] == false
+            && p["content"].as_str().is_some_and(|html| {
+                html.replace("&amp;", "&")
+                    .split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"'))
+                    .any(|part| part == self.link.as_str())
+            })
+    }
+
+    fn render(&self, local: &str, id: &str) -> Value {
+        json!({"url":self.link.as_str(),"type":"link","title":self.title,"description":self.description,
+            "image":format!("https://{local}/api/v1/statuses/{id}/preview"),
+            "width":self.width,"height":self.height,"author_name":"","author_url":"",
+            "provider_name":self.link.domain().unwrap_or_default(),"provider_url":"","html":"","embed_url":"","authors":[]})
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Cache {
+    entries: Mutex<HashMap<String, (Instant, Metadata)>>,
+}
+
+impl Cache {
+    // Limit both concurrent misses and retries after a timeout.
+    fn claim(&self, key: String) -> bool {
+        let Ok(mut entries) = self.entries.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        if entries.len() >= 4096 {
+            entries.retain(|_, (expiry, _)| *expiry > now);
+        }
+        if entries.len() >= 4096 || entries.get(&key).is_some_and(|(expiry, _)| *expiry > now) {
+            return false;
+        }
+        entries.insert(key, (now + Duration::from_secs(30), Metadata::default()));
+        true
+    }
+}
+
+fn origin(uri: &str, local: &str) -> Option<(Url, i64)> {
+    let (actor, id) = uri.rsplit_once("/statuses/")?;
+    let actor = discovery::endpoint(actor).ok()?;
+    if actor.domain()? == local || actor.port().is_some() || actor.query().is_some() {
+        return None;
+    }
+    match actor.path().split('/').collect::<Vec<_>>().as_slice() {
+        ["", "users", name] if !name.is_empty() => (),
+        ["", "ap", "users", id] if status_id(id).is_some() => (),
+        _ => return None,
+    }
+    Some((actor, status_id(id)?))
+}
+
+fn public_status<'a>(post: &'a Value, local: &str) -> Option<(&'a str, Url, i64)> {
+    let uri = post["uri"].as_str()?;
+    let (actor, id) = origin(uri, local)?;
+    (post["visibility"] == "public" && post["account"]["uri"] == actor.as_str())
+        .then_some((uri, actor, id))
+}
+
+async fn get(service: &Service, url: &Url) -> Option<Value> {
+    loop {
+        match service.transport.public_json(url, url).await {
+            Err(outbound::Error::Busy) => sleep(Duration::from_millis(75)).await,
+            result => return result.ok(),
+        }
+    }
+}
+
+pub(super) async fn enrich(service: &Service, local: &str, posts: &mut [Value], fetch: bool) {
+    let mut groups = HashMap::<String, Vec<(&str, i64)>>::new();
+    if fetch {
+        for post in posts.iter().flat_map(|p| [p, &p["reblog"]]) {
+            let Some((uri, actor, id)) = public_status(post, local) else {
+                continue;
+            };
+            let host = actor.origin().ascii_serialization();
+            if groups.len() >= 4 && !groups.contains_key(&host) {
+                continue;
+            }
+            if groups.get(&host).is_none_or(|batch| batch.len() < 40)
+                && service.status_cache.claim(uri.into())
+            {
+                groups.entry(host).or_default().push((uri, id));
+            }
+        }
+    }
+    let _ = timeout(
+        Duration::from_millis(1200),
+        stream::iter(groups).for_each_concurrent(4, |(host, batch)| async move {
+            let Ok(mut url) = Url::parse(&format!("{host}/api/v1/statuses")) else {
+                return;
+            };
+            for (_, id) in &batch {
+                url.query_pairs_mut().append_pair("id[]", &id.to_string());
+            }
+            let Some(Value::Array(rows)) = get(service, &url).await else {
+                return;
+            };
+            for row in rows.iter().take(40) {
+                let Some((uri, _, id)) = public_status(row, local) else {
+                    continue;
+                };
+                if row["id"].as_str().and_then(status_id) != Some(id) || !batch.contains(&(uri, id))
+                {
+                    continue;
+                }
+                let counts = FIELDS.map(|key| {
+                    row[key]
+                        .as_u64()
+                        .and_then(|n| i32::try_from(n).ok())
+                        .map(|n| n as u32)
+                });
+                if let Ok(mut entries) = service.status_cache.entries.lock()
+                    && let Some(item) = entries.get_mut(uri)
+                {
+                    *item = (
+                        Instant::now() + Duration::from_secs(120),
+                        Metadata {
+                            counts,
+                            card: Card::parse(row),
+                        },
+                    );
+                }
+            }
+        }),
+    )
+    .await;
+    let Ok(entries) = service.status_cache.entries.lock() else {
+        return;
+    };
+    for post in posts {
+        for path in ["", "/reblog"] {
+            let Some(p) = post.pointer_mut(path) else {
+                continue;
+            };
+            let Some((uri, _, _)) = public_status(p, local) else {
+                continue;
+            };
+            let Some((expiry, meta)) = entries.get(uri) else {
+                continue;
+            };
+            if *expiry <= Instant::now() {
+                continue;
+            }
+            if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+                && let Some(card) = meta.card.as_ref().filter(|c| c.matches(p))
+                && let Some(id) = p["id"].as_str()
+            {
+                p["card"] = card.render(local, id);
+            }
+            // Local and remote sets overlap. Do not sum them.
+            for (key, n) in FIELDS.iter().zip(&meta.counts) {
+                if let Some(n) = n
+                    && u64::from(*n) > p[*key].as_u64().unwrap_or_default()
+                {
+                    p[*key] = json!(n);
+                }
+            }
+        }
+    }
+}
+
+pub(super) async fn replies(
+    instance: &Instance,
+    service: &Service,
+    id: i64,
+    token: &[u8; 32],
+) -> Option<()> {
+    let root = lookup(instance, id, Some(*token), Read::Status)
+        .await
+        .ok()??;
+    let (uri, actor, number) = public_status(&root, &instance.domain)?;
+    let url = actor
+        .join(&format!("/api/v1/statuses/{number}/context"))
+        .ok()?;
+    if !service.status_cache.claim(format!("thread:{uri}")) {
+        return None;
+    }
+    let context = get(service, &url).await?;
+    let children = context["descendants"].as_array()?;
+    if children.is_empty() {
+        return Some(());
+    }
+    let signer = service
+        .load_signer(&format!("https://{}/actor", instance.domain))
+        .await
+        .ok()?;
+    // The IDs in the context belong to the root server. Only a verified
+    // parent is allowed to anchor another level of the thread.
+    let mut parents = HashMap::from([(number, uri)]);
+    let existing = lookup(instance, id, Some(*token), Read::Context)
+        .await
+        .ok()??;
+    let mut attempts = 0;
+    for child in children.iter().take(64) {
+        if child["visibility"] != "public" {
+            continue;
+        }
+        let Some(parent) = child["in_reply_to_id"]
+            .as_str()
+            .and_then(status_id)
+            .and_then(|n| parents.get(&n))
+            .copied()
+        else {
+            continue;
+        };
+        let Some(key) = child["id"].as_str().and_then(status_id) else {
+            continue;
+        };
+        let Some(src) = child["uri"].as_str() else {
+            continue;
+        };
+        if parents.contains_key(&key) || src == uri {
+            continue;
+        }
+        if existing["descendants"]
+            .as_array()?
+            .iter()
+            .any(|row| row["uri"] == src && row["visibility"] == "public")
+        {
+            parents.insert(key, src);
+            continue;
+        }
+        let Some((author, _)) = origin(src, &instance.domain) else {
+            continue;
+        };
+        attempts += 1;
+        if attempts > 16 {
+            break;
+        }
+        if timeout(
+            Duration::from_secs(3),
+            import(instance, service, token, &signer, &author, src, parent),
+        )
+        .await
+        .is_ok_and(|r| r.is_some())
+        {
+            parents.insert(key, src);
+        }
+    }
+    Some(())
+}
+
+async fn import(
+    instance: &Instance,
+    service: &Service,
+    token: &[u8; 32],
+    signer: &crate::actors::Signer,
+    author: &Url,
+    src: &str,
+    parent: &str,
+) -> Option<()> {
+    let url = discovery::endpoint(&format!("{src}/activity")).ok()?;
+    let create: Value = discovery::read(
+        &service.transport,
+        &url,
+        Request::SignedGet {
+            signer: signer.clone(),
+        },
+    )
+    .await
+    .ok()?;
+    let note = &create["object"];
+    if create["id"] != url.as_str()
+        || create["actor"] != author.as_str()
+        || create["type"] != "Create"
+        || note["type"] != "Note"
+        || note["id"] != src
+        || note["attributedTo"] != author.as_str()
+        || note["inReplyTo"] != parent
+        || !crate::profiles::public(&create)
+        || !crate::profiles::public(note)
+    {
+        return None;
+    }
+    let (id, handle) = discovery::boost_author(
+        &instance.pool,
+        &service.transport,
+        &instance.domain,
+        author,
+        signer,
+    )
+    .await
+    .ok()?;
+    sqlx::query_scalar::<_, Option<i64>>("SELECT fedis.thread_create($1,$2,$3,$4)")
+        .bind(id)
+        .bind(token.as_slice())
+        .bind(author.as_str())
+        .bind(create.to_string())
+        .fetch_one(&mut *crate::profiles::connection(instance).await.ok()?)
+        .await
+        .ok()??;
+
+    crate::profiles::refresh(
+        instance,
+        service,
+        &json!({"id":id.to_string(),"acct":handle,"uri":author.as_str()}),
+    )
+    .await;
+    Some(())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) async fn preview(
+    axum::extract::State(instance): axum::extract::State<Instance>,
+    axum::Extension(service): axum::Extension<Option<std::sync::Arc<Service>>>,
+    axum::extract::Path(raw): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<axum::response::Response, axum::response::Response> {
+    let missing = || super::error(axum::http::StatusCode::NOT_FOUND);
+    let id = status_id(&raw).ok_or_else(missing)?;
+    let service = service.ok_or_else(missing)?;
+    let digest = if headers.contains_key(axum::http::header::AUTHORIZATION) {
+        Some(
+            crate::verification::profile(&instance, headers, &["read", "read:statuses"])
+                .await?
+                .digest,
+        )
+    } else {
+        None
+    };
+    let source = || async {
+        let post = lookup(&instance, id, digest, Read::Status).await.ok()??;
+        let (uri, actor, _) = public_status(&post, &instance.domain)?;
+        let entries = service.status_cache.entries.lock().ok()?;
+        let (expiry, meta) = entries.get(uri)?;
+        let card = meta.card.as_ref()?;
+        (*expiry > Instant::now() && card.matches(&post)).then(|| (actor, card.image.clone()))
+    };
+    // Mobile clients can keep a status longer than our in-memory cache.
+    let (actor, image) = if let Some(pair) = source().await {
+        pair
+    } else {
+        let mut post = lookup(&instance, id, digest, Read::Status)
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(missing)?;
+        if post.get("card").is_some()
+            || post["sensitive"] != false
+            || public_status(&post, &instance.domain).is_none()
+        {
+            return Err(missing());
+        }
+        enrich(
+            &service,
+            &instance.domain,
+            std::slice::from_mut(&mut post),
+            true,
+        )
+        .await;
+        source().await.ok_or_else(missing)?
+    };
+    let result = crate::profiles::proxy_image(&service, &actor, &image).await?;
+    if source().await != Some((actor.clone(), image.clone())) {
+        return Err(missing());
+    }
+    service
+        .transport
+        .check(&actor, &image, crate::domain_policy::Operation::Media)
+        .await
+        .map_err(|_| missing())?;
+    Ok(result)
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+pub(crate) async fn preview() -> axum::response::Response {
+    super::error(axum::http::StatusCode::NOT_FOUND)
+}

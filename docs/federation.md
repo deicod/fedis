@@ -96,6 +96,29 @@ Ordinary searches and lookups use cached data only. Refresh successful
 cards after five minutes and expire them after one day. Serve profile
 images through the local media policy and sandboxed PNG decoder.
 
+Status authors, including boosts and shallow quotes, carry the cached
+public card with local image URLs. Reading a timeline never fetches a
+profile from a peer. After one day, omit expired text and counts. A request
+for a known picture can refresh the card before using a new source.
+Sensitive accounts omit both images.
+
+For authenticated home, list and single-status reads, request public
+Mastodon metadata for at most 40 public posts per origin on four origins
+within 1.2 seconds. Verify the URI, numeric ID and account URI. Use the
+larger of each local and origin count to avoid counting the same reaction
+twice. Cache results in memory for two minutes and back off misses for
+30 seconds. Only display link cards for HTTPS links in the visible post.
+The local preview endpoint can renew the metadata and rechecks visibility
+and media policy. Never embed remote HTML or use a client-supplied image URL.
+
+An authenticated context read may spend six seconds finding public replies
+to a visible public remote status. Use the origin's context as hints for
+up to 16 missing replies among the first 64 descendants. Fetch each public
+Create at its own origin, verify the author via WebFinger and require the
+exact parent in the visible thread before import. Keep stored replies
+available if a peer is offline. Private replies and unverified claims
+cannot be imported through this path.
+
 Authenticated account timelines can fetch the first Mastodon outbox page
 and older pages with the instance signature. A local `max_id` must identify
 a readable public status by that actor. Derive the remote cursor from its

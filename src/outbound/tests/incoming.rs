@@ -2265,5 +2265,162 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
             .await?,
         0
     );
+    // A feed can outlive the one-day profile cache. The image endpoint
+    // must revalidate the card before fetching any image from that origin.
+    sqlx::query(
+        "UPDATE fedis.remote_profiles SET next_lookup=NULL, refreshed=now()-interval '2 days',
+                 details=jsonb_set(details,'{avatar}',to_jsonb('https://next.test/stale'::text))
+                 WHERE subject=$1",
+    )
+    .bind(id)
+    .execute(&mut admin)
+    .await?;
+    let proxy = async || {
+        profiles::image(
+            State(instance.clone()),
+            Extension(service.clone()),
+            Path((id.to_string(), "avatar".into())),
+            HeaderMap::new(),
+        )
+        .await
+    };
+    let before = count();
+    let (picture, opened) = tokio::join!(proxy(), show());
+    assert_eq!(
+        picture.unwrap().headers()[header::CONTENT_TYPE],
+        "image/png"
+    );
+    assert_eq!(body(opened.unwrap()).await, profile);
+    assert_eq!(count(), before + 2);
+    assert!(
+        log.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| r.uri().path() != "/stale")
+    );
+    // The local status ID differs from both Mastodon servers' IDs.
+    let key = result[0]["id"].as_str().unwrap();
+    let root = format!("{ACTOR}/statuses/1");
+    sqlx::query(
+        "UPDATE fedis.posts SET content_html='<p>https://news.test/story</p>' WHERE object_uri=$1",
+    )
+    .bind(&root)
+    .execute(&mut admin)
+    .await?;
+    let batch = "/api/v1/statuses?id%5B%5D=1";
+    put(
+        batch,
+        "application/json",
+        json!([
+            {"id":"1","visibility":"public","uri":root,"account":{"uri":ACTOR},
+             "sensitive":false,"reblogs_count":3,"favourites_count":8,"quotes_count":1,"replies_count":2,
+             "card":{"type":"link","title":"Story","url":"https://news.test/story","image":"https://next.test/picture","html":"unsafe"}},
+            {"id":"1","visibility":"public","uri":root,"account":{"uri":owner},"reblogs_count":999}
+        ]),
+    );
+    let detail = || {
+        statuses::show(
+            Extension(service.clone()),
+            State(instance.clone()),
+            Path(key.into()),
+            headers.clone(),
+        )
+    };
+    let shown = body(detail().await.unwrap()).await;
+    assert_eq!(shown["reblogs_count"], 3, "{shown}");
+    assert_eq!(shown["favourites_count"], 8);
+    assert_eq!(shown["quotes_count"], 1);
+    assert_eq!(shown["replies_count"], 2);
+    assert_eq!(
+        shown["card"]["image"],
+        format!("https://local.test/api/v1/statuses/{key}/preview")
+    );
+    assert_eq!(shown["card"]["html"], "");
+    let preview = statuses::remote::preview(
+        State(instance.clone()),
+        Extension(service.clone()),
+        Path(key.into()),
+        HeaderMap::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview.headers()[header::CONTENT_TYPE], "image/png");
+    let hits = count();
+    assert_eq!(body(detail().await.unwrap()).await, shown);
+    assert_eq!(count(), hits);
+    sqlx::query(
+        "INSERT INTO fedis.account_decisions(account_id,actor_id,action,reason)
+                VALUES($1,$1,'sensitive','test')",
+    )
+    .bind(id)
+    .execute(&mut admin)
+    .await?;
+    assert!(body(detail().await.unwrap()).await["card"].is_null());
+    assert!(
+        statuses::remote::preview(
+            State(instance.clone()),
+            Extension(service.clone()),
+            Path(key.into()),
+            HeaderMap::new(),
+        )
+        .await
+        .is_err()
+    );
+    sqlx::query("DELETE FROM fedis.account_decisions WHERE account_id=$1")
+        .bind(id)
+        .execute(&mut admin)
+        .await?;
+    sqlx::query("DELETE FROM fedis.local_blocks")
+        .execute(&mut admin)
+        .await?;
+    let reply = format!("{owner}/statuses/101");
+    let wrong = format!("{owner}/statuses/102");
+    put(
+        "/api/v1/statuses/1/context",
+        "application/json",
+        json!({"descendants":[
+            {"id":"10","uri":reply,"visibility":"public","in_reply_to_id":"1","content":"unverified"},
+            {"id":"11","uri":wrong,"visibility":"public","in_reply_to_id":"1"}
+        ]}),
+    );
+    for (n, uri, parent) in [(101, &reply, &root), (102, &wrong, &reply)] {
+        put(
+            &format!("/users/jo/statuses/{n}/activity"),
+            ap,
+            json!({
+            "type":"Create","actor":owner,"id":format!("{uri}/activity"),"to":[public],
+            "object":{"type":"Note","attributedTo":owner,"id":uri,"to":[public],
+              "published":"2026-01-03T00:00:00Z","sensitive":false,"inReplyTo":parent,
+              "content":"<p>Verified reply</p>"}}),
+        );
+    }
+    let thread = || {
+        statuses::context(
+            Extension(service.clone()),
+            State(instance.clone()),
+            Path(key.into()),
+            headers.clone(),
+        )
+    };
+    let context = body(thread().await.unwrap()).await;
+    assert_eq!(
+        context["descendants"].as_array().unwrap().len(),
+        1,
+        "{context}"
+    );
+    assert_eq!(
+        context["descendants"][0]["content"],
+        "<p>Verified reply</p>"
+    );
+    assert_eq!(context["descendants"][0]["in_reply_to_id"], key);
+    assert_eq!(body(thread().await.unwrap()).await, context);
+    assert!(
+        log.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| !r.headers().contains_key(header::AUTHORIZATION))
+    );
     Ok(())
 }

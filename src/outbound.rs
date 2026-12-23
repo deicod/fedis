@@ -210,12 +210,23 @@ impl Transport {
     ) -> Option<serde_json::Value> {
         let mut url = actor.join("/api/v1/accounts/lookup").ok()?;
         url.query_pairs_mut().append_pair("acct", name);
+        self.public_json(actor, &url).await.ok()
+    }
+
+    pub(crate) async fn public_json(
+        &self,
+        actor: &Url,
+        url: &Url,
+    ) -> Result<serde_json::Value, Error> {
+        if actor.origin() != url.origin() {
+            return Err(Error::Denied);
+        }
         let response = timeout(
             self.deadline,
             self.attempt(
                 actor,
                 Operation::Federation,
-                &url,
+                url,
                 &Request::Get {
                     accept: HeaderValue::from_static("application/json"),
                 },
@@ -224,18 +235,21 @@ impl Transport {
             ),
         )
         .await
-        .ok()?
-        .ok()?;
+        .map_err(|_| Error::Timeout)??;
         let mut types = response.headers().get_all(header::CONTENT_TYPE).iter();
-        let mime = types.next()?.to_str().ok()?.parse::<mime::Mime>().ok()?;
+        let mime = types
+            .next()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<mime::Mime>().ok())
+            .ok_or(Error::InvalidRequest)?;
         if response.status() != 200
             || mime.essence_str() != "application/json"
             || types.next().is_some()
         {
-            return None;
+            return Err(Error::InvalidRequest);
         }
-        self.check(actor, &url, Operation::Federation).await.ok()?;
-        serde_json::from_slice(response.body()).ok()
+        self.check(actor, url, Operation::Federation).await?;
+        serde_json::from_slice(response.body()).map_err(|_| Error::InvalidRequest)
     }
 
     // Mastodon headers can exceed the normal 1 MiB response limit.

@@ -3285,6 +3285,46 @@ async fn remote_note() -> Result<(), sqlx::Error> {
 
     let original = doc.clone();
     let post = deliver(&doc, "").await?.unwrap();
+    sqlx::query(
+        "INSERT INTO fedis.remote_profiles(subject,handle,details,refreshed)
+         SELECT account_id, handle, jsonb_build_object(
+            'avatar','https://cdn.test/photo','header','https://cdn.test/banner',
+            'display_name','Alice News','note','About Alice','followers_count',123,
+            'following_count',45,'statuses_count',67),now()
+         FROM fedis.remote_actors WHERE account_id=$1",
+    )
+    .bind(alice)
+    .execute(&mut db)
+    .await?;
+    sqlx::query("INSERT INTO fedis.home_entries VALUES($1,$2) ON CONFLICT DO NOTHING")
+        .bind(bob)
+        .bind(post)
+        .execute(&mut db)
+        .await?;
+    let avatar = format!("https://one.test/api/v1/accounts/{alice}/images/avatar");
+    let timeline = home("", 4, 200).1;
+    assert_eq!(timeline[0]["id"], post.to_string());
+    assert_eq!(timeline[0]["account"]["avatar"], avatar);
+    assert_eq!(timeline[0]["account"]["avatar_static"], avatar);
+    let card = feed(&format!("/api/v1/accounts/{alice}"), 4, 200).1;
+    assert_eq!(card["display_name"], "Alice News");
+    assert_eq!(card["note"], "About Alice");
+    assert_eq!(card["followers_count"], 123);
+    assert_eq!(timeline[0]["account"], card);
+    assert!(!timeline.to_string().contains("cdn.test"));
+    sqlx::query(
+        "INSERT INTO fedis.account_decisions(account_id,actor_id,action,reason)
+                 VALUES($1,$2,'sensitive','test')",
+    )
+    .bind(alice)
+    .bind(bob)
+    .execute(&mut db)
+    .await?;
+    assert_eq!(home("", 4, 200).1[0]["account"]["avatar"], "");
+    sqlx::query("DELETE FROM fedis.account_decisions WHERE account_id=$1")
+        .bind(alice)
+        .execute(&mut db)
+        .await?;
     let files: String =
         sqlx::query_scalar("SELECT documents::text FROM fedis.remote_documents WHERE post_id=$1")
             .bind(post)
@@ -3297,6 +3337,7 @@ async fn remote_note() -> Result<(), sqlx::Error> {
     assert_eq!(deliver(&doc, "/users/bob").await?, Some(post));
     let id = post.to_string();
     let status = read(&id, 4, 200);
+    assert_eq!(status["account"], card);
     assert_eq!(status["visibility"], "private");
     assert!(
         !status
