@@ -17,10 +17,11 @@ on the `Requires` line are prerequisites.
 | [M7](m7.md) | Add interactions and media |
 | [M8](m8.md) | Search and deliver notifications |
 | [M9](m9.md) | Moderate, operate and recover an instance |
-| [M10](m10.md) | Sign in and publish from a self-hosted Elk web client |
+| [M10](m10.md) | Publish from self-hosted Elk and edit profiles from Mastodon for Android |
 
-For the Elk work, run `python3 docs/tasks/brief.py M10-01` to start with
-browser access independently of the [Android device check](m9.md#m9-23).
+Start Elk browser access with `python3 docs/tasks/brief.py M10-01` or
+Android profile editing with `python3 docs/tasks/brief.py M10-14`.
+Both are independent of the [Android notification check](m9.md#m9-23).
 
 ## Starting a session
 

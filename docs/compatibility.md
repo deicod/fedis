@@ -213,6 +213,24 @@ a deployment's reverse proxy.
   evidence Elk needs the announcements, filters or follow request indexes
   at login.
 
+### Android profile editing baseline
+
+[Mastodon for Android v2.13.8](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/api/requests/accounts/UpdateAccountCredentials.java#L27-L87)
+sends multipart `PATCH /api/v1/accounts/update_credentials` even for
+a single display name or bio. [Preference changes](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/api/requests/accounts/UpdateAccountCredentialsPreferences.java#L9-L35)
+use JSON on the same route.
+
+On a disposable Fedis 0.3.5 (`cba5a45`) with PostgreSQL 19, replaying
+`display_name=Test` and `note=Bio` as separate multipart requests and
+a JSON preferences request with a dummy bearer returned 405, `Allow:
+GET,HEAD` and zero body bytes. The [account lookup route](../src/lib.rs)
+matches the path but has no PATCH handler. The app's
+[error parser](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/api/MastodonAPIController.java#L217-L245)
+expects an object with an `error` string. A reduced Gson 2.8.9 check
+reproduced “Error parsing an API error” for an empty response and read
+the message from `{"error":"Invalid field"}`. The [profile tasks](tasks/m10.md#m10-14)
+still need an authenticated save and a client round trip.
+
 ### C02 app verification
 
 Run both commands at `b17a3dd` with Docker and loopback port 8080 free.

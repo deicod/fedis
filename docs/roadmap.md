@@ -32,7 +32,7 @@ See the matrix for current results and intentional differences.
 | [M7](tasks/m7.md) · Rich posts | Add replies, boosts, quotes, polls and [media](media.md) in separate increments. | Verify visibility through nested posts, history, file previews and byte ranges after edits and blocks. |
 | [M8](tasks/m8.md) · Discovery and notifications | Add [search](search.md), [inbox grouping and push](notifications.md). | Verify that two members with different permissions only see authorized results, counts and notifications. |
 | [M9](tasks/m9.md) · Operator workflows | Complete [moderation](moderation.md), appeals, audit export and [recovery drills](operations.md). | Handle a report across servers. Restore a backup without reviving access, deleted posts or cancelled deliveries. |
-| [M10](tasks/m10.md) · Browser clients | A separately hosted Elk instance under the operator's control can sign in, page through home and publish. | Repeat the [Elk checks](tasks/m10.md#m10-13) across two HTTPS origins. Verify the selected profile, audience and revocation. Keep public clients on S256. |
+| [M10](tasks/m10.md) · Client workflows | Sign in and publish from self-hosted Elk. Edit a profile from Mastodon for Android. | Run [Elk across two HTTPS origins](tasks/m10.md#m10-13) and [save and reopen a profile](tasks/m10.md#m10-18). Check the selected profile, audience and revocation. Keep public clients on S256. |
 
 Start M2 with the [confidential client policy](tasks/m2.md#m2-01). Default
 unclassified clients to [public](authentication.md#pkce-requirement).
