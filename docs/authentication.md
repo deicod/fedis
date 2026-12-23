@@ -466,6 +466,10 @@ accepts user tokens with `profile`, `read` or `read:accounts` and returns
 `fedis.verify_account` for the display name, escaped note, profile image
 fields, creation time from the account ID and source fields. It uses
 `verify_token` in the same snapshot. Image URLs are empty until available.
+Migration 0129 uses the public account card for both credential reads and
+profile saves. Count active followers, active accounts followed and
+undeleted public posts. Pending requests and restricted posts do not
+change those public totals. Keep raw source fields in credentials only.
 GET and POST at `/oauth/userinfo` require `profile`
 and return `iss`, `sub`, `preferred_username` and `profile`.
 

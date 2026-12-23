@@ -2023,7 +2023,12 @@ async fn remote_link_cards() -> Result<(), sqlx::Error> {
             .collect::<Vec<_>>()
             .join("&");
         let rows: Vec<_> = ids.map(|n|json!({
-            "id":n.to_string(),"uri":format!("{ACTOR}/statuses/{n}"),"account":{"uri":ACTOR},
+            "id":n.to_string(),"uri":format!("{ACTOR}/statuses/{n}"),
+            "account":{"uri":ACTOR,"id":"7654321","username":"Bob","acct":"Bob",
+                "url":"https://peer.test/@Bob","note":"<p>About <img src='unsafe'>Bob</p>",
+                "created_at":"2020-05-01T00:00:00.000Z","avatar":"https://next.test/picture",
+                "display_name":"Bob Smith","followers_count":123,"following_count":45,
+                "statuses_count":90,"source":{"note":"private"}},
             "visibility":"public","sensitive":false,"card":{"type":"link","title":format!("Story {n}"),
             "url":format!("https://news.test/{n}?at_medium=social&at_campaign=feed"),
             "image":"https://peer.test/picture","width":640,"height":360}
@@ -2073,6 +2078,15 @@ async fn remote_link_cards() -> Result<(), sqlx::Error> {
     let posts = posts.as_array().unwrap();
     assert_eq!(posts.len(), 40);
     for (post, n) in posts.iter().zip((1..=40).rev()) {
+        assert_eq!(post["account"]["id"], author.to_string());
+        assert_eq!(post["account"]["display_name"], "Bob Smith");
+        assert_eq!(post["account"]["note"], "<p>About Bob</p>");
+        assert_eq!(post["account"]["followers_count"], 123);
+        assert_eq!(
+            post["account"]["avatar"],
+            format!("https://local.test/api/v1/accounts/{author}/images/avatar")
+        );
+        assert!(post["account"].get("source").is_none());
         assert_eq!(post["card"]["title"], format!("Story {n}"));
         assert_eq!(post["card"]["url"], format!("https://news.test/{n}"));
         assert_eq!(
@@ -2148,6 +2162,29 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
         "url":"https://peer.test/@bob","display_name":"Bob Smith","note":"<p>About <img src='x'>Bob</p>",
         "avatar":"https://next.test/picture","header":"https://next.test/icon","source":{"note":"private"},
         "created_at":"2020-05-01T00:00:00.000Z","followers_count":123,"following_count":45,"statuses_count":6});
+    // Neither another thread host, a different handle, nor a partial
+    // account can take the cache slot for this verified author.
+    let seed = async |origin: &str, data: &Value| {
+        let actor = url::Url::parse(ACTOR).unwrap();
+        profiles::seed(&instance, origin, std::iter::once((actor, data))).await;
+    };
+    let mut stale = doc.clone();
+    stale["uri"] = json!(ACTOR);
+    stale["display_name"] = json!("Old copy");
+    seed("https://next.test", &stale).await;
+    let mut wrong = stale.clone();
+    wrong["username"] = json!("alice");
+    wrong["acct"] = json!("alice");
+    seed("https://peer.test", &wrong).await;
+    let mut partial = stale.clone();
+    partial["statuses_count"] = json!(null);
+    seed("https://peer.test", &partial).await;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.remote_profiles")
+            .fetch_one(&mut admin)
+            .await?,
+        0
+    );
     put(lookup, "application/json", doc.clone());
     assert_eq!(body(show().await.unwrap()).await["avatar"], "");
     doc["uri"] = json!(ACTOR);
@@ -2155,7 +2192,22 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE fedis.remote_profiles SET next_lookup=NULL")
         .execute(&mut admin)
         .await?;
-    let profile = body(show().await.unwrap()).await;
+    // A concurrent outbox or status lookup can occupy the same host when
+    // the Android client opens a profile. Do not lose the profile lease.
+    let busy = Slot::reserve(
+        &service.as_ref().unwrap().transport.active,
+        "peer.test",
+        443,
+        SlotKind::Regular,
+    )
+    .unwrap();
+    let (shown, ()) = tokio::join!(show(), async {
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        drop(busy);
+    });
+    let profile = body(shown.unwrap()).await;
+    seed("https://peer.test", &stale).await;
+    assert_eq!(body(show().await.unwrap()).await, profile);
     assert_eq!(profile["display_name"], "Bob Smith", "{profile}");
     assert_eq!(profile["note"], "<p>About Bob</p>");
     assert_eq!(profile["id"], id.to_string());
@@ -2353,7 +2405,8 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
         "/api/v1/accounts/lookup?acct=jo",
         "application/json",
         json!({"uri":owner,"acct":"jo","username":"Jo",
-        "url":"https://next.test/@jo","display_name":"Jo Test","created_at":"2020-05-01T00:00:00Z"}),
+        "url":"https://next.test/@jo","display_name":"Jo Test","created_at":"2020-05-01T00:00:00Z",
+        "followers_count":73,"avatar":"https://next.test/picture"}),
     );
     let first = statuses::account(
         Extension(service.clone()),
@@ -2750,6 +2803,14 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
     assert_eq!(rows[2]["in_reply_to_id"], rows[1]["id"]);
     assert_eq!(rows[3]["content"], "<p>Verified reply</p>");
     assert_eq!(rows[3]["in_reply_to_id"], key);
+    assert_eq!(rows[3]["account"]["followers_count"], 73);
+    assert_eq!(
+        rows[3]["account"]["avatar"],
+        format!(
+            "https://local.test/api/v1/accounts/{}/images/avatar",
+            rows[3]["account"]["id"].as_str().unwrap()
+        )
+    );
     assert!(
         log.requests
             .lock()
@@ -3094,6 +3155,15 @@ async fn federation_inbox_worker() -> Result<(), sqlx::Error> {
         "application/jrd+json",
         json!({"subject":"acct:carol@next.test","links":[{"rel":"self","type":"application/activity+json","href":carol}]}),
     );
+    put(
+        "/api/v1/accounts/lookup?acct=carol",
+        "application/json",
+        json!({
+        "acct":"carol","username":"Carol","uri":carol,"url":"https://next.test/@carol",
+        "display_name":"Carol News","avatar_static":"https://next.test/picture",
+        "created_at":"2020-05-01T00:00:00.000Z","followers_count":59,"following_count":11,
+        "statuses_count":123,"note":"<p>About Carol</p>"}),
+    );
     let announce = |n| {
         json!({"id":format!("{ACTOR}/statuses/{n}/activity"),"type":"Announce",
         "actor":ACTOR,"object":format!("{carol}/statuses/{n}"),"to":[public]})
@@ -3138,6 +3208,25 @@ async fn federation_inbox_worker() -> Result<(), sqlx::Error> {
             "<p>verified original</p>".into()
         )]
     );
+    let embedded: String = sqlx::query_scalar(
+        "SELECT s.payload FROM fedis.posts b CROSS JOIN LATERAL fedis.status_lookup(b.id,NULL) s
+         WHERE b.boost_of_id IS NOT NULL AND b.deleted_at IS NULL",
+    )
+    .fetch_one(&mut admin)
+    .await?;
+    let embedded: serde_json::Value = serde_json::from_str(&embedded).unwrap();
+    let author = &embedded["reblog"]["account"];
+    assert_eq!(author["display_name"], "Carol News");
+    assert_eq!(author["followers_count"], 59);
+    assert_eq!(author["following_count"], 11);
+    assert_eq!(
+        author["avatar"],
+        format!(
+            "https://local.test/api/v1/accounts/{}/images/avatar",
+            author["id"].as_str().unwrap()
+        )
+    );
+    assert_eq!(author["avatar_static"], author["avatar"]);
     assert!(
         log.requests
             .lock()

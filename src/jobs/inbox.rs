@@ -46,7 +46,11 @@ impl Federation {
         {
             return Ok(None);
         }
-        discovery::boost_author(pool, &self.transport, domain, &author, &signer).await?;
+        let (id, handle) =
+            discovery::boost_author(pool, &self.transport, domain, &author, &signer).await?;
+        // The announcing account cannot supply the original author's profile.
+        // A missing public card must not prevent importing the verified post.
+        crate::profiles::refresh_actor(pool, domain, &self.transport, id, &handle, actor).await;
         Ok(Some(create.to_string()))
     }
 

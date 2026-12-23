@@ -158,7 +158,7 @@ async fn get(service: &Service, url: &Url) -> Option<Value> {
     }
 }
 
-async fn fetch_batch(service: &Service, local: &str, host: &str, batch: &[(&str, i64)]) {
+async fn fetch_batch(service: &Service, instance: &Instance, host: &str, batch: &[(&str, i64)]) {
     let Ok(mut url) = Url::parse(&format!("{host}/api/v1/statuses")) else {
         return;
     };
@@ -168,13 +168,15 @@ async fn fetch_batch(service: &Service, local: &str, host: &str, batch: &[(&str,
     let Some(Value::Array(rows)) = get(service, &url).await else {
         return;
     };
+    let mut authors = vec![];
     for row in rows.iter().take(INDEX_LIMIT) {
-        let Some((uri, _, id)) = public_status(row, local) else {
+        let Some((uri, actor, id)) = public_status(row, &instance.domain) else {
             continue;
         };
         if row["id"].as_str().and_then(status_id) != Some(id) || !batch.contains(&(uri, id)) {
             continue;
         }
+        authors.push((actor, &row["account"]));
         let counts = FIELDS.map(|key| {
             row[key]
                 .as_u64()
@@ -189,11 +191,12 @@ async fn fetch_batch(service: &Service, local: &str, host: &str, batch: &[(&str,
                 Metadata {
                     counts,
                     card: Card::parse(row),
-                    pending: None,
+                    pending: item.1.pending.clone(),
                 },
             );
         }
     }
+    crate::profiles::seed(instance, host, authors.into_iter()).await;
 }
 
 #[derive(Clone, Copy)]
@@ -203,7 +206,13 @@ pub(super) enum Fetch {
     All,
 }
 
-pub(super) async fn enrich(service: &Service, local: &str, posts: &mut [Value], fetch: Fetch) {
+pub(super) async fn enrich(
+    service: &Service,
+    instance: &Instance,
+    posts: &mut [Value],
+    fetch: Fetch,
+) {
+    let local = &instance.domain;
     let mut groups = HashMap::<String, Vec<(&str, i64)>>::new();
     let (done, pending) = watch::channel(());
     let mut waits = vec![];
@@ -238,7 +247,7 @@ pub(super) async fn enrich(service: &Service, local: &str, posts: &mut [Value], 
         stream::iter(groups)
             .for_each_concurrent(4, |(host, batch)| async move {
                 for chunk in batch.chunks(INDEX_LIMIT) {
-                    fetch_batch(service, local, &host, chunk).await;
+                    fetch_batch(service, instance, &host, chunk).await;
                 }
             })
             .await;
@@ -251,6 +260,16 @@ pub(super) async fn enrich(service: &Service, local: &str, posts: &mut [Value], 
         }
     })
     .await;
+    // The client may open the profile directly from this embedded account.
+    // Re-read sanitized cards after the batch, including boosted originals.
+    if !matches!(fetch, Fetch::Cached)
+        && posts
+            .iter()
+            .flat_map(|p| [p, &p["reblog"]])
+            .any(|p| p["account"]["followers_count"].is_null() && public_status(p, local).is_some())
+    {
+        super::decorate_authors(instance, posts).await;
+    }
     let Ok(entries) = service.status_cache.entries.lock() else {
         return;
     };
@@ -360,6 +379,22 @@ pub(super) async fn replies(
     let existing = lookup(instance, id, Some(*token), Read::Context)
         .await
         .ok()??;
+    // Previously imported replies may predate the first profile lookup.
+    // Ignore foreign account data repeated by the thread's host.
+    if let Some(known) = existing["descendants"].as_array() {
+        crate::profiles::seed(
+            instance,
+            &actor.origin().ascii_serialization(),
+            children.iter().take(64).filter_map(|row| {
+                let (uri, author, _) = public_status(row, &instance.domain)?;
+                known
+                    .iter()
+                    .any(|r| r["uri"] == uri && r["account"]["uri"] == author.as_str())
+                    .then_some((author, &row["account"]))
+            }),
+        )
+        .await;
+    }
     let mut attempts = 0;
     for child in children.iter().take(64) {
         if !readable_reply(child) {
@@ -533,7 +568,7 @@ pub(crate) async fn preview(
         }
         enrich(
             &service,
-            &instance.domain,
+            &instance,
             std::slice::from_mut(&mut post),
             Fetch::All,
         )

@@ -3352,6 +3352,11 @@ async fn remote_note() -> Result<(), sqlx::Error> {
 
     let original = doc.clone();
     let post = deliver(&doc, "").await?.unwrap();
+    let avatar = format!("https://one.test/api/v1/accounts/{alice}/images/avatar");
+    // The first status read can precede every profile lookup.
+    let cold = read(&post.to_string(), 4, 200);
+    assert_eq!(cold["account"]["avatar"], avatar);
+    assert_eq!(cold["account"]["avatar_static"], avatar);
     sqlx::query(
         "INSERT INTO fedis.remote_profiles(subject,handle,details,refreshed)
          SELECT account_id, handle, jsonb_build_object(
@@ -3368,7 +3373,6 @@ async fn remote_note() -> Result<(), sqlx::Error> {
         .bind(post)
         .execute(&mut db)
         .await?;
-    let avatar = format!("https://one.test/api/v1/accounts/{alice}/images/avatar");
     let timeline = home("", 4, 200).1;
     assert_eq!(timeline[0]["id"], post.to_string());
     assert_eq!(timeline[0]["account"]["avatar"], avatar);
@@ -3547,10 +3551,13 @@ async fn mixed_home() {
     assert_eq!(home("", 5, 200).1, serde_json::json!(editor));
     assert_eq!(home("", 4, 200).1, serde_json::json!(expected));
     send(&format!("/api/v1/accounts/{bob}/unfollow"), 1, "", "stop");
-    assert_eq!(home("", 4, 200).1, serde_json::json!([expected[3]]));
+    let mut remaining = expected[3].clone();
+    assert_eq!(remaining["account"]["following_count"], 1);
+    remaining["account"]["following_count"] = 0.into();
+    assert_eq!(home("", 4, 200).1, serde_json::json!([remaining]));
     send(&format!("/api/v1/accounts/{bob}/follow"), 1, "", "again");
     send(&format!("/api/v1/accounts/{alice}/block"), 2, "", "block");
-    assert_eq!(home("", 4, 200).1, serde_json::json!([expected[3]]));
+    assert_eq!(home("", 4, 200).1, serde_json::json!([remaining]));
 }
 
 fn home(query: &str, key: u8, code: u16) -> (String, serde_json::Value) {
@@ -8951,6 +8958,60 @@ fn profile_form(fields: &[(&str, &str)]) -> String {
     body + "--android--\r\n"
 }
 
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn android_profile_counts() -> Result<(), sqlx::Error> {
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, [alice, bob, carol]) = local_accounts().await;
+    defer_home(&mut db).await;
+    grant(&mut db, alice, 1, "read").await;
+    grant(&mut db, alice, 2, "write").await;
+    let verify = || feed("/api/v1/accounts/verify_credentials", 1, 200).1;
+    assert_eq!(verify()["following_count"], 0);
+    sqlx::query(
+        "INSERT INTO fedis.local_follows(follower,followed,active) VALUES
+        ($1,$2,true),($1,$3,true),($2,$1,true),($3,$1,false)",
+    )
+    .bind(alice)
+    .bind(bob)
+    .bind(carol)
+    .execute(&mut db)
+    .await?;
+    for (n, visibility) in ["public", "public", "followers"].iter().enumerate() {
+        sqlx::query(
+            "SELECT fedis.publish(token_digest,NULL,$1,'',false,'en',$2,'{}')
+            FROM fedis.user_tokens WHERE scopes=ARRAY['write']",
+        )
+        .bind(format!("post {n}"))
+        .bind(visibility)
+        .execute(&mut db)
+        .await?;
+    }
+    let account = feed(&format!("/api/v1/accounts/{alice}"), 1, 200).1;
+    let statuses = feed(&format!("/api/v1/accounts/{alice}/statuses"), 1, 200).1;
+    assert!(statuses[0]["account"].get("source").is_none());
+    for row in [
+        verify(),
+        account,
+        statuses[0]["account"].clone(),
+        profile_patch(2, &profile_form(&[("note", "hello")]), 200),
+    ] {
+        assert_eq!(row["following_count"], 2);
+        assert_eq!(row["followers_count"], 1);
+        assert_eq!(row["statuses_count"], 2);
+    }
+    sqlx::query("DELETE FROM fedis.local_follows WHERE follower=$1 AND followed=$2")
+        .bind(alice)
+        .bind(bob)
+        .execute(&mut db)
+        .await?;
+    sqlx::query("SELECT fedis.delete_status((SELECT id FROM fedis.posts WHERE source_text='post 0'),token_digest)
+        FROM fedis.user_tokens WHERE scopes=ARRAY['write']").execute(&mut db).await?;
+    assert_eq!(verify()["following_count"], 1);
+    assert_eq!(verify()["statuses_count"], 1);
+    Ok(())
+}
+
 fn profile_patch(key: u8, body: &str, status: u16) -> serde_json::Value {
     patch_credentials(key, "multipart/form-data; boundary=android", body, status)
 }
@@ -9460,6 +9521,10 @@ async fn android_profile_images() -> Result<(), sqlx::Error> {
     let timeline = feed("/api/v1/timelines/public", 0, 200).1;
     let author = &timeline[0]["account"];
     assert_eq!(author["id"], last["id"]);
+    assert_eq!(last["statuses_count"], 0);
+    assert_eq!(author["statuses_count"], 1);
+    let mut last = last;
+    last["statuses_count"] = 1.into();
     for (slot, color) in [("avatar", 20), ("header", 10)] {
         assert_eq!(author[slot], last[slot]);
         assert_eq!(author[format!("{slot}_static")], last[slot]);
