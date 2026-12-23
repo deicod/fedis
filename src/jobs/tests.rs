@@ -4,6 +4,8 @@ use crate::{
     support::Cluster,
 };
 
+mod home_locks;
+
 async fn setup() -> Result<(Cluster, sqlx::PgConnection, PgPool), sqlx::Error> {
     let cluster = Cluster::start(19);
     let mut admin = connect(&cluster.primary()).await.unwrap();
