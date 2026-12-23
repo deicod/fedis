@@ -365,7 +365,7 @@ async fn incoming_proofs_and_rotation() {
                 KID.into(),
                 format!("https://local.test{path}"),
                 BODY.to_vec(),
-                Some("inbox".into())
+                Some("incoming_activity".into())
             )
         );
     }
@@ -2878,5 +2878,180 @@ async fn remote_reply_delivery() -> Result<(), sqlx::Error> {
     .fetch_all(&mut admin)
     .await?;
     assert_eq!(updates, [format!("{ACTOR}/inbox")]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn federation_inbox_worker() -> Result<(), sqlx::Error> {
+    let _guard = TEST_SIGNER.lock().await;
+    let (_cluster, mut admin, pool) = local_database().await;
+    owner(&mut admin).await?;
+    sqlx::query("UPDATE fedis.accounts SET locked=false")
+        .execute(&mut admin)
+        .await?;
+    let alice = "https://local.test/users/alice";
+    let post: i64 = sqlx::query_scalar(
+        "SELECT fedis.publish(repeat('b',32)::bytea,NULL,'pick','',false,NULL,'public','{}',
+            spec => '{\"options\":[\"red\",\"green\"],\"multiple\":false,\"hide_totals\":false,\"expires_in\":600}')",
+    ).fetch_one(&pool).await?;
+    let uri = format!("{alice}/statuses/{post}");
+    let Fixture { transport, log } = Fixture::start().await;
+    let key = SigningKey::generate_rsa(RsaBits::Rsa2048).unwrap();
+    let put = |path: &str, media, doc| {
+        log.documents
+            .lock()
+            .unwrap()
+            .insert(path.into(), (media, doc));
+    };
+    put(
+        "/users/bob",
+        "application/activity+json",
+        json!({
+        "id":ACTOR,"type":"Person","preferredUsername":"bob","inbox":format!("{ACTOR}/inbox"),
+        "publicKey":{"id":KID,"owner":ACTOR,"publicKeyPem":key.verifying_key().to_pem()}}),
+    );
+    put(
+        "/.well-known/webfinger?resource=acct%3Abob%40peer.test",
+        "application/jrd+json",
+        json!({"subject":"acct:bob@peer.test","links":[{"rel":"self","type":"application/activity+json","href":ACTOR}]}),
+    );
+    let app = crate::incoming::router(
+        pool.clone(),
+        "local.test".into(),
+        [1; 32].into(),
+        true,
+        transport.clone(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(crate::jobs::run_federation_worker(
+        pool.clone(),
+        "local.test".into(),
+        shutdown,
+        transport,
+        [1; 32].into(),
+    ));
+    let send = async |doc: serde_json::Value| {
+        let request = signed_body(
+            &key,
+            KID,
+            "/inbox",
+            false,
+            SystemTime::now(),
+            doc.to_string().as_bytes(),
+        );
+        assert_eq!(fetch(address, request).await.0, 202);
+    };
+    let drain = async |db: &mut sqlx::PgConnection| {
+        timeout(Duration::from_secs(12),async {
+            while sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM fedis.inbox) OR EXISTS(SELECT FROM fedis.deliveries WHERE outcome='pending')")
+                .fetch_one(&mut *db).await.unwrap(){
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("inbox and deliveries did not drain");
+    };
+    let follow: serde_json::Value = serde_json::from_slice(BODY).unwrap();
+    send(follow.clone()).await;
+    drain(&mut admin).await;
+    send(follow.clone()).await;
+    drain(&mut admin).await;
+    {
+        let requests = log.requests.lock().unwrap();
+        let replies: Vec<_> = requests.iter().filter(|r| r.method() == "POST").collect();
+        assert_eq!(replies.len(), 1);
+        assert!(replies[0].headers().contains_key("signature"));
+        let doc: serde_json::Value = serde_json::from_slice(replies[0].body()).unwrap();
+        assert_eq!(doc["type"], "Accept");
+        assert_eq!(doc["object"]["id"], follow["id"]);
+    }
+    let public = "https://www.w3.org/ns/activitystreams#Public";
+    let like = json!({"id":"https://peer.test/like","actor":ACTOR,"type":"Like","object":uri});
+    let boost = json!({"id":"https://peer.test/boost","actor":ACTOR,"type":"Announce","object":uri,"to":[public]});
+    send(like.clone()).await;
+    send(boost.clone()).await;
+    send(json!({"id":"https://peer.test/vote","type":"Create","actor":ACTOR,"to":alice,
+        "object":{"type":"Note","attributedTo":ACTOR,"id":"https://peer.test/choice","name":"red","inReplyTo":uri,"to":alice}})).await;
+    drain(&mut admin).await;
+    let facts = async |db: &mut sqlx::PgConnection| {
+        sqlx::query_as::<_,(i64,i64,i64,i64)>(
+        "SELECT (SELECT count(*) FROM fedis.local_follows WHERE active),
+                (SELECT count(*) FROM fedis.interactions WHERE kind='favourite'),
+                (SELECT count(*) FROM fedis.posts WHERE boost_of_id IS NOT NULL AND deleted_at IS NULL),
+                (SELECT count(*) FROM fedis.ballots)").fetch_one(db).await.unwrap()
+    };
+    assert_eq!(facts(&mut admin).await, (1, 1, 1, 1));
+    for (n, obj) in [like["id"].clone(), boost, follow["id"].clone()]
+        .into_iter()
+        .enumerate()
+    {
+        send(json!({"id":format!("https://peer.test/undo/{n}"),"type":"Undo","actor":ACTOR,"object":obj})).await;
+    }
+    drain(&mut admin).await;
+    assert_eq!(facts(&mut admin).await, (0, 0, 0, 1));
+    // An early URI-only Undo is ambiguous until the original arrives.
+    for (n, kind) in ["Follow", "Like"].into_iter().enumerate() {
+        let id = format!("https://peer.test/early/{n}");
+        send(json!({"id":format!("https://peer.test/early-undo/{n}"),"type":"Undo","actor":ACTOR,"object":id})).await;
+        drain(&mut admin).await;
+        let object = if kind == "Follow" { alice } else { &uri };
+        send(json!({"id":id,"type":kind,"actor":ACTOR,"object":object})).await;
+    }
+    drain(&mut admin).await;
+    assert_eq!(facts(&mut admin).await, (0, 0, 0, 1));
+    let mut question = json!({"id":"https://peer.test/q","attributedTo":ACTOR,"type":"Question","content":"first",
+        "published":"2026-01-01T00:00:00Z","to":[public],"endTime":"2099-01-01T00:00:00Z",
+        "oneOf":[{"type":"Note","name":"red"},{"type":"Note","name":"blue"}]});
+    send(json!({"id":"https://peer.test/create","type":"Create","actor":ACTOR,"object":question}))
+        .await;
+    drain(&mut admin).await;
+    question["content"] = json!("second");
+    put("/q", "application/activity+json", question.clone());
+    send(json!({"id":"https://peer.test/edit","type":"Update","actor":ACTOR,"object":question}))
+        .await;
+    drain(&mut admin).await;
+    assert!(
+        log.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.uri().path() == "/q" && r.headers().contains_key("signature"))
+    );
+    let stored: (i64, String) = sqlx::query_as(
+        "SELECT p.version,p.content_html FROM fedis.posts p JOIN fedis.polls q ON q.post_id=p.id
+         WHERE p.object_uri='https://peer.test/q'",
+    )
+    .fetch_one(&mut admin)
+    .await?;
+    assert_eq!(stored, (2, "<p>second</p>".into()));
+    // A forged forwarding envelope cannot overwrite a known Note.
+    question["content"] = json!("third");
+    question["updated"] = json!("2026-03-01T00:00:00Z");
+    send(json!({"id":"https://peer.test/forged","type":"Update","actor":"https://peer.test/users/carol","object":question})).await;
+    drain(&mut admin).await;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT version FROM fedis.posts WHERE object_uri='https://peer.test/q'"
+        )
+        .fetch_one(&mut admin)
+        .await?,
+        2
+    );
+    send(json!({"id":"https://peer.test/real","type":"Update","actor":ACTOR,"object":question}))
+        .await;
+    drain(&mut admin).await;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT version FROM fedis.posts WHERE object_uri='https://peer.test/q'"
+        )
+        .fetch_one(&mut admin)
+        .await?,
+        3
+    );
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    server.abort();
     Ok(())
 }

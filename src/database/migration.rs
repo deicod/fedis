@@ -895,6 +895,15 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0121_remote_replies.sql")),
             false,
         ),
+        Migration::new(
+            122,
+            "incoming activities".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!(
+                "../../migrations/0122_incoming_activities.sql"
+            )),
+            false,
+        ),
     ]
 }
 
@@ -1053,7 +1062,7 @@ mod tests {
             "INSERT INTO fedis.instance(domain) VALUES ('one.test');
              SELECT fedis.accept_inbox('https://peer.test/a','key','https://one.test/inbox',
                  convert_to(jsonb_build_object('type',k)::text,'UTF8'))
-             FROM unnest(ARRAY['Accept','Reject','Delete','Update']) k;
+             FROM unnest(ARRAY['Accept','Reject','Delete','Follow','Update']) k;
              SELECT * FROM fedis.claim_jobs('inbox',1);
              CREATE TEMP TABLE old_jobs AS SELECT * FROM fedis.jobs WHERE kind='inbox';",
         )
@@ -1072,6 +1081,7 @@ mod tests {
                 "incoming_response",
                 "incoming_response",
                 "incoming_response",
+                "incoming_activity",
                 "inbox"
             ]
         );
@@ -1352,7 +1362,8 @@ mod tests {
                 (118, true),
                 (119, true),
                 (120, true),
-                (121, true)
+                (121, true),
+                (122, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")

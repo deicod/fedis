@@ -869,8 +869,10 @@ through deletion.
 - The [Fedis test process](../src/outbound/tests/pair.rs) uses the real
   HTTP routes, verification, delivery worker and inbox handlers. It
   supplies test-only DNS routing and certificate trust, invokes signed
-  discovery directly and dispatches the expected inbox jobs one at a
-  time under lease. See the [ordinary worker probe](#m9-24-private-create-dispatch).
+  discovery directly and uses the production queues for all receipts
+  since migration 0122. The `author` and `reader` runs passed against
+  Mastodon v5.0.4 without a test-only dispatcher. See the earlier
+  [ordinary worker probe](#m9-24-private-create-dispatch).
 
 #### M9-24 Private Create dispatch
 
@@ -929,7 +931,7 @@ Mastodon v5.0.4. Bob favourited and boosted Alice's public parent twice,
 undoing each operation before repeating it. Alice's server returned
 one and then zero for each corresponding count on each cycle.
 `tests/serve.rs` checks stale Undo handling separately in Fedis.
-This fixture uses test-only inbox dispatch and an already delivered Note.
+The migration 0122 rerun used the ordinary worker and an already delivered Note.
 
 ### Outgoing HTTP signatures
 
@@ -1055,7 +1057,7 @@ IDs. Carol then saw the same commentary with state `revoked` and a null
 target. See [the request and proof checks](posts.md#remote-quote-requests-in-m7-06).
 
 This covers the requester role and direct signed responses in the pair
-worker. Production inbox dispatch remains open. Fedis does not issue
+worker, including production dispatch in the 0122 rerun. Fedis does not issue
 remote authorizations, dereference third-party proofs, accept forwarded
 proofs or handle URI-only request echoes and withdrawals. Ordinary Note
 delivery carries commentary only. This experiment does not establish
@@ -1068,8 +1070,8 @@ With `bash docs/experiments/mastodon-pair.sh author` and the same command
 with `reader`, Fedis and Mastodon v5.0.4 exchanged a private single-choice
 Question and an Update switching to multiple choices and replacing one
 option. Bob saw the ordered options and an open poll on the same status.
-Carol received 404 before and after the edit. The pair uses its test
-inbox worker. Production dispatch and end-of-poll updates remain open.
+Carol received 404 before and after the edit. The migration 0122 rerun used the ordinary
+worker in both directions. End-of-poll updates remain open.
 
 ### M7-08a Ballot exchange
 

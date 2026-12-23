@@ -298,7 +298,7 @@ async fn incoming_note_dispatch() -> Result<(), sqlx::Error> {
     );
     let counts: (i64, i64) = sqlx::query_as(
         "SELECT count(*), count(*) FILTER (WHERE j.generation=0 AND j.lease_until IS NULL)
-         FROM fedis.inbox i LEFT JOIN fedis.jobs j ON j.kind='inbox' AND j.work_id=i.id",
+         FROM fedis.inbox i LEFT JOIN fedis.jobs j ON j.kind='incoming_activity' AND j.work_id=i.id",
     )
     .fetch_one(&mut admin)
     .await?;
@@ -1316,5 +1316,54 @@ async fn mail_expiry_and_invalidation() -> Result<(), sqlx::Error> {
             AND NOT EXISTS(SELECT FROM fedis.mail_outbox)
             AND (SELECT mail_digest IS NULL AND handoff_digest=sha256('new') FROM fedis.users WHERE id=1)"
     ).fetch_one(&mut admin).await?);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn incoming_activity_lease() -> Result<(), sqlx::Error> {
+    let (_cluster, mut admin, pool) = setup().await?;
+    sqlx::raw_sql(
+        r#"SELECT fedis.provision_owner('a@one.test','alice',sha256('handoff'));
+         UPDATE fedis.users SET state='active',handoff_digest=NULL,handoff_expires_at=NULL;
+         SELECT fedis.cache_actor('https://peer.test/bob','bob','peer.test','k','pem','https://peer.test/inbox',NULL);
+         SELECT fedis.accept_inbox('https://peer.test/bob','k','https://one.test/inbox',
+            convert_to('{"type":"Follow","id":"https://peer.test/f","actor":"https://peer.test/bob","object":"https://one.test/users/alice"}','UTF8'));
+         CREATE FUNCTION public.expire_activity() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN UPDATE fedis.jobs SET lease_until=clock_timestamp() WHERE kind='incoming_activity'; RETURN NULL; END $$;
+         CREATE TRIGGER expire_activity AFTER DELETE ON fedis.inbox FOR EACH ROW EXECUTE FUNCTION public.expire_activity();"#,
+    ).execute(&mut admin).await?;
+    let claim_one = async || {
+        claim(&pool, "one.test", "incoming_activity", 1)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+    };
+    let step = async |job: &Lease| {
+        sqlx::query("SELECT * FROM fedis.inbox_step($1,$2,NULL,NULL)")
+            .bind(job.id)
+            .bind(job.generation)
+            .execute(&pool)
+            .await
+    };
+    let stale = claim_one().await;
+    assert!(step(&stale).await.is_err());
+    sqlx::raw_sql("DROP TRIGGER expire_activity ON fedis.inbox; UPDATE fedis.jobs SET lease_until=now() WHERE kind='incoming_activity'")
+        .execute(&mut admin).await?;
+    let current = claim_one().await;
+    step(&stale).await?;
+    let counts = async |db: &mut sqlx::PgConnection| {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM fedis.inbox),(SELECT count(*) FROM fedis.local_follows),
+        (SELECT count(*) FROM fedis.deliveries WHERE reply IS NOT NULL)",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap()
+    };
+    assert_eq!(counts(&mut admin).await, (1, 0, 0));
+    step(&current).await?;
+    assert_eq!(counts(&mut admin).await, (0, 1, 1));
     Ok(())
 }
