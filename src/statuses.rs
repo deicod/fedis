@@ -599,7 +599,11 @@ async fn read(
                     service,
                     &instance.domain,
                     std::slice::from_mut(&mut status),
-                    digest.is_some(),
+                    if digest.is_some() {
+                        remote::Fetch::All
+                    } else {
+                        remote::Fetch::Cached
+                    },
                 )
                 .await;
             }
@@ -1145,6 +1149,14 @@ async fn feed(
             }
         }
     }
+    if let Some(service) = service {
+        let fetch = if digest.is_some() {
+            remote::Fetch::Links
+        } else {
+            remote::Fetch::Cached
+        };
+        remote::enrich(service, &instance.domain, &mut page.items, fetch).await;
+    }
     let path = target.map_or_else(
         || "timelines/public".to_owned(),
         |id| format!("accounts/{id}/statuses"),
@@ -1265,7 +1277,13 @@ pub(super) async fn personal(
         .await
         .map_err(|_| unavailable())??;
     if let Some(service) = service {
-        remote::enrich(&service, &instance.domain, &mut page.items, true).await;
+        remote::enrich(
+            &service,
+            &instance.domain,
+            &mut page.items,
+            remote::Fetch::All,
+        )
+        .await;
     }
     let path = list.map_or_else(|| "home".to_owned(), |id| format!("list/{id}"));
     let mut endpoint = url::Url::parse(&format!(
