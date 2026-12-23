@@ -213,6 +213,18 @@ a deployment's reverse proxy.
   evidence Elk needs the announcements, filters or follow request indexes
   at login.
 
+### M10-01 browser access
+
+Fedis 0.3.5 (`b876a7d`) passed a Chromium 159 probe from
+`https://elk.test` to `https://one.test` with disposable TLS, PostgreSQL 19,
+synthetic grants and `FEDIS_ELK_ORIGIN=https://elk.test`. The harness
+bundled Elk v1.0.1's `mastoLogin` with masto.js 7.10.0 and stubbed the
+Nuxt state. It read v2 discovery, verified the account and followed the
+home paginator to a distinct older post with `limit=1`. Browser fetch
+replayed a keyed JSON status with the same returned ID and read the 401
+JSON after revocation. A third origin could not read discovery. Full Elk
+sign-in and composer behavior remain open.
+
 ### Android profile editing baseline
 
 [Mastodon for Android v2.13.8](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/api/requests/accounts/UpdateAccountCredentials.java#L27-L87)
