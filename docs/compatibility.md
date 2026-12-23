@@ -902,6 +902,12 @@ history entry. Carol received 404 for both requests. This run covers
 one Create after fixture-assisted follow approval. It excludes home
 timelines, Updates and Deletes.
 
+In v0.4.1 the `ordinary-reader` fixture leaves the entire inbox to the
+production worker. With Mastodon v5.0.4, the relationship API showed
+approval after 1.291 s. The private Create completed after 0.202 s.
+Bob could read one version and Carol had no access. This run used the
+combined server and worker.
+
 ### M7-05 reply parent identity
 
 On the Fedis `23b0e80` base, the [mixed pair](experiments/fedis-pair.rb)

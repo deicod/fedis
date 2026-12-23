@@ -31,6 +31,13 @@ the ID refers to.
 | Federation expansion | Activity | Resolve a batch of recipients and record pending sends |
 | Federation delivery | Destination origin | Attempt one eligible send |
 
+Migration 0117 routes new and pending Accept, Reject and Delete activities
+to `incoming_response`. The worker checks follow decisions against the
+original request and current generation. Quote responses and Note deletions
+use their own authorship checks. A rejected or duplicate activity completes
+without applying changes. Receipt removal and job completion commit together.
+Other activities retain their previous routing.
+
 In M4, `fedis.post_events` records one ID per post and version, without
 copying content. After writing the post, call `posts::store::record_event`
 and pass its ID to `jobs::enqueue` in the same transaction. Roll back on

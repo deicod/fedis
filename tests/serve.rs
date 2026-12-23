@@ -3034,22 +3034,29 @@ async fn remote_follows() {
         assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
+    // Exercise admission and the real worker, including terminal cleanup of
+    // forged, stale and duplicate receipts. Only new decisions reserve an ID.
     async fn decide(db: &mut sqlx::PgConnection, sender: &str, doc: Value) -> bool {
-        let id: i64 = sqlx::query_scalar(
-            "INSERT INTO fedis.inbox(sender,key_id,target,body)
-             VALUES($1,'key',$2,$3) RETURNING id",
-        )
-        .bind(sender)
-        .bind(format!("{BOB}/inbox"))
-        .bind(doc.to_string().as_bytes())
-        .fetch_one(&mut *db)
-        .await
-        .unwrap();
-        sqlx::query_scalar("SELECT fedis.record_follow_decision($1)")
-            .bind(id)
-            .fetch_one(db)
-            .await
-            .unwrap()
+        let count =
+            || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.incoming_activities");
+        let before = count().fetch_one(&mut *db).await.unwrap();
+        assert!(
+            sqlx::query_scalar::<_, bool>("SELECT fedis.accept_inbox($1,'key',$2,$3)",)
+                .bind(sender)
+                .bind(format!("{BOB}/inbox"))
+                .bind(doc.to_string().as_bytes())
+                .fetch_one(&mut *db)
+                .await
+                .unwrap()
+        );
+        tokio::time::timeout(LIMIT, async {
+            while sqlx::query_scalar::<_,bool>(
+                "SELECT EXISTS(SELECT FROM fedis.inbox) OR EXISTS(SELECT FROM fedis.jobs WHERE kind='incoming_response')"
+            ).fetch_one(&mut *db).await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("inbox work was not completed");
+        count().fetch_one(db).await.unwrap() == before + 1
     }
     let decision = |kind: &str, object: &Value, n: i32| json!({"type":kind,"actor":ALICE,"object":object,"id":format!("{ALICE}#decisions/{n}")});
     let active = || sqlx::query_scalar::<_, bool>("SELECT active FROM fedis.local_follows");
@@ -3104,6 +3111,18 @@ async fn remote_follows() {
     change("follow");
     let last = deliver(&mut db).await;
     assert!(decide(&mut db, ALICE, decision("Accept", &last["id"], 5)).await);
+    let delete = json!({"type":"Delete","actor":ALICE,"id":format!("{ALICE}/n#delete"),
+        "object":{"type":"Tombstone","id":format!("{ALICE}/n")}});
+    assert!(!decide(&mut db, "https://author.test/ap/users/8", delete.clone()).await);
+    assert!(decide(&mut db, ALICE, delete.clone()).await);
+    assert!(!decide(&mut db, ALICE, delete).await);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT uri FROM fedis.deleted_notes")
+            .fetch_one(&mut db)
+            .await
+            .unwrap(),
+        format!("{ALICE}/n")
+    );
     sqlx::query("UPDATE fedis.accounts SET suspended=true WHERE id=$1")
         .bind(alice)
         .execute(&mut db)

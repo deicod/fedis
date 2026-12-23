@@ -38,6 +38,10 @@ async fn consume(
     peer: &'static str,
     signer: Signer,
 ) -> Result<(), sqlx::Error> {
+    // The ordinary reader relies on production dispatch even for approval.
+    if env::var("FEDIS_PAIR_ORDINARY").as_deref() == Ok("1") {
+        std::future::pending::<()>().await;
+    }
     loop {
         let Some(job) = jobs::claim(&pool, &domain, "inbox", 1).await?.pop() else {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -63,13 +67,9 @@ async fn consume(
         }
         let query = match kind.as_str() {
             "Follow" => "SELECT fedis.record_follow($1)",
-            "Accept" | "Reject" => {
-                "SELECT fedis.record_quote_response($1) OR fedis.record_follow_decision($1)"
-            }
             "Create" if domain == "author.test" => "SELECT fedis.record_vote($1)",
             "Create" => "SELECT fedis.import_note($1) IS NOT NULL",
             "Like" | "Announce" | "Undo" => "SELECT fedis.record_reaction($1)",
-            "Delete" => "SELECT fedis.record_quote_response($1) OR fedis.delete_note($1)",
             _ => panic!("unexpected inbox activity"),
         };
         assert!(
@@ -86,11 +86,6 @@ async fn consume(
             .await?
         );
         println!("Completed {kind}");
-        // Only bootstrap the relationship. Leave the subsequent private
-        // Create entirely to run_federation_worker.
-        if kind == "Accept" && env::var("FEDIS_PAIR_ORDINARY").as_deref() == Ok("1") {
-            std::future::pending::<()>().await;
-        }
     }
 }
 
