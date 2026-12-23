@@ -9320,7 +9320,18 @@ async fn android_profile_images() -> Result<(), sqlx::Error> {
     assert_eq!(read(), last);
     let card = public();
     let lookup = feed("/api/v1/accounts/lookup?acct=alice", 0, 200).1;
+    sqlx::query(
+        "SELECT fedis.publish(token_digest,NULL,'body','',false,NULL,'public','{}')
+        FROM fedis.user_tokens WHERE scopes=ARRAY['write']",
+    )
+    .execute(&mut admin)
+    .await?;
+    let timeline = feed("/api/v1/timelines/public", 0, 200).1;
+    let author = &timeline[0]["account"];
+    assert_eq!(author["id"], last["id"]);
     for (slot, color) in [("avatar", 20), ("header", 10)] {
+        assert_eq!(author[slot], last[slot]);
+        assert_eq!(author[format!("{slot}_static")], last[slot]);
         assert_eq!(lookup[slot], last[slot]);
         assert_eq!(card[slot], last[slot]);
         assert_eq!(last[format!("{slot}_static")], last[slot]);
