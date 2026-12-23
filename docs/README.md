@@ -6,7 +6,7 @@ subject to our [security requirements](#design-principles). The
 [compatibility matrix](compatibility.md#first-compatibility-matrix) records
 tested behavior and remaining gaps.
 
-The [development roadmap](roadmap.md) proposes ten milestones. The
+The [development roadmap](roadmap.md) proposes fourteen milestones. The
 [first runnable instance](roadmap.md#first-runnable-instance) starts on
 loopback, checks PostgreSQL and serves basic instance information.
 Use the [task index](tasks/README.md) to start a fresh session with one
@@ -69,6 +69,11 @@ checks duplicates, out-of-order deletions and shared inboxes.
 The [streaming architecture](streaming.md) covers WebSockets, server-sent events
 and live updates across processes. A [load test](experiments/streaming.sh)
 exercises the WebSocket transport with a shared public feed.
+
+The [web client](web-client.md) is a planned Svelte app that the Fedis binary
+serves itself. Its [design](web-design.md) makes the audience of every post
+visible. The [staff workspace](staff-workspace.md) brings moderation and
+administration into the same client and follows the Mastodon v5.0.4 admin API.
 
 The [backup and recovery decision](operations.md) covers backups, failover
 and reopening after data loss. A [recovery drill](experiments/recovery.sh)

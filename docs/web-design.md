@@ -1,0 +1,177 @@
+# Web design
+
+## Decision
+
+Fedis [refuses to guess an audience](posts.md#publishing-in-m4). The
+interface makes that rule visible. Public writing sits open on the page.
+Everything with a limited audience sits in a closed frame. That is the one
+bold idea. The rest stays quiet, with a single typeface, a few colors
+that each have one meaning and no numbers that ask for attention.
+
+These rules apply to every page of the [web client](web-client.md),
+including the [staff workspace](staff-workspace.md).
+
+## The audience is the frame
+
+| Audience | API value | In a list | Publish button |
+| --- | --- | --- | --- |
+| Public | `public` | Open row | Post publicly |
+| Quiet public | `unlisted` | Open row, audience named | Post quietly |
+| Followers | `private` | Closed frame, audience named | Post to followers |
+| Private mention | `direct` | Closed frame with the names of all recipients | Send to Carol |
+
+The API also returns `private` for [limited posts](posts.md#who-can-read-a-post).
+Call the audience "Followers" on your own posts and "Limited" on posts by
+others. Always add words and an icon. A frame or a color alone never
+carries the meaning.
+
+### The composer
+
+Writing works like a letter. The first line names the sender and the
+recipients. The button repeats where the post goes. Members of several
+profiles then notice the wrong sender before they publish.
+
+```text
+ Public, open                            Followers, closed
+ ────────────────────────────────────    ┌──────────────────────────────────┐
+ From @alex      To everyone       ▾     │ From @project   To followers   ▾ │
+                                         │                                  │
+ Rain by noon. Take the early train.     │ Moving on Friday. Boxes welcome. │
+                                         │                                  │
+ Image  Poll  Warning  English           │ Image  Poll  Warning  English    │
+                 [ Post publicly ]       │             [ Post to followers ]│
+ ────────────────────────────────────    └──────────────────────────────────┘
+```
+
+- Start with the audience you [saved for this profile](authentication.md#authorized-identity).
+  A reply starts no wider than the post it answers. The menu explains each
+  choice in one sentence.
+- A private mention lists its recipients as removable names. A name in
+  the text alone [grants no access](posts.md#who-can-read-a-post). Offer
+  to add that person as a recipient.
+- Widening the audience of a draft redraws the frame and says who can now
+  read it. Offer only audiences the member may use.
+- Show the remaining characters once fewer than 500 are left.
+
+## Layout
+
+```text
+ Wide                                                     Phone
+┌──────────┬─────────────────────┬──────────────────┐   ┌─────────────────┐
+│ Home     │ Carol               │ Conversation     │   │ Carol           │
+│ Search   │ Rain by noon.       │                  │   │ Rain by noon.   │
+│ Inbox    │                     │ Carol            │   │                 │
+│ Lists    │┌───────────────────┐│ Rain by noon.    │   │┌───────────────┐│
+│          ││ Dave      Limited ││                  │   ││ Dave  Limited ││
+│ Write    ││ Moving on Friday. ││   Eve            │   ││ Moving on …   ││
+│          │└───────────────────┘│   Take the train │   │└───────────────┘│
+│          │                     │                  │   ├─────────────────┤
+│ @project │ Eve                 │                  │   │ Home   Search   │
+│          │ Found your umbrella │                  │   │ Write  Inbox You│
+└──────────┴─────────────────────┴──────────────────┘   └─────────────────┘
+```
+
+- **Phone.** One column and a bottom bar with five entries, each with an
+  icon and a word.
+- **From 48rem.** The entries move to a rail on the left. The reading
+  column stays at most 38rem wide.
+- **From 72rem.** A conversation or profile opens in a second pane while
+  the list keeps its place. Leave the pane empty until something is selected.
+
+Align everything to the left. Separate open rows with space and a thin
+rule. Keep shadows for menus and dialogs that float above the page.
+The acting profile stays in view on every page.
+
+## A post
+
+Order the parts as people read them. First who boosted it, then author
+and handle, time and audience, then text, media, quote and actions.
+
+- Show the full handle including the server for remote people.
+- Use relative times for one day, then dates. The time links to the
+  conversation.
+- A warning replaces the text until it is opened. Its button reads
+  "Show post". Cover sensitive media and keep the description available.
+- Offer Reply, Boost, Like, Save and one menu for everything else. Explain
+  why an action is unavailable instead of letting it fail.
+- Counts appear only in the opened conversation. A list says only whether
+  there are replies.
+- Tell authors when their own image lacks a description. Do not
+  comment on the images of others.
+
+## Color and type
+
+| Token | Light | Dark | Use |
+| --- | --- | --- | --- |
+| Page | `#f6faf8` | `#0f1b18` | Background |
+| Sheet | `#ffffff` | `#182723` | Closed frames, menus and dialogs |
+| Ink | `#14302a` | `#e8f2ee` | Text |
+| Quiet | `#48625c` | `#a7bdb6` | Handles, times and hints |
+| Edge | `#6d8780` | `#6f8c84` | Outlines of fields and closed frames |
+| Rule | `#d3dfdb` | `#2a3d38` | Thin separators without meaning |
+| Pine | `#18574c` | `#94ead3` | Links, main action and focus |
+| Heather | `#67467c` | `#d2b6e6` | Limited audiences |
+| Resin | `#7d4c00` | `#f0c078` | Pending and warnings |
+| Clay | `#a2332a` | `#ffaea2` | Deletion and restrictions |
+
+Pine continues the [sign-up page](../src/signup.html). Every text color
+reaches at least 6.2:1 on page and sheet in both schemes. Edge reaches
+3.6:1. Follow the system's scheme unless the member chooses one.
+
+Use [Atkinson Hyperlegible Next](https://github.com/googlefonts/atkinson-hyperlegible-next)
+for all text. People recognize each other by handle and domain here. The
+typeface keeps `I`, `l`, `1`, `O` and `0` apart, so a copy like
+`@aIex` stands out next to `@alex`. Bundle the 34 KiB Latin file under its
+[open license](https://openfontlicense.org/) and fall back to the system font for other scripts.
+
+- **Icons.** One set of outline icons bundled with the client, always with
+  a word or an accessible name.
+- **Sizes.** 0.875rem for hints, 1.0625rem for text, 1.375rem for page
+  titles and 1.75rem for the front door.
+- **Lines.** 1.5 line height and at most 68 characters.
+- **Space.** Multiples of 4 px. Round controls by 8 px and frames by 12 px.
+
+## Motion
+
+Motion answers an action and ends within 200 ms. A menu opens, a sent
+post joins the list, a second pane slides in. Nothing moves on its own.
+With reduced motion enabled, states change without a transition.
+
+## Words
+
+Use the reference's words for shared concepts, such as post, boost, like,
+follow, mute, block, "Quiet public" and "Private mention". Call the
+notifications page "Inbox", because private mentions and requests arrive
+there too. Write short sentences in sentence case. In German, address
+people with "du".
+
+A button says what happens and the confirmation repeats it. "Post to
+followers" becomes "Posted to followers". Prefer undo to a question. Ask
+first only before a deletion or a staff decision and name the effect.
+
+| Situation | Text |
+| --- | --- |
+| Missing team permission | Your role on @project doesn't allow this. Ask an owner. |
+| Missing or hidden post | This post is gone or not visible to you. |
+| Rate limit | That was a lot in one minute. Try again in 40 seconds. |
+| Server unreachable | Fedis isn't answering. Your text is still here. |
+| Empty home | Follow someone to fill this page. Search by name or handle. |
+| Case changed by a colleague | Someone else changed this case. This is its current state. |
+
+Never show a status code, an internal name or an apology.
+
+## Accessibility
+
+Meet [WCAG 2.2](https://www.w3.org/TR/WCAG22/) level AA.
+
+- Everything works by keyboard and with a screen reader. Mark lists of
+  posts up as articles with headings. After navigation, move the focus to
+  the page title.
+- Announce new posts and results politely. Never move the focus for them.
+- Controls measure at least 44 by 44 px. Content fits at 320 px width and
+  at 200% zoom without scrolling sideways.
+- Show focus with a 3 px pine outline. Support forced colors and text
+  that runs right to left.
+- Use the reference's [keys](https://github.com/mastodon/mastodon/blob/v5.0.4/app/javascript/mastodon/features/keyboard_shortcuts/index.jsx#L41-L128),
+  such as `j` and `k` to move, `r` to reply and `/` to search. `?` lists
+  them. One switch turns single-key shortcuts off.

@@ -366,7 +366,8 @@ The policy covers `/api/v1/` and `/api/v2/` except their `admin/` subtrees,
 NodeInfo probe. Keep session, login, consent and operator handlers
 outside these client routes. Use explicit bearer headers and omit cookie
 credentials. Fedis never grants credentialed CORS. Session origin and CSRF
-checks still apply.
+checks still apply. The planned [web client](web-client.md#signing-in)
+shares the instance's origin and needs no CORS.
 
 Axum handles `OPTIONS` without executing the requested method. A matching
 origin can preflight GET, POST, PUT, PATCH or DELETE only when the route

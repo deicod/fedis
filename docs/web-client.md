@@ -1,0 +1,294 @@
+# Web client
+
+## Decision
+
+Fedis gets its own web client, a single-page app written in **Svelte**.
+The code lives in `web/`. The Fedis binary serves it from the instance's
+own origin. Members read and write there, staff work through
+[one queue](staff-workspace.md). The [design](web-design.md) makes the
+audience of every post visible and keeps everything else quiet.
+
+- **One API for all clients.** Use the Mastodon v5.0.4 routes and
+  entities. Close a [gap](#what-is-missing-today) in the backend first
+  so that Elk and mobile apps gain from it too. Add a Fedis extension
+  only where the reference has no API.
+- **Less is more.** Leave a feature out before adding a setting for it.
+  The [omissions](#left-out) are part of the design.
+- **The server decides.** The client hides actions a member cannot take.
+  Fedis still checks every request.
+
+Elk and Mastodon for Android remain supported clients.
+[M11](tasks/m11.md) covers reading, [M12](tasks/m12.md) taking part,
+[M13](tasks/m13.md) accounts and teams and [M14](tasks/m14.md) moderation
+and administration.
+
+## What is missing today
+
+HTTP probes ran against Fedis 0.6.2 (`d749bf9`) with a fresh PostgreSQL 19
+database, two synthetic local accounts and the configured Host. The rows
+on remote avatars, credentials and single posts come from the source.
+
+| Area | Observation | Task |
+| --- | --- | --- |
+| Addresses | `/`, `/@alex` and `/tags/tag` returned 404. `/users/alex` returned 401 to a browser. The `url` of a post names its ActivityPub document. | [M11-02](tasks/m11.md#m11-02), [M11-13](tasks/m11.md#m11-13) |
+| Images | Of 12 parallel reads of one public image, 5 returned 503. Of 24 reads, 19 did. Every response forbids caching. Remote avatars are [fetched and decoded](../src/profiles.rs) on each request. | [M11-08](tasks/m11.md#m11-08) |
+| Sign-in | A page can only obtain a bearer by registering an app and asking for consent. The eleventh anonymous session within a minute returned 429. | [M11-03](tasks/m11.md#m11-03) |
+| Local conversations | A reply with `@alex` and a direct post to Alex created no notification and left `mentions` empty. | [M12-01](tasks/m12.md#m12-01) |
+| Private mentions | A direct post without the Fedis field `recipient_ids` returned 422. Other clients cannot know that field. A direct post to a remote account returned 422 as well. | [M12-02](tasks/m12.md#m12-02) |
+| Links | A web address in a local post is plain text in `content`. | [M12-03](tasks/m12.md#m12-03) |
+| Editing | There is no `source`. Edits accept text, media and polls and return part of the status. | [M12-08](tasks/m12.md#m12-08) |
+| Relationships | Unblocking, muting and lists of followers, follows, blocks and mutes return 404. | [M12-11](tasks/m12.md#m12-11), [M12-12](tasks/m12.md#m12-12) |
+| Credentials | Recovery codes, second factors, invitations and appeals exist only as JSON endpoints without a page. | [M13](tasks/m13.md), [M14-12](tasks/m14.md#m14-12) |
+| Staff | Reports, accounts and appeals cannot be listed. No operation removes a single post. | [M14](tasks/m14.md) |
+
+## Stack and layout
+
+| Choice | Reason |
+| --- | --- |
+| [Svelte 5](https://svelte.dev/docs/svelte/overview) and strict TypeScript | Components compile to small modules. Types describe the API entities. |
+| [Vite](https://vite.dev/guide/build) | Static files with hashed names and an HTML page without inline scripts |
+| Our own router on the [Navigation API](https://developer.mozilla.org/en-US/docs/Web/API/Navigation_API) and [URLPattern](https://developer.mozilla.org/en-US/docs/Web/API/URL_Pattern_API) | Current browsers handle links, history and focus themselves. In an older one each link loads a page as usual. |
+| Plain CSS with custom properties | The [tokens](web-design.md#color-and-type) replace a CSS framework. |
+
+SvelteKit is Svelte's [recommended framework](https://svelte.dev/docs/svelte/getting-started).
+We skip it because Rust is the server here. Its documentation
+[prefers server rendering](https://svelte.dev/docs/kit/single-page-apps)
+to the single-page mode we need, which leaves routing as the gain.
+Reconsider if our router outgrows about 150 lines.
+
+```text
+web/
+├── index.html
+├── package.json
+├── package-lock.json
+└── src/
+    ├── main.ts       Start the shell
+    ├── api/          Requests, entities and the live connection
+    ├── parts/        Shared interface parts and tokens
+    ├── words/        English and German texts
+    ├── read/         Home, conversation, profile and search
+    ├── write/        Composer and attachments
+    ├── account/      Sign-in, settings and team
+    └── staff/        Queue, people, servers, instance and log
+```
+
+Group code by feature as in the [Rust library](project-structure.md).
+Keep Svelte the only runtime dependency. Justify any other in the task
+result. Load each area on demand.
+
+## Delivery
+
+`build.rs` embeds the built client in the binary. One file still serves
+one instance and the client always matches its server.
+
+- `cargo build` works without Node. Without a built client, its addresses
+  return 404 as before. The [release image](../README.md#container-image)
+  builds the client in a pinned Node stage and fails without it.
+- Serve the same `index.html` for every [client address](#addresses) with
+  `Cache-Control: no-cache` and an ETag. Files under `/assets/` carry a
+  hash in their name and stay cached for a year. Send the precompressed
+  copy when the browser accepts it.
+- List the client addresses explicitly in Rust. Unknown paths keep
+  returning 404. API paths never fall back to HTML.
+- Leave personal data out of the page. It arrives through the API.
+
+Send this policy with the page. Fedis [proxies remote media](media.md#remote-cache),
+so the client never contacts another origin.
+
+```text
+default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:;
+media-src 'self' blob:; connect-src 'self'; font-src 'self'; manifest-src 'self';
+worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none';
+require-trusted-types-for 'script'; trusted-types svelte-trusted-html fedis-html
+```
+
+A throwaway prototype with Svelte 5.63.0 and Vite 8.4.5 ran under an
+equivalent policy without violations in Chromium 161, Firefox 162 and
+WebKit 27.2. Runtime and router took 16 KiB of Brotli-compressed script.
+
+## Addresses
+
+Use [Mastodon's paths](https://github.com/mastodon/mastodon/blob/v5.0.4/config/routes/web_app.rb#L7-L36)
+where a page has the same purpose. Habits, bookmarks and share buttons
+keep working.
+
+| Address | Page |
+| --- | --- |
+| `/` | Front door for visitors, home after sign-in |
+| `/@alex`, `/@carol@peer.test`, `/@alex/42` | Profile and conversation |
+| `/home`, `/notifications`, `/search`, `/tags/{tag}`, `/public`, `/public/local` | Reading |
+| `/bookmarks`, `/favourites`, `/lists`, `/lists/{id}`, `/follow_requests`, `/blocks`, `/mutes` | Your own collections |
+| `/publish`, `/share?text=…` | Composer. Opening it never publishes. |
+| `/authorize_interaction?uri=…` | Open a person or post another server handed over |
+| `/settings/…`, `/recover`, `/appeal`, `/about` | Your account and this instance |
+| `/admin/…` | [Staff workspace](staff-workspace.md) |
+
+`/signup`, `/enroll` and `/oauth/consent` remain server pages.
+
+Redirect browsers that ask for HTML at `/users/{name}` or
+`/users/{name}/statuses/{id}` to the matching client address. Derive the
+target from the path alone. The answer then reveals nothing about whether
+an account or post exists. Requests for ActivityPub documents keep their
+[signature checks](federation.md#request-signatures-and-remote-fetches).
+
+## Signing in
+
+**Proposal.** The page never stores a token. It keeps a short-lived bearer
+in memory and asks for a new one after a reload. RFC 10017 describes this
+arrangement as a [token-mediating backend](https://www.rfc-editor.org/rfc/rfc10017.html#name-token-mediating-backend).
+Every API route keeps its single authorization path, the bearer.
+
+| Credential | Where it lives | What it allows | Initial lifetime |
+| --- | --- | --- | --- |
+| [Browser session](authentication.md#m3-07-session-interface) | Existing `__Host-fedis` cookie | Sign in, change credentials, approve apps | Unchanged |
+| Browser grant | New `__Host-fedis-web` cookie with `HttpOnly` and `SameSite=Strict` | Obtain a client bearer after a reload | 30 days after last use |
+| Client bearer | Memory of one tab | Ordinary client scopes for one profile | One hour |
+| Staff bearer | Memory of one tab | Admin scopes for the designated profile | 30 minutes, never renewed silently |
+
+Add `POST /browser` with JSON actions like the existing
+[session endpoints](authentication.md#m3-08-passkeys). Require the
+configured `Origin` on every action.
+
+| Action | Needs | Result |
+| --- | --- | --- |
+| `remember` | Signed-in session and CSRF header | Sets the grant cookie for this browser |
+| `open`, optional `membership` | Grant cookie | Client bearer, that profile's credential account and all profiles with role and effective permissions |
+| `elevate` | Session, CSRF header, a login verified within five minutes and a live [appointment](moderation.md#who-can-act) | Staff bearer |
+| `forget` | Grant cookie | Ends the grant and all its bearers |
+
+- The instance's own pages are the first party and need no consent screen.
+  Reserve one application row for them. No other client can use it.
+- Store digests only. End the grant and its bearers on sign-out, login
+  disablement and [account recovery](authentication.md#m3-17-account-recovery).
+  Losing a membership ends the bearers for that profile. Removing a staff
+  appointment ends the staff bearer.
+- A browser grant never counts as a fresh login. Changing credentials
+  or team access still needs the session.
+- Remember only the last profile's membership ID in the browser. Another
+  tab can act for another profile.
+- A visitor without a cookie gets an answer without a new session row.
+  Start a session once somebody chooses to sign in.
+
+Persistent browser storage would hand a token to [any injected
+script](https://cheatsheetseries.owasp.org/cheatsheets/HTML5_Security_Cheat_Sheet.html#local-storage).
+Mastodon's web client also uses a [token owned by the login session](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/session_activation.rb#L59-L73).
+Fedis adds an expiry and keeps it out of the page source.
+
+## Requests and state
+
+- Send every request through one module. It adds the bearer, reads `Link`
+  and `Retry-After`, recognizes [206](timelines.md#switching-and-rebuilding-in-m6-04)
+  and cancels requests for a page that was left. One renewal serves all
+  requests that meet an expired bearer.
+- Keep each status, account and relationship once by ID. Lists hold IDs.
+  An edit then appears everywhere at once.
+- Discard all of it when the profile changes. Members of one team can
+  have [different rights](accounts.md#individual-permissions).
+- Show a like, boost, save or follow immediately and take it back if the
+  request fails. Wait for the server before confirming a publication,
+  deletion or staff decision.
+- Retry reads automatically. Repeat a publication only with the same
+  [idempotency key](posts.md#publishing-in-m4).
+- Read limits from `/api/v2/instance`. Never copy them into the client.
+
+## Keeping the place
+
+Reading must not jump. New posts wait behind a control that says how many
+there are. Reserve space for images from their reported dimensions. Keep
+at most 400 posts per list and drop those farthest away.
+
+On return to a list, restore the first visible post and its offset. The
+browser remembers a pixel position, but off-screen heights are [estimates](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/content-visibility).
+In a prototype with 160 posts its own restoration landed 770 to 3,300
+pixels away. Restoring the anchor post was exact in Chromium, Firefox and
+WebKit. Chromium needed a second correction in the next frame.
+
+## Live updates
+
+Open one [WebSocket](streaming.md#websockets-in-m6-11) per visible tab and
+pass the bearer as its subprotocol. Subscribe to `user` and to the list on
+screen. Apply edits and deletions at once. Public and hashtag pages have
+no stream and refresh on request.
+
+Fedis [replays nothing](streaming.md#recovering-from-a-gap) after a gap.
+Fetch the first page, the visible window and the unread count again and
+reconcile them. Reconnect after one second and double the delay up to one
+minute with full jitter. Close the socket after five minutes in a hidden tab.
+
+## Untrusted content
+
+Treat names, posts, reports and links from anywhere as hostile input.
+
+- Parse HTML in an inert document. Copy only paragraphs, line breaks,
+  links, lists, quotes, code and emphasis into new elements. Keep no
+  attribute except an `http` or `https` link target.
+- Never use [`{@html}`](https://svelte.dev/docs/svelte/@html).
+  [Trusted Types](https://developer.mozilla.org/en-US/docs/Web/API/Trusted_Types_API)
+  leave two ways to create HTML, Svelte's own templates and this parser.
+- Show full handles and the host of each outside link. Isolate the text
+  direction of names. Send no referrer to other sites.
+- Public and unlisted files load as ordinary images. Files of restricted
+  posts need the bearer. Fetch those, show them from memory and release
+  them when they leave the page.
+
+## Attachments
+
+Convert still images in the browser to JPEG, or to PNG if they are
+transparent, within the published [limits](media.md#initial-v2-upload-limits).
+Members can then send any format their browser can decode, uploads shrink
+and location data never leaves the device. Pass animated GIF and WAV files
+through unchanged. Refuse other video with an explanation, because Fedis
+stores only [short raw clips](media.md#video-and-animation-processing) that
+browsers cannot play.
+
+## Budgets
+
+Start with these limits and adjust them with measurements from
+[M11-15](tasks/m11.md#m11-15).
+
+| Measure | Limit |
+| --- | --- |
+| Script and styles before the first post of a signed-in member | 80 KiB with Brotli |
+| Each further area, loaded on demand | 60 KiB with Brotli |
+| Cold start to the first post in Chromium with fourfold CPU slowdown, 1.6 Mbit/s and 150 ms round trips | 2.5 s |
+| API round trips in sequence before the first post | 2 |
+| [Response](https://web.dev/articles/inp) to a tap or key | 200 ms |
+| Layout shift from images with known dimensions | None |
+
+## Checks
+
+These commands exist from [M11-01](tasks/m11.md#m11-01) and
+[M11-04](tasks/m11.md#m11-04) on. Run them from the repository root.
+
+```sh
+npm --prefix web ci
+npm --prefix web run check
+npm --prefix web test
+npm --prefix web run build
+uv run --with playwright tests/web.py fedis:local
+```
+
+`check` covers types, Svelte diagnostics, lint rules and formatting.
+`build` fails above the size budget. `tests/web.py` extends the
+[release drill](administration.md#release-drill) with a disposable
+instance, loopback HTTPS and synthetic people. It fails on a policy
+violation, an uncaught error or a request to another origin.
+
+Test Chromium, Firefox and WebKit. Virtual passkeys exist only in
+Chromium. Sign in with a password and an authenticator app in the others.
+Run WebKit in Playwright's container image if the host lacks its libraries.
+Install packages from the lockfile without running their scripts. Keep
+bearers, cookies and proofs out of logs, traces and screenshots.
+
+## Left out
+
+| Omission | Reason |
+| --- | --- |
+| Trends, follow suggestions and a people directory | Nothing here competes for attention. |
+| Multiple columns, extra themes and layout options | One good layout beats a preference page. |
+| Counts of likes and boosts in lists | They appear in the opened conversation. |
+| Keyword filters | They must apply to feeds, notifications and streams alike. This needs its own backend milestone. |
+| A list of private conversations | Private mentions arrive in the inbox and open as conversations. |
+| Custom emoji | Fedis has no emoji catalog. Shortcodes stay readable text. |
+| Playable video, translation, scheduled and pinned posts, blocking a whole server for yourself | The backend does not support them yet. |
+| Export, moving and deletion of an account | They need decisions about federation first. |

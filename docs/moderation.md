@@ -133,7 +133,8 @@ invalid transitions return 409. Successful writes return only case ID,
 revision, resolution and assignment flags and resolution time. Each
 successful operation commits a case-linked event indexed under the
 reviewing user before responding. Evidence reads record the post ID.
-Case listing and category changes are outside this interface.
+Case listing and category changes are outside this interface. The
+[staff workspace](staff-workspace.md#api-contract) plans both.
 
 The [v5 admin API](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/api/v1/admin/reports_controller.rb#L37-L68)
 does not require a revision. For clients without one, read the current

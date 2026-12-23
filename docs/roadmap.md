@@ -33,10 +33,16 @@ See the matrix for current results and intentional differences.
 | [M8](tasks/m8.md) · Discovery and notifications | Add [search](search.md), [inbox grouping and push](notifications.md). | Verify that two members with different permissions only see authorized results, counts and notifications. |
 | [M9](tasks/m9.md) · Operator workflows | Complete [moderation](moderation.md), appeals, audit export and [recovery drills](operations.md). | Handle a report across servers. Restore a backup without reviving access, deleted posts or cancelled deliveries. |
 | [M10](tasks/m10.md) · Client workflows | Sign in and publish from self-hosted Elk. Edit a profile from Mastodon for Android. | Run [Elk across two HTTPS origins](tasks/m10.md#m10-13) and [save and reopen a profile](tasks/m10.md#m10-18). Check the selected profile, audience and revocation. Keep public clients on S256. |
+| [M11](tasks/m11.md) · Reading in the browser | Sign in to the [web client](web-client.md), choose a profile and read home, conversations and profiles with live updates. | Tell the [reading story](tasks/m11.md#m11-15) in three browser engines. Withdraw access and see pages and socket close. Check the budgets. |
+| [M12](tasks/m12.md) · Taking part in the browser | Write to every audience with replies, quotes, polls and images. Manage relationships, inbox, search and lists. | [Exchange posts with a Mastodon peer](tasks/m12.md#m12-18). Interrupt every kind of write and compare what each reader can see. |
+| [M13](tasks/m13.md) · Accounts and teams | Manage profile, sign-in, recovery, team rights and device alerts without an operator. | [Lose a device, recover access and hand over a profile](tasks/m13.md#m13-08). |
+| [M14](tasks/m14.md) · Moderation in the browser | Handle reports and appeals, restrict people and servers and edit the instance in the [staff workspace](staff-workspace.md). | [Follow a case from report to appeal](tasks/m14.md#m14-17) and repeat it with v5.0.4 admin requests. |
 
 Start M2 with the [confidential client policy](tasks/m2.md#m2-01). Default
 unclassified clients to [public](authentication.md#pkce-requirement).
 Start M3 by settling the [sign-in and recovery flow](tasks/m3.md#m3-01).
+M11 through M14 add the web client. Each page follows the backend work it
+needs, so other clients benefit from every new route as well.
 
 Use synthetic accounts and isolated peers for these tests. Apply
 permission checks and resource limits as each feature lands. Before M5

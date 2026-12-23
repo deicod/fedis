@@ -10,6 +10,9 @@ Organize modules by feature. Each feature owns its business rules and SQL.
 Pass dependencies directly and keep helpers with the features that use them.
 Introduce shared abstractions only when a concrete need arises.
 
+Keep the planned [web client](web-client.md#stack-and-layout) in `web/` as
+a package of its own. The Rust build embeds its output and works without it.
+
 ## Layout
 
 The tree shows the planned layout for publishing and federation. Start with
@@ -31,8 +34,9 @@ fedis/
 │   │   └── store.rs     Private SQL for posts
 │   ├── delivery.rs      Pending work, claims and retry state
 │   └── federation.rs    ActivityPub messages and communication with peers
-└── tests/
-    └── publish.rs       Exercise the router against PostgreSQL
+├── tests/
+│   └── publish.rs       Exercise the router against PostgreSQL
+└── web/                 Svelte client, embedded in the binary when built
 ```
 
 In Rust, `posts.rs` declares its [child module](https://doc.rust-lang.org/book/ch07-05-separating-modules-into-different-files.html)
