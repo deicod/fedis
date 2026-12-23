@@ -99,12 +99,16 @@ so the client never contacts another origin.
 default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:;
 media-src 'self' blob:; connect-src 'self'; font-src 'self'; manifest-src 'self';
 worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none';
-require-trusted-types-for 'script'; trusted-types svelte-trusted-html fedis-html
+require-trusted-types-for 'script';
+trusted-types svelte-trusted-html fedis-html fedis-worker
 ```
 
-A throwaway prototype with Svelte 5.63.0 and Vite 8.4.5 ran under an
-equivalent policy without violations in Chromium 161, Firefox 162 and
-WebKit 27.2. Runtime and router took 16 KiB of Brotli-compressed script.
+A throwaway prototype with Svelte 5.63.0 and Vite 8.4.5 ran under
+equivalent policies in Chromium 161, Firefox 162 and WebKit 27.2. Lazy
+pages, transitions, images from memory and a WebSocket to the page's own
+origin worked. Each engine refused to register a service worker by a plain
+address, so the `fedis-worker` policy admits exactly that address. Runtime
+and router took 16 KiB of Brotli-compressed script.
 
 ## Addresses
 
@@ -225,6 +229,7 @@ Treat names, posts, reports and links from anywhere as hostile input.
 - Never use [`{@html}`](https://svelte.dev/docs/svelte/@html).
   [Trusted Types](https://developer.mozilla.org/en-US/docs/Web/API/Trusted_Types_API)
   leave two ways to create HTML, Svelte's own templates and this parser.
+  The third policy only covers the service worker.
 - Show full handles and the host of each outside link. Isolate the text
   direction of names. Send no referrer to other sites.
 - Public and unlisted files load as ordinary images. Files of restricted
@@ -236,10 +241,14 @@ Treat names, posts, reports and links from anywhere as hostile input.
 Convert still images in the browser to JPEG, or to PNG if they are
 transparent, within the published [limits](media.md#initial-v2-upload-limits).
 Members can then send any format their browser can decode, uploads shrink
-and location data never leaves the device. Pass animated GIF and WAV files
-through unchanged. Refuse other video with an explanation, because Fedis
+and the location stored in a photo never leaves the device. Pass animated
+GIF and WAV files through unchanged. Refuse other video with an explanation, because Fedis
 stores only [short raw clips](media.md#video-and-animation-processing) that
 browsers cannot play.
+
+In the prototype a rotated JPEG with 48 megapixels and 10 MB became an
+upright one with 4.2 megapixels, less than 2 MB and no metadata in all
+three engines.
 
 ## Budgets
 
@@ -272,7 +281,8 @@ uv run --with playwright tests/web.py fedis:local
 `build` fails above the size budget. `tests/web.py` extends the
 [release drill](administration.md#release-drill) with a disposable
 instance, loopback HTTPS and synthetic people. It fails on a policy
-violation, an uncaught error or a request to another origin.
+violation, an uncaught error or a request to another origin. With `--dev`
+the instance keeps running for work with Vite.
 
 Test Chromium, Firefox and WebKit. Virtual passkeys exist only in
 Chromium. Sign in with a password and an authenticator app in the others.

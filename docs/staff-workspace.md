@@ -7,8 +7,8 @@ appeals wait in **one queue**. A case fits on one page and every decision
 says what it will do before anyone takes it.
 
 Follow the Mastodon v5.0.4 admin API wherever the reference has a route,
-so that existing moderation tools work with Fedis. The reference offers
-appeals, audit logs, settings and rules only as server-rendered pages.
+so that existing moderation tools work with Fedis. The reference manages
+appeals, audit logs, settings and rules only through server-rendered pages.
 Add small Fedis extensions for these. The [moderation rules](moderation.md)
 stay authoritative. This document adds the interface and the missing reads.
 
