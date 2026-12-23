@@ -377,6 +377,16 @@ deferred and listed an imported requester from a simulated inbox.
 [Replacement requests](accounts.md#individual-permissions) required
 the current generation for a decision.
 
+### M10-11 Announcements and content filters
+
+On fresh databases, the [Mastodon v5.0.4 probe](experiments/mastodon.sh)
+and Fedis 0.3.5 with M10-11 applied to `18aed29` both returned HTTP 200
+and `[]` for authenticated reads of `/api/v1/announcements` and
+`/api/v2/filters`. The [Elk v1.0.1 drill](administration.md#elk-browser-drill)
+with masto.js 7.10.0 made direct browser requests from Elk's HTTPS origin.
+This comparison covers [empty collections](authentication.md#read-only-announcements-and-content-filters)
+only. It does not establish that Elk requests either index during login.
+
 ### Android profile editing baseline
 
 [Mastodon for Android v2.13.8](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/api/requests/accounts/UpdateAccountCredentials.java#L27-L87)

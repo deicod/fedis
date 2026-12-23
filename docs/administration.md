@@ -204,7 +204,7 @@ uv run --with playwright tests/admin.py fedis:local --crash
 
 ## Elk browser drill
 
-Run [M10-05](tasks/m10.md#m10-05) through [M10-10](tasks/m10.md#m10-10) on an isolated Linux test host with
+Run [M10-05](tasks/m10.md#m10-05) through [M10-11](tasks/m10.md#m10-11) on an isolated Linux test host with
 the [release drill](#release-drill) tools, NSS `certutil`, socat, Git,
 Node 24, pnpm 11.6.0 and the `node:24-bookworm` Docker image. Use a fresh
 checkout and build outside Fedis. From the Fedis root run
@@ -218,8 +218,8 @@ git clone --depth 1 --branch v1.0.1 https://github.com/elk-zone/elk.git "$elk"
   SHARP_IGNORE_GLOBAL_LIBVIPS=1 pnpm install --frozen-lockfile &&
   pnpm build
 )
-docker build -t fedis:m10-10 .
-uv run --with playwright==1.66.1 tests/elk.py fedis:m10-10 "$elk"
+docker build -t fedis:m10-11 .
+uv run --with playwright==1.66.1 tests/elk.py fedis:m10-11 "$elk"
 ```
 
 [The fixture](../tests/elk.py) checks the source and build revision.
@@ -230,7 +230,9 @@ HTTPS connections to Fedis. The fixture restricts browser requests to
 the two origins. It provisions Alex with a virtual passkey, seeds 45
 posts and checks the [cached registration](authentication.md#confidential-client-enrollment)
 against the browser request and the database, including the secret digest.
-Enrollment applies only to this disposable instance. The drill follows two
+Enrollment applies only to this disposable instance. From Elk's origin,
+the drill reads empty announcement and content filter arrays with the
+signed-in user token. It follows two
 equivalent spellings of a hashtag, checks the card on Elk's Hashtags page and verifies that
 unfollowing empties the collection. It returns home, adds two
 local readers with fixture tokens, publishes from the home editor and
@@ -249,4 +251,4 @@ profile, cache, headers or query strings. Report the failing stage,
 exception type and line numbers. Normal exit or a test failure closes
 the browser and relay, removes containers and deletes the temporary
 database, credentials and CA. After the drill discard the dedicated
-Elk checkout and remove the test image with `docker image rm fedis:m10-10`.
+Elk checkout and remove the test image with `docker image rm fedis:m10-11`.
