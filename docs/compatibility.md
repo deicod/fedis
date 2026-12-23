@@ -267,6 +267,22 @@ and emoji. Its upload picker falls back to four for a zero limit and
 expects media metadata. This probe did not exercise the picker or publish
 from Elk.
 
+### M10-04 draft defaults
+
+With Docker, PostgreSQL 19 and port 8080 free, run
+`cargo test --locked --test serve -- --ignored posting_defaults app_tokens authorization_tabs`.
+The two endpoints agreed on [defaults](authentication.md#authorized-identity)
+for both owners and for the locked profile’s editor. The editor's
+private write returned 403. Only the owner's followers-only post was stored.
+
+A Chromium probe from `https://elk.test:8443` fetched both responses from
+`https://one.test:8443` through masto.js 7.10.0 with synthetic grants and
+a loopback TLS proxy. Elk v1.0.1's `getDefaultDraftItem` with stubbed
+`currentUser` produced private drafts for the locked profile's owner and
+editor and a public draft for the unlocked profile. Each draft started
+with an empty language and sensitivity off. Explicit direct replies
+stayed direct. The probe did not sign in or submit through Elk.
+
 ### Android profile editing baseline
 
 [Mastodon for Android v2.13.8](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/api/requests/accounts/UpdateAccountCredentials.java#L27-L87)

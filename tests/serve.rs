@@ -711,7 +711,7 @@ async fn app_tokens() {
     let verify = |resource: &str, headers: &str, status: u16| {
         let mut socket = TcpStream::connect(HTTP).unwrap();
         socket.set_read_timeout(Some(LIMIT)).unwrap();
-        write!(socket, "GET /api/v1/{resource}/verify_credentials HTTP/1.1\r\nHost: one.test\r\n{headers}Connection: close\r\n\r\n").unwrap();
+        write!(socket, "GET /api/v1/{resource} HTTP/1.1\r\nHost: one.test\r\n{headers}Connection: close\r\n\r\n").unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
         assert!(response.starts_with(&format!("HTTP/1.1 {status} ")));
@@ -724,7 +724,11 @@ async fn app_tokens() {
         }
         value
     };
-    for resource in ["apps", "accounts"] {
+    for resource in [
+        "apps/verify_credentials",
+        "accounts/verify_credentials",
+        "preferences",
+    ] {
         verify(resource, "", 401);
         verify(resource, &basic, 401);
         verify(
@@ -770,22 +774,23 @@ async fn app_tokens() {
         .unwrap();
         assert!(stored);
         let auth = format!("Authorization: Bearer {bearer}\r\n");
-        assert!(verify("apps", &auth, 200) == expected_app);
-        verify("accounts", &auth, 422);
-        verify("apps", &auth.repeat(2), 401);
+        assert!(verify("apps/verify_credentials", &auth, 200) == expected_app);
+        verify("accounts/verify_credentials", &auth, 422);
+        verify("preferences", &auth, 422);
+        verify("apps/verify_credentials", &auth.repeat(2), 401);
         sqlx::query("SELECT fedis.withdraw_client($1)")
             .bind(id)
             .execute(&mut admin)
             .await
             .unwrap();
-        verify("apps", &auth, 401);
+        verify("apps/verify_credentials", &auth, 401);
         request(&form, "", 401);
         sqlx::query(enroll)
             .bind(id)
             .execute(&mut admin)
             .await
             .unwrap();
-        verify("apps", &auth, 401);
+        verify("apps/verify_credentials", &auth, 401);
     }
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.app_tokens")
@@ -835,8 +840,8 @@ async fn app_tokens() {
     };
     let owner = format!("client_id={id}&client_secret={secret}");
     let payload = format!("{owner}&token={target}");
-    assert!(verify("apps", &auth, 200) == expected_app);
-    verify("accounts", &auth, 422);
+    assert!(verify("apps/verify_credentials", &auth, 200) == expected_app);
+    verify("accounts/verify_credentials", &auth, 422);
     revoke(&owner, "", 400);
     revoke(&format!("{payload}&token={sibling}"), "", 400);
     revoke(&payload.replace(secret, other_secret), "", 401);
@@ -845,11 +850,11 @@ async fn app_tokens() {
         "",
         200,
     );
-    verify("apps", &auth, 200);
+    verify("apps/verify_credentials", &auth, 200);
     for _ in 0..2 {
         revoke(&payload, "", 200);
-        verify("apps", &auth, 401);
-        verify("apps", &sibling_auth, 200);
+        verify("apps/verify_credentials", &auth, 401);
+        verify("apps/verify_credentials", &sibling_auth, 200);
     }
     let mut stdout = server.0.stdout.take().unwrap();
     let mut stderr = server.0.stderr.take().unwrap();
@@ -861,10 +866,10 @@ async fn app_tokens() {
     assert!(sensitive.iter().all(|secret| !logs.contains(secret)));
 
     let restarted = serving(&cluster.address(5432), "one.test");
-    verify("apps", &auth, 401);
-    verify("apps", &sibling_auth, 200);
+    verify("apps/verify_credentials", &auth, 401);
+    verify("apps/verify_credentials", &sibling_auth, 200);
     revoke(&format!("token={sibling}"), &basic, 200);
-    verify("apps", &sibling_auth, 401);
+    verify("apps/verify_credentials", &sibling_auth, 401);
     let start = restarted.terminate();
     restarted.assert_drained(start, &mut admin).await;
 }
@@ -1372,6 +1377,7 @@ async fn authorization_tabs() {
         verify("GET", account, bearer, 200);
         rejected(&grant);
         verify("GET", account, bearer, 401);
+        verify("GET", "/api/v1/preferences", bearer, 401);
     }
     let pending = consent("");
     sqlx::query("SELECT fedis.withdraw_client($1)")
@@ -1424,6 +1430,7 @@ async fn authorization_tabs() {
         .execute(&mut admin)
         .await
         .unwrap();
+    verify("GET", "/api/v1/preferences", token, 403);
     let identity = verify("GET", account, token, 200);
     assert_eq!(identity["id"], sam.to_string());
     assert_eq!(identity["acct"], "sam2");
@@ -1823,6 +1830,84 @@ fn serve_with_store(cluster: &Cluster) -> (tempfile::TempDir, Server) {
         &[("FEDIS_MEDIA_ROOT", root.path().to_str().unwrap())],
     ));
     (root, server)
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn posting_defaults() -> Result<(), sqlx::Error> {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, _]) = local_accounts().await;
+    grant(&mut admin, alice, 1, "read").await;
+    grant(&mut admin, bob, 2, "read:accounts").await;
+    grant(&mut admin, alice, 3, "write").await;
+    // Bob also edits Alice's locked profile.
+    sqlx::query("WITH editor AS (
+        INSERT INTO fedis.account_memberships(user_id,account_id,role)
+        SELECT user_id,$1,'editor' FROM fedis.account_memberships WHERE account_id=$2 RETURNING id)
+        INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
+        SELECT $3,$4,editor.id,a.id,a.grant_generation,'https://a.test/end',ARRAY['read','write']
+        FROM editor CROSS JOIN fedis.oauth_applications a")
+        .bind(alice).bind(bob).bind(Sha256::digest(format!("{:064x}",4)).as_slice())
+        .bind(vec![4u8;32]).execute(&mut admin).await?;
+    let account = "/api/v1/accounts/verify_credentials";
+    let preferences = "/api/v1/preferences";
+    for (key, id, visibility) in [
+        (1, alice, "private"),
+        (2, bob, "public"),
+        (4, alice, "private"),
+    ] {
+        let identity = feed(account, key, 200).1;
+        assert_eq!(identity["id"], id.to_string());
+        let source = &identity["source"];
+        assert_eq!(source["privacy"], visibility);
+        assert_eq!(source["sensitive"], false);
+        assert_eq!(source.get("language"), Some(&serde_json::Value::Null));
+        assert_eq!(
+            feed(preferences, key, 200).1,
+            json!({
+                "posting:default:visibility":source["privacy"],
+                "posting:default:language":source["language"],
+                "posting:default:sensitive":false,
+                "reading:expand:media":"default",
+                "reading:expand:spoilers":false
+            })
+        );
+        assert_search_account(&feed(&format!("/api/v1/accounts/{id}"), key, 200).1);
+    }
+    for path in [account, preferences] {
+        feed(path, 0, 401);
+        feed(path, 3, 403);
+    }
+    for (key, body, code) in [
+        (3, "status=x", 422),
+        (4, "status=x&visibility=private", 403),
+    ] {
+        let response = post_with_headers(
+            "/api/v1/statuses",
+            "application/x-www-form-urlencoded",
+            body,
+            &format!("Authorization: Bearer {key:064x}\r\n"),
+        );
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {code} ")),
+            "{response}"
+        );
+    }
+    status_http::send(
+        "/api/v1/statuses",
+        3,
+        "status=x&visibility=private",
+        "owner",
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT audience::text FROM fedis.posts")
+            .fetch_all(&mut admin)
+            .await?,
+        ["followers"]
+    );
+    Ok(())
 }
 
 #[tokio::test]

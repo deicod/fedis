@@ -5,7 +5,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
@@ -149,21 +149,55 @@ fn checked_profile(identity: Identity, accepted: &[&str]) -> Result<Profile, Res
     Ok(profile)
 }
 
+async fn credential_account(
+    instance: &Instance,
+    headers: HeaderMap,
+    accepted: &[&str],
+) -> Result<Value, Response> {
+    let identity = authenticate(instance, headers, true).await?;
+    let profile = checked_profile(identity, accepted)?;
+    let unavailable = || StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let mut account: Value = profile
+        .details
+        .as_deref()
+        .and_then(|details| serde_json::from_str(details).ok())
+        .ok_or_else(unavailable)?;
+    // Use the lock state from the same snapshot as the verified membership.
+    let locked = account["locked"].as_bool().ok_or_else(unavailable)?;
+    let source = account["source"].as_object_mut().ok_or_else(unavailable)?;
+    source.insert(
+        "privacy".into(),
+        json!(if locked { "private" } else { "public" }),
+    );
+    source.insert("language".into(), Value::Null);
+    source.insert("sensitive".into(), Value::Bool(false));
+    Ok(account)
+}
+
 pub(super) async fn account(
     State(instance): State<Instance>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    let identity = authenticate(&instance, headers, true).await?;
-    let p = checked_profile(identity, &["profile", "read", "read:accounts"])?;
-    let details = p
-        .details
-        .ok_or_else(|| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
+    let account =
+        credential_account(&instance, headers, &["profile", "read", "read:accounts"]).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(account)).into_response())
+}
+
+pub(super) async fn preferences(
+    State(instance): State<Instance>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let account = credential_account(&instance, headers, &["read", "read:accounts"]).await?;
+    let source = &account["source"];
     Ok((
-        [
-            (header::CACHE_CONTROL, "no-store"),
-            (header::CONTENT_TYPE, "application/json"),
-        ],
-        details,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "posting:default:visibility": source["privacy"],
+            "posting:default:language": source["language"],
+            "posting:default:sensitive": source["sensitive"],
+            "reading:expand:media": "default",
+            "reading:expand:spoilers": false
+        })),
     )
         .into_response())
 }

@@ -521,6 +521,10 @@ async fn serve_configured(
             get(verification::account).head(reject).fallback(reject),
         )
         .route(
+            "/api/v1/preferences",
+            get(verification::preferences).head(reject).fallback(reject),
+        )
+        .route(
             "/api/v1/accounts/{id}/follow",
             verification::relationship("follow"),
         )
