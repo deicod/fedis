@@ -354,6 +354,27 @@ Compare repeated authorizations and app revocation against the reference.
 Store indexed digests of random tokens, codes and session IDs. Redact secrets
 from requests, redirects, traces and logs.
 
+### Browser client CORS
+
+Set `FEDIS_ELK_ORIGIN` to one serialized HTTPS origin, for example
+`https://elk.example.org:8443`. Omit the default port and trailing slash.
+An invalid value prevents startup. Leave it unset to disable CORS.
+
+The policy covers `/api/v1/` and `/api/v2/` except their `admin/` subtrees,
+`/.well-known/oauth-authorization-server`, `/oauth/token`, `/oauth/revoke`
+and `/oauth/userinfo`. Keep session, login, consent and operator handlers
+outside these client routes. Use explicit bearer headers and omit cookie
+credentials. Fedis never grants credentialed CORS. Session origin and CSRF
+checks still apply.
+
+Axum handles `OPTIONS` without executing the requested method. A matching
+origin can preflight GET, POST, PUT, PATCH or DELETE only when the route
+advertises that method. Allowed request headers are `Authorization`,
+`Content-Type` and `Idempotency-Key`. Actual responses including errors
+expose `Link` to that origin. Preserve all `Vary` headers through the proxy.
+Other origins receive no grant. CORS controls browser access to responses
+and does not replace authorization or prevent simple requests reaching Fedis.
+
 ### Authorization server discovery
 
 Both discovery documents require the same database and domain check as

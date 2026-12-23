@@ -105,6 +105,10 @@ to run only background jobs. The image sets `FEDIS_LISTEN_ADDR=0.0.0.0:8080`
 inside the container. Other containers on the same network can reach it.
 Keep plain HTTP behind a TLS proxy and avoid host networking.
 
+For a separately hosted Elk client, set `FEDIS_ELK_ORIGIN=https://elk.example.org`
+on `serve` and forward `OPTIONS` and `Origin` through the proxy. The
+[client CORS policy](docs/authentication.md#browser-client-cors) is off by default.
+
 ## Rehearse local startup
 
 Use Linux with a local Docker daemon, the `postgres:19` image and free
