@@ -38,9 +38,7 @@ MODULES = ("/src/", "/node_modules/", "/@vite/", "/@fs/", "/@id/")
 REQUEST = "request to another origin"
 # Seen by the gateway. It notices what a page event cannot show.
 CONNECTION = "connection to another origin"
-# The recipient of a direct post can deadlock with the worker that still sorts an
-# earlier post into home. Publish it first until M11-04a settles that.
-AUDIENCES = ("direct", "public", "unlisted", "private")
+AUDIENCES = ("public", "unlisted", "private", "direct")
 # Where the browsers' container finds the gateway.
 PORT = 8080
 

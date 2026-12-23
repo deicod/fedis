@@ -73,6 +73,17 @@ the publication snapshot and post ID. Deletions remove up to 64 entries
 per transaction. These local candidates still require read-time permission
 checks. Remote ingestion and cold-reader reconstruction need separate work.
 
+### Lock order in M11-04a
+
+A transaction that needs several profiles locks them in `fedis.accounts` in
+ID order before anything else. The author's row in `fedis.home_authors`
+comes last. Any other order can deadlock with a batch, which then costs a
+publisher a 503 or the worker its lease. Migration 0132 adds
+`fedis.lock_profiles` for publishing (author, recipients and quoted author),
+relationships and reports. The home and notification workers already lock
+their readers in this order. The same locks now cover the removal of a deleted
+post, which could otherwise cross a rebuild.
+
 ### Reading the home page in M6-03
 
 `GET /api/v1/timelines/home` requires a user token with `read` or
@@ -122,6 +133,8 @@ At 1,024 readers per post or 4,096 estimated writes per minute
 (readers times posts), switch to indexed reads. Resume preparation
 when both measures fall to half those limits or below. In-flight batches
 can finish. Deletions and direct addressing keep their bounded workers.
+A batch updates the author's row only when the path changes, after writing
+its entries. Otherwise it would hold up the author's next post.
 Remote imports have no home job and use reader-driven preparation.
 
 These are initial budgets. Five local PostgreSQL 19 runs of
