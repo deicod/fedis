@@ -158,6 +158,33 @@ first authorized boost per original in scan order across the bounded
 batches of a single page. The original remains independently eligible.
 Another page can show a different boost. Cursor bounds use wrapper IDs.
 
+## Home feed order
+
+The default `activity` order places a boost at the time it was shared,
+as in [Mastodon's home feed](https://github.com/mastodon/mastodon/blob/v5.0.4/app/lib/feed_manager.rb#L537-L568).
+The Android [post header](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/ui/displayitems/StatusDisplayItem.java#L119-L134)
+shows the original publication time. A newly shared older post can
+therefore display an earlier time than the next item.
+
+Use `GET /api/v1/timelines/home?home_order=original` to sort by original
+publication, or `home_order=activity` to request the default order.
+The query overrides the [saved preference](authentication.md#authorized-identity)
+for this request and its pagination links. Invalid or repeated values return
+400. Start from the first page when changing order. Lists, other timelines,
+status details and live delivery are unchanged.
+
+Migration 0130 gives the optional mode a separate author index. Every
+source uses the pair (original ID, status ID) before applying limits.
+Ordinary posts use their own ID for both. The second ID distinguishes
+multiple boosts and the original. Prepared entry coverage still uses
+storage IDs. One extra query resolves up to three cursor IDs, including
+an undone boost. The usual permission checks run on every batch.
+New boosts of old posts can fall below the current refresh boundary.
+
+In this mode only, the home response uses the original's `created_at`
+on the wrapper too. This keeps the [Android home cache](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/api/CacheController.java#L76-L152)
+in display order. Fetch the wrapper by ID to read its actual sharing time.
+
 ## Other timelines and Mastodon compatibility
 
 Mastodon v5.0.4 [batches distribution](https://github.com/mastodon/mastodon/blob/v5.0.4/app/services/fan_out_on_write_service.rb#L101-L117)

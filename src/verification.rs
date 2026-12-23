@@ -222,6 +222,7 @@ pub(super) async fn preferences(
             "posting:default:quote_policy": source["quote_policy"],
             "posting:default:language": source["language"],
             "posting:default:sensitive": source["sensitive"],
+            "reading:home:order": source["home_order"],
             "reading:expand:media": "default",
             "reading:expand:spoilers": false
         })),

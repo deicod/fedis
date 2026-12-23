@@ -43,6 +43,8 @@ struct Settings<'a> {
 #[serde(deny_unknown_fields)]
 struct Defaults {
     #[serde(default, deserialize_with = "present")]
+    home_order: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     privacy: Option<String>,
     #[serde(default, deserialize_with = "present")]
     quote_policy: Option<String>,
@@ -72,6 +74,9 @@ fn settings(body: &[u8]) -> Option<Changes<'_>> {
         None => Defaults::default(),
     };
     if !matches!(
+        source.home_order.as_deref(),
+        None | Some("activity" | "original")
+    ) || !matches!(
         source.privacy.as_deref(),
         None | Some("public" | "unlisted" | "private" | "direct")
     ) || source
@@ -329,7 +334,7 @@ pub(crate) async fn update(
             .await
             .map_err(|_| unavailable())?;
         sqlx::query_scalar::<_, Option<String>>(
-            "SELECT fedis.update_profile($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+            "SELECT fedis.update_profile($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
         )
         .bind(actor.digest.as_slice())
         .bind(changes.name)
@@ -342,6 +347,7 @@ pub(crate) async fn update(
         .bind(changes.source.privacy)
         .bind(changes.source.language.map(Option::unwrap_or_default))
         .bind(changes.source.quote_policy)
+        .bind(changes.source.home_order)
         .fetch_one(&mut *conn)
         .await
         .map_err(|e| {

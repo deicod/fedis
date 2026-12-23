@@ -5,15 +5,27 @@ use url::Url;
 const MAX_BATCHES: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct Cursor(i64);
+pub struct Cursor {
+    // The status ID breaks ties and remains the external cursor in Link.
+    order: i64,
+    id: i64,
+}
 
 impl Cursor {
     pub fn new(id: i64) -> Option<Self> {
-        (id > 0).then_some(Self(id))
+        Self::ordered(id, id)
+    }
+
+    pub(crate) fn ordered(order: i64, id: i64) -> Option<Self> {
+        (order > 0 && id > 0).then_some(Self { order, id })
+    }
+
+    pub(crate) fn order(self) -> i64 {
+        self.order
     }
 
     pub fn get(self) -> i64 {
-        self.0
+        self.id
     }
 }
 
@@ -33,6 +45,7 @@ impl Scan {
 
 pub struct Request {
     scan: Scan,
+    since: Option<Cursor>,
     limit: usize,
 }
 
@@ -80,18 +93,39 @@ impl Request {
         let limit = if clamp { limit.min(40) } else { limit };
         (limit <= 40).then_some(Self {
             scan: Scan {
-                above: min.max(since),
+                above: min,
                 below: max,
                 ascending: min.is_some(),
                 limit: limit as usize,
             },
+            since,
             limit: limit as usize,
         })
     }
 
     /// Only plain descending requests can extend a remote history.
     pub(crate) fn history(&self) -> Option<Option<Cursor>> {
-        self.scan.above.is_none().then_some(self.scan.below)
+        (self.scan.above.is_none() && self.since.is_none()).then_some(self.scan.below)
+    }
+
+    pub(crate) fn bounds(&self) -> impl Iterator<Item = i64> {
+        [self.scan.above, self.since, self.scan.below]
+            .into_iter()
+            .flatten()
+            .map(Cursor::get)
+    }
+
+    // Resolve both lower bounds before choosing the stricter one. A
+    // numerically larger boost ID can represent an older original.
+    pub(crate) fn order_by_original(&mut self, boosts: &[(i64, i64)]) {
+        for bound in [&mut self.scan.above, &mut self.since, &mut self.scan.below]
+            .into_iter()
+            .flatten()
+        {
+            if let Some((_, original)) = boosts.iter().find(|(id, _)| *id == bound.id) {
+                bound.order = *original;
+            }
+        }
     }
 
     // A profile backfill can cross three 20-item outbox pages. Even a
@@ -110,6 +144,7 @@ impl Request {
         mut fetch: impl AsyncFnMut(Scan) -> Result<Vec<(Cursor, Option<T>)>, E>,
     ) -> Result<Page<T>, PageError<E>> {
         let mut scan = self.scan;
+        scan.above = scan.above.max(self.since);
         let mut page = Page {
             items: Vec::with_capacity(self.limit),
             newest: None,

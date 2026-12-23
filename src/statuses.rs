@@ -1204,14 +1204,21 @@ pub(super) async fn personal(
     headers: HeaderMap,
 ) -> Result<Response, Response> {
     use crate::pagination::{Cursor, Request};
+    use sqlx::Row;
     let profile = verification::profile(&instance, headers, &["read", "read:statuses"]).await?;
     let list = path
         .map(|axum::extract::Path(raw)| status_id(&raw).ok_or_else(|| error(StatusCode::NOT_FOUND)))
         .transpose()?;
     let mut exclude = None;
+    let mut order = None;
     for (key, value) in url::form_urlencoded::parse(query.as_deref().unwrap_or_default().as_bytes())
     {
-        if key == "exclude_replies" && list.is_none() {
+        if key == "home_order" && list.is_none() {
+            if order.is_some() || !matches!(value.as_ref(), "original" | "activity") {
+                return Err(error(StatusCode::BAD_REQUEST));
+            }
+            order = Some(value.into_owned());
+        } else if key == "exclude_replies" && list.is_none() {
             if exclude.is_some() {
                 return Err(error(StatusCode::BAD_REQUEST));
             }
@@ -1227,7 +1234,7 @@ pub(super) async fn personal(
     let exclude_boosts = filter.exclude;
     let exclude_quotes = filter.quotes;
     let skip = exclude.unwrap_or(false);
-    let request = Request::parse(query.as_deref().unwrap_or_default())
+    let mut request = Request::parse(query.as_deref().unwrap_or_default())
         .ok_or_else(|| error(StatusCode::BAD_REQUEST))?;
     let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
     let load = async {
@@ -1235,7 +1242,7 @@ pub(super) async fn personal(
         crate::database::check_session(&mut conn, &instance.domain)
             .await
             .map_err(|_| unavailable())?;
-        let partial: bool = if let Some(id) = list {
+        let (partial, originals): (bool, bool) = if let Some(id) = list {
             let owned: bool = sqlx::query_scalar("SELECT fedis.owns_list($1,$2)")
                 .bind(profile.digest.as_slice())
                 .bind(id)
@@ -1245,18 +1252,34 @@ pub(super) async fn personal(
             if !owned {
                 return Err(error(StatusCode::NOT_FOUND));
             }
-            false
+            (false, false)
         } else {
-            sqlx::query_scalar("SELECT fedis.rebuild_home($1)")
-                .bind(profile.digest.as_slice())
-                .fetch_one(&mut *conn)
-                .await
-                .map_err(|_| unavailable())?
+            let (partial, saved) =
+                sqlx::query_as("SELECT fedis.rebuild_home($1), fedis.home_originals($1)")
+                    .bind(profile.digest.as_slice())
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(|_| unavailable())?;
+            (partial, order.as_deref().map_or(saved, |o| o == "original"))
         };
+        if originals {
+            let bounds: Vec<_> = request.bounds().collect();
+            if !bounds.is_empty() {
+                let boosts = sqlx::query_as("SELECT * FROM fedis.home_boost_bounds($1,$2)")
+                    .bind(profile.digest.as_slice())
+                    .bind(bounds)
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(|_| unavailable())?;
+                request.order_by_original(&boosts);
+            }
+        }
         let page = request
             .page(async move |scan| {
                 let mut query = sqlx::query(if list.is_some() {
                     "SELECT * FROM fedis.list_page($1,$2,$3,$4,$5,$6)"
+                } else if originals {
+                    "SELECT * FROM fedis.home_original_page($1,$2,$3,$4,$5,$6,$7,$8)"
                 } else {
                     "SELECT * FROM fedis.home_page($1,$2,$3,$4,$5,$6)"
                 })
@@ -1270,18 +1293,39 @@ pub(super) async fn personal(
                 } else {
                     query = query.bind(skip);
                 }
+                if originals {
+                    query = query
+                        .bind(scan.above.map_or(0, Cursor::order))
+                        .bind(scan.below.map(Cursor::order));
+                }
                 let rows = query.fetch_all(&mut *conn).await?;
-                filter.batch(&rows, true)
+                let mut batch = filter.batch(&rows, true)?;
+                if originals {
+                    for (row, (cursor, _)) in rows.iter().zip(&mut batch) {
+                        *cursor = Cursor::ordered(row.try_get("order_id")?, cursor.get())
+                            .ok_or(sqlx::Error::RowNotFound)?;
+                    }
+                }
+                Ok::<_, sqlx::Error>(batch)
             })
             .await
             .map_err(|_| unavailable())?;
-        Ok::<_, Response>((page, partial))
+        Ok::<_, Response>((page, partial, originals))
     };
-    let (mut page, partial) = tokio::time::timeout(Duration::from_secs(3), load)
+    let (mut page, partial, originals) = tokio::time::timeout(Duration::from_secs(3), load)
         .await
         .map_err(|_| unavailable())??;
     if let Some(service) = service {
         remote::enrich(&service, &instance, &mut page.items, remote::Fetch::All).await;
+    }
+    if originals {
+        // Android restores home pages by the outer timestamp, while its
+        // header displays the original's time. Keep both in the same order.
+        for item in &mut page.items {
+            if let Some(created) = item["reblog"].get("created_at") {
+                item["created_at"] = created.clone();
+            }
+        }
     }
     let path = list.map_or_else(|| "home".to_owned(), |id| format!("list/{id}"));
     let mut endpoint = url::Url::parse(&format!(
@@ -1293,6 +1337,9 @@ pub(super) async fn personal(
         endpoint
             .query_pairs_mut()
             .append_pair("exclude_replies", "true");
+    }
+    if let Some(order) = order {
+        endpoint.query_pairs_mut().append_pair("home_order", &order);
     }
     if exclude_quotes {
         endpoint
