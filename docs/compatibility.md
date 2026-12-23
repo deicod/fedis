@@ -462,7 +462,7 @@ With migration 0113, `cargo test --locked --test serve android_profile_text -- -
 replayed the v2.13.8 multipart text requests on PostgreSQL 19. Authenticated
 edits returned 200, survived a server restart and matched public and private
 reads. Invalid forms and denied edits returned JSON errors without changing
-the profile. The Android app round trip remains open for M10-18.
+the profile.
 
 [M10-15](tasks/m10.md#m10-15) reproduced a 400 for indexed multipart
 fields before migration 0114. On PostgreSQL 19,
@@ -479,7 +479,7 @@ on PostgreSQL 19. After restart the private draft, de-AT language and
 v2.13.8 Account, Source and Preferences models parsed the PATCH and
 reloaded credentials and preferences. UpdateAccountCredentialsPreferences
 serialized the same settings again. The probe stubbed Android dependencies
-and transport. The full app check remains M10-18.
+and transport.
 
 [M10-17](tasks/m10.md#m10-17) replayed multipart avatar and header
 uploads with `cargo test --locked --test serve android_profile_images -- --ignored`
@@ -487,8 +487,53 @@ on PostgreSQL 19 and a private filesystem store. After replacement and
 restart, credentials, public profile, lookup and public timeline agreed
 on the URLs.
 The fetched PNGs matched the input pixels without EXIF and the old URLs
-returned 404. The test used synthetic images. Device selection and display
-remain for M10-18.
+returned 404. The test used synthetic images.
+
+### M10-18 Android profile round trip
+
+Mastodon for Android v2.13.8 passed the profile check against Fedis
+0.3.5 (`cbab623`, migration 0116, PostgreSQL 19.0, x86-64 Linux, private
+filesystem media store). Build the unmodified [tag at 12a3700](https://github.com/mastodon/mastodon-android/tree/12a37003232e2d655c9c0091f260ce97d94948aa)
+with JDK 17 and `./gradlew :mastodon:assembleGithubDebug` (version code 199).
+
+1. Install on a fresh Android 10 Google APIs x86 emulator. Trust a disposable
+   system CA, map `one.test` to loopback and reverse TCP 443 to a local TLS
+   proxy with a certificate for that name. Block external traffic and
+   disable device and proxy access logs. For diagnostics retain only
+   methods, route names, statuses, content types and profile part names.
+2. Provision active synthetic owners Alice and Bob as in
+   [local_accounts](../tests/serve.rs). Log in to `one.test`. For this
+   isolated run the proxy supplied a fresh Alice browser session at
+   authorization via `fedis.start_session` and `fedis.use_session`, skipping
+   passkey entry. Approve Alice in Chrome. App registration, token exchange
+   and credential verification returned 200. An unrelated startup request
+   to `GET /api/v1/filters` returned 404.
+3. In Profile → Edit profile save `aliceRiver`, bio `Blue sky`, then City
+   (Berlin) and Hobby (Sailing) in order. Replace the avatar with a blue
+   disk on yellow and the header with a purple to cyan gradient from
+   Downloads. All six multipart PATCHes to
+   `/api/v1/accounts/update_credentials` returned 200. Parts were
+   `display_name`, `note`, indexed `fields_attributes[i][name]` and
+   `[value]` pairs (resending both on the second save), `avatar` and `header`.
+4. In Settings → Alice → Privacy and reach enable discovery and search.
+   Return to the account menu, open Posting defaults, choose Followers
+   and Afrikaans, then go back. One JSON PATCH to the same route returned 200.
+5. Force-stop, clear the app cache while keeping account data, relaunch
+   and refresh Profile. Both images loaded (200) and the text and fields
+   matched. Reopen account settings to refresh `GET /api/v1/accounts/verify_credentials`
+   and `GET /api/v1/preferences` (both 200). Both switches stayed on and
+   both posting choices persisted. Independent reads confirmed
+   `discoverable`, `source.indexable`, visibility `private` and language `af`.
+   With Bob's read grant, `GET /api/v1/accounts/{alice_id}` returned 200
+   with matching identity, name, bio, ordered fields and image URLs,
+   without `source`. Both URLs served distinct PNGs.
+6. Add a third field with a single space as label and a nonempty value.
+   Save returned 400 and the app showed “Invalid profile settings”.
+   Restrict the app token to `read` in the disposable database, correct
+   the label to Sport and retry. The app displayed `insufficient_scope`
+   (403), a technical message. After each rejection fresh credential,
+   preference and Bob profile JSON matched the saved state exactly, as
+   did both image digests.
 
 ### C02 app verification
 
