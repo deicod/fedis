@@ -66,6 +66,9 @@ impl Service {
             Some("Flag") => Attempt::new("report"),
             Some("Follow") => Attempt::new("follow"),
             Some("Announce") => Attempt::new("post"),
+            // Charge the request now. The worker checks content and recipients
+            // against the authenticated Note once it has resolved the URI.
+            Some("QuoteRequest") if doc["instrument"].is_string() => Attempt::new("post"),
             Some("Create" | "Update" | "QuoteRequest") => {
                 let key = if doc["type"] == "QuoteRequest" {
                     "instrument"

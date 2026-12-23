@@ -412,6 +412,9 @@ Mention cost uses the larger of the number of literal @ characters and
 the number of explicit recipients or remote Mention tags. Count distinct
 remote to/cc addresses on the object, falling back to the envelope when
 both fields are absent. Exclude Public and the sender’s followers collection.
+For a QuoteRequest with an instrument URI, charge the inbox and post
+allowances at admission. Charge mentions and the trimmed content digest
+from the fetched Note before import. An over-limit instrument is discarded.
 Allow 128 units
 per user and actor, 512 per host. For open reports, authorized audited
 reads include `priority_signals` with reasons and expiry. `mention_burst`

@@ -298,6 +298,44 @@ async fn receive(pool: &PgPool, doc: Value) -> Result<(), sqlx::Error> {
     .await?;
     Ok(())
 }
+async fn receive_reference(pool: &PgPool, request: &Value) -> Result<(), sqlx::Error> {
+    let quote = request["instrument"]["id"].as_str().unwrap();
+    let mut conn = pool.acquire().await?;
+    crate::abuse::Attempt::new("post")
+        .check(&mut conn, None, Some(&ACTOR.parse().unwrap()))
+        .await
+        .unwrap();
+    drop(conn);
+    let mut reference = request.clone();
+    reference["instrument"] = json!(quote);
+    sqlx::query("SELECT fedis.accept_inbox($1,$2,'https://local.test/inbox',$3)")
+        .bind(ACTOR)
+        .bind(KID)
+        .bind(reference.to_string().as_bytes())
+        .execute(pool)
+        .await?;
+    let job = crate::jobs::claim(pool, "local.test", "incoming_activity", 1)
+        .await?
+        .pop()
+        .unwrap();
+    let (op, uri, signer): (String, String, String) =
+        sqlx::query_as("SELECT operation,uri,signer FROM fedis.inbox_step($1,$2,NULL,NULL)")
+            .bind(job.id)
+            .bind(job.generation)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(op, "fetch");
+    assert_eq!(uri, quote);
+    assert_eq!(signer, "https://local.test/actor");
+    sqlx::query("SELECT * FROM fedis.inbox_step($1,$2,NULL,$3)")
+        .bind(job.id)
+        .bind(job.generation)
+        .bind(request["instrument"].to_string())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires Docker with postgres:19"]
 async fn incoming_quote_distribution() -> Result<(), sqlx::Error> {
@@ -318,34 +356,7 @@ async fn incoming_quote_distribution() -> Result<(), sqlx::Error> {
         receive(&pool, bad).await?;
         assert!(take(&pool).await?.is_none());
         if policy == "manual" {
-            let mut reference = request.clone();
-            reference["instrument"] = json!(quote);
-            sqlx::query("SELECT fedis.accept_inbox($1,$2,'https://local.test/inbox',$3)")
-                .bind(ACTOR)
-                .bind(KID)
-                .bind(reference.to_string().as_bytes())
-                .execute(&pool)
-                .await?;
-            let job = crate::jobs::claim(&pool, "local.test", "incoming_activity", 1)
-                .await?
-                .pop()
-                .unwrap();
-            let (op, uri, signer): (String, String, String) = sqlx::query_as(
-                "SELECT operation,uri,signer FROM fedis.inbox_step($1,$2,NULL,NULL)",
-            )
-            .bind(job.id)
-            .bind(job.generation)
-            .fetch_one(&pool)
-            .await?;
-            assert_eq!(op, "fetch");
-            assert_eq!(uri, quote);
-            assert_eq!(signer, "https://local.test/actor");
-            sqlx::query("SELECT * FROM fedis.inbox_step($1,$2,NULL,$3)")
-                .bind(job.id)
-                .bind(job.generation)
-                .bind(request["instrument"].to_string())
-                .execute(&pool)
-                .await?;
+            receive_reference(&pool, &request).await?;
         } else {
             receive(&pool, request.clone()).await?;
         }
@@ -461,6 +472,68 @@ async fn quote_copy_updates() -> Result<(), sqlx::Error> {
             assert_eq!(revoke["type"], "Delete");
             assert_eq!(revoke["object"]["id"], stamp);
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn fetched_quote_distribution() -> Result<(), sqlx::Error> {
+    let (_cluster, mut db, pool) = local_database().await;
+    owner(&mut db).await?;
+    sqlx::query("SELECT fedis.cache_actor($1,'bob','peer.test',$2,'pem',$1 || '/inbox','https://peer.test/inbox')")
+        .bind(ACTOR).bind(KID).execute(&pool).await?;
+    let id:i64=sqlx::query_scalar("SELECT fedis.publish(repeat('b',32)::bytea,NULL,'post','',false,'en','public','{}',NULL,NULL,'public')")
+        .fetch_one(&pool).await?;
+    let target = format!("{ALICE}/statuses/{id}");
+    let sender = ACTOR.parse().unwrap();
+    // Exhaust the fingerprint via the normal HTTP admission path.
+    for _ in 0..8 {
+        crate::abuse::Attempt::post("same body", 0)
+            .check(&mut db, None, Some(&sender))
+            .await
+            .unwrap();
+    }
+    for (n, content) in [
+        "\u{a0}same body\n".to_string(),
+        "@".repeat(129),
+        "allowed".into(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let quote = format!("{ACTOR}/statuses/{n}");
+        let request = json!({"id":format!("{quote}/request"),"type":"QuoteRequest","actor":ACTOR,"object":target,
+          "instrument":{"type":"Note","id":quote,"attributedTo":ACTOR,"to":[PUBLIC],
+           "cc":[ALICE, format!("{ACTOR}/followers")],"tag":[{"type":"Mention"},{"type":"Mention"}],
+           "content":content,"quote":target}});
+        receive_reference(&pool, &request).await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM fedis.posts WHERE object_uri=$1)"
+            )
+            .bind(quote)
+            .fetch_one(&mut db)
+            .await?,
+            n == 2
+        );
+        assert_eq!(take(&pool).await?.is_some(), n == 2);
+    }
+    for (reason, hits) in [
+        ("actor_post", 11),
+        ("origin_post", 11),
+        ("actor_mentions", 4),
+        ("origin_mentions", 133),
+        ("mention_burst", 2),
+    ] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i32>("SELECT hits FROM fedis.abuse_counts WHERE reason=$1")
+                .bind(reason)
+                .fetch_one(&mut db)
+                .await?,
+            hits,
+            "{reason}"
+        );
     }
     Ok(())
 }

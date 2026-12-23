@@ -106,6 +106,89 @@ REVOKE ALL ON FUNCTION fedis.quote_decision() FROM PUBLIC;
 CREATE TRIGGER quote_decision AFTER INSERT OR UPDATE OF state ON fedis.post_quotes
 FOR EACH ROW EXECUTE FUNCTION fedis.quote_decision();
 
+-- HTTP admission already charged the envelope and the post. Reuse
+-- exactly the same per-content counters for a deferred instrument without
+-- charging either request quota again. Keep the helper private.
+CREATE FUNCTION fedis.charge_content(actor text, origin_host text, person text,
+    mentions integer, content_key bytea) RETURNS integer
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    retry integer;
+BEGIN
+    IF mentions>0 THEN
+        retry := CASE WHEN person IS NULL THEN fedis.charge('origin_mentions',origin_host,512,mentions)
+            ELSE fedis.charge('user_mentions',person,128,mentions) END;
+        IF retry>0 THEN RETURN retry; END IF;
+        retry := fedis.charge('actor_mentions',actor,128,mentions);
+        IF retry>0 THEN RETURN retry; END IF;
+        -- A single large audience is not repeated outreach.
+        retry := fedis.charge('mention_burst',actor,30);
+        IF retry>0 THEN RETURN retry; END IF;
+    END IF;
+    IF content_key IS NOT NULL THEN
+        RETURN fedis.charge('duplicate',actor,8,1,content_key);
+    END IF;
+    RETURN 0;
+END
+$$;
+REVOKE ALL ON FUNCTION fedis.charge_content(text,text,text,integer,bytea) FROM PUBLIC;
+
+CREATE OR REPLACE FUNCTION fedis.admit(bearer bytea, sender text, origin_host text, action text,
+    mentions integer, content_key bytea)
+RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+SET lock_timeout = '1s' AS $$
+DECLARE
+    person text;
+    actor text;
+    retry integer;
+    quota integer := CASE action WHEN 'post' THEN 60 WHEN 'follow' THEN 40
+        WHEN 'report' THEN 20 WHEN 'inbox' THEN 120 END;
+BEGIN
+    IF quota IS NULL OR mentions IS NULL OR mentions<0 OR length(content_key)<>32
+        OR current_setting('transaction_isolation')<>'read committed' THEN
+        RAISE EXCEPTION 'invalid admission';
+    END IF;
+    IF bearer IS NOT NULL THEN
+        SELECT m.user_id::text,i.actor_uri INTO STRICT person,actor FROM fedis.user_tokens t
+            JOIN fedis.account_memberships m ON m.id=t.membership_id
+            JOIN fedis.account_ids i ON i.id=m.account_id WHERE t.token_digest=bearer;
+        retry := fedis.charge('user_'||action,person,quota);
+    ELSE
+        IF sender IS NULL OR origin_host IS NULL THEN RAISE EXCEPTION 'missing origin'; END IF;
+        actor := sender;
+        retry := fedis.charge('origin_'||action,origin_host,quota*4);
+    END IF;
+    IF retry>0 THEN RETURN retry; END IF;
+    retry := fedis.charge('actor_'||action,actor,quota);
+    IF retry>0 THEN RETURN retry; END IF;
+    RETURN fedis.charge_content(actor,origin_host,person,mentions,content_key);
+END
+$$;
+
+-- Match Attempt::post and explicit_recipients, including Unicode trimming
+-- for the fingerprint and the larger of tags, addresses and literal @ signs.
+CREATE FUNCTION fedis.admit_instrument(sender text, note jsonb) RETURNS boolean
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    body text := coalesce(note->>'content','');
+    trimmed text := btrim(body,U&'\0009\000a\000b\000c\000d \0085\00a0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200a\2028\2029\202f\205f\3000');
+    tags jsonb := note->'tag';
+    recipients integer;
+    mentions integer;
+BEGIN
+    SELECT count(DISTINCT uri) INTO recipients
+    FROM unnest(fedis.addresses(note->'to') || fedis.addresses(note->'cc')) uri
+    WHERE uri NOT IN ('https://www.w3.org/ns/activitystreams#Public',sender||'/followers');
+    SELECT count(*) INTO mentions FROM jsonb_array_elements(
+        CASE WHEN jsonb_typeof(tags)='array' THEN tags ELSE jsonb_build_array(tags) END
+    ) tag WHERE tag->>'type'='Mention';
+    RETURN fedis.charge_content(sender,fedis.origin_host(sender),NULL,
+        greatest(mentions,recipients,length(body)-length(replace(body,'@',''))),
+        sha256(convert_to(nullif(trimmed,''),'UTF8')))=0;
+END
+$$;
+REVOKE ALL ON FUNCTION fedis.admit_instrument(text,jsonb) FROM PUBLIC;
+
 -- Require the authenticated requester, local target and exact instrument.
 -- A URI-only instrument is read from the requester's origin outside the
 -- transaction. Never accept a third party's embedded approval or content.
@@ -152,6 +235,8 @@ BEGIN
         OR note ?| ARRAY['bto','bcc','audience']
         OR EXISTS (SELECT FROM unnest(ARRAY['quote','quoteUri','_misskey_quote','quoteUrl']) k
             WHERE note ? k AND note->k IS DISTINCT FROM to_jsonb(quoted))
+        THEN RETURN NULL; END IF;
+    IF jsonb_typeof(doc->'instrument')='string' AND NOT fedis.admit_instrument(receipt.sender,note)
         THEN RETURN NULL; END IF;
     PERFORM pg_advisory_xact_lock(hashtextextended(instrument,47));
     INSERT INTO fedis.incoming_activities VALUES(request,NULL,sha256(convert_to(doc::text,'UTF8')))
