@@ -2378,14 +2378,57 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
         .await?;
     let reply = format!("{owner}/statuses/101");
     let wrong = format!("{owner}/statuses/102");
+    // A numeric context ID can refer to a GoToSocial Note with a ULID.
+    let other = "https://next.test/users/lea";
+    let ulid = "01MAH20ES3ZJ5638BA4K8STSA7";
+    let branch = format!("{other}/statuses/{ulid}");
+    let nested = format!("{owner}/statuses/103");
+    let leaf = format!("{owner}/statuses/104");
+    put(
+        "/users/lea",
+        ap,
+        json!({"id":other,"type":"Person","preferredUsername":"lea","inbox":"https://next.test/inbox",
+        "publicKey":{"id":format!("{other}/main-key"),"owner":other,
+        "publicKeyPem":String::from_utf8(openssl::rsa::Rsa::generate(2048).unwrap().public_key_to_pem().unwrap()).unwrap()}}),
+    );
+    put(
+        "/.well-known/webfinger?resource=acct%3Alea%40next.test",
+        "application/jrd+json",
+        json!({"subject":"acct:lea@next.test","links":[{"rel":"self","type":ap,"href":other}]}),
+    );
+    put(
+        &format!("/users/lea/statuses/{ulid}"),
+        ap,
+        json!({"type":"Note","attributedTo":other,"id":branch,"to":public,
+            "published":"2026-01-02T00:00:00Z","inReplyTo":root,"content":"<p>First</p>"}),
+    );
     put(
         "/api/v1/statuses/1/context",
         "application/json",
         json!({"descendants":[
+            {"id":"7","uri":branch,"visibility":"public","in_reply_to_id":"1"},
+            {"id":"8","uri":nested,"visibility":"unlisted","in_reply_to_id":"7"},
+            {"id":"9","uri":leaf,"visibility":"public","in_reply_to_id":"8"},
             {"id":"10","uri":reply,"visibility":"public","in_reply_to_id":"1","content":"unverified"},
-            {"id":"11","uri":wrong,"visibility":"public","in_reply_to_id":"1"}
+            {"id":"11","uri":wrong,"visibility":"public","in_reply_to_id":"1"},
+            {"id":"12","uri":format!("{owner}/statuses/105"),"visibility":"unlisted","in_reply_to_id":"7"}
         ]}),
     );
+    for (n, parent, to, cc) in [
+        (103, &branch, owner, vec![public]),
+        (104, &nested, public, vec![]),
+        (105, &branch, owner, vec![]),
+    ] {
+        let uri = format!("{owner}/statuses/{n}");
+        put(
+            &format!("/users/jo/statuses/{n}/activity"),
+            ap,
+            json!({
+            "type":"Create","actor":owner,"id":format!("{uri}/activity"),"to":[to],"cc":cc,
+            "object":{"type":"Note","attributedTo":owner,"id":uri,"to":[to],"cc":cc,
+            "published":"2026-01-04T00:00:00Z","inReplyTo":parent,"content":"<p>Nested</p>"}}),
+        );
+    }
     for (n, uri, parent) in [(101, &reply, &root), (102, &wrong, &reply)] {
         put(
             &format!("/users/jo/statuses/{n}/activity"),
@@ -2406,16 +2449,26 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
         )
     };
     let context = body(thread().await.unwrap()).await;
+    let rows = context["descendants"].as_array().unwrap();
     assert_eq!(
-        context["descendants"].as_array().unwrap().len(),
-        1,
-        "{context}"
+        rows.iter()
+            .map(|r| r["uri"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [&branch, &nested, &leaf, &reply]
     );
-    assert_eq!(
-        context["descendants"][0]["content"],
-        "<p>Verified reply</p>"
+    assert_eq!(rows[0]["in_reply_to_id"], key);
+    assert_eq!(rows[1]["in_reply_to_id"], rows[0]["id"]);
+    assert_eq!(rows[1]["visibility"], "unlisted");
+    assert_eq!(rows[2]["in_reply_to_id"], rows[1]["id"]);
+    assert_eq!(rows[3]["content"], "<p>Verified reply</p>");
+    assert_eq!(rows[3]["in_reply_to_id"], key);
+    assert!(
+        log.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.uri().path().ends_with(ulid) && r.headers().contains_key("signature"))
     );
-    assert_eq!(context["descendants"][0]["in_reply_to_id"], key);
     assert_eq!(body(thread().await.unwrap()).await, context);
     assert!(
         log.requests

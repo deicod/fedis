@@ -629,7 +629,9 @@ async fn lookup(
             .await?;
         let mut root = false;
         let mut ancestors = vec![];
-        let mut descendants = vec![];
+        // SQL bounds the search breadth first. Return each visible branch
+        // together so a flat client sees replies next to their parent.
+        let mut children = std::collections::HashMap::<String, Vec<Value>>::new();
         for row in rows {
             let Some(status) = render(&row, digest.is_some(), false)? else {
                 return Ok(None);
@@ -637,9 +639,23 @@ async fn lookup(
             match row.try_get::<&str, _>("direction")? {
                 "root" => root = true,
                 "ancestors" => ancestors.push(status),
-                "descendants" => descendants.push(status),
+                "descendants" => {
+                    let Some(parent) = status["in_reply_to_id"].as_str() else {
+                        return Ok(None);
+                    };
+                    children.entry(parent.to_owned()).or_default().push(status);
+                }
                 _ => return Ok(None),
             }
+        }
+        let mut descendants = vec![];
+        let mut stack = children.remove(&id.to_string()).unwrap_or_default();
+        stack.reverse();
+        while let Some(status) = stack.pop() {
+            if let Some(branch) = status["id"].as_str().and_then(|key| children.remove(key)) {
+                stack.extend(branch.into_iter().rev());
+            }
+            descendants.push(status);
         }
         return Ok(root.then(|| json!({"ancestors":ancestors,"descendants":descendants})));
     }

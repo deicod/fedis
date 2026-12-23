@@ -74,7 +74,10 @@ changes, require the canonical WebFinger record to agree on both subject
 and full actor URI. Reject conflicting ActivityPub links. Initially require
 canonical HTTPS actor URLs on the account domain at the default port,
 same-origin inboxes and one actor-owned RSA public key identified by a
-fragment on the actor URL. Keep paths and query strings intact. Delegated
+fragment on the actor URL. Also accept the exact GoToSocial key path
+`/users/{username}/main-key` on a matching actor during discovery. Incoming
+HTTP signature verification still requires a fragment key ID.
+Keep paths and query strings intact. Delegated
 actor hosts and cross-origin inboxes remain unsupported.
 
 Migration 0035 stores the current handle, public key and inboxes in
@@ -111,13 +114,17 @@ twice. Cache results in memory for two minutes and back off misses for
 The local preview endpoint can renew the metadata and rechecks visibility
 and media policy. Never embed remote HTML or use a client-supplied image URL.
 
-An authenticated context read may spend six seconds finding public replies
-to a visible public remote status. Use the origin's context as hints for
-up to 16 missing replies among the first 64 descendants. Fetch each public
-Create at its own origin, verify the author via WebFinger and require the
-exact parent in the visible thread before import. Keep stored replies
-available if a peer is offline. Private replies and unverified claims
-cannot be imported through this path.
+An authenticated context read may spend six seconds finding public and
+unlisted replies to a visible public remote status. Use the origin's context
+as hints for up to 16 missing replies among the first 64 descendants.
+Fetch the Create for numeric status IDs or the Note itself for GoToSocial
+ULIDs with a signed GET at the author's origin. Wrap a standalone Note
+for the importer using its own addressing and a synthetic activity ID.
+Verify the author via WebFinger and require the exact parent in the visible
+thread. Preserve unlisted visibility when Public is in `cc` only. Private
+replies and unverified claims cannot be imported through this path.
+Keep stored replies available if a peer is offline. Return the bounded
+visible descendants depth first so that each branch stays together.
 
 Authenticated account timelines can fetch the first Mastodon outbox page
 and older pages with the instance signature. A local `max_id` must identify

@@ -10,8 +10,16 @@ use url::Url;
 const PUBLIC: &str = "https://www.w3.org/ns/activitystreams#Public";
 
 pub(crate) fn public(item: &Value) -> bool {
-    (item["to"] == PUBLIC
-        || item["to"]
+    addresses_public(item, "to")
+}
+
+pub(crate) fn public_or_unlisted(item: &Value) -> bool {
+    public(item) || addresses_public(item, "cc")
+}
+
+fn addresses_public(item: &Value, field: &str) -> bool {
+    (item[field] == PUBLIC
+        || item[field]
             .as_array()
             .is_some_and(|targets| targets.iter().any(|v| v == PUBLIC)))
         && item.get("bto").is_none()

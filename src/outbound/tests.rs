@@ -718,6 +718,12 @@ async fn remote_identity() {
         put("/users/jo", ap, doc);
         assert_eq!(lookup().await, Err(Invalid), "{field}");
     }
+    for suffix in ["/other-key", "/main-key/extra", "/main-key?x"] {
+        let mut doc = actor(first);
+        doc["publicKey"]["id"] = json!(format!("{first}{suffix}"));
+        put("/users/jo", ap, doc);
+        assert_eq!(lookup().await, Err(Invalid), "{suffix}");
+    }
     let mut missing = actor(first);
     missing.as_object_mut().unwrap().remove("inbox");
     put("/users/jo", ap, missing);
