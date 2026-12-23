@@ -4,16 +4,31 @@
   interface Props {
     label: string;
     hint?: string;
+    /** What is wrong with the value and how to correct it */
+    error?: string | undefined;
     /** An input, select or textarea that takes these attributes */
-    control: Snippet<[{ id: string; "aria-describedby": string | undefined }]>;
+    control: Snippet<[Attributes]>;
   }
-  let { label, hint, control }: Props = $props();
+  interface Attributes {
+    id: string;
+    "aria-describedby": string | undefined;
+    "aria-invalid": true | undefined;
+  }
+  let { label, hint, error, control }: Props = $props();
   const id = $props.id();
+  const described = $derived(
+    [error && `${id}-error`, hint && `${id}-hint`].filter(Boolean).join(" "),
+  );
 </script>
 
 <div>
   <label for={id}>{label}</label>
-  {@render control({ id, "aria-describedby": hint && `${id}-hint` })}
+  {@render control({
+    id,
+    "aria-describedby": described || undefined,
+    "aria-invalid": error ? true : undefined,
+  })}
+  {#if error}<p id="{id}-error" class="error" role="alert">{error}</p>{/if}
   {#if hint}<p id="{id}-hint">{hint}</p>{/if}
 </div>
 
@@ -31,6 +46,14 @@
     max-width: var(--measure);
     color: var(--quiet);
     font-size: var(--text-hint);
+  }
+
+  .error {
+    color: var(--clay);
+  }
+
+  div > :global([aria-invalid]) {
+    border-color: var(--clay);
   }
 
   div > :global(:is(input, select, textarea)) {

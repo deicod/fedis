@@ -71,9 +71,12 @@ INSPECT = """async () => {
         const {left, right} = node.getBoundingClientRect();
         return left < 0 || right > innerWidth;
     }).map(node => `outside ${name(node)}`);
+    const cut = controls.filter(node => node.matches("nav > a"))
+        .filter(node => node.scrollWidth > node.offsetWidth)
+        .map(node => `cut ${name(node)}`);
     const wide = document.scrollingElement.scrollWidth > innerWidth;
     const {violations} = await axe.run({preload: false, resultTypes: ["violations"]});
-    return [...small, ...outside, ...(wide ? ["scrolls sideways"] : []),
+    return [...small, ...outside, ...cut, ...(wide ? ["scrolls sideways"] : []),
         ...violations.map(({id, nodes}) => `${id} at ${nodes[0].target}`)];
 }"""
 
@@ -301,6 +304,7 @@ def start(stack, report, develop):
             handoff=hide(handoff.splitlines()[-1]),
             password=hide(secrets.token_hex(16)),
             passkey=None,
+            key=None,
             step=0,
         )
     service("serve")
@@ -368,10 +372,62 @@ def enroll(page, person):
     post(page, "/totp", {"action": "confirm", "code": one_time_code(person)}, 204)
 
 
+def add_security_key(page, cdp, person):
+    """Confirm the password with a key that knows nobody by itself."""
+    key = connect_key(cdp)
+    post(page, "/password", {"action": "stage", "password": person.password}, 204)
+    options = post(page, "/passkeys", {"action": "register_key"})["publicKey"]
+    # Chromium refuses this wish next to a verification that is only preferred.
+    del options["extensions"]["credentialProtectionPolicy"]
+    for ceremony, status in ((CREATE, 200), (GET, 204)):
+        credential = page.evaluate(ceremony, options)
+        finish = {"action": "finish", "credential": credential}
+        answer = post(page, "/passkeys", finish, status)
+        options = status == 200 and answer["publicKey"]
+    (person.key,) = cdp.send("WebAuthn.getCredentials", key)["credentials"]
+    hide(person.key["privateKey"])
+    cdp.send("WebAuthn.removeVirtualAuthenticator", key)
+
+
+def connect_key(cdp, credential=None):
+    options = {
+        "protocol": "ctap2",
+        "transport": "usb",
+        "automaticPresenceSimulation": True,
+    }
+    key = cdp.send("WebAuthn.addVirtualAuthenticator", {"options": options})
+    if credential:
+        cdp.send("WebAuthn.addCredential", key | {"credential": credential})
+    return key
+
+
 def use_passkey(page):
     options = post(page, "/passkeys", {"action": "login"})["publicKey"]
     credential = page.evaluate(GET, options)
     post(page, "/passkeys", {"action": "finish", "credential": credential}, 204)
+
+
+def press(page, name):
+    page.get_by_role("button", name=name, exact=True).press("Enter")
+
+
+def enter_password(page, email, password):
+    form = page.get_by_role("form", name="Sign in")
+    expect(form).to_be_visible()
+    if form.get_by_role("button", name="Use a password instead").is_visible():
+        press(form, "Use a password instead")
+        expect(form.get_by_label("Email address")).to_be_focused()
+    form.get_by_label("Email address").fill(email)
+    form.get_by_label("Password").fill(password)
+    form.get_by_label("Password").press("Enter")
+
+
+def enter_code(page, code):
+    field = page.get_by_label("Code from your authenticator app")
+    expect(field).to_be_focused()
+    # Apps show the digits in two groups.
+    field.fill(f"{code[:3]} {code[3:]}")
+    field.press("Enter")
 
 
 def sign_in(page, person):
@@ -381,12 +437,20 @@ def sign_in(page, person):
         cdp.send(
             "WebAuthn.addCredential", authenticator | {"credential": person.passkey}
         )
-        use_passkey(page)
+        press(page, "Sign in with a passkey")
     else:
-        login = {"email": person.email, "password": person.password}
-        post(page, "/password", {"action": "verify", **login}, 202)
-        post(page, "/totp", {"action": "complete", "code": one_time_code(person)}, 204)
-    remember(page)
+        enter_password(page, person.email, person.password)
+        enter_code(page, one_time_code(person))
+    signed_in(page)
+
+
+def signed_in(page):
+    """Wait until another page has taken the place of the sign-in."""
+    expect(page.get_by_role("form", name="Sign in")).to_have_count(0)
+    page.get_by_role("button", name="You").or_(
+        page.get_by_role("navigation").get_by_role("button", name="@")
+    ).wait_for()
+    hidden.update(cookie["value"] for cookie in page.context.cookies())
 
 
 def remember(page):
@@ -440,6 +504,8 @@ def seed(world, browser):
             "credentials"
         ]
         hide(person.passkey["privateKey"])
+        if person.profile == "alex":
+            add_security_key(page, cdp, person)
         remember(page)
         answer = act(page)
         bearers[person.profile] = act(page, membership(answer, person.profile))[
@@ -594,7 +660,7 @@ def walk(context, kept):
     page.goto(FEDIS + "/settings/nowhere")
     at(page, "/settings/nowhere", "There is no page here")
     page.get_by_role("link", name="Go to the start page").click()
-    at(page, "/", "Fedis")
+    at(page, "/", "Home")
     # The server owns every other address.
     page.evaluate("location.assign('/signup')")
     page.wait_for_url(FEDIS + "/signup")
@@ -636,13 +702,20 @@ def open_beside(page):
     at(page, "/settings", "Settings")
     expect(page.locator("#detail")).to_have_count(0)
     page.evaluate("scrollTo(0, 60)")
-    page.get_by_role("button", name="You").press("Enter")
+    # WebKit needs a moment to remember the position. People take longer.
+    page.wait_for_timeout(400)
+    you.press("Enter")
     page.get_by_role("link", name="Profile").press("Enter")
     expect(at(page, "/@sam", "@sam")).to_be_focused()
     assert page.evaluate("scrollY") == 0
     page.go_back()
     at(page, "/settings", "Settings")
-    page.wait_for_function("scrollY === 60")
+    for _ in range(50):
+        # wait_for_function would need eval, which the policy forbids.
+        if page.evaluate("scrollY") == 60:
+            break
+        page.wait_for_timeout(100)
+    assert page.evaluate("scrollY") == 60
     page.set_viewport_size({"width": 1280, "height": 720})
     # Without a list the detail takes the first column.
     page.goto(FEDIS + "/@sam/42")
@@ -756,8 +829,7 @@ def explore(page):
     use_parts(page)
     open_beside(page)
     for path, title in (
-        ("/", "Fedis"),
-        ("/home", "Home"),
+        ("/", "Home"),
         ("/settings/nowhere", "There is no page here"),
     ):
         page.goto(FEDIS + path)
@@ -768,28 +840,168 @@ def explore(page):
     walk(page.context, kept=False)
 
 
+def knock(world, page):
+    """Look around as a visitor. Nothing of it starts a session."""
+    sessions = "SELECT count(*) FROM fedis.browser_sessions"
+    before = world.sql(sessions)
+    page.goto(FEDIS)
+    at(page, "/", "one.test")
+    inspect(page)
+    link = page.get_by_role("link", name="Create an account")
+    expect(link).to_have_count(0)
+    world.sql("UPDATE fedis.instance SET public_signup=true")
+    page.reload()
+    expect(link).to_have_attribute("href", "/signup")
+    world.sql("UPDATE fedis.instance SET public_signup=false")
+    call(page, "POST", "/browser", {"action": "open"}, status=204)
+    page.goto(FEDIS + "/home")
+    at(page, "/home", "Sign in")
+    inspect(page)
+    assert world.sql(sessions) == before and not page.context.cookies()
+
+
+def stumble(page, person):
+    """Meet everything that can go wrong before the sign-in succeeds."""
+    form = page.get_by_role("form", name="Sign in")
+    alert = form.get_by_role("alert")
+    if person.passkey:
+        cdp, authenticator = admin.virtual_passkeys(page)
+        waiting = "WebAuthn.setAutomaticPresenceSimulation"
+        cdp.send(waiting, authenticator | {"enabled": False})
+        press(form, "Sign in with a passkey")
+        # The prompt stays open until the person takes the password instead.
+        expect(form.get_by_role("status")).to_be_visible()
+        press(form, "Use a password instead")
+        expect(form.get_by_label("Email address")).to_be_focused()
+        expect(form.get_by_role("status")).to_have_count(0)
+        expect(alert).to_have_count(0)
+        cdp.send(waiting, authenticator | {"enabled": True})
+        press(form, "Use a passkey instead")
+    if form.get_by_role("button", name="Sign in with a passkey").is_visible():
+        # The authenticator is empty. Firefox distrusts the certificate.
+        press(form, "Sign in with a passkey")
+        expect(alert).to_have_text("No passkey was used. Try again or use a password.")
+        inspect(page)
+    for _ in range(8):
+        enter_password(page, "nobody@one.test", "synthetic password")
+        expect(alert).to_contain_text("This email address and password don't match.")
+        expect(form.get_by_label("Password")).to_be_focused()
+        expect(form.get_by_label("Password")).to_have_attribute("aria-invalid", "true")
+    inspect(page)
+    enter_password(page, "nobody@one.test", "synthetic password")
+    expect(alert).to_contain_text("That was a lot in one minute.")
+
+    enter_password(page, person.email, person.password)
+    enter_code(page, "000000" if one_time_code(person) != "000000" else "000001")
+    expect(alert).to_contain_text("This code doesn't work.")
+    inspect(page)
+    press(form, "Back")
+    enter_password(page, person.email, person.password)
+    code = one_time_code(person)
+    # This tab still waits for its first answer when it hears of the sign-in.
+    late, held = page.context.new_page(), []
+    late.route(FEDIS + "/browser", held.append, times=1)
+    late.goto(FEDIS + "/home")
+    enter_code(page, code)
+    signed_in(page)
+    held[0].fulfill(status=204)
+    at(late, "/home", "Choose a profile")
+    late.close()
+    return code
+
+
+def choose(world, page, other):
+    """Choose a profile once. Afterwards each tab keeps its own."""
+    you = page.get_by_role("navigation").get_by_role("button")
+    theirs = other.get_by_role("navigation").get_by_role("button")
+    at(page, "/home", "Choose a profile")
+    at(other, "/search", "Choose a profile")
+    inspect(page)
+    page.reload()
+    at(page, "/home", "Choose a profile")
+    other.goto(FEDIS + "/settings")
+    at(other, "/settings", "Choose a profile")
+    page.get_by_role("main").get_by_role("button", name="@alex").press("Enter")
+    expect(at(page, "/home", "Home")).to_be_focused()
+    expect(page.get_by_role("status")).to_have_text("You now act for @alex.")
+    other.get_by_role("main").get_by_role("button", name="@team").press("Enter")
+    at(other, "/settings", "Settings")
+
+    for profile in ("alex", "team"):
+        theirs.press("Enter")
+        menu = other.get_by_role("group", name="Act for")
+        inspect(other)
+        menu.get_by_role("button", name="@" + profile).press("Enter")
+        expect(theirs).to_have_text("@" + profile)
+        expect(at(other, "/settings", "Settings")).to_be_focused()
+        notice = other.get_by_role("status")
+        expect(notice).to_have_text(f"You now act for @{profile}.")
+    for tab, button, profile in ((page, you, "@alex"), (other, theirs, "@team")):
+        expect(button).to_have_text(profile)
+        tab.reload()
+        expect(button).to_have_text(profile)
+    # The phone shows it as well, however long it is. German has longer words.
+    page.set_viewport_size({"width": 320, "height": 568})
+    expect(you).to_have_text("@alex")
+    world.sql("UPDATE fedis.accounts SET username=repeat('w',30) WHERE username='alex'")
+    page.evaluate("localStorage.setItem('fedis-language', 'de')")
+    page.reload()
+    at(page, "/home", "Start")
+    expect(you).to_have_text("@" + "w" * 30)
+    inspect(page)
+    page.evaluate("localStorage.removeItem('fedis-language')")
+    world.sql("UPDATE fedis.accounts SET username='alex' WHERE username=repeat('w',30)")
+    page.set_viewport_size({"width": 1280, "height": 720})
+    page.reload()
+    expect(you).to_have_text("@alex")
+
+
+def sign_out(page):
+    page.get_by_role("navigation").get_by_role("button").first.press("Enter")
+    press(page, "Sign out")
+    expect(at(page, "/", "one.test")).to_be_visible()
+
+
+def leave(page, other):
+    """Sign out in one tab. No tab and no step back shows a profile."""
+    # There each step loads a page.
+    other.add_init_script("delete window.navigation")
+    for tab in (page, other):
+        tab.goto(FEDIS + "/home")
+        tab.get_by_role("link", name="Search").click()
+        at(tab, "/search", "Search")
+    sign_out(other)
+    at(page, "/search", "Sign in")
+    expect(page.get_by_role("main")).to_contain_text("You're signed out.")
+    other.go_back()
+    at(other, "/search", "Sign in")
+    for tab in (page, other):
+        tab.go_back()
+        for _ in range(2):
+            at(tab, "/home", "Sign in")
+            expect(tab.get_by_role("button", name="You")).to_be_visible()
+            expect(tab.locator("body")).not_to_contain_text("@")
+            tab.reload()
+
+
 def rehearse(world, browser):
     """Visit, sign in, act for two profiles and leave this browser."""
     context = new_context(world, browser)
     page = context.new_page()
-    sessions = "SELECT count(*) FROM fedis.browser_sessions"
-    before = world.sql(sessions)
-    page.goto(FEDIS)
-    at(page, "/", "Fedis")
-    inspect(page)
-    call(page, "POST", "/browser", {"action": "open"}, status=204)
-    assert world.sql(sessions) == before and not context.cookies()
-
+    knock(world, page)
     public = {post for post in world.posts if post[1] in ("public", "unlisted")}
     assert readable(world, page) == public
 
-    sign_in(page, world.people["alex"])
-    page.reload()
+    alex, sam = world.people["alex"], world.people["sam"]
+    # A tab of the visitor learns of the sign-in by itself.
+    other = context.new_page()
+    other.goto(FEDIS + "/search")
+    at(other, "/search", "Sign in")
+    code = stumble(page, alex)
+    choose(world, page, other)
     choice = act(page)
     assert "access_token" not in choice and len(choice["profiles"]) == 2
     own = act(page, membership(choice, "alex"))["access_token"]
-    other = context.new_page()
-    other.goto(FEDIS + "/home")
     team = act(other, membership(choice, "team"))["access_token"]
     assert readable(world, page, own) == set(world.posts)
     assert readable(world, other, team) == public
@@ -797,21 +1009,52 @@ def rehearse(world, browser):
         number for post, number in world.posts.items() if post[0] != "team"
     }
 
-    reader = new_context(world, browser)
-    follower = reader.new_page()
-    follower.goto(FEDIS)
-    sign_in(follower, world.people["sam"])
-    # Sam has one profile and need not choose.
-    bearer = act(follower)["access_token"]
-    assert home(follower, bearer) == set(world.posts.values())
-    explore(follower)
-    reader.close()
-
-    call(other, "POST", "/browser", {"action": "forget"}, status=204)
+    leave(page, other)
     call(page, "POST", "/browser", {"action": "open"}, status=204)
     for ended in (own, team):
         call(page, "GET", "/api/v1/timelines/home", status=401, bearer=ended)
+    enter_password(page, alex.email, alex.password)
+    enter_code(page, code)
+    expect(page.get_by_role("alert")).to_contain_text("Each one works only once")
+    if alex.key:
+        cdp = context.new_cdp_session(page)
+        cdp.send("WebAuthn.enable")
+        connect_key(cdp, alex.key)
+        press(page, "Use a security key instead")
+        signed_in(page)
+        at(page, "/home", "Choose a profile")
     context.close()
+
+    reader = new_context(world, browser)
+    follower = reader.new_page()
+    follower.goto(FEDIS)
+    sign_in(follower, sam)
+    # Sam has one profile and need not choose.
+    at(follower, "/", "Home")
+    bearer = act(follower)["access_token"]
+    assert home(follower, bearer) == set(world.posts.values())
+    explore(follower)
+    lock_out(world, follower, sam)
+    reader.close()
+
+
+def lock_out(world, page, person):
+    """Disable a login. The page says no more than for a wrong password."""
+    page.goto(FEDIS + "/home")
+    at(page, "/home", "Home")
+    world.sql(
+        f"SELECT fedis.disable_user(id) FROM fedis.users WHERE email='{person.email}'"
+    )
+    page.reload()
+    at(page, "/home", "Sign in")
+    expect(page.get_by_role("main")).to_contain_text("You're signed out.")
+    if person.passkey:
+        press(page, "Sign in with a passkey")
+        alert = page.get_by_role("alert")
+        expect(alert).to_contain_text("This passkey doesn't work here.")
+    enter_password(page, person.email, person.password)
+    alert = page.get_by_role("alert")
+    expect(alert).to_contain_text("This email address and password don't match.")
 
 
 def search_logs(world):
@@ -835,7 +1078,7 @@ def run_engine(stack, engine):
         if engine != "chromium":
             browser = getattr(driver, engine).launch()
             for person in world.people.values():
-                person.passkey = None
+                person.passkey = person.key = None
         say(f"{engine} {browser.version}: rehearsing")
         prove_watch(world, browser)
         rehearse(world, browser)
@@ -866,7 +1109,7 @@ def develop(stack):
     page = new_context(world, browser).new_page()
     page.goto(FEDIS)
     sign_in(page, world.people["alex"])
-    page.goto(FEDIS)
+    page.get_by_role("main").get_by_role("button", name="@alex").click()
     say(f"Signed in as Alex at {FEDIS} through the proxy {world.proxy}")
     say("Close the page or press Ctrl+C to remove the instance")
     page.wait_for_event("close", timeout=0)

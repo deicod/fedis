@@ -11,7 +11,7 @@ async function protect<T>(
   body: object,
   { signal }: Options = {},
 ): Promise<T> {
-  const token = await formToken(signal);
+  const { token } = await session(signal);
   return send<T, T>(
     path,
     {
@@ -25,13 +25,21 @@ async function protect<T>(
   );
 }
 
-/** The token changes with every completed login. */
-async function formToken(signal?: AbortSignal): Promise<string> {
+interface Session {
+  /** It changes with every completed login. */
+  token: string;
+  complete: boolean;
+}
+
+async function session(signal?: AbortSignal): Promise<Session> {
   const read = () =>
-    send<string, string>(
+    send<string, Session>(
       "/session",
       { cookies: true, as: "text", signal },
-      ({ body }) => body.match(/name="csrf" value="([^"]+)"/)?.[1] ?? "",
+      ({ body }) => ({
+        token: body.match(/name="csrf" value="([^"]+)"/)?.[1] ?? "",
+        complete: body.startsWith("<p>Signed in<"),
+      }),
     );
   return read().catch((error: unknown) => {
     // An expired session answers once and clears its cookie.
@@ -40,7 +48,21 @@ async function formToken(signal?: AbortSignal): Promise<string> {
   });
 }
 
-interface Challenge {
+/** Whether both steps are done */
+export const complete = async ({ signal }: Options = {}) =>
+  (await session(signal)).complete;
+
+/**
+ * End a login that is still open, for example after approving an app. It would
+ * refuse the credentials of anybody else.
+ */
+export async function begin(options: Options = {}): Promise<void> {
+  if (await complete(options)) {
+    await protect<void>("/browser", { action: "forget" }, options);
+  }
+}
+
+export interface Challenge {
   publicKey: PublicKeyCredentialRequestOptionsJSON;
 }
 

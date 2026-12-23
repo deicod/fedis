@@ -40,8 +40,11 @@ class Scope {
   membership: string | undefined;
   bearer: { token: string; renewAt: number } | undefined;
   renewal: Promise<string> | undefined;
+  /** Why the previous profile ended, unless somebody asked for it */
+  readonly reason: Failure | undefined;
 
-  constructor(opened?: Opened) {
+  constructor(opened?: Opened, reason?: Failure) {
+    this.reason = reason;
     if (opened) this.accept(opened);
   }
 
@@ -65,47 +68,69 @@ class Scope {
  */
 export class Connection {
   #scope = $state.raw(new Scope());
-  #opening: AbortController | undefined;
+  #changing: AbortController | undefined;
 
   /** Undefined for visitors */
   get session(): Session | undefined {
     return this.#scope.session;
   }
 
+  /** Another profile, a sign-in and a sign-out each bring a new one. */
   get store(): Store {
     return this.#scope.store;
+  }
+
+  /** Why the person has to sign in or choose again */
+  get reason(): Failure | undefined {
+    return this.#scope.reason;
   }
 
   /**
    * Act for a profile, or for the only one. The previous profile stays until
    * the server has answered. A profile out of reach fails as `missing`.
    */
-  async open(membership?: string): Promise<Session | undefined> {
-    const { signal } = this.#begin();
-    try {
-      return await send<Opened | undefined, Session | undefined>(
-        "/browser",
-        { ...opening(membership), signal },
-        ({ body }) => this.#replace(body),
-      );
-    } catch (error) {
-      if (signal.aborted || !isFailure(error, "denied")) throw error;
-      return this.#replace();
-    }
+  open(membership?: string): Promise<Session | undefined> {
+    return this.#change(async (signal) => {
+      try {
+        return await send<Opened | undefined, Session | undefined>(
+          "/browser",
+          { ...opening(membership), signal },
+          ({ body }) => this.#replace(body),
+        );
+      } catch (error) {
+        if (signal.aborted || !isFailure(error, "denied")) throw error;
+        return this.#replace(undefined, new Failure("signed-out"));
+      }
+    });
+  }
+
+  /** Discard everything because this browser was signed out elsewhere. */
+  end(): void {
+    this.#changing?.abort();
+    this.#replace(undefined, new Failure("signed-out"));
   }
 
   /** Sign this browser out. Nothing is discarded if that fails. */
-  async forget(): Promise<void> {
-    await send(
-      "/browser",
-      {
-        method: "POST",
-        body: { action: "forget" },
-        cookies: true,
-        signal: this.#begin().signal,
-      },
-      () => this.#replace(),
+  forget(): Promise<void> {
+    return this.#change((signal) =>
+      send(
+        "/browser",
+        {
+          method: "POST",
+          body: { action: "forget" },
+          cookies: true,
+          signal,
+        },
+        () => {
+          this.#replace();
+        },
+      ),
     );
+  }
+
+  /** Whether `open` or `forget` wait for an answer. The next call cancels it. */
+  get changing(): boolean {
+    return this.#changing !== undefined;
   }
 
   /** Read and repeat the request while that can help. */
@@ -211,14 +236,19 @@ export class Connection {
   }
 
   /** Let only the last choice of a profile count. */
-  #begin(): AbortController {
-    this.#opening?.abort();
-    return (this.#opening = new AbortController());
+  async #change<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    this.#changing?.abort();
+    const mine = (this.#changing = new AbortController());
+    try {
+      return await work(mine.signal);
+    } finally {
+      if (this.#changing === mine) this.#changing = undefined;
+    }
   }
 
   #replace(opened?: Opened, reason?: Failure): Session | undefined {
     const old = this.#scope;
-    this.#scope = new Scope(opened);
+    this.#scope = new Scope(opened, reason);
     old.leave.abort(reason);
     old.store.clear();
     old.bearer = undefined;

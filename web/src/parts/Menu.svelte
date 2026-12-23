@@ -5,7 +5,7 @@
   interface Props {
     label: string;
     trigger: Snippet;
-    /** Links and buttons. Each choice closes the menu. */
+    /** Links and buttons, alone or in groups. Each choice closes the menu. */
     children: Snippet;
   }
   let { label, trigger, children }: Props = $props();
@@ -35,6 +35,8 @@
   div {
     min-inline-size: 12rem;
     max-inline-size: calc(100vw - 2 * var(--space-4));
+    max-block-size: calc(100dvh - var(--bar) - 2 * var(--space-4));
+    overflow-y: auto;
     padding: var(--space-2);
     background: var(--sheet);
     border: 1px solid var(--edge);
@@ -43,7 +45,7 @@
     color: var(--ink);
     font: var(--text-body) / var(--line) var(--typeface);
 
-    > :global(:is(a, button)) {
+    :global(:is(a, button)) {
       display: flex;
       align-items: center;
       inline-size: 100%;
@@ -57,7 +59,7 @@
       text-decoration: none;
     }
 
-    > :global(:is(a, button):hover) {
+    :global(:is(a, button):hover) {
       background: var(--page);
     }
   }

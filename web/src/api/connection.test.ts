@@ -64,8 +64,10 @@ test("opening tells visitors, choices and profiles apart", async () => {
   // A profile out of reach changes nothing. An ended grant leaves a visitor.
   await expect(api.open("9")).rejects.toEqual(failure("missing"));
   expect(api.session?.acting?.membership).toBe("1");
+  expect(api.reason).toBeUndefined();
   expect(await api.open("1")).toBeUndefined();
   expect(api.session).toBeUndefined();
+  expect(api.reason).toEqual(failure("signed-out"));
   expect(calls.map(({ body }) => body)).toEqual([
     { action: "open" },
     { action: "open" },
