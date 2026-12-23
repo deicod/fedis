@@ -539,7 +539,7 @@ async fn sender_key_during_signed_discovery() {
         result = pending => panic!("profile returned before verification: {result:?}"),
         () = async {
             fixture.log.stalled.notified().await;
-            let key = discovery::sender_key(&fixture.transport, &peer, signer).await.unwrap();
+            let key = discovery::sender_key(&fixture.transport, &peer, None, signer).await.unwrap();
             assert_eq!(key, (kid.into(), pem));
             assert_eq!(fixture.send(peer.as_str(), get()).await.unwrap_err(), Error::Busy);
             let log = fixture.log.requests.lock().unwrap();

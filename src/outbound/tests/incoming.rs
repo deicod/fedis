@@ -101,6 +101,131 @@ async fn send(address: SocketAddr, request: http::Request<Bytes>) -> u16 {
 
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19"]
+async fn gotosocial_actor_handshake() {
+    let _guard = TEST_SIGNER.lock().await;
+    let (_cluster, mut admin, pool) = local_database().await;
+    let fixture = Fixture::start().await;
+    let key = SigningKey::generate_rsa(RsaBits::Rsa2048).unwrap();
+    let actor = "https://peer.test/users/peer.test";
+    let kid = format!("{actor}/main-key");
+    let stub = json!({"id":actor,"type":"Application","preferredUsername":"peer.test",
+        "publicKey":{"id":kid,"owner":actor,"publicKeyPem":key.verifying_key().to_pem()}});
+    fixture.log.documents.lock().unwrap().insert(
+        "/users/peer.test/main-key".into(),
+        ("application/activity+json", stub.clone()),
+    );
+    let app = crate::incoming::router(
+        pool,
+        "local.test".into(),
+        [1; 32].into(),
+        true,
+        fixture.transport.clone(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    // GoToSocial labels RSA-SHA256 as hs2019 and signs these three headers.
+    let callback = |id: &str| {
+        let mut req = signed(&key, id, "/actor", false, SystemTime::now());
+        CavageSigner::new(&key, id)
+            .with_headers(["(request-target)", "host", "date"])
+            .sign(&mut req)
+            .unwrap();
+        let sig = req.headers()["signature"]
+            .to_str()
+            .unwrap()
+            .replace("rsa-sha256", "hs2019");
+        req.headers_mut().insert("signature", sig.parse().unwrap());
+        req
+    };
+    for bad in [
+        "https://peer.test/users/peer.test/main-key?x",
+        "https://peer.test/users/sub/name/main-key",
+        "https://local.test/users/jo/main-key",
+        "https://peer.test/users/jo%2Fname/main-key",
+    ] {
+        assert_eq!(fetch(address, callback(bad)).await.0, 401);
+    }
+    for path in ["/inbox", "/users/alice", "/users/alice/statuses/1"] {
+        assert_eq!(
+            fetch(address, signed(&key, &kid, path, false, SystemTime::now()))
+                .await
+                .0,
+            401
+        );
+    }
+    assert!(fixture.log.requests.lock().unwrap().is_empty());
+    let pending = fixture.send(
+        "https://peer.test/stall",
+        Request::SignedGet {
+            signer: Signer::fixture(),
+        },
+    );
+    tokio::select! {
+        result = pending => panic!("unexpected response: {result:?}"),
+        () = async {
+            fixture.log.stalled.notified().await;
+            let (code, body) = fetch(address, callback(&kid)).await;
+            assert_eq!(code, 200);
+            let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(doc["publicKey"]["owner"], "https://local.test/actor");
+        } => {}
+    }
+    assert_eq!(fetch(address, callback(&kid)).await.0, 200);
+    {
+        let log = fixture.log.requests.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[1].uri(), "/users/peer.test/main-key");
+        for request in &*log {
+            assert_eq!(
+                request.headers()[header::USER_AGENT],
+                concat!("Fedis/", env!("CARGO_PKG_VERSION"))
+            );
+            assert!(request.headers().contains_key("signature"));
+        }
+    }
+    let wrong = SigningKey::generate_rsa(RsaBits::Rsa2048).unwrap();
+    assert_eq!(
+        fetch(
+            address,
+            signed(&wrong, &kid, "/actor", false, SystemTime::now())
+        )
+        .await
+        .0,
+        401
+    );
+    for (name, field) in [
+        ("actor", "/id"),
+        ("owner", "/publicKey/owner"),
+        ("key", "/publicKey/id"),
+        ("name", "/preferredUsername"),
+    ] {
+        let identity = format!("https://peer.test/users/{name}");
+        let k = format!("{identity}/main-key");
+        let mut doc = stub.clone();
+        doc["id"] = json!(identity);
+        doc["preferredUsername"] = json!(name);
+        doc["publicKey"]["owner"] = json!(identity);
+        doc["publicKey"]["id"] = json!(k);
+        *doc.pointer_mut(field).unwrap() = json!("https://peer.test/users/other");
+        fixture.log.documents.lock().unwrap().insert(
+            format!("/users/{name}/main-key"),
+            ("application/activity+json", doc),
+        );
+        assert_eq!(fetch(address, callback(&k)).await.0, 401);
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.remote_actors")
+            .fetch_one(&mut admin)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
 async fn incoming_proofs_and_rotation() {
     let _guard = TEST_SIGNER.lock().await;
     let (_cluster, mut admin, pool) = local_database().await;

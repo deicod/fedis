@@ -574,6 +574,10 @@ async fn build(
             header::HOST,
             &url[Position::BeforeHost..Position::AfterPort],
         )
+        .header(
+            header::USER_AGENT,
+            concat!("Fedis/", env!("CARGO_PKG_VERSION")),
+        )
         .header(header::ACCEPT_ENCODING, "gzip");
     let signer = match request {
         Request::Get { accept } => {
