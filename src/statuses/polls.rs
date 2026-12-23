@@ -1,6 +1,11 @@
 use super::*;
 use axum::extract::Path;
 
+pub(super) const MAX_OPTIONS: usize = 4;
+pub(super) const MAX_OPTION_CHARS: usize = 100;
+pub(super) const MIN_EXPIRATION: u32 = 1;
+pub(super) const MAX_EXPIRATION: u32 = 2_592_000;
+
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Spec {
@@ -14,13 +19,15 @@ pub(super) struct Spec {
 
 impl Spec {
     pub(super) fn encode(self) -> Option<String> {
-        if !(2..=4).contains(&self.options.len()) || !(1..=2592000).contains(&self.expires_in) {
+        if !(2..=MAX_OPTIONS).contains(&self.options.len())
+            || !(MIN_EXPIRATION..=MAX_EXPIRATION).contains(&self.expires_in)
+        {
             return None;
         }
         for (index, title) in self.options.iter().enumerate() {
             if title.trim().is_empty()
                 || title.contains('\0')
-                || title.chars().count() > 100
+                || title.chars().count() > MAX_OPTION_CHARS
                 || self.options[..index]
                     .iter()
                     .any(|other| other.trim() == title.trim())

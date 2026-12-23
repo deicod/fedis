@@ -114,7 +114,7 @@ async fn discovery_ready(instance: &Instance) -> Result<(), (StatusCode, Json<Va
 
 async fn discovery(
     State(instance): State<Instance>,
-    #[cfg(unix)] axum::Extension(service): axum::Extension<uploads::Service>,
+    axum::Extension(limit): axum::Extension<statuses::ComposerLimits>,
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, Json<Value>)> {
     discovery_ready(&instance).await?;
@@ -124,9 +124,7 @@ async fn discovery(
     } else {
         json!({"enabled":false,"oauth":false})
     };
-    let configuration = json!({"urls":{"streaming":format!("wss://{}",instance.domain)}});
-    #[cfg(unix)]
-    let configuration = service.configuration(configuration);
+    let configuration = limit.configuration(&instance.domain);
     // Android gates S256 on level 3. This is a response format hint only,
     // never a client identity or an exception to OAuth validation.
     let android = headers
@@ -264,6 +262,12 @@ async fn serve_configured(
             search::api::route(directory, _verifier.clone()).head(reject),
         );
     #[cfg(unix)]
+    let store = uploads::configured_store()?;
+    #[cfg(unix)]
+    let limit = statuses::ComposerLimits::new(store.is_some());
+    #[cfg(not(unix))]
+    let limit = statuses::ComposerLimits::new(false);
+    #[cfg(unix)]
     let app = app
         .route(
             "/api/v1/media/{id}",
@@ -278,9 +282,7 @@ async fn serve_configured(
             "/media/{id}/{version}/{variant}",
             get(uploads::files::serve).layer(axum::Extension(_verifier.clone())),
         )
-        .layer(axum::Extension(uploads::Service::new(
-            uploads::configured_store()?,
-        )));
+        .layer(axum::Extension(uploads::Service::new(store)));
     let app = app
         .route(
             "/api/v1/polls/{id}",
@@ -554,6 +556,7 @@ async fn serve_configured(
                     )
                 }),
         )
+        .layer(axum::Extension(limit))
         .with_state(Instance {
             shutdown: stopping,
             live: Default::default(),
