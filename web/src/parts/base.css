@@ -17,6 +17,11 @@
   box-sizing: border-box;
 }
 
+html {
+  /* Whatever gets the focus stays clear of the bar. */
+  scroll-padding-block-end: calc(var(--bar) + var(--space-2));
+}
+
 body {
   margin: 0;
   background: var(--page);
@@ -33,6 +38,14 @@ p {
 
 a {
   color: var(--pine);
+}
+
+button,
+input,
+select,
+textarea {
+  color: inherit;
+  font: inherit;
 }
 
 :focus-visible {

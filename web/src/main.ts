@@ -1,6 +1,6 @@
 import { mount } from "svelte";
 import "./parts/tokens.css";
 import "./parts/base.css";
-import FrontDoor from "./read/FrontDoor.svelte";
+import Shell from "./shell/Shell.svelte";
 
-mount(FrontDoor, { target: document.body });
+mount(Shell, { target: document.body });

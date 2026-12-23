@@ -78,8 +78,12 @@ profiles then notice the wrong sender before they publish.
 - **From 72rem.** A conversation or profile opens in a second pane while
   the list keeps its place. Leave the pane empty until something is selected.
 
+Lists have no entry in the bottom bar. There they are in the menu behind
+"You", next to the profile, the settings and the keyboard shortcuts.
+Visitors see only "Home" and "You".
+
 Align everything to the left. Separate open rows with space and a thin
-rule. Keep shadows for menus and dialogs that float above the page.
+rule. Keep shadows for menus, dialogs and notices that float above the page.
 The acting profile stays in view on every page.
 
 ## A post
@@ -137,6 +141,10 @@ Motion answers an action and ends within 200 ms. A menu opens, a sent
 post joins the list, a second pane slides in. Nothing moves on its own.
 With reduced motion enabled, states change without a transition.
 
+A notice does not disappear on its own either. It stays until somebody
+closes it, another one takes its place or the page changes. Nobody has to
+hurry to undo something.
+
 ## Words
 
 Use the reference's words for shared concepts, such as post, boost, like,
@@ -181,4 +189,5 @@ Meet [WCAG 2.2](https://www.w3.org/TR/WCAG22/) level AA.
   that runs right to left.
 - Use the reference's [keys](https://github.com/mastodon/mastodon/blob/v5.0.4/app/javascript/mastodon/features/keyboard_shortcuts/index.jsx#L41-L128),
   such as `j` and `k` to move, `r` to reply and `/` to search. `?` lists
-  them. One switch turns single-key shortcuts off.
+  them. One switch turns single-key shortcuts off. `u` undoes the last step
+  while its notice is visible, because the button can be far away.

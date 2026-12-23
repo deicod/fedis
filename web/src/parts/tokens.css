@@ -30,4 +30,14 @@
   --space-12: 3rem;
   --round-control: 0.5rem;
   --round-frame: 0.75rem;
+
+  /* The bar takes space below the page and the rail beside it. */
+  --bar: 3.75rem;
+  --rail: 12rem;
+}
+
+@media (width >= 48rem) {
+  :root {
+    --bar: 0rem;
+  }
 }
