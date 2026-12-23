@@ -467,6 +467,24 @@ fields, creation time from the account ID and source fields. It uses
 GET and POST at `/oauth/userinfo` require `profile`
 and return `iss`, `sub`, `preferred_username` and `profile`.
 
+Account verification adds draft defaults to the private `source` object.
+`GET /api/v1/preferences` requires a user bearer with `read` or
+`read:accounts`. It returns the same values under `posting:default:*`.
+
+| Account source | Preference | Initial value |
+| --- | --- | --- |
+| `privacy` | `posting:default:visibility` | `private` for locked profiles, `public` otherwise |
+| `language` | `posting:default:language` | JSON `null` leaves language selection to the client |
+| `sensitive` | `posting:default:sensitive` | `false` |
+
+Reading defaults keep sensitive media hidden until expanded
+(`reading:expand:media` is `default`) and warnings collapsed
+(`reading:expand:spoilers` is `false`). There are no per-member overrides.
+All members of a shared profile see the same defaults, even when their
+permissions differ. [Publishing](posts.md#publishing-in-m4) still requires
+explicit visibility and checks the caller's permissions for that audience.
+A denied private post never falls back to public.
+
 The token selects the membership regardless of the browser cookie.
 Both `uri` and `sub` use the original `fedis.account_ids.actor_uri`
 reservation even when the current handle changes. Invalid bearers,
