@@ -65,7 +65,7 @@ from text or expose `limited` as a local visibility input.
 
 ### Publishing in M4
 
-`POST /api/v1/statuses` accepts JSON or URL-encoded forms up to 16 KiB.
+`POST /api/v1/statuses` accepts JSON or URL-encoded forms up to 96 KiB.
 Supply `status` and `visibility`, optionally `spoiler_text`, `sensitive`
 (true or false) and `language`. Unknown fields and unsupported audiences
 return 422. With `read` or `read:statuses`, publication and retry return
@@ -116,7 +116,7 @@ in name order to bound the number of repeated URLs.
 ### Editing local text and reading history
 
 `PUT /api/v1/statuses/{id}` accepts only `status` as JSON or URL-encoded
-form data up to 16 KiB. Supply a user token for the author account with
+form data up to 96 KiB. Supply a user token for the author account with
 `write` or `write:statuses`. Check `edit_public` or `edit_unlisted` for
 those audiences. For private and direct posts use the same permissions
 as publication. Another account receives 404. Preserve all other content
@@ -358,14 +358,14 @@ and a poll. Allow one poll per post and one ballot per voting account per
 poll. Validate the selected choices against the mode and expiry. Changing
 options or single/multiple choice mode [resets votes](https://docs.joinmastodon.org/methods/statuses/#edit).
 
-Instance discovery reports a 500-character limit for local status text
+Instance discovery reports a 5,000-character limit for local status text
 on creation and edit. Count Unicode scalar values, including whitespace
 and combining marks. A whitespace-delimited token starting with lowercase
 `http://`, `https://` or `xmpp:` counts as at most 23 scalars, including
 any trailing punctuation. Mentions count in full. A warning has its own
 500-scalar limit without link discounts. Poll choices also count scalars
-literally. The 16 KiB request cap applies separately to the entire encoded
-body, even when a long URL fits the character budget.
+literally. The source text must also fit in 20,000 UTF-8 bytes, even with
+link discounts. The 96 KiB request cap applies to the whole encoded body.
 
 With upload storage, send up to four distinct string IDs in JSON `media_ids`
 with nonempty status text. Creation also accepts repeated `media_ids[]`
