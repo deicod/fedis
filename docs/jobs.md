@@ -36,7 +36,16 @@ to `incoming_response`. The worker checks follow decisions against the
 original request and current generation. Quote responses and Note deletions
 use their own authorship checks. A rejected or duplicate activity completes
 without applying changes. Receipt removal and job completion commit together.
-Other activities retain their previous routing.
+Migration 0122 routes pending and new follows, reactions, Undo, Questions,
+votes and Note or Question Updates to `incoming_activity`. Unrecognized
+objects stay in `inbox`. With federation configured, the ordinary worker
+handles both `incoming_activity` and `incoming_note` with `inbox_step`.
+This function locks the lease and commits receipt removal and effects
+with job completion. A lost lease rolls the transaction back. A network
+step releases the database connection, then rechecks the lease before
+applying results. Missing Creates, concurrent edits and failed origin
+reads retry after 2, 4, 8, 16, 32 and 64 seconds. After that budget,
+a still unresolved receipt is discarded without changing the post.
 
 In M4, `fedis.post_events` records one ID per post and version, without
 copying content. After writing the post, call `posts::store::record_event`

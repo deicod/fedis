@@ -1,3 +1,4 @@
+mod inbox;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod media;
 use sqlx::{Connection, PgPool, Postgres, Transaction};
@@ -182,7 +183,10 @@ pub(crate) async fn run_federation_worker(
             domain.clone(),
             shutdown.clone(),
             SLOTS - 2,
-            Some(transport.policy.clone()),
+            Some(std::sync::Arc::new(inbox::Federation {
+                transport: transport.for_instance(&pool),
+                key: key.clone()
+            })),
             |_| async {}
         ),
         deliveries(),
@@ -231,7 +235,7 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
     domain: String,
     mut shutdown: watch::Receiver<bool>,
     slots: usize,
-    policy: Option<std::sync::Arc<std::sync::RwLock<crate::domain_policy::Policy>>>,
+    federation: Option<std::sync::Arc<inbox::Federation>>,
     handle: impl Fn(i64) -> F,
 ) -> Result<(), &'static str> {
     let push = crate::push::delivery::Sender::configured()?.map(std::sync::Arc::new);
@@ -269,7 +273,8 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
     if push.is_some() {
         queues.push("push");
     }
-    if policy.is_some() {
+    if federation.is_some() {
+        queues.push("incoming_activity");
         queues.push("incoming_flag");
     }
     let mut active = JoinSet::new();
@@ -331,8 +336,16 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
                     let store = media_store.clone();
                     let sender = push.clone();
                     let mail = mail.clone();
-                    let policy = policy.clone();
+                    let federation = federation.clone();
                     active.spawn(async move {
+                        if matches!(kind, "incoming_activity" | "incoming_note")
+                            && let Some(worker) = &federation
+                        {
+                            if worker.process(&pool, &domain, &job).await.is_err() {
+                                eprintln!("incoming activity failed");
+                            }
+                            return;
+                        }
                         if kind == "mail"
                             && let Some(sender) = mail
                         {
@@ -368,9 +381,9 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
                         if job
                             .finish(&pool, &domain, async |tx| {
                                 if kind == "incoming_flag"
-                                    && let Some(policy) = policy
+                                    && let Some(worker) = federation
                                 {
-                                    apply_flag(&job, tx, &policy).await?;
+                                    apply_flag(&job, tx, &worker.transport.policy).await?;
                                     return Ok(None);
                                 }
                                 process_batch(kind, &job, tx).await

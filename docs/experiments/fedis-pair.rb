@@ -126,7 +126,7 @@ def completed(activity)
   if FEDIS_READER
     scalar(<<~SQL, activity).to_i
       SELECT count(*) FROM public.pair_receipts r WHERE digest=sha256(convert_to($1,'UTF8'))
-      AND NOT EXISTS (SELECT FROM fedis.jobs WHERE kind IN ('inbox','incoming_note','incoming_response') AND work_id=r.id)
+      AND NOT EXISTS (SELECT FROM fedis.jobs WHERE kind IN ('inbox','incoming_note','incoming_response','incoming_activity') AND work_id=r.id)
     SQL
   else
     File.readlines('/tmp/completed', chomp: true).count(Digest::SHA256.hexdigest(activity))
@@ -174,7 +174,7 @@ if ORDINARY
     state = DB.exec_params(<<~SQL, [uri]).values.sole
       SELECT j.run_at <= now(), j.generation, j.lease_until IS NULL,
              EXISTS (SELECT FROM fedis.posts WHERE object_uri=$1)
-      FROM fedis.inbox i LEFT JOIN fedis.jobs j ON j.kind IN ('inbox','incoming_note','incoming_response') AND j.work_id=i.id
+      FROM fedis.inbox i LEFT JOIN fedis.jobs j ON j.kind IN ('inbox','incoming_note','incoming_response','incoming_activity') AND j.work_id=i.id
       WHERE convert_from(i.body,'UTF8')::jsonb->>'type'='Create'
         AND convert_from(i.body,'UTF8')::jsonb#>>'{object,id}'=$1
     SQL

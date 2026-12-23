@@ -29,66 +29,6 @@ fn transport(peer: &'static str) -> Transport {
     transport
 }
 
-// Exercise the existing handlers with one inbox lease at a time. The
-// fixture can inspect receipt types through its disposable admin connection.
-async fn consume(
-    pool: PgPool,
-    domain: String,
-    mut admin: sqlx::PgConnection,
-    peer: &'static str,
-    signer: Signer,
-) -> Result<(), sqlx::Error> {
-    // The ordinary reader relies on production dispatch even for approval.
-    if env::var("FEDIS_PAIR_ORDINARY").as_deref() == Ok("1") {
-        std::future::pending::<()>().await;
-    }
-    loop {
-        let Some(job) = jobs::claim(&pool, &domain, "inbox", 1).await?.pop() else {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            continue;
-        };
-        let kind: String = sqlx::query_scalar(
-            "SELECT convert_from(body,'UTF8')::jsonb->>'type' FROM fedis.inbox WHERE id=$1",
-        )
-        .bind(job.work_id)
-        .fetch_one(&mut admin)
-        .await?;
-        // Tally Updates can lack a new edit timestamp. Reconcile against
-        // the signed origin outside the lease completion transaction.
-        if kind == "Update" {
-            assert_eq!(
-                discovery::reconcile_update(&pool, &transport(peer), &signer, job.work_id)
-                    .await
-                    .unwrap(),
-                discovery::Update::Applied
-            );
-            assert!(job.finish(&pool, &domain, async |_| Ok(None)).await?);
-            continue;
-        }
-        let query = match kind.as_str() {
-            "Follow" => "SELECT fedis.record_follow($1)",
-            "Create" if domain == "author.test" => "SELECT fedis.record_vote($1)",
-            "Create" => "SELECT fedis.import_note($1) IS NOT NULL",
-            "Like" | "Announce" | "Undo" => "SELECT fedis.record_reaction($1)",
-            _ => panic!("unexpected inbox activity"),
-        };
-        assert!(
-            job.finish(&pool, &domain, async |tx| {
-                assert!(
-                    sqlx::query_scalar::<_, bool>(query)
-                        .bind(job.work_id)
-                        .fetch_one(&mut **tx)
-                        .await?,
-                    "could not apply {kind}"
-                );
-                Ok(None)
-            })
-            .await?
-        );
-        println!("Completed {kind}");
-    }
-}
-
 async fn seed(admin: &mut sqlx::PgConnection, domain: &str, name: &str) -> Result<(), sqlx::Error> {
     let app = database::applications::create(
         &mut *admin,
@@ -233,18 +173,9 @@ async fn mixed_peer() -> Result<(), sqlx::Error> {
         std::future::pending::<()>().await;
     }
     std::fs::write("/tmp/worker.pid", std::process::id().to_string()).unwrap();
-    let signer = Signer::load(
-        &mut *pool.acquire().await?,
-        &format!("https://{domain}/users/{name}"),
-        &key,
-    )
-    .await
-    .unwrap()
-    .unwrap();
     let (_stop, shutdown) = watch::channel(false);
-    tokio::select! {
-        result = jobs::run_federation_worker(pool.clone(),domain.into(),shutdown,transport(peer),key) => result.unwrap(),
-        result = consume(pool,domain.into(),admin,peer,signer) => result?,
-    }
+    jobs::run_federation_worker(pool, domain.into(), shutdown, transport(peer), key)
+        .await
+        .unwrap();
     panic!("worker stopped")
 }

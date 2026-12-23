@@ -189,10 +189,16 @@ failure or when 4,096 envelopes are pending. Migration 0095 routes
 `incoming_flag` queue. [Migration 0102](../migrations/0102_incoming_notes.sql)
 routes new and pending Creates with an embedded Note and string `content`
 to `incoming_note`. This lets the ordinary worker claim them by due time
-even behind a backlog of other activities. Votes without content,
-Questions and other general `inbox` jobs stay available for their handlers.
+even behind a backlog of other activities. Migration 0122 adds
+[production dispatch](jobs.md) for follows, reactions, Undo, Questions,
+ballots and post Updates. Only direct deliveries with matching authors
+proceed. For a first contact, independently verify the signed sender's
+actor document and WebFinger binding before importing an account.
+Reconcile ambiguous Updates using a signed read from the stored object
+URI. Protected posts require an eligible local reader from stored grants
+or active follows. An unverified forward cannot trigger that fetch.
 
-Inside `Lease::finish`, `fedis.apply_incoming_note` calls `fedis.import_note`
+Without a signing key, `fedis.apply_incoming_note` calls `fedis.import_note`
 and removes the raw envelope, including on a terminal rejection. A lost
 lease or SQL error rolls back both effects and leaves the job for retry.
 Authorship, replay handling and recipient authorization remain separate
