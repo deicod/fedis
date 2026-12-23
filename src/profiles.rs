@@ -24,7 +24,7 @@ const BUSY: Status = Status::SERVICE_UNAVAILABLE;
 const MISSING: Status = Status::NOT_FOUND;
 const CACHE: [(header::HeaderName, &str); 1] = [(header::CACHE_CONTROL, "no-store")];
 
-async fn connection(
+pub(crate) async fn connection(
     instance: &Instance,
 ) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>, Status> {
     let mut conn = instance.pool.acquire().await.map_err(|_| BUSY)?;
@@ -232,6 +232,12 @@ pub(crate) async fn refresh(instance: &Instance, service: &Service, account: &Va
         let id = status_id(account["id"].as_str()?)?;
         let handle = account["acct"].as_str()?;
         let (name, host) = discovery::account(handle, &instance.domain).ok()?;
+        // Concurrent profile and image reads should see the completed
+        // refresh. Bound local coordination even for many distinct actors.
+        // The database lease still limits lookups across server processes.
+        static READS: [tokio::sync::Mutex<()>; 257] =
+            [const { tokio::sync::Mutex::const_new(()) }; 257];
+        let _guard = READS[id as usize % READS.len()].lock().await;
         let actor = claim(instance, id, None).await?;
         if actor.domain() != Some(host) || account["uri"] != actor.as_str() {
             return None;
@@ -317,7 +323,7 @@ pub(super) async fn image(
     Path((raw, kind)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    use crate::{domain_policy::Operation, media::images, outbound};
+    use crate::domain_policy::Operation;
     let missing = || error(MISSING);
     let id = status_id(&raw).ok_or_else(missing)?;
     if !matches!(kind.as_str(), "avatar" | "header") {
@@ -325,18 +331,25 @@ pub(super) async fn image(
     }
     let service = service.ok_or_else(missing)?;
     let token = reader(&instance, headers).await?;
-    let source = || async {
-        card(
+    let source = async |allow_refresh: bool| {
+        let account = card(
             &instance,
             id,
             token.as_ref().map(|d| d.as_slice()),
             "read:accounts",
         )
         .await?;
-        let (_, uri, _, body) = details(&instance, &[id], false)
-            .await?
-            .pop()
-            .ok_or(MISSING)?;
+        let mut rows = details(&instance, &[id], false).await?;
+        // Never fetch a stale image source. Revalidate the public card on
+        // demand, subject to the same per-account lease as a profile read.
+        if rows.is_empty()
+            && allow_refresh
+            && account["acct"].as_str().is_some_and(|s| s.contains('@'))
+        {
+            refresh(&instance, &service, &account).await;
+            rows = details(&instance, &[id], false).await?;
+        }
+        let (_, uri, _, body) = rows.pop().ok_or(MISSING)?;
         let data: Value = serde_json::from_str(&body).map_err(|_| MISSING)?;
         let actor = discovery::endpoint(&uri).map_err(|_| MISSING)?;
         let src = discovery::endpoint(data[&kind].as_str().ok_or(MISSING)?).map_err(|_| MISSING)?;
@@ -347,10 +360,24 @@ pub(super) async fn image(
             .map_err(|_| MISSING)?;
         Ok::<_, Status>((actor, src))
     };
-    let (actor, src) = source().await.map_err(error)?;
+    let (actor, src) = source(true).await.map_err(error)?;
+    let response = proxy_image(&service, &actor, &src).await?;
+    if source(false).await.map_err(error)? != (actor, src) {
+        return Err(missing());
+    }
+    Ok(response)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) async fn proxy_image(
+    service: &Service,
+    actor: &Url,
+    src: &Url,
+) -> Result<Response, Response> {
+    use crate::{media::images, outbound};
     let download = async {
         loop {
-            match service.transport.profile_image(&actor, &src).await {
+            match service.transport.profile_image(actor, src).await {
                 Ok(response) if response.status() == 200 => return Ok(response.into_body()),
                 // Avatar and header requests often share one CDN connection slot.
                 Err(outbound::Error::Busy) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -370,10 +397,7 @@ pub(super) async fn image(
     let executable = std::env::current_exe().map_err(|_| error(BUSY))?;
     let output = images::normalize(&executable, &bytes)
         .await
-        .map_err(|_| missing())?;
-    if source().await.map_err(error)? != (actor, src) {
-        return Err(missing());
-    }
+        .map_err(|_| error(MISSING))?;
     Ok((
         [
             (header::CONTENT_TYPE, "image/png"),
@@ -391,4 +415,4 @@ pub(super) async fn image() -> Response {
 }
 
 mod history;
-pub(super) use history::recent;
+pub(super) use history::{public, recent};

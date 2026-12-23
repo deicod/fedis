@@ -9,7 +9,7 @@ use url::Url;
 
 const PUBLIC: &str = "https://www.w3.org/ns/activitystreams#Public";
 
-fn public(item: &Value) -> bool {
+pub(crate) fn public(item: &Value) -> bool {
     (item["to"] == PUBLIC
         || item["to"]
             .as_array()

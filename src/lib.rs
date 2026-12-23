@@ -471,23 +471,36 @@ async fn serve_configured(
         )
         .route(
             "/api/v1/timelines/list/{id}",
-            get(statuses::personal).head(reject),
+            get(statuses::personal)
+                .head(reject)
+                .layer(axum::Extension(_verifier.clone())),
         )
         .route(
             "/api/v1/timelines/home",
-            get(statuses::personal).head(reject),
+            get(statuses::personal)
+                .head(reject)
+                .layer(axum::Extension(_verifier.clone())),
         )
         .route(
             "/api/v1/statuses/{id}",
             get(statuses::show)
+                .layer(axum::Extension(_verifier.clone()))
                 .put(statuses::edit)
                 .delete(statuses::delete)
                 .head(reject)
                 .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
+            "/api/v1/statuses/{id}/preview",
+            get(statuses::remote::preview)
+                .head(reject)
+                .layer(axum::Extension(_verifier.clone())),
+        )
+        .route(
             "/api/v1/statuses/{id}/context",
-            get(statuses::context).head(reject),
+            get(statuses::context)
+                .head(reject)
+                .layer(axum::Extension(_verifier.clone())),
         )
         .route(
             "/api/v1/statuses/{id}/history",

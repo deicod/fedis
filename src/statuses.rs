@@ -4,6 +4,7 @@ pub(super) mod domains;
 pub(super) mod interactions;
 pub(super) mod lists;
 pub(super) mod polls;
+pub(crate) mod remote;
 pub(super) mod reports;
 use crate::{
     Instance,
@@ -528,19 +529,21 @@ enum Read {
 }
 
 pub(super) async fn context(
+    axum::Extension(service): axum::Extension<Option<std::sync::Arc<crate::incoming::Service>>>,
     State(instance): State<Instance>,
     axum::extract::Path(raw): axum::extract::Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    read(instance, raw, headers, Read::Context).await
+    read(instance, raw, headers, Read::Context, service.as_deref()).await
 }
 
 pub(super) async fn show(
+    axum::Extension(service): axum::Extension<Option<std::sync::Arc<crate::incoming::Service>>>,
     State(instance): State<Instance>,
     axum::extract::Path(raw): axum::extract::Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    read(instance, raw, headers, Read::Status).await
+    read(instance, raw, headers, Read::Status, service.as_deref()).await
 }
 
 pub(super) async fn history(
@@ -551,7 +554,7 @@ pub(super) async fn history(
 ) -> Result<Response, Response> {
     let filter = StatusFilter::parse(query.as_deref().unwrap_or_default(), false)
         .ok_or_else(|| error(StatusCode::BAD_REQUEST))?;
-    read(instance, raw, headers, Read::History(filter.quotes)).await
+    read(instance, raw, headers, Read::History(filter.quotes), None).await
 }
 
 async fn read(
@@ -559,6 +562,7 @@ async fn read(
     raw: String,
     headers: HeaderMap,
     mode: Read,
+    service: Option<&crate::incoming::Service>,
 ) -> Result<Response, Response> {
     let digest = if headers.contains_key(header::AUTHORIZATION) {
         Some(
@@ -572,8 +576,29 @@ async fn read(
     let cache = [(header::CACHE_CONTROL, "no-store")];
     let missing = || error(StatusCode::NOT_FOUND);
     let id = status_id(&raw).ok_or_else(missing)?;
+    if matches!(mode, Read::Context)
+        && let (Some(service), Some(token)) = (service, digest.as_ref())
+    {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(6),
+            remote::replies(&instance, service, id, token),
+        )
+        .await;
+    }
+    let single = matches!(mode, Read::Status);
     match tokio::time::timeout(Duration::from_secs(3), lookup(&instance, id, digest, mode)).await {
-        Ok(Ok(Some(status))) => Ok((cache, Json(status)).into_response()),
+        Ok(Ok(Some(mut status))) => {
+            if single && let Some(service) = service {
+                remote::enrich(
+                    service,
+                    &instance.domain,
+                    std::slice::from_mut(&mut status),
+                    digest.is_some(),
+                )
+                .await;
+            }
+            Ok((cache, Json(status)).into_response())
+        }
         Ok(Ok(None)) => Err(missing()),
         _ => Err(error(StatusCode::SERVICE_UNAVAILABLE)),
     }
@@ -1133,6 +1158,7 @@ async fn feed(
 }
 
 pub(super) async fn personal(
+    axum::Extension(service): axum::Extension<Option<std::sync::Arc<crate::incoming::Service>>>,
     path: Option<axum::extract::Path<String>>,
     State(instance): State<Instance>,
     axum::extract::RawQuery(query): axum::extract::RawQuery,
@@ -1212,9 +1238,12 @@ pub(super) async fn personal(
             .map_err(|_| unavailable())?;
         Ok::<_, Response>((page, partial))
     };
-    let (page, partial) = tokio::time::timeout(Duration::from_secs(3), load)
+    let (mut page, partial) = tokio::time::timeout(Duration::from_secs(3), load)
         .await
         .map_err(|_| unavailable())??;
+    if let Some(service) = service {
+        remote::enrich(&service, &instance.domain, &mut page.items, true).await;
+    }
     let path = list.map_or_else(|| "home".to_owned(), |id| format!("list/{id}"));
     let mut endpoint = url::Url::parse(&format!(
         "https://{}/api/v1/timelines/{path}",
