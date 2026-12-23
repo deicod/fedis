@@ -79,6 +79,36 @@ fn valid_status(text: &str) -> bool {
     length <= MAX_CHARACTERS
 }
 
+// A present policy must be a string. Null must not select a default.
+fn present_policy<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
+}
+
+fn quote_policy(
+    native: Option<&str>,
+    approval: Option<&str>,
+    audience: Audience,
+) -> Option<String> {
+    if let (Some(left), Some(right)) = (native, approval)
+        && left != right
+    {
+        return None;
+    }
+    let policy = match (approval, native) {
+        (None, None | Some("manual")) => "manual",
+        (None, Some("public")) => "public",
+        (None, Some("nobody")) | (Some("nobody"), _) => "nobody",
+        // Elk sends public even for followers-only drafts. Mastodon
+        // disables quoting on non-distributable posts.
+        (Some("public"), _) if matches!(audience, Audience::Public | Audience::Unlisted) => {
+            "public"
+        }
+        (Some("public"), _) => "nobody",
+        _ => return None,
+    };
+    Some(policy.to_owned())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
@@ -87,7 +117,10 @@ struct Input {
     media_attributes: Vec<Attribute>,
     poll: Option<polls::Spec>,
     quoted_status_id: Option<String>,
+    #[serde(default, deserialize_with = "present_policy")]
     quote_policy: Option<String>,
+    #[serde(default, deserialize_with = "present_policy")]
+    quote_approval_policy: Option<String>,
     in_reply_to_id: Option<String>,
     status: String,
     visibility: String,
@@ -178,10 +211,14 @@ fn parse(limit: ComposerLimits, media: &str, body: &[u8]) -> Option<Publication>
                 "media_ids[]" => files.push(v.into_owned()),
                 "recipient_ids[]" => ids.push(v.into_owned()),
                 "sensitive" => fields["sensitive"] = Value::Bool(v.parse().ok()?),
-                "quote_policy" | "quoted_status_id" | "in_reply_to_id" | "status"
-                | "visibility" | "language" | "spoiler_text" => {
-                    fields[k.as_ref()] = Value::String(v.into_owned())
-                }
+                "quote_policy"
+                | "quote_approval_policy"
+                | "quoted_status_id"
+                | "in_reply_to_id"
+                | "status"
+                | "visibility"
+                | "language"
+                | "spoiler_text" => fields[k.as_ref()] = Value::String(v.into_owned()),
                 _ => return None,
             }
         }
@@ -237,7 +274,11 @@ fn parse(limit: ComposerLimits, media: &str, body: &[u8]) -> Option<Publication>
             Some(raw) => Some(status_id(&raw)?),
             None => None,
         },
-        policy: input.quote_policy.unwrap_or_else(|| "manual".to_owned()),
+        policy: quote_policy(
+            input.quote_policy.as_deref(),
+            input.quote_approval_policy.as_deref(),
+            audience,
+        )?,
         parent: match input.in_reply_to_id {
             Some(raw) => Some(status_id(&raw)?),
             None => None,
@@ -1145,6 +1186,63 @@ mod tests {
                     ComposerLimits::new(false),
                     "application/json",
                     input.as_bytes()
+                )
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn draft_quote_policies() {
+        let form = |fields: &str| {
+            parse(
+                ComposerLimits::new(false),
+                "application/x-www-form-urlencoded",
+                format!("status=x&{fields}").as_bytes(),
+            )
+            .map(|p| p.policy)
+        };
+        for (fields, expected) in [
+            ("visibility=private", "manual"),
+            ("visibility=private&quote_policy=public", "public"),
+            ("visibility=private&quote_approval_policy=public", "nobody"),
+            (
+                "visibility=direct&recipient_ids[]=2&quote_approval_policy=public",
+                "nobody",
+            ),
+            (
+                "visibility=public&quote_approval_policy=nobody&quote_policy=nobody",
+                "nobody",
+            ),
+            ("visibility=unlisted&quote_approval_policy=public", "public"),
+        ] {
+            assert_eq!(form(fields).as_deref(), Some(expected));
+        }
+        for fields in [
+            "quote_approval_policy=followers",
+            "quote_approval_policy=manual",
+            "quote_approval_policy=public&quote_policy=nobody",
+            "quote_policy=public&quote_approval_policy=nobody",
+            "quote_approval_policy=public&quote_approval_policy=public",
+            "quote_approval_policy=nobody&scheduled_at=later",
+        ] {
+            assert!(form(&format!("visibility=public&{fields}")).is_none());
+        }
+        for value in [
+            "null",
+            "false",
+            r#"{"public":null}"#,
+            r#""followers""#,
+            r#""unknown""#,
+        ] {
+            let body = format!(
+                r#"{{"status":"x","visibility":"public","quote_approval_policy":{value}}}"#
+            );
+            assert!(
+                parse(
+                    ComposerLimits::new(false),
+                    "application/json",
+                    body.as_bytes()
                 )
                 .is_none()
             );

@@ -1,10 +1,11 @@
-"""M10-05. Run with uv run --with playwright tests/elk.py IMAGE ELK_CHECKOUT."""
+"""M10-05 and M10-06. Run with uv run --with playwright tests/elk.py IMAGE ELK_CHECKOUT."""
 
 import hashlib
 import http.client
 import json
 import os
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -255,11 +256,134 @@ def authorize(page, cache, sql, proxy):
     )
     page.wait_for_url(ELK + "/home")
     check_home(page, pages, account["id"])
+    publish(page, sql)
     assert proxy.registrations == [200]
     assert len(logins) == len(requests) == 3
     assert all(secret.encode() not in body for _, body in logins)
     assert all(secret not in data for data in requests)
     sql(f"SET ROLE fedis_operator; SELECT fedis.withdraw_client('{client}')")
+
+
+def reader(sql, name):
+    token = secrets.token_hex(32)
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    sql(f"""SELECT fedis.provision_owner('{name}@one.test','{name}',sha256('{name}'));
+        UPDATE fedis.users SET state='active',handoff_digest=NULL,handoff_expires_at=NULL
+        WHERE id IN (SELECT user_id FROM fedis.account_memberships m
+            JOIN fedis.accounts a ON a.id=m.account_id WHERE a.username='{name}');
+        INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,
+            application_id,grant_generation,callback,scopes)
+        SELECT decode('{digest}','hex'),sha256('{name}'),m.id,app.id,
+            app.grant_generation,app.callbacks[1],ARRAY['read','write']
+        FROM fedis.account_memberships m JOIN fedis.accounts a ON a.id=m.account_id
+        CROSS JOIN fedis.oauth_applications app WHERE a.username='{name}'""")
+    return "Bearer " + token
+
+
+def publish(page, sql):
+    print("Publishing from Elk", flush=True)
+    follower = reader(sql, "bob")
+    unrelated = reader(sql, "carol")
+    sql("""INSERT INTO fedis.local_follows(follower,followed,active)
+        SELECT b.id,a.id,true FROM fedis.accounts a CROSS JOIN fedis.accounts b
+        WHERE a.username='alex' AND b.username='bob'""")
+    page.reload()
+    expect(page.get_by_text("FixturePost45", exact=True)).to_be_visible()
+    page.locator('[contenteditable="true"]').first.fill("FixtureDraft")
+    page.get_by_label("Change content visibility").first.click()
+    page.get_by_text("Followers only", exact=True).click()
+    url = FEDIS + "/api/v1/statuses"
+    with page.expect_response(
+        lambda r: r.url == url and r.request.method == "POST"
+    ) as created:
+        page.locator(".publish-button").first.click()
+    response = created.value
+    request = response.request
+    assert request.header_value("content-type") == "application/json"
+    assert not request.header_value("idempotency-key")
+    draft = request.post_data_json
+    assert draft == {
+        "status": "FixtureDraft",
+        "quote_approval_policy": "public",
+        "visibility": "private",
+        "sensitive": False,
+        "spoiler_text": "",
+        "language": "en",
+        "media_ids": [],
+    }
+    assert response.status == 200
+    post = response.json()
+    assert post["visibility"] == "private" and post["content"] == "<p>FixtureDraft</p>"
+    author = request.header_value("authorization")
+    with page.expect_response(
+        lambda r: r.url.startswith(HOME + "?") and r.request.method == "GET"
+    ) as home:
+        page.reload()
+    assert any(item["id"] == post["id"] for item in home.value.json())
+    expect(page.get_by_text("FixtureDraft", exact=True)).to_be_visible()
+
+    def api(auth, status, *, body=None, key=None, path=""):
+        headers = {"Authorization": auth}
+        if key:
+            headers["Idempotency-Key"] = key
+        if body:
+            headers["Content-Type"] = "application/json"
+        code, result = page.evaluate(
+            """async ([url, headers, body]) => {
+                const response = await fetch(url, {headers, redirect:"error",
+                    method: body ? "POST" : "GET",
+                    body: body ? JSON.stringify(body) : undefined});
+                return [response.status, await response.json()];
+            }""",
+            [url + path, headers, body],
+        )
+        assert code == status
+        return result
+
+    path = "/" + post["id"]
+    assert api(follower, 200, path=path)["content"] == post["content"]
+    assert api(unrelated, 200, path="/65581")["content"] == "<p>FixturePost45</p>"
+    api(unrelated, 404, path=path)
+    api(
+        follower,
+        422,
+        body={
+            "status": "Quote",
+            "visibility": "public",
+            "quoted_status_id": post["id"],
+        },
+    )
+    for fields in [{"quote_policy": "nobody"}, {"quote_approval_policy": "followers"}]:
+        api(author, 422, body=draft | fields)
+    closed = api(
+        author,
+        200,
+        body=draft
+        | {
+            "status": "ClosedDraft",
+            "visibility": "public",
+            "quote_approval_policy": "nobody",
+        },
+    )
+    api(
+        follower,
+        422,
+        body={
+            "status": "Quote",
+            "visibility": "public",
+            "quoted_status_id": closed["id"],
+        },
+    )
+    # Elk omits the key. Exercise keyed retries with a distinct text.
+    keyed = draft | {"status": "KeyedDraft"}
+    first = api(author, 200, body=keyed, key="retry")
+    assert api(author, 200, body=keyed, key="retry")["id"] == first["id"]
+    assert (
+        sql("""SELECT string_agg(source_text,',' ORDER BY source_text)
+        FROM fedis.posts WHERE source_text IN ('FixtureDraft','KeyedDraft','Quote')""")
+        == "FixtureDraft,KeyedDraft"
+    )
+    print("Verified private draft, quote restrictions and keyed replay")
 
 
 def check_home(page, pages, account):
