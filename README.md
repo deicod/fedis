@@ -63,8 +63,11 @@ npm --prefix web run build
 
 `check` covers types, Svelte diagnostics, lint rules and formatting. `build`
 writes to `web/dist` and fails above the [size budget](docs/web-client.md#budgets).
-`npm --prefix web run dev` starts Vite with live reload. The binary does not
-serve the client [yet](docs/tasks/m11.md#m11-02).
+`npm --prefix web run dev` starts Vite with live reload.
+
+The next `cargo build` embeds `web/dist` in the binary, which then serves
+the client at [its addresses](docs/web-client.md#addresses). Without
+`web/dist` they return 404.
 
 ## Tagged releases
 
@@ -99,7 +102,8 @@ tar -xzf fedis-v0.1.0-linux-amd64.tar.gz
 
 ## Container image
 
-The Linux AMD64 image includes the migrations and runs as UID and GID 65532.
+The Linux AMD64 image includes the migrations and the [web client](#web-client)
+and runs as UID and GID 65532. The build needs no Node on the host.
 
 Build and test locally with Docker on Linux AMD64. The test starts its
 own disposable PostgreSQL 19 database.

@@ -1,6 +1,10 @@
 **
 !Cargo.toml
 !Cargo.lock
+!build.rs
 !src/**
 !migrations/*.sql
 !docs/experiments/observe.sql
+!web/**
+web/dist
+web/node_modules
