@@ -81,6 +81,10 @@ DECLARE
     person bigint;
     issued timestamptz;
 BEGIN
+    -- use_session only shares the user row. Take it exclusively beforehand, so
+    -- parallel sign-ins of one person count each other's grants.
+    PERFORM 1 FROM fedis.users u JOIN fedis.browser_sessions s ON s.user_id = u.id
+        WHERE s.digest = browser FOR NO KEY UPDATE OF u;
     SELECT owner_id INTO person FROM fedis.use_session(browser);
     IF person IS NULL THEN RETURN false; END IF;
     issued := clock_timestamp();

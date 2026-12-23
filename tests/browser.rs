@@ -854,3 +854,39 @@ async fn revocation_races() {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
+async fn parallel_sign_ins_respect_the_limit() {
+    let mut f = fixture().await;
+    f.run(
+        "INSERT INTO fedis.browser_sessions(digest,user_id,method,authenticated_at,idle_until,ends_at)
+            SELECT sha256(name::bytea),id,'passkey',now(),now()+interval '1 minute',now()+interval '1 minute'
+            FROM fedis.users, (VALUES ('one'),('two')) s(name) WHERE email='alex@one.test';
+         INSERT INTO fedis.browser_grants(digest,user_id,idle_until,ends_at)
+            SELECT sha256(i::text::bytea),id,now()+i*interval '1 hour',now()+interval '1 day'
+            FROM fedis.users, generate_series(1,31) i WHERE email='alex@one.test'",
+    )
+    .await;
+    const REMEMBER: &str = "SELECT fedis.remember_browser(sha256($1),NULL,sha256($1))";
+    let mut first = f.runtime().await;
+    let mut second = f.runtime().await;
+    let mut tx = first.begin().await.unwrap();
+    let remember =
+        |name: &'static str| sqlx::query_scalar::<_, bool>(REMEMBER).bind(name.as_bytes());
+    assert!(remember("one").fetch_one(&mut *tx).await.unwrap());
+    let mut waiting = Box::pin(remember("two").fetch_one(&mut second));
+    let early = tokio::time::timeout(Duration::from_millis(100), &mut waiting).await;
+    tx.commit().await.unwrap();
+    assert!(match early {
+        Ok(result) => result.unwrap(),
+        Err(_) => waiting.await.unwrap(),
+    });
+    assert!(
+        f.check(
+            "SELECT count(*)=32 AND count(*) FILTER (WHERE digest IN (sha256('one'),sha256('two')))=2
+             FROM fedis.browser_grants",
+        )
+        .await
+    );
+}
