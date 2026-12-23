@@ -1,0 +1,26 @@
+import type { Language } from "../shell/preferences.svelte.ts";
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+/** Relative within one day in both directions, then a date */
+export function when(time: string, now: number, language: Language): string {
+  const date = new Date(time);
+  const distance = date.getTime() - now;
+  const size = Math.abs(distance);
+  if (size >= DAY) {
+    return new Intl.DateTimeFormat(language, {
+      day: "numeric",
+      month: "short",
+      ...(date.getFullYear() !== new Date(now).getFullYear() && {
+        year: "numeric",
+      }),
+    }).format(date);
+  }
+  const format = new Intl.RelativeTimeFormat(language, { numeric: "auto" });
+  if (size < MINUTE) return format.format(0, "second");
+  return size < HOUR
+    ? format.format(Math.trunc(distance / MINUTE), "minute")
+    : format.format(Math.trunc(distance / HOUR), "hour");
+}

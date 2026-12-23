@@ -19,6 +19,12 @@ interface Kept<T> extends Dated<T> {
   copy?: Dated<T> | undefined;
 }
 
+/** The ID of a person or of a post with its author */
+interface Known {
+  account: string;
+  post?: string;
+}
+
 /**
  * Holds each entity of one acting profile once by ID. Lists hold IDs and read
  * the entity here. `asOf` keeps a slow answer from undoing a later change.
@@ -28,6 +34,7 @@ export class Store {
   #accounts = new SvelteMap<string, Kept<Account>>();
   #relationships = new SvelteMap<string, Dated<Relationship>>();
   #removed = new Map<string, number>();
+  #addresses = new Map<string, Known>();
 
   post(id: string): Post | undefined {
     return this.#posts.get(id)?.value;
@@ -41,6 +48,11 @@ export class Store {
     return this.#relationships.get(id)?.value;
   }
 
+  /** Whom or what an address elsewhere names, if this store has seen it */
+  find(address: string): Known | undefined {
+    return this.#addresses.get(address);
+  }
+
   /** Keep a post with its people. False if it was removed in the meantime. */
   keepPost(status: Status, asOf: number, quoted = false): boolean {
     if ((this.#removed.get(status.id) ?? 0) > asOf) return false;
@@ -48,6 +60,8 @@ export class Store {
     if (reblog && !this.keepPost(reblog, asOf)) return false;
     if (quote?.quoted_status) this.keepPost(quote.quoted_status, asOf, true);
     this.keepAccount(account, asOf);
+
+    this.#remember(status, { account: account.id, post: status.id });
 
     const value: Post = {
       ...core,
@@ -98,6 +112,7 @@ export class Store {
     asOf: number,
     whole = !account.acct.includes("@"),
   ): void {
+    this.#remember(account, { account: account.id });
     this.#accounts.set(
       account.id,
       combine(this.#accounts.get(account.id), { value: account, asOf }, whole, {
@@ -123,6 +138,23 @@ export class Store {
     this.#accounts.clear();
     this.#relationships.clear();
     this.#removed.clear();
+    this.#addresses.clear();
+  }
+
+  /**
+   * Fedis has verified the server in `uri`. The author chose `url`, which must
+   * not claim an address of another server.
+   */
+  #remember(
+    { uri, url }: { uri: string; url: string | null },
+    known: Known,
+  ): void {
+    const id = URL.parse(uri);
+    const page = URL.parse(url ?? "");
+    if (id) this.#addresses.set(id.href, known);
+    if (page && page.origin === id?.origin) {
+      this.#addresses.set(page.href, known);
+    }
   }
 }
 

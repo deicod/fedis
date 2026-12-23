@@ -1,5 +1,5 @@
 import { Failure } from "../api/failure.ts";
-import { explain } from "../words/failures.ts";
+import { explain, type Situation } from "../words/failures.ts";
 import { preferences } from "./preferences.svelte.ts";
 
 interface Notice {
@@ -19,9 +19,9 @@ class Notices {
   }
 
   /** Say why a step failed. One that was cancelled needs no words. */
-  fail(error: unknown): void {
+  fail(error: unknown, situation?: Situation): void {
     if (error instanceof Failure) {
-      this.show(explain(error, preferences.language));
+      this.show(explain(error, preferences.language, situation));
     } else if (!(error instanceof DOMException)) {
       throw error;
     }

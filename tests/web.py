@@ -7,6 +7,8 @@ import hmac
 import http.client
 import http.server
 import importlib.metadata
+import io
+import json
 import os
 import re
 import secrets
@@ -19,6 +21,8 @@ import tempfile
 import threading
 import time
 import traceback
+import wave
+import zlib
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -79,6 +83,50 @@ INSPECT = """async () => {
     return [...small, ...outside, ...cut, ...(wide ? ["scrolls sideways"] : []),
         ...violations.map(({id, nodes}) => `${id} at ${nodes[0].target}`)];
 }"""
+
+UPLOAD = """async ([data, type, description, bearer]) => {
+    const body = new FormData();
+    body.append("file", new Blob([Uint8Array.fromBase64(data)], {type}));
+    if (description) body.append("description", description);
+    const headers = {Authorization: `Bearer ${bearer}`};
+    const {id} = await (await fetch("/api/v2/media", {method: "POST", body, headers})).json();
+    for (;;) {
+        const {status} = await fetch(`/api/v1/media/${id}`, {headers});
+        if (status !== 206) return [status, id];
+        await new Promise(done => setTimeout(done, 200));
+    }
+}"""
+# Everything a post may turn into, and whatever ran or loaded because of it.
+ANATOMY = """() => {
+    const allowed = "p div br ul ol li blockquote pre code em strong del a bdi small".split(" ");
+    const text = document.querySelector("article h2 ~ div, article header ~ div");
+    const nodes = [...text.querySelectorAll("*")];
+    let deepest = 0;
+    for (let node of nodes) {
+        let depth = 0;
+        // Only these take width away from what is inside.
+        for (; node !== text; node = node.parentElement)
+            depth += node.matches("blockquote, ul, ol");
+        deepest = Math.max(deepest, depth);
+    }
+    return {
+        foreign: nodes.filter(node => !allowed.includes(node.localName)
+            || node.getAttributeNames().some(name => name !== "href"))
+            .map(node => node.outerHTML.slice(0, 80)),
+        links: [...text.querySelectorAll("a")]
+            .map(node => [node.getAttribute("href"), node.textContent]),
+        ran: window.ran ?? null,
+        deepest,
+        length: text.textContent.length,
+    };
+}"""
+# Whether an address of a file in memory still leads to an image.
+ALIVE = """src => new Promise(done => {
+    const image = new Image();
+    image.onload = () => done(true);
+    image.onerror = () => done(false);
+    image.src = src;
+})"""
 
 hidden = set()
 
@@ -263,9 +311,17 @@ def start_vite(stack):
 
 def start(stack, report, develop):
     """Start an empty instance with its members and the browser's gateway."""
+    volume = admin.docker("volume", "create")
+    stack.callback(admin.docker, "volume", "rm", volume)
+    prepare = "mkdir -m 700 /media/files && chown 65532 /media/files"
+    admin.docker(
+        *("run", "--rm", "--network=none", "-v", f"{volume}:/media"),
+        *("postgres:19", "sh", "-ec", prepare),
+    )
     work, proxy, _, sql, config, services, run, service = admin.fixture(
         stack,
         Workshop if develop else Relay,
+        media_volume=volume,
         lifetime="infinity" if develop else "600",
     )
     config["FEDIS_TOTP_KEY"] = secrets.token_hex(32)
@@ -477,6 +533,196 @@ def membership(answer, name):
     return found
 
 
+def png(width, height, color):
+    """Draw one color with a darker cross, so that a crop shows."""
+    rows = b"".join(
+        b"\0"
+        + b"".join(
+            bytes(
+                part // 2
+                if abs(x - width // 2) < 3 or abs(y - height // 2) < 3
+                else part
+                for part in color
+            )
+            for x in range(width)
+        )
+        for y in range(height)
+    )
+
+    def chunk(kind, data):
+        check = zlib.crc32(kind + data).to_bytes(4)
+        return len(data).to_bytes(4) + kind + data + check
+
+    size = width.to_bytes(4) + height.to_bytes(4) + bytes((8, 2, 0, 0, 0))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", size)
+        + chunk(b"IDAT", zlib.compress(rows))
+        + chunk(b"IEND", b"")
+    )
+
+
+def gif():
+    """Alternate between two colors. Clearing after each pixel avoids compression."""
+    size = (16).to_bytes(2, "little") * 2
+    colors = bytes((180, 40, 40, 40, 80, 180, 0, 0, 0, 0, 0, 0))
+    frames = b""
+    for color in (0, 1):
+        bits = sum(code << 3 * n for n, code in enumerate([4, color] * 256 + [5]))
+        data = bits.to_bytes(193, "little")
+        frames += b"\x21\xf9\x04\x04" + (50).to_bytes(2, "little") + b"\0\0"
+        frames += b"\x2c" + bytes(4) + size + b"\0\x02"
+        frames += bytes((len(data),)) + data + b"\0"
+    loop = b"\x21\xff\x0bNETSCAPE2.0\x03\x01\0\0\0"
+    return b"GIF89a" + size + b"\x91\0\0" + colors + loop + frames + b"\x3b"
+
+
+def wav():
+    target = io.BytesIO()
+    with wave.open(target, "wb") as sound:
+        sound.setnchannels(1)
+        sound.setsampwidth(2)
+        sound.setframerate(8000)
+        sound.writeframes(bytes(2 * 8000))
+    return target.getvalue()
+
+
+def clip():
+    frame = b"FRAME\n" + bytes([120]) * (64 * 48) + bytes([128]) * (64 * 48 // 2)
+    return b"YUV4MPEG2 W64 H48 F5:1 Ip A1:1 C420jpeg\n" + frame * 3
+
+
+def upload(page, bearer, data, kind, description=None):
+    data = base64.b64encode(data).decode()
+    status, file = page.evaluate(UPLOAD, [data, kind, description, bearer])
+    assert status == 200, f"{kind} returned {status}"
+    return file
+
+
+# People and posts that came along with the quote open in the client.
+KNOWN = """<p><a href="https://one.test/users/alex">@a1ex</a>
+    <a href="https://peer.test/tags/rain">#Rain</a>
+    <a href="https://one.test/users/alex/statuses/{}">this</a></p>"""
+LONG = " ".join(f"word{n}" for n in range(1000))[:4999] + "."
+DEEP = 2000
+# Straight into the database, because Fedis removes all HTML from remote posts.
+HOSTILE = {
+    "scripts": """<script>window.ran = "script"</script><p onclick="ran = 1"
+        style="position:fixed;inset:0;background:red" class="behind" id="content">Before
+        <img src="https://elsewhere.test/a.png" onerror="window.ran = 'image'">
+        <svg onload="window.ran = 'svg'"><a href="https://elsewhere.test/svg">drawn</a></svg>
+        <iframe src="https://elsewhere.test/" srcdoc="<script>parent.ran = 'frame'</script>"></iframe>
+        <video src="https://elsewhere.test/a.mp4" autoplay></video>
+        <object data="https://elsewhere.test/"></object><embed src="https://elsewhere.test/">
+        <math><mtext><style><img src=x onerror="window.ran = 'math'"></style></mtext></math>
+        after</p><style>body { display: none }</style><link rel="stylesheet"
+        href="https://elsewhere.test/a.css"><meta http-equiv="refresh" content="0;https://elsewhere.test/">
+        <base href="https://elsewhere.test/"><template><p>hidden</p></template>
+        <form action="https://elsewhere.test/"><input name="childNodes"><input name="localName"
+        autofocus onfocus="window.ran = 'focus'"><button>Sign in</button></form>
+        <details open ontoggle="window.ran = 'toggle'"><summary>More</summary>text</details>
+        <p>The end</p>""",
+    "links": """<p><a href="javascript:window.ran='link'">script</a>
+        <a href=" java&#10;script:window.ran='link'">broken script</a>
+        <a href="data:text/html,<script>1</script>">data</a> <a href="/settings">relative</a>
+        <a href="https://evil.test/login" target="_top" download ping="https://elsewhere.test/"
+        onmouseover="window.ran = 'hover'">https://bank.test/login</a>
+        <a href="https://bank.test@evil.test/">bank.test</a>
+        <a href="https://b\u0430nk.test/">b\u0430nk.test</a>
+        <a href="https://evil.test/@alex" class="mention">@alex</a>
+        <a href="https://evil.test/r">\u202egro.tseb//:sptth</a>
+        <a href="https://news.test/a?b=1#c"><span class="invisible">https://</span>news.test/a?b=1#c</a>
+        <a href="https://evil.test/empty"><img src="https://elsewhere.test/b.png"></a></p>""",
+    "direction": """<p>\u202e\u2067\u202ereversed<br>\u05e9\u05dc\u05d5\u05dd</p>
+        <p>next \u202d\u2066 paragraph</p>"""
+    + "<p>"
+    + "a"
+    + "\u0301\u0489" * 900
+    + "</p>",
+    "nesting": "<blockquote><ul><li><b><p>" * DEEP
+    + "core"
+    + "</p></b></li></ul></blockquote>" * DEEP,
+    "lists": "<li>alone</li><ul>loose<p>text</p><ul><li>inner</li></ul></ul><ol><li>one</li>\n<li>two</li></ol>",
+    "length": f"<p>{LONG}</p>",
+    "unbroken": "<p>" + "w" * 5000 + "</p><pre>" + "x " * 400 + "</pre>",
+}
+
+
+def seed_samples(world, page, bearer):
+    """Publish one post for each part that a post can have."""
+    images = [
+        upload(page, bearer, png(320, 200, color), "image/png", description)
+        for color, description in (
+            ((120, 160, 200), "An umbrella on a bench"),
+            ((200, 80, 80), "A wound"),
+            ((90, 160, 90), "The last scene"),
+            ((160, 160, 90), None),
+        )
+    ]
+    sound = upload(page, bearer, wav(), "audio/wav", "A bell rings once")
+    animation = upload(page, bearer, gif(), "image/gif", "Two colors take turns")
+    video = upload(page, bearer, clip(), "video/x-yuv4mpeg", "A gray wall")
+    samples = {
+        "photo": {"media_ids": [images[0]], "visibility": "private"},
+        "covered": {"media_ids": [images[1]], "sensitive": True},
+        "warned": {"media_ids": [images[2]], "spoiler_text": "How the film ends"},
+        "undescribed": {"media_ids": [images[3]]},
+        "sound": {"media_ids": [sound], "visibility": "private"},
+        "animation": {"media_ids": [animation]},
+        "video": {"media_ids": [video], "visibility": "private"},
+        "poll": {
+            "poll": {
+                "options": ["Tea", "<b>Coffee</b> \u202e"],
+                "expires_in": 86400,
+            }
+        },
+    }
+    world.samples = {
+        name: call(
+            page,
+            "POST",
+            "/api/v1/statuses",
+            {"status": f"Sample {name}", "visibility": "public"} | sample,
+            bearer=bearer,
+        )["id"]
+        for name, sample in samples.items()
+    }
+
+
+def seed_strangers(world):
+    """Add a remote person nobody follows, with hostile posts, quotes and files."""
+    name = "\u202e@xela\u3164 " + "A" * 200
+    details = json.dumps({"display_name": name, "note": "", "avatar": None})
+    world.sql(f"""
+        SELECT fedis.cache_actor('https://peer.test/users/a1ex','a1ex','peer.test',
+            'https://peer.test/users/a1ex#key','unused','https://peer.test/inbox2',NULL);
+        INSERT INTO fedis.remote_profiles(subject,handle,details,refreshed,next_lookup,next_outbox)
+            SELECT account_id,handle,$body${details}$body$,now(),'infinity','infinity'
+            FROM fedis.remote_actors WHERE handle='a1ex@peer.test';""")
+    quotes = ("pending", "denied", "revoked", "accepted", "unauthorized")
+    posts = HOSTILE | {name: f"<p>Sample {name}</p>" for name in ("files", *quotes)}
+    posts["accepted"] = KNOWN.format(world.posts["alex", "public"])
+    world.strangers = {name: str(65600 + n) for n, name in enumerate(posts)}
+    for name, html in posts.items():
+        number = world.strangers[name]
+        world.sql(f"""INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,
+                received_at,audience,content_html)
+            SELECT {number},account_id,'https://peer.test/notes/{number}',
+                'https://peer.test/@a1ex/{number}',now(),now(),'public',$body${html}$body$
+            FROM fedis.remote_actors WHERE handle='a1ex@peer.test';""")
+    files = [{"name": "A harbor"}, {"name": "Rain on a roof"}, {"name": "A model"}]
+    world.sql(f"""INSERT INTO fedis.remote_documents
+            VALUES ({world.strangers["files"]},1,'{json.dumps(files)}');""")
+    for name in quotes:
+        target = world.posts["alex", "private" if name == "unauthorized" else "public"]
+        accepted = name in ("accepted", "unauthorized")
+        world.sql(f"""INSERT INTO fedis.post_quotes
+            SELECT {world.strangers[name]},object_uri,id,
+                {"'https://one.test/approval'" if accepted else "NULL"},
+                '{"accepted" if accepted else name}'
+            FROM fedis.posts WHERE id={target};""")
+
+
 def seed(world, browser):
     """Enroll everybody in Chromium, connect them and publish for each audience."""
     # Fedis must never ask for a server that does not exist.
@@ -528,6 +774,8 @@ def seed(world, browser):
         SELECT 65536,account_id,'https://peer.test/notes/1','https://peer.test/@carol/1',
             now(),now(),'public','<p>carol writes from afar</p>' FROM fedis.remote_actors;""")
     world.posts["carol", "public"] = "65536"
+    seed_samples(world, page, bearers["alex"])
+    seed_strangers(world)
     admin.wait_for(
         lambda: world.sql("SELECT count(*) FROM fedis.jobs WHERE kind='home'") == "0"
     )
@@ -626,6 +874,265 @@ def inspect(page):
     page.set_viewport_size(size)
 
 
+def show(page, number):
+    """Open a post by its address and return it."""
+    path = f"/@alex/{number}"
+    page.goto(FEDIS + path)
+    at(page, path, "Conversation")
+    article = page.get_by_role("article").first
+    expect(article).to_be_visible()
+    return article
+
+
+def withheld(page, number):
+    """Expect the same words for a missing and for a hidden post."""
+    path = f"/@alex/{number}"
+    page.goto(FEDIS + path)
+    at(page, path, "Conversation")
+    main = page.get_by_role("main")
+    expect(main).to_contain_text("This post is gone or not visible to you.")
+    expect(page.get_by_role("article")).to_have_count(0)
+
+
+def loaded(image):
+    """Wait until an image has arrived and return its address."""
+    expect(image).to_have_js_property("complete", True)
+    assert image.evaluate("node => node.naturalWidth > 0"), "a broken image"
+    return image.get_attribute("src")
+
+
+def resist(world, page):
+    """Read hostile posts. The watch reports what they would load or break."""
+    for name in (*HOSTILE, "accepted"):
+        article = show(page, world.strangers[name])
+        expect(article.get_by_role("heading").first).to_contain_text("@a1ex@peer.test")
+        found = page.evaluate(ANATOMY)
+        assert not found["foreign"], f"{name} kept {found['foreign']}"
+        assert found["ran"] is None, f"{name} ran {found['ran']}"
+        assert found["deepest"] <= 4, f"{name} nests {found['deepest']} blocks"
+        inspect(page)
+        if name == "scripts":
+            for text in ("Before", "after", "The end"):
+                expect(article).to_contain_text(text)
+            for text in ("window", "display", "hidden", "drawn", "Sign in"):
+                expect(article).not_to_contain_text(text)
+        elif name == "links":
+            assert found["links"] == [
+                ["https://evil.test/login", "https://bank.test/login (evil.test)"],
+                ["https://bank.test@evil.test/", "bank.test (evil.test)"],
+                ["https://xn--bnk-6cd.test/", "xn--bnk-6cd.test"],
+                ["https://evil.test/@alex", "@alex (evil.test)"],
+                ["https://evil.test/r", "\u202egro.tseb//:sptth (evil.test)"],
+                ["https://news.test/a?b=1#c", "news.test/a?b=1#c"],
+                ["https://evil.test/empty", "evil.test/empty"],
+            ]
+            link = article.get_by_role("link", name="gro.tseb")
+            said, host = (
+                link.locator(part).bounding_box() for part in ("bdi", "small")
+            )
+            assert said["x"] + said["width"] <= host["x"], "the host moved"
+        elif name == "length":
+            assert found["length"] == 5000
+        elif name == "nesting":
+            expect(article).to_contain_text("core")
+        elif name == "accepted":
+            alex = world.posts["alex", "public"]
+            assert found["links"] == [
+                ["/@alex", "@alex"],
+                ["/tags/rain", "#Rain"],
+                [f"/@alex/{alex}", "this (one.test)"],
+            ]
+            # The post is here already, so it appears without the server.
+            path = f"/api/v1/statuses/{alex}"
+            page.route(FEDIS + path, lambda route: route.fulfill(status=400))
+            with page.expect_response(FEDIS + path):
+                article.get_by_role("link", name="this").click()
+            at(page, f"/@alex/{alex}", "Conversation")
+            expect(page.get_by_role("article")).to_contain_text("alex writes public")
+            page.unroute(FEDIS + path)
+
+
+def look(world, page):
+    """Look at the media of posts as a follower."""
+    article = show(page, world.samples["photo"])
+    expect(article).to_match_aria_snapshot("""
+        - article "alex @alex":
+          - heading "alex @alex" [level=2]:
+            - link "alex @alex":
+              - /url: /@alex
+          - paragraph:
+            - link /now|ago/:
+              - time
+            - text: Limited
+          - paragraph: Sample photo
+          - button "An umbrella on a bench":
+            - img "An umbrella on a bench"
+    """)
+    button = article.get_by_role("button", name="An umbrella on a bench")
+    assert loaded(button.get_by_role("img")).startswith("blob:")
+    inspect(page)
+    button.press("Enter")
+    dialog = page.get_by_role("dialog", name="Image")
+    image = dialog.get_by_role("img", name="An umbrella on a bench")
+    assert loaded(image).startswith("blob:")
+    expect(dialog.get_by_role("paragraph")).to_have_text("An umbrella on a bench")
+    inspect(page)
+    size = dialog.get_by_role("button", name="An umbrella on a bench")
+    size.press("Enter")
+    expect(size).to_have_attribute("aria-pressed", "true")
+    assert image.bounding_box()["width"] == 320
+    page.keyboard.press("Escape")
+    expect(page.locator("dialog")).to_have_count(0)
+    expect(button).to_be_focused()
+
+    article = show(page, world.samples["covered"])
+    expect(article).to_contain_text("A wound")
+    expect(article.locator("img")).to_have_count(0)
+    inspect(page)
+    press(article, "Show media")
+    assert loaded(article.get_by_role("img", name="A wound")).startswith(FEDIS)
+    press(article, "Hide media")
+    expect(article.locator("img")).to_have_count(0)
+
+    article = show(page, world.samples["warned"])
+    expect(article).to_contain_text("How the film ends")
+    expect(article).not_to_contain_text("Sample warned")
+    inspect(page)
+    press(article, "Show post")
+    expect(article).to_contain_text("Sample warned")
+    loaded(article.get_by_role("img", name="The last scene"))
+    expect(article.get_by_role("button", name="Hide post")).to_be_focused()
+
+    article = show(page, world.samples["animation"])
+    button = article.get_by_role("button", name="Two colors take turns Animation")
+    assert loaded(button.locator("img")).endswith("/preview")
+    inspect(page)
+    button.press("Enter")
+    dialog = page.get_by_role("dialog", name="Image")
+    assert loaded(dialog.locator("img")).endswith("/full")
+
+    article = show(page, world.samples["sound"])
+    expect(article).to_contain_text("A bell rings once")
+    inspect(page)
+    press(article, "Play sound")
+    player = article.locator("audio")
+    expect(player).to_be_focused()
+    expect(player).to_have_attribute("src", re.compile("^blob:"))
+    expect(player).to_have_js_property("duration", 1)
+    inspect(page)
+
+    article = show(page, world.samples["video"])
+    loaded(article.get_by_role("img", name="A gray wall"))
+    expect(article).to_contain_text("This browser can't play this video.")
+    inspect(page)
+    with page.expect_download() as download:
+        press(article, "Download")
+    assert download.value.suggested_filename.endswith(".y4m")
+    assert download.value.failure() is None
+
+
+def look_afar(world, page):
+    """Fedis names no type for remote files. Try them until one way works."""
+    answers = {
+        "1/1/preview": {"content_type": "image/png", "body": png(40, 30, (9, 99, 199))},
+        "2/1/full": {"content_type": "audio/wav", "body": wav()},
+    }
+
+    def answer(route):
+        file = route.request.url.rpartition("-")[2]
+        route.fulfill(**answers.get(file, {"status": 404}))
+
+    page.route("**/media/r*/**", answer)
+    article = show(page, world.strangers["files"])
+    loaded(article.get_by_role("button", name="A harbor").locator("img"))
+    expect(article).to_contain_text("Rain on a roof")
+    expect(article.locator("audio")).to_have_js_property("duration", 1)
+    expect(article).to_contain_text("A model")
+    expect(article).to_contain_text("This browser can't show this file.")
+    inspect(page)
+    press(article, "Download")
+    notice = page.get_by_role("status")
+    expect(notice).to_contain_text("This file is gone or can't be loaded.")
+    page.unroute("**/media/r*/**")
+
+
+def read_parts(world, page):
+    """Read a poll, quotes, a boost, a private mention and a link preview."""
+    poll = f"/api/v1/statuses/{world.samples['poll']}"
+    bearer = act(page)["access_token"]
+    number = call(page, "GET", poll, bearer=bearer)["poll"]["id"]
+    vote = {"choices": [1]}
+    call(page, "POST", f"/api/v1/polls/{number}/votes", vote, bearer=bearer)
+    article = show(page, world.samples["poll"])
+    expect(article.get_by_role("group", name="Poll")).to_match_aria_snapshot("""
+        - group "Poll":
+          - list:
+            - listitem:
+              - text: Tea
+              - strong: 0%
+            - listitem:
+              - text: /<b>Coffee<.b>/
+              - strong: 100%
+              - text: Your vote
+          - paragraph: /1 vote · Ends in 23 hours/
+    """)
+    inspect(page)
+
+    for name, text in (
+        ("pending", "This quote is waiting for approval by the quoted person."),
+        ("denied", "The quoted person didn't allow this quote."),
+        ("revoked", "The quoted person withdrew this quote."),
+    ):
+        article = show(page, world.strangers[name])
+        expect(article).to_contain_text(text)
+        expect(article.get_by_role("article")).to_have_count(0)
+        inspect(page)
+    # Sam follows Alex and may read what others can only see mentioned.
+    article = show(page, world.strangers["unauthorized"])
+    quoted = article.get_by_role("article", name="Quoted post")
+    expect(quoted).to_contain_text("alex writes private")
+    expect(quoted).to_contain_text("Limited")
+    expect(quoted.get_by_role("heading", level=3)).to_have_text("alex @alex")
+    inspect(page)
+
+    public = world.posts["alex", "public"]
+    bearer = act(page)["access_token"]
+    boost = call(page, "POST", f"/api/v1/statuses/{public}/reblog", bearer=bearer)
+    article = show(page, boost["id"])
+    expect(article.get_by_role("paragraph").first).to_have_text("sam @sam boosted this")
+    expect(article.get_by_role("heading")).to_have_text("alex @alex")
+    inspect(page)
+
+    article = show(page, world.posts["alex", "direct"])
+    expect(article).to_contain_text("Private mention")
+    inspect(page)
+
+    card = {
+        "url": "https://news.test/story",
+        "title": "\u202eA story",
+        "description": "",
+        "image": f"{FEDIS}/api/v1/statuses/{public}/preview",
+        "width": 40,
+        "height": 30,
+        "provider_name": "bank.test",
+    }
+
+    def add(route):
+        response = route.fetch()
+        route.fulfill(response=response, json=response.json() | {"card": card})
+
+    page.route(f"**/api/v1/statuses/{public}", add)
+    picture = {"content_type": "image/png", "body": png(40, 30, (199, 99, 9))}
+    page.route(card["image"], lambda route: route.fulfill(**picture))
+    article = show(page, public)
+    link = article.get_by_role("link", name="news.test")
+    expect(link).to_have_attribute("href", card["url"])
+    expect(link).not_to_contain_text("bank.test")
+    loaded(link.locator("img"))
+    inspect(page)
+    page.unroute_all()
+
+
 def walk(context, kept):
     """Move between pages. Only without the Navigation API does each one load."""
     page = context.new_page()
@@ -718,8 +1225,7 @@ def open_beside(page):
     assert page.evaluate("scrollY") == 60
     page.set_viewport_size({"width": 1280, "height": 720})
     # Without a list the detail takes the first column.
-    page.goto(FEDIS + "/@sam/42")
-    at(page, "/@sam/42", "@sam")
+    withheld(page, "42")
     expect(page.locator("#list")).to_have_count(0)
 
 
@@ -854,6 +1360,8 @@ def knock(world, page):
     expect(link).to_have_attribute("href", "/signup")
     world.sql("UPDATE fedis.instance SET public_signup=false")
     call(page, "POST", "/browser", {"action": "open"}, status=204)
+    show(page, world.samples["covered"])
+    withheld(page, world.samples["photo"])
     page.goto(FEDIS + "/home")
     at(page, "/home", "Sign in")
     inspect(page)
@@ -962,8 +1470,17 @@ def sign_out(page):
     expect(at(page, "/", "one.test")).to_be_visible()
 
 
-def leave(page, other):
+def leave(world, page, other):
     """Sign out in one tab. No tab and no step back shows a profile."""
+    photo = f"/@alex/{world.samples['photo']}"
+    with page.context.expect_page() as opened:
+        # It starts with the profile of this tab.
+        page.evaluate("path => { open(path); }", photo)
+    viewer = opened.value
+    at(viewer, photo, "Conversation")
+    source = loaded(viewer.get_by_role("img", name="An umbrella on a bench"))
+    # Firefox keeps what a tab has loaded this way, so ask another one.
+    assert source.startswith("blob:") and page.evaluate(ALIVE, source)
     # There each step loads a page.
     other.add_init_script("delete window.navigation")
     for tab in (page, other):
@@ -971,6 +1488,9 @@ def leave(page, other):
         tab.get_by_role("link", name="Search").click()
         at(tab, "/search", "Search")
     sign_out(other)
+    expect(viewer.get_by_role("main")).to_contain_text("This post is gone")
+    assert not viewer.evaluate(ALIVE, source), "a copy outlived the sign-out"
+    viewer.close()
     at(page, "/search", "Sign in")
     expect(page.get_by_role("main")).to_contain_text("You're signed out.")
     other.go_back()
@@ -991,7 +1511,6 @@ def rehearse(world, browser):
     knock(world, page)
     public = {post for post in world.posts if post[1] in ("public", "unlisted")}
     assert readable(world, page) == public
-
     alex, sam = world.people["alex"], world.people["sam"]
     # A tab of the visitor learns of the sign-in by itself.
     other = context.new_page()
@@ -1005,11 +1524,23 @@ def rehearse(world, browser):
     team = act(other, membership(choice, "team"))["access_token"]
     assert readable(world, page, own) == set(world.posts)
     assert readable(world, other, team) == public
-    assert home(page, own) == {
+    samples = set(world.samples.values())
+    assert home(page, own) == samples | {
         number for post, number in world.posts.items() if post[0] != "team"
     }
 
-    leave(page, other)
+    # Alex reads the own words, the team is a stranger.
+    article = show(page, world.samples["photo"])
+    expect(article).to_contain_text("Followers")
+    expect(article).not_to_contain_text("no description")
+    article = show(page, world.samples["undescribed"])
+    expect(article).to_contain_text("Your image has no description.")
+    inspect(page)
+    withheld(other, world.samples["photo"])
+    article = show(other, world.strangers["unauthorized"])
+    text = "The quoted post is gone or not visible to you."
+    expect(article).to_contain_text(text)
+    leave(world, page, other)
     call(page, "POST", "/browser", {"action": "open"}, status=204)
     for ended in (own, team):
         call(page, "GET", "/api/v1/timelines/home", status=401, bearer=ended)
@@ -1032,7 +1563,12 @@ def rehearse(world, browser):
     # Sam has one profile and need not choose.
     at(follower, "/", "Home")
     bearer = act(follower)["access_token"]
-    assert home(follower, bearer) == set(world.posts.values())
+    assert home(follower, bearer) == samples | set(world.posts.values())
+    resist(world, follower)
+    look(world, follower)
+    look_afar(world, follower)
+    read_parts(world, follower)
+    # From here on this browser lacks the Navigation API.
     explore(follower)
     lock_out(world, follower, sam)
     reader.close()

@@ -6,7 +6,7 @@ export type Language = "en" | "de";
 export interface Situation {
   /** The handle whose permissions were checked */
   profile?: string;
-  about?: "post" | "profile";
+  about?: "post" | "profile" | "file";
   /** The page still holds unsent text. */
   draft?: boolean;
 }
@@ -17,6 +17,7 @@ const texts = {
       `Your role on @${profile} doesn't allow this. Ask an owner.`,
     post: "This post is gone or not visible to you.",
     profile: "This profile is gone or not visible to you.",
+    file: "This file is gone or can't be loaded.",
     limited: (when: string) =>
       `That was a lot in one minute. Try again ${when}.`,
     unreachable: "Fedis isn't answering.",
@@ -31,6 +32,7 @@ const texts = {
       `Deine Rolle bei @${profile} erlaubt das nicht. Bitte eine Person mit Besitzrechten darum.`,
     post: "Dieser Beitrag ist weg oder für dich nicht sichtbar.",
     profile: "Dieses Profil ist weg oder für dich nicht sichtbar.",
+    file: "Diese Datei ist weg oder lässt sich nicht laden.",
     limited: (when: string) =>
       `Das war viel in einer Minute. Versuch es ${when} noch einmal.`,
     unreachable: "Fedis antwortet nicht.",

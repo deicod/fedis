@@ -17,13 +17,14 @@ interface Route {
 const unknown: Area = () => import("./Unknown.svelte");
 const unfinished: Area = () => import("./Unfinished.svelte");
 const frontDoor: Area = () => import("../read/FrontDoor.svelte");
+const conversation: Area = () => import("../read/Conversation.svelte");
 const choice: Area = () => import("../account/Choice.svelte");
 
 /** Every address in PAGES of src/web.rs, in the same notation */
 export const routes: Record<string, Route> = {
   "/": { area: frontDoor },
   "/@{name}": { area: unfinished, detail: true },
-  "/@{name}/{id}": { area: unfinished, detail: true },
+  "/@{name}/{id}": { area: conversation, detail: true },
   "/home": { area: unfinished, members: true },
   "/notifications": { area: unfinished, members: true },
   "/search": { area: unfinished, members: true },
