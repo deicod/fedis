@@ -1,4 +1,34 @@
 use sqlx::PgConnection;
+use std::collections::HashMap;
+
+const ACTIONS: [&str; 18] = [
+    "upload_media",
+    "publish_public",
+    "publish_unlisted",
+    "edit_public",
+    "edit_unlisted",
+    "edit_profile",
+    "manage_interactions",
+    "submit_reports",
+    "manage_notifications",
+    "manage_follows",
+    "manage_blocks",
+    "read_followers_only",
+    "read_direct",
+    "send_direct",
+    "invite",
+    "manage_memberships",
+    "transfer_ownership",
+    "delete_account",
+];
+
+/// What a member may do, for display. Every request is still checked again.
+pub(crate) fn effective(role: &str, exceptions: &HashMap<String, bool>) -> Vec<&'static str> {
+    ACTIONS
+        .into_iter()
+        .filter(|action| evaluate(role, action, exceptions.get(*action).copied()))
+        .collect()
+}
 
 /// Check only the membership part of authorization. Supply authenticated user
 /// and membership IDs and the resource's account. Scopes and resource rules
@@ -73,6 +103,22 @@ mod tests {
                 "{role} {action} {exception:?}"
             );
         }
+    }
+
+    #[test]
+    fn effective_permissions_follow_role_and_exceptions() {
+        assert_eq!(effective("owner", &HashMap::new()), ACTIONS);
+        assert_eq!(effective("manager", &HashMap::new()), ACTIONS[..14]);
+        assert_eq!(effective("editor", &HashMap::new()), ACTIONS[..5]);
+        let exceptions = [
+            ("upload_media", false),
+            ("edit_profile", true),
+            ("invite", true),
+        ]
+        .map(|(action, allowed)| (action.to_owned(), allowed))
+        .into();
+        assert_eq!(effective("editor", &exceptions), ACTIONS[1..6]);
+        assert!(effective("staff", &exceptions).is_empty());
     }
 
     #[test]

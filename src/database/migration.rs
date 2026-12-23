@@ -966,6 +966,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             )),
             false,
         ),
+        Migration::new(
+            131,
+            "browser grants".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0131_browser_grants.sql")),
+            false,
+        ),
     ]
 }
 
@@ -1195,6 +1202,7 @@ mod tests {
                 ("audit_events".into(), "fedis_migrator".into()),
                 ("authorization_codes".into(), "fedis_migrator".into()),
                 ("ballots".into(), "fedis_migrator".into()),
+                ("browser_grants".into(), "fedis_migrator".into()),
                 ("browser_sessions".into(), "fedis_migrator".into()),
                 ("client_enrollment_history".into(), "fedis_migrator".into()),
                 ("decision_inbox".into(), "fedis_migrator".into()),
@@ -1219,6 +1227,7 @@ mod tests {
                 ("incoming_recipients".into(), "fedis_migrator".into()),
                 ("instance".into(), "fedis_migrator".into()),
                 ("interactions".into(), "fedis_migrator".into()),
+                ("issued_tokens".into(), "fedis_migrator".into()),
                 ("jobs".into(), "fedis_migrator".into()),
                 ("like_messages".into(), "fedis_migrator".into()),
                 ("list_members".into(), "fedis_migrator".into()),
@@ -1292,7 +1301,6 @@ mod tests {
                 ("tag_follows".into(), "fedis_migrator".into()),
                 ("tag_reviews".into(), "fedis_migrator".into()),
                 ("team_invitations".into(), "fedis_migrator".into()),
-                ("user_tokens".into(), "fedis_migrator".into()),
                 ("users".into(), "fedis_migrator".into()),
                 ("vote_notes".into(), "fedis_migrator".into()),
                 ("withdrawn_proofs".into(), "fedis_migrator".into()),
@@ -1435,7 +1443,8 @@ mod tests {
                 (127, true),
                 (128, true),
                 (129, true),
-                (130, true)
+                (130, true),
+                (131, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -1527,6 +1536,10 @@ mod tests {
             "SELECT * FROM fedis.signup_limits",
             "SELECT digest FROM fedis.browser_sessions",
             "DELETE FROM fedis.browser_sessions",
+            "SELECT digest FROM fedis.browser_grants",
+            "DELETE FROM fedis.browser_grants",
+            "SELECT token_digest FROM fedis.user_tokens",
+            "UPDATE fedis.issued_tokens SET expires_at=NULL",
             "SELECT totp, staged_totp FROM fedis.users",
             "SELECT active_password, staged_password FROM fedis.users",
             "SELECT passkey FROM fedis.passkeys",

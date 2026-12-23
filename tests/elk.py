@@ -637,7 +637,7 @@ def grant(sql, name):
         SELECT decode('{digest}','hex'),sha256('{name}'),m.id,app.id,
             app.grant_generation,app.callbacks[1],ARRAY['read','write']
         FROM fedis.account_memberships m JOIN fedis.accounts a ON a.id=m.account_id
-        CROSS JOIN fedis.oauth_applications app WHERE a.username='{name}'""")
+        JOIN fedis.oauth_applications app ON app.id>0 WHERE a.username='{name}'""")
     return "Bearer " + token
 
 

@@ -1298,7 +1298,7 @@ async fn mail_expiry_and_invalidation() -> Result<(), sqlx::Error> {
     assert!(!prepare(&job).await);
     issue().await?;
     let job = claim_one().await;
-    sqlx::query("SELECT fedis.logout(sha256('session'))")
+    sqlx::query("SELECT fedis.sign_out(sha256('session'),NULL)")
         .execute(&pool)
         .await?;
     assert!(!prepare(&job).await);

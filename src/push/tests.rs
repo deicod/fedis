@@ -88,7 +88,7 @@ async fn database_fixture() -> Result<(Cluster, sqlx::PgConnection, Instance), s
         INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
         SELECT sha256(convert_to(lpad(i::text,64,'0'),'UTF8')),sha256(convert_to(i::text,'UTF8')),m.id,a.id,
         a.grant_generation,'https://app.test',ARRAY[CASE WHEN i=3 THEN 'read' ELSE 'push' END]
-        FROM fedis.account_memberships m CROSS JOIN fedis.oauth_applications a CROSS JOIN generate_series(1,3) i WHERE m.role='editor';")
+        FROM fedis.account_memberships m JOIN fedis.oauth_applications a ON a.id>0 CROSS JOIN generate_series(1,3) i WHERE m.role='editor';")
         .execute(&mut db).await?;
     let instance = Instance {
         pool,
@@ -441,7 +441,7 @@ async fn provider_limits() -> Result<(), sqlx::Error> {
         INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
         SELECT sha256(convert_to(lpad(i::text,64,'0'),'UTF8')),sha256(convert_to(i::text,'UTF8')),m.id,a.id,
         a.grant_generation,'https://app.test',ARRAY['push']
-        FROM fedis.account_memberships m CROSS JOIN fedis.oauth_applications a CROSS JOIN generate_series(4,19) i WHERE m.role='editor';
+        FROM fedis.account_memberships m JOIN fedis.oauth_applications a ON a.id>0 CROSS JOIN generate_series(4,19) i WHERE m.role='editor';
         INSERT INTO fedis.push_providers VALUES(sha256('slow')),(sha256('fast'));
         INSERT INTO fedis.push_subscriptions(token_digest,sealed,preferences,provider)
         SELECT token_digest,repeat('x',64)::bytea,'{"policy":"all","alerts":{"mention":true}}',

@@ -105,7 +105,7 @@ start
 until [[ $(sql -c "SELECT pg_get_wal_replay_pause_state()") == paused ]]; do sleep .05; done
 [[ $(sql -c 'SELECT pg_last_wal_replay_lsn()') == "$(cat target)" ]]
 [[ $(sql -c 'SELECT domain FROM fedis.instance') == "$(cat domain)" ]]
-[[ $(sql -c 'SELECT name FROM fedis.oauth_applications') == original ]]
+[[ $(sql -c 'SELECT name FROM fedis.oauth_applications WHERE id>0') == original ]]
 [[ $(sql -c "$grant") == 1 ]]
 echo "Reached $(cat target), one lost rename, stale grant present"
 export DATABASE_URL=postgres://fedis_runtime:fixture@127.0.0.1/postgres
