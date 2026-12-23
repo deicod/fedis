@@ -1,4 +1,4 @@
-"""M10-05 through M10-12. Run with uv run --with playwright tests/elk.py IMAGE ELK_CHECKOUT."""
+"""M10-05 through M10-13. Run with uv run --with playwright tests/elk.py IMAGE ELK_CHECKOUT."""
 
 import hashlib
 import http.client
@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import select
 import socket
 import subprocess
 import sys
@@ -28,6 +29,34 @@ VERIFY = FEDIS + "/api/v1/accounts/verify_credentials"
 class Proxy(admin.Proxy):
     intercept_consent = False
     do_OPTIONS = admin.Proxy.do_GET
+
+    def do_GET(self):
+        if self.headers.get("Upgrade", "").lower() != "websocket":
+            return super().do_GET()
+        assert self.headers["Host"] == "one.test"
+        assert urlsplit(self.path).path == "/api/v1/streaming"
+        # Relay the upgrade and frames unchanged, including subprotocols.
+        with socket.create_connection(
+            (admin.HOST, self.server.app_port), timeout=5
+        ) as peer:
+            peer.sendall(
+                self.raw_requestline
+                + b"".join(
+                    f"{k}: {v}\r\n".encode("latin1") for k, v in self.headers.items()
+                )
+                + b"\r\n"
+            )
+            self.connection.settimeout(5)
+            while True:
+                ready, _, _ = select.select([peer, self.connection], [], [], 180)
+                if not ready:
+                    return
+                for source in ready:
+                    target = peer if source is self.connection else self.connection
+                    data = source.recv(65536)
+                    if not data:
+                        return
+                    target.sendall(data)
 
     def write_response(self, res):
         if self.path == "/api/v1/apps" and self.command == "POST":
@@ -119,7 +148,22 @@ def drill(stack):
     )
     subprocess.run(["git", "diff", "--quiet", "HEAD"], cwd=checkout, check=True)
     assert REVISION in (checkout / ".output/server/chunks/nitro/nitro.mjs").read_text()
-    work, proxy, _, sql, _, _, run, service = admin.fixture(stack, Proxy, ELK)
+    volume = admin.docker("volume", "create")
+    stack.callback(admin.docker, "volume", "rm", volume)
+    admin.docker(
+        "run",
+        "--rm",
+        "--network=none",
+        "-v",
+        f"{volume}:/media",
+        "node:24-bookworm",
+        "sh",
+        "-ec",
+        "mkdir -m 700 /media/files && chown 65532 /media/files",
+    )
+    work, proxy, _, sql, _, _, run, service = admin.fixture(
+        stack, Proxy, ELK, media_volume=volume
+    )
     # Never print a proxy traceback for a cancelled navigation.
     proxy.handle_error = lambda *args: None
     proxy.logins = []
@@ -151,8 +195,19 @@ def drill(stack):
         check=True,
     )
     rules = f"MAP one.test:443 127.0.0.1:{proxy.server_port}, MAP elk.test:443 127.0.0.1:{proxy.server_port}, MAP * ~NOTFOUND"
-    page, _, _ = admin.browser_page(stack, rules, home=work)
+    page, cdp, _ = admin.browser_page(stack, rules, home=work)
     page.set_default_timeout(10000)
+    errors = []
+
+    # Track CORS across navigations, including optional discovery probes.
+    cdp.send("Network.enable")
+    cdp.on(
+        "Network.loadingFailed",
+        lambda event: errors.append("CORS") if "corsErrorStatus" in event else None,
+    )
+    page.on(
+        "console", lambda m: errors.append("CORS") if "CORS policy" in m.text else None
+    )
     page.context.route(
         "**/*",
         lambda route: (
@@ -177,11 +232,12 @@ def drill(stack):
         now(),now(),'<p>FixturePost'||n||'</p>','public','FixturePost'||n
         FROM fedis.accounts CROSS JOIN generate_series(1,45) n WHERE username='alex';
         INSERT INTO fedis.home_entries SELECT author_id,id FROM fedis.posts;""")
-    authorize(page, cache, sql, proxy)
-    print("Elk callback, profile and both home pages passed")
+    authorize(page, cache, sql, proxy, errors)
+    assert not errors
+    print("Complete Elk workflow passed")
 
 
-def authorize(page, cache, sql, proxy):
+def authorize(page, cache, sql, proxy, errors):
     print("Checking public registration", flush=True)
     logins = proxy.logins
     requests = []
@@ -254,6 +310,17 @@ def authorize(page, cache, sql, proxy):
     assert account["username"] == "alex" and account["id"] == sql(
         "SELECT id FROM fedis.accounts WHERE username='alex'"
     )
+
+    # Monitor the signed-in UI. Ignore only the known language model
+    # and empty notification marker failures, never log exception text.
+    def page_error(error):
+        if error.message not in (
+            "Model not available",
+            "Cannot read properties of undefined (reading 'lastReadId')",
+        ):
+            errors.append(error.name)
+
+    page.on("pageerror", page_error)
     page.wait_for_url(ELK + "/home")
     check_home(page, pages, account["id"])
     auth = verified.value.request.header_value("authorization")
@@ -261,12 +328,14 @@ def authorize(page, cache, sql, proxy):
         assert request_json(page, FEDIS + path, auth, 200) == []
     check_tags(page, auth)
     page.goto(ELK + "/home")
-    publish(page, sql)
+    bob, carol = publish(page, sql)
+    check_composer(page, auth)
     check_picker(page)
     check_lists(page, sql, auth)
     check_follow_requests(page, sql, auth, account["id"])
     assert proxy.registrations == [200]
     check_discovery(page, sql)
+    check_live(page, sql, auth, carol, bob, proxy, app)
     assert len(logins) == len(requests) == 3
     assert all(secret.encode() not in body for _, body in logins)
     assert all(secret not in data for data in requests)
@@ -399,6 +468,144 @@ def check_follow_requests(page, sql, auth, target):
     print("Verified incoming follow requests directly from Elk's origin")
 
 
+def check_live(page, sql, auth, sender, unrelated, proxy, app):
+    print("Checking live home and notifications", flush=True)
+    carol = sql("SELECT id FROM fedis.accounts WHERE username='carol'")
+    request_json(page, FEDIS + "/api/v1/accounts/" + carol + "/follow", auth, 200, {})
+    with page.expect_websocket() as connection:
+        page.goto(ELK + "/home")
+    ws = connection.value
+    expect(page.get_by_text("FixturePoll", exact=True).first).to_be_visible(
+        timeout=10000
+    )
+    url = FEDIS + "/api/v1/statuses"
+
+    def publish_private(text):
+        post = request_json(
+            page, url, sender, 200, {"visibility": "private", "status": text}
+        )
+        request_json(page, url + "/" + post["id"], unrelated, 404)
+        return post
+
+    def event(kind):
+        return ws.expect_event(
+            "framereceived",
+            predicate=lambda f: json.loads(f)["event"] == kind,
+            timeout=10000,
+        )
+
+    with event("update") as update:
+        post = publish_private("LiveFixture")
+    live = json.loads(json.loads(update.value)["payload"])
+    assert live["id"] == post["id"] and live["visibility"] == "private"
+    page.locator("#elk_show_new_items").click()
+    expect(page.get_by_text("LiveFixture", exact=True).first).to_be_visible()
+    badge = page.locator('a[href^="/notifications"]:visible').first
+    expect(badge).to_be_visible()
+    before = badge.inner_text()
+    with event("notification") as notice:
+        request_json(page, url + "/65581/favourite", sender, 200, {})
+    notification = json.loads(json.loads(notice.value)["payload"])
+    assert (
+        notification["type"] == "favourite" and notification["account"]["id"] == carol
+    )
+    assert notification["status"]["id"] == "65581"
+    expect(badge).not_to_have_text(before)
+    assert any(
+        n["id"] == notification["id"]
+        for n in request_json(page, FEDIS + "/api/v1/notifications", auth, 200)
+    )
+
+    print("Revoking Elk's grant", flush=True)
+    other = grant(sql, "alex")
+    with page.expect_websocket() as control:
+        page.evaluate(
+            """token => {
+            window.control = new WebSocket('wss://one.test/api/v1/streaming?stream=user',token)
+        }""",
+            other.split()[1],
+        )
+    page.wait_for_function("() => window.control.readyState === WebSocket.OPEN")
+    # Keep the application secret on the server side.
+    conn = http.client.HTTPConnection(admin.HOST, proxy.app_port, timeout=5)
+    assert not ws.is_closed()
+    with ws.expect_event("close", timeout=10000):
+        conn.request(
+            "POST",
+            "/oauth/revoke",
+            json.dumps(
+                {
+                    "client_id": app["client_id"],
+                    "client_secret": app["client_secret"],
+                    "token": auth.split()[1],
+                }
+            ),
+            {"Host": "one.test", "Content-Type": "application/json"},
+        )
+        response = conn.getresponse()
+        assert response.status == 200 and json.load(response) == {}
+        conn.close()
+    request_json(page, VERIFY, auth, 401)
+    assert request_json(page, VERIFY, other, 200)["username"] == "alex"
+    with control.value.expect_event(
+        "framereceived",
+        predicate=lambda f: json.loads(f)["event"] == "update",
+        timeout=10000,
+    ) as delivery:
+        new = publish_private("AfterRevocation")
+    payload = json.loads(json.loads(delivery.value)["payload"])
+    assert payload["id"] == new["id"] and payload["visibility"] == "private"
+    page.evaluate("window.control.close()")
+    print("Verified revocation and independent private delivery")
+
+
+def check_composer(page, auth):
+    print("Checking poll and upload", flush=True)
+    editor = page.locator('[contenteditable="true"]').first
+    editor.fill("FixturePoll")
+    page.get_by_role("button", name="Create poll").first.click()
+    for i, choice in enumerate(["Apple", "Pear"], 1):
+        page.get_by_placeholder(f"Poll choice {i}/", exact=False).first.fill(choice)
+    with page.expect_response(
+        lambda r: r.url == FEDIS + "/api/v1/statuses" and r.request.method == "POST"
+    ) as response:
+        page.locator(".publish-button").first.click()
+    assert response.value.status == 200
+    poll = response.value.json()["poll"]
+    assert [o["title"] for o in poll["options"]] == ["Apple", "Pear"]
+    page.reload()
+    for choice in ("Apple", "Pear"):
+        expect(page.locator(".poll-wrapper").get_by_text(choice).first).to_be_visible(
+            timeout=10000
+        )
+    editor.click()
+    with page.expect_response(
+        lambda r: r.url == FEDIS + "/api/v1/media" and r.request.method == "POST"
+    ) as upload:
+        editor.evaluate("""async editor => {
+            const canvas = document.createElement('canvas')
+            canvas.width = canvas.height = 32
+            canvas.getContext('2d').fillRect(0,0,32,32)
+            const blob = await new Promise(resolve => canvas.toBlob(resolve))
+            const clipboardData = new DataTransfer()
+            clipboardData.items.add(new File([blob], 'square.png', {type:'image/png'}))
+            editor.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}))
+        }""")
+    assert upload.value.status == 200
+    media = upload.value.json()
+    assert (
+        media["type"] == "image"
+        and media["url"]
+        and media["meta"]["original"]["width"] == 32
+    )
+    assert (
+        request_json(page, FEDIS + "/api/v1/media/" + media["id"], auth, 200)["url"]
+        == media["url"]
+    )
+    expect(page.get_by_label("Remove attachment").first).to_be_visible()
+    page.get_by_label("Remove attachment").first.click()
+
+
 def check_picker(page):
     # The first opening in this fresh profile must fetch the catalog.
     editor = page.locator('[contenteditable="true"]').first
@@ -415,13 +622,17 @@ def check_picker(page):
 
 
 def reader(sql, name):
-    token = secrets.token_hex(32)
-    digest = hashlib.sha256(token.encode()).hexdigest()
     sql(f"""SELECT fedis.provision_owner('{name}@one.test','{name}',sha256('{name}'));
         UPDATE fedis.users SET state='active',handoff_digest=NULL,handoff_expires_at=NULL
         WHERE id IN (SELECT user_id FROM fedis.account_memberships m
-            JOIN fedis.accounts a ON a.id=m.account_id WHERE a.username='{name}');
-        INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,
+            JOIN fedis.accounts a ON a.id=m.account_id WHERE a.username='{name}');""")
+    return grant(sql, name)
+
+
+def grant(sql, name):
+    token = secrets.token_hex(32)
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    sql(f"""INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,
             application_id,grant_generation,callback,scopes)
         SELECT decode('{digest}','hex'),sha256('{name}'),m.id,app.id,
             app.grant_generation,app.callbacks[1],ARRAY['read','write']
@@ -518,7 +729,7 @@ def publish(page, sql):
         FROM fedis.posts WHERE source_text IN ('FixtureDraft','KeyedDraft','Quote')""")
         == "FixtureDraft,KeyedDraft"
     )
-    print("Verified private draft, quote restrictions and keyed replay")
+    return follower, unrelated
 
 
 def check_home(page, pages, account):

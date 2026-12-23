@@ -40,6 +40,7 @@ fn client(path: &str) -> bool {
     matches!(
         path,
         "/.well-known/oauth-authorization-server"
+            | "/nodeinfo/2.0" // Elk probes this even on servers without NodeInfo.
             | "/oauth/token"
             | "/oauth/revoke"
             | "/oauth/userinfo"

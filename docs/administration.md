@@ -204,7 +204,7 @@ uv run --with playwright tests/admin.py fedis:local --crash
 
 ## Elk browser drill
 
-Run [M10-05](tasks/m10.md#m10-05) through [M10-12](tasks/m10.md#m10-12) on an isolated Linux test host with
+Run [M10-05](tasks/m10.md#m10-05) through [M10-13](tasks/m10.md#m10-13) on an isolated Linux test host with
 the [release drill](#release-drill) tools, NSS `certutil`, socat, Git,
 Node 24, pnpm 11.6.0 and the `node:24-bookworm` Docker image. Use a fresh
 checkout and build outside Fedis. From the Fedis root run
@@ -218,8 +218,10 @@ git clone --depth 1 --branch v1.0.1 https://github.com/elk-zone/elk.git "$elk"
   SHARP_IGNORE_GLOBAL_LIBVIPS=1 pnpm install --frozen-lockfile &&
   pnpm build
 )
-docker build -t fedis:m10-12 .
-uv run --with playwright==1.66.1 tests/elk.py fedis:m10-12 "$elk"
+docker build -t fedis:m10-13 .
+for run in 1 2; do
+  timeout 150 uv run --with playwright==1.66.1 tests/elk.py fedis:m10-13 "$elk" || exit 1
+done
 ```
 
 [The fixture](../tests/elk.py) checks the source and build revision.
@@ -237,20 +239,30 @@ equivalent spellings of a hashtag, checks the card on Elk's Hashtags page and ve
 unfollowing empties the collection. It returns home, adds two
 local readers with fixture tokens, publishes from the home editor and
 checks the reloaded timeline, reader access, quote denials and a separate
-keyed replay through the browser. It opens the emoji picker with a cold
+keyed replay through the browser. It publishes a poll and checks both
+choices after reload. It pastes a PNG into the editor and checks the
+attachment control and media API. The web server and worker share a
+private store in a fresh Docker volume. It opens the emoji picker with a cold
 cache and checks that selecting 😀 inserts it into the editor. It then
 creates a list through the API, checks both directions of membership
 and opens Elk's Lists page to verify the title. It locks Alex's
 profile, sends a follow request from Dave and checks the collection
 from both accounts before Dave withdraws the request. It verifies
-that Alex's collection is empty again. Finally it compares both public
+that Alex's collection is empty again. It compares both public
 instance endpoints with registration closed and open, simulates a v2
 404 on reload and checks Elk's converted instance in local storage.
+
+The proxy forwards WebSocket upgrades to Fedis. The drill matches a
+private update and favourite notification to Elk's home card and badge.
+It revokes Elk's token from the server side and checks the socket closes
+and account verification fails. A separate grant for Alex stays connected
+and receives the next private post. Each run starts from an empty database
+and browser profile.
 
 Keep browser debugging, tracing, screenshots and access logs off. Elk
 passes a code and then a bearer in redirect URLs. Never export the
 profile, cache, headers or query strings. Report the failing stage,
 exception type and line numbers. Normal exit or a test failure closes
 the browser and relay, removes containers and deletes the temporary
-database, credentials and CA. After the drill discard the dedicated
-Elk checkout and remove the test image with `docker image rm fedis:m10-12`.
+database, media volume, credentials and CA. After the drill discard the dedicated
+Elk checkout and remove the test image with `docker image rm fedis:m10-13`.
