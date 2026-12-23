@@ -530,9 +530,13 @@ fn post(path: &str, media: &str, body: &str) -> String {
 }
 
 fn post_with_headers(path: &str, media: &str, body: &str, headers: &str) -> String {
+    request_with_body("POST", path, media, body, headers)
+}
+
+fn request_with_body(method: &str, path: &str, media: &str, body: &str, headers: &str) -> String {
     let mut socket = TcpStream::connect(HTTP).unwrap();
     socket.set_read_timeout(Some(LIMIT)).unwrap();
-    write!(socket, "POST {path} HTTP/1.1\r\nHost: one.test\r\n{headers}Content-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+    write!(socket, "{method} {path} HTTP/1.1\r\nHost: one.test\r\n{headers}Content-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
     let mut response = String::new();
     socket.read_to_string(&mut response).unwrap();
     response
@@ -918,7 +922,7 @@ fn metadata() -> serde_json::Value {
             "token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"],
             "code_challenge_methods_supported":["S256"],
             "prompt_values_supported":["login"],
-            "scopes_supported":["read","read:accounts","read:follows","read:statuses","read:search","read:filters","read:notifications","write:notifications","profile","write:statuses","write:follows","write:blocks","write:media","write:reports","write","follow"]
+            "scopes_supported":["read","read:accounts","read:follows","read:statuses","read:search","read:filters","read:notifications","write:notifications","profile","write:accounts","write:statuses","write:follows","write:blocks","write:media","write:reports","write","follow"]
         })
     );
     data
@@ -974,7 +978,7 @@ async fn authorization_tabs() {
     };
     let app = |callback: &str| {
         let body = serde_json::json!({
-            "client_name":"demo", "redirect_uris":callback, "scopes":"read profile read:accounts push admin:read:reports"
+            "client_name":"demo", "redirect_uris":callback, "scopes":"read profile read:accounts write:accounts push admin:read:reports"
         });
         let registration = register_at(
             path("app_registration_endpoint"),
@@ -1417,7 +1421,12 @@ async fn authorization_tabs() {
         "invalid_request"
     );
 
-    for (scope, status) in [("read", 200), ("read:accounts", 200), ("push", 403)] {
+    for (scope, status) in [
+        ("read", 200),
+        ("read:accounts", 200),
+        ("write:accounts", 403),
+        ("push", 403),
+    ] {
         let code = approve(
             scope,
             &format!("csrf={csrf}&membership={pat}&decision=approve"),
@@ -1657,7 +1666,7 @@ async fn local_accounts() -> (Cluster, Server, sqlx::PgConnection, [i64; 3]) {
     let _server = serving(&cluster.address(5432), "one.test");
     register(
         "application/json",
-        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read read:accounts read:follows read:statuses read:search read:filters read:notifications write:notifications write follow write:follows write:blocks write:media write:reports write:statuses"}"#,
+        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read read:accounts read:follows read:statuses read:search read:filters read:notifications write:notifications write follow write:follows write:blocks write:media write:reports write:accounts write:statuses"}"#,
         200,
     );
     let mut ids = vec![];
@@ -8792,3 +8801,130 @@ async fn android_profile() -> Result<(), sqlx::Error> {
 
 #[path = "serve/cors.rs"]
 mod cors;
+
+fn profile_form(fields: &[(&str, &str)]) -> String {
+    let mut body = String::new();
+    for (name, value) in fields {
+        body.push_str(&format!("--android\r\nContent-Disposition: form-data; name=\"{name}\"\r\nContent-Length: {}\r\n\r\n{value}\r\n",value.len()));
+    }
+    body + "--android--\r\n"
+}
+
+fn profile_patch(key: u8, body: &str, status: u16) -> serde_json::Value {
+    let response = request_with_body(
+        "PATCH",
+        "/api/v1/accounts/update_credentials",
+        "multipart/form-data; boundary=android",
+        body,
+        &format!("Authorization: Bearer {key:064x}\r\n"),
+    );
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(
+        headers.starts_with(&format!("HTTP/1.1 {status} ")),
+        "{response}"
+    );
+    assert!(headers.contains("cache-control: no-store"));
+    let value: serde_json::Value = serde_json::from_str(body).unwrap();
+    if status != 200 {
+        assert!(value["error"].is_string());
+    }
+    value
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn android_profile_text() -> Result<(), sqlx::Error> {
+    use sha2::{Digest, Sha256};
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, server, mut admin, [alice, bob, _]) = local_accounts().await;
+    sqlx::query("SELECT fedis.enroll_client(client_id) FROM fedis.oauth_applications")
+        .execute(&mut admin)
+        .await?;
+    grant(&mut admin, alice, 1, "write").await;
+    grant(&mut admin, alice, 2, "write:accounts").await;
+    grant(&mut admin, alice, 3, "read").await;
+    sqlx::query(
+        "INSERT INTO fedis.app_tokens(token_digest,application_id,grant_generation,scopes)
+        SELECT $1,id,grant_generation,ARRAY['read'] FROM fedis.oauth_applications",
+    )
+    .bind(Sha256::digest(format!("{:064x}", 4)).as_slice())
+    .execute(&mut admin)
+    .await?;
+    let read = || feed("/api/v1/accounts/verify_credentials", 3, 200).1;
+    let public = |id| feed(&format!("/api/v1/accounts/{id}"), 0, 200).1;
+    let other = public(bob);
+    let mut expected = read();
+    for (key, fields, name, note, html) in [
+        (2, vec![("display_name", "Zoë 🦊")], "Zoë 🦊", "", ""),
+        (
+            1,
+            vec![("note", "<bio>&")],
+            "Zoë 🦊",
+            "<bio>&",
+            "&lt;bio&gt;&amp;",
+        ),
+        (
+            2,
+            vec![("display_name", "")],
+            "",
+            "<bio>&",
+            "&lt;bio&gt;&amp;",
+        ),
+        (2, vec![("note", "")], "", "", ""),
+        (
+            2,
+            vec![("display_name", "猫"), ("note", "é\n<b>&")],
+            "猫",
+            "é\n<b>&",
+            "é\n&lt;b&gt;&amp;",
+        ),
+    ] {
+        expected["display_name"] = name.into();
+        expected["note"] = html.into();
+        expected["source"]["note"] = note.into();
+        assert_eq!(profile_patch(key, &profile_form(&fields), 200), expected);
+        assert_eq!(read(), expected);
+    }
+    drop(server);
+    let _server = serving(&cluster.address(5432), "one.test");
+    assert_eq!(read(), expected);
+    let card = public(alice);
+    for field in ["display_name", "note", "uri", "username", "acct", "id"] {
+        assert_eq!(card[field], expected[field]);
+    }
+    assert!(card.get("source").is_none());
+    let edit = profile_form(&[("note", "changed")]);
+    for body in [
+        edit.replace("--android--", "--android"),
+        edit.replace("name=\"note\"", "name=\"note\"; filename=\"file\""),
+        edit.replace("changed", "invalid\0"),
+        profile_form(&[]),
+        profile_form(&[("note", "changed"), ("note", "")]),
+        profile_form(&[("note", "changed"), ("locked", "true")]),
+        profile_form(&[("note", "changed"), ("display_name", &"猫".repeat(257))]),
+        profile_form(&[("display_name", "changed"), ("note", &"é".repeat(4097))]),
+    ] {
+        profile_patch(2, &body, 400);
+    }
+    profile_patch(2, &profile_form(&[("note", &"x".repeat(32768))]), 413);
+    profile_patch(3, &edit, 403);
+    profile_patch(4, &edit, 422);
+    assert_eq!(read(), expected);
+
+    // Hold the revocation uncommitted until the PATCH has authenticated
+    // and is waiting for its write locks.
+    let mut monitor = connect(&cluster.primary()).await.unwrap();
+    sqlx::query("BEGIN").execute(&mut admin).await?;
+    sqlx::query("INSERT INTO fedis.membership_permissions SELECT id,'edit_profile',false FROM fedis.account_memberships WHERE account_id=$1")
+        .bind(alice).execute(&mut admin).await?;
+    let pending = std::thread::spawn(|| profile_patch(2, &profile_form(&[("note", "race")]), 401));
+    wait_for_runtime_lock(&mut monitor).await;
+    sqlx::query("COMMIT").execute(&mut admin).await?;
+    pending.join().unwrap();
+    profile_patch(1, &edit, 401);
+    grant(&mut admin, alice, 5, "write:accounts").await;
+    profile_patch(5, &edit, 403);
+    assert_eq!(public(alice), card);
+    assert_eq!(public(bob), other);
+    Ok(())
+}

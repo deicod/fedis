@@ -387,6 +387,7 @@ Advertise code responses via query, S256, the `login` prompt and both
 token grants with Basic and form authentication. Advertise `read`,
 `read:accounts` and `profile` for identity and `write:follows`, `write` and
 `follow` for local follow commands. Blocking accepts `write:blocks`, `write` or `follow`.
+Profile edits accept `write:accounts` or `write`.
 Publishing accepts `write:statuses` or `write`. Authenticated status lookup
 accepts `read:statuses` or `read`. Clients can
 register applications regardless of signup settings. With public signup
@@ -468,6 +469,15 @@ fields, creation time from the account ID and source fields. It uses
 GET and POST at `/oauth/userinfo` require `profile`
 and return `iss`, `sub`, `preferred_username` and `profile`.
 
+`PATCH /api/v1/accounts/update_credentials` accepts a multipart form up to
+32 KiB with one or both UTF-8 text parts `display_name` (256 characters)
+and `note` (4096 characters). Empty values clear the field. Omission
+preserves it. Duplicate and unsupported parts reject the whole request.
+[Migration 0113](../migrations/0113_profile_text.sql) locks the grant and
+membership, rechecks `write` or `write:accounts` and `edit_profile`, and
+returns the updated credential account with escaped `note` and raw
+`source.note`. The narrow write scope alone cannot call account verification.
+
 Account verification adds draft defaults to the private `source` object.
 `GET /api/v1/preferences` requires a user bearer with `read` or
 `read:accounts`. It returns the same values under `posting:default:*`.
@@ -523,7 +533,7 @@ identify a trusted application. Fragments and user information are rejected.
 The optional `website` accepts HTTP or HTTPS.
 
 The space-separated scope list accepts `read` (the default), `read:accounts`, `read:filters`, `read:statuses`,
-`write`, `write:statuses`, `write:follows`, `write:blocks`, `follow`, `push` and `profile`. Registration records requested
+`write`, `write:accounts`, `write:statuses`, `write:follows`, `write:blocks`, `follow`, `push` and `profile`. Registration records requested
 scopes without granting access. The server admits ten validated attempts
 per rolling minute across the process, including failed database attempts.
 The limit resets on restart. The creation response alone includes the
