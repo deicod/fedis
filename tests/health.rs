@@ -72,6 +72,7 @@ async fn only_health_is_available_without_a_database() {
         for path in [
             "/health",
             "/ready",
+            "/api/v1/instance",
             "/api/v2/instance",
             "/.well-known/oauth-authorization-server",
         ] {

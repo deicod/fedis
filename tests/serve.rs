@@ -105,7 +105,7 @@ fn probe_instance_response(path: &str, status: u16, uploads: bool) -> String {
         "{response}"
     );
     assert!(!response.contains("synthetic-secret"));
-    if path == "/api/v2/instance" {
+    if matches!(path, "/api/v1/instance" | "/api/v2/instance") {
         let (headers, body) = response.split_once("\r\n\r\n").unwrap();
         assert!(
             headers
@@ -135,6 +135,18 @@ fn probe_instance_response(path: &str, status: u16, uploads: bool) -> String {
                 "image_size_limit":8388608,"image_matrix_limit":4194304,"image_max_dimension":8192,
                 "audio_size_limit":8388608,"audio_duration_limit":60,
                 "video_size_limit":8388608,"video_frame_rate_limit":25,"video_matrix_limit":262144,"video_duration_limit":10,"video_frame_limit":60});
+        }
+        if path == "/api/v1/instance" && status == 200 {
+            let mut limits = expected["configuration"].take();
+            limits.as_object_mut().unwrap().remove("urls");
+            expected = serde_json::json!({
+                "uri": "one.test", "title": "one.test", "version": env!("CARGO_PKG_VERSION"),
+                "short_description": "", "description": "", "email": "",
+                "registrations": false, "approval_required": false,
+                "urls": {"streaming_api":"wss://one.test"},
+                "configuration": limits
+            });
+            assert!(headers.contains("cache-control: no-store"));
         }
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(body).unwrap(),
@@ -186,6 +198,7 @@ async fn exercise_outage(cluster: &Cluster, admin: &mut sqlx::PgConnection) {
     pending.join().unwrap();
     probe("/health", 200);
     probe("/ready", 503);
+    probe("/api/v1/instance", 503);
     probe("/api/v2/instance", 503);
 
     cluster.start_primary();
@@ -1703,6 +1716,7 @@ async fn defer_home(admin: &mut sqlx::PgConnection) {
 }
 
 fn check_discovery(uploads: bool) -> serde_json::Value {
+    probe_instance_response("/api/v1/instance", 200, uploads);
     let response = probe_instance_response("/api/v2/instance", 200, uploads);
     let instance: serde_json::Value =
         serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();

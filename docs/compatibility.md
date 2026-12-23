@@ -387,6 +387,24 @@ with masto.js 7.10.0 made direct browser requests from Elk's HTTPS origin.
 This comparison covers [empty collections](authentication.md#read-only-announcements-and-content-filters)
 only. It does not establish that Elk requests either index during login.
 
+### M10-12 Legacy instance discovery
+
+For C01, Fedis 0.3.5 with M10-12 applied to `8a6b048` served both public
+instance routes to [Elk v1.0.1](administration.md#elk-browser-drill)
+with masto.js 7.10.0 and PostgreSQL 19. Direct browser reads agreed on
+the configured domain, version, limits and open and closed signup states.
+After normal v2 discovery, a simulated v2 404 triggered [Elk's fallback](https://github.com/elk-zone/elk/blob/v1.0.1/app/composables/masto/masto.ts#L41-L78).
+Elk converted `uri` to `domain` and `urls.streaming_api` to
+`configuration.urls.streaming`. Its cache retained the same limits and
+the v1 boolean `registrations`. Elk supplies its own API version hint
+during conversion. Fedis advertises no API level on v1.
+
+Compared with the [Mastodon v5.0.4 serializer](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/rest/v1/instance_serializer.rb),
+Fedis leaves both descriptions and email empty and omits statistics,
+thumbnail, languages, invite policy, contact account, rules, featured tag
+limits and `characters_reserved_per_url`. Both versions omit media limits
+without storage and report zero attachment capacity in that case.
+
 ### Android profile editing baseline
 
 [Mastodon for Android v2.13.8](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/api/requests/accounts/UpdateAccountCredentials.java#L27-L87)

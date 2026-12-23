@@ -70,6 +70,10 @@ struct Instance {
 }
 
 impl Instance {
+    fn streaming_url(&self) -> String {
+        format!("wss://{}", self.domain)
+    }
+
     async fn signup_enabled(&self) -> bool {
         self.passkeys.has_mail()
             && sqlx::query_scalar("SELECT public_signup FROM fedis.instance WHERE singleton")
@@ -112,6 +116,29 @@ async fn discovery_ready(instance: &Instance) -> Result<(), (StatusCode, Json<Va
     }
 }
 
+async fn legacy_discovery(
+    State(instance): State<Instance>,
+    axum::Extension(limit): axum::Extension<statuses::ComposerLimits>,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    discovery_ready(&instance).await?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "uri": instance.domain,
+            "title": instance.domain,
+            "short_description": "",
+            "description": "",
+            "email": "",
+            "version": VERSION,
+            "registrations": instance.signup_enabled().await,
+            "approval_required": false,
+            "urls": {"streaming_api": instance.streaming_url()},
+            "configuration": limit.configuration(),
+        })),
+    )
+        .into_response())
+}
+
 async fn discovery(
     State(instance): State<Instance>,
     axum::Extension(limit): axum::Extension<statuses::ComposerLimits>,
@@ -124,7 +151,8 @@ async fn discovery(
     } else {
         json!({"enabled":false,"oauth":false})
     };
-    let configuration = limit.configuration(&instance.domain);
+    let mut configuration = limit.configuration();
+    configuration["urls"] = json!({"streaming": instance.streaming_url()});
     // Android gates S256 on level 3. This is a response format hint only,
     // never a client identity or an exception to OAuth validation.
     let android = headers
@@ -246,6 +274,10 @@ async fn serve_configured(
     use statuses::interactions::{change, saved};
     let app = notifications::routes()
         .merge(push::routes())
+        .route(
+            "/api/v1/instance",
+            get(legacy_discovery).head(reject).fallback(reject),
+        )
         .route("/api/v2/instance", instance)
         .route(
             "/api/v1/custom_emojis",

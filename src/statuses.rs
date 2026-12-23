@@ -36,9 +36,8 @@ impl ComposerLimits {
         }
     }
 
-    pub(super) fn configuration(self, domain: &str) -> Value {
+    pub(super) fn configuration(self) -> Value {
         let config = json!({
-            "urls": {"streaming": format!("wss://{domain}")},
             "statuses": {
                 "max_characters": MAX_CHARACTERS,
                 "max_media_attachments": self.max_media_attachments,

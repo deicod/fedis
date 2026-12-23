@@ -1,4 +1,4 @@
-"""M10-05 through M10-11. Run with uv run --with playwright tests/elk.py IMAGE ELK_CHECKOUT."""
+"""M10-05 through M10-12. Run with uv run --with playwright tests/elk.py IMAGE ELK_CHECKOUT."""
 
 import hashlib
 import http.client
@@ -266,6 +266,7 @@ def authorize(page, cache, sql, proxy):
     check_lists(page, sql, auth)
     check_follow_requests(page, sql, auth, account["id"])
     assert proxy.registrations == [200]
+    check_discovery(page, sql)
     assert len(logins) == len(requests) == 3
     assert all(secret.encode() not in body for _, body in logins)
     assert all(secret not in data for data in requests)
@@ -273,7 +274,7 @@ def authorize(page, cache, sql, proxy):
 
 
 def request_json(page, url, auth, status, body=None, key=None):
-    headers = {"Authorization": auth}
+    headers = {"Authorization": auth} if auth is not None else {}
     if key:
         headers["Idempotency-Key"] = key
     if body is not None:
@@ -289,6 +290,51 @@ def request_json(page, url, auth, status, body=None, key=None):
     )
     assert code == status
     return result
+
+
+def check_discovery(page, sql):
+    v1 = FEDIS + "/api/v1/instance"
+    v2 = FEDIS + "/api/v2/instance"
+    cache = """() => JSON.parse(localStorage.getItem('elk-servers'))?.['one.test']"""
+    normal = page.evaluate(cache)
+    assert (
+        normal["domain"] == "one.test" and normal["registrations"]["enabled"] is False
+    )
+    for enabled in (False, True):
+        sql(f"UPDATE fedis.instance SET public_signup={enabled}")
+        legacy = request_json(page, v1, None, 200)
+        current = request_json(page, v2, None, 200)
+        assert legacy["registrations"] is current["registrations"]["enabled"] is enabled
+        assert legacy["uri"] == current["domain"] == "one.test"
+        assert legacy["version"] == current["version"] == normal["version"]
+        limits = current["configuration"]
+        assert limits.pop("urls")["streaming"] == legacy["urls"]["streaming_api"]
+        assert legacy["configuration"] == limits
+
+    def missing(route):
+        if route.request.method == "GET":
+            route.fulfill(
+                status=404,
+                json={"error": "Not found"},
+                headers={"Access-Control-Allow-Origin": ELK},
+            )
+        else:
+            route.fallback()
+
+    page.route(v2, missing)
+    with page.expect_response(
+        lambda r: r.url == v1 and r.request.method == "GET"
+    ) as fallback:
+        page.goto(ELK + "/home")
+    assert fallback.value.status == 200
+    page.wait_for_function(f"() => ({cache})()?.registrations === true")
+    converted = page.evaluate(cache)
+    assert converted["domain"] == "one.test"
+    assert converted["configuration"] == normal["configuration"]
+    assert converted["configuration"]["urls"]["streaming"] == "wss://one.test"
+    page.unroute(v2, missing)
+    sql("UPDATE fedis.instance SET public_signup=false")
+    print("Verified public discovery and Elk's v2 404 fallback")
 
 
 def check_tags(page, auth):
