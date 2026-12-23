@@ -1834,6 +1834,19 @@ fn serve_with_store(cluster: &Cluster) -> (tempfile::TempDir, Server) {
 
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn custom_emojis() {
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, _, _]) = local_accounts().await;
+    grant(&mut admin, alice, 1, "read").await;
+    for key in [0, 1] {
+        let (headers, catalog) = feed("/api/v1/custom_emojis", key, 200);
+        assert!(headers.contains("content-type: application/json"));
+        assert_eq!(catalog, serde_json::json!([]));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
 async fn posting_defaults() -> Result<(), sqlx::Error> {
     use serde_json::json;
     use sha2::{Digest, Sha256};

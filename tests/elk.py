@@ -1,4 +1,4 @@
-"""M10-05 and M10-06. Run with uv run --with playwright tests/elk.py IMAGE ELK_CHECKOUT."""
+"""M10-05 through M10-07. Run with uv run --with playwright tests/elk.py IMAGE ELK_CHECKOUT."""
 
 import hashlib
 import http.client
@@ -257,11 +257,27 @@ def authorize(page, cache, sql, proxy):
     page.wait_for_url(ELK + "/home")
     check_home(page, pages, account["id"])
     publish(page, sql)
+    check_picker(page)
     assert proxy.registrations == [200]
     assert len(logins) == len(requests) == 3
     assert all(secret.encode() not in body for _, body in logins)
     assert all(secret not in data for data in requests)
     sql(f"SET ROLE fedis_operator; SELECT fedis.withdraw_client('{client}')")
+
+
+def check_picker(page):
+    # The first opening in this fresh profile must fetch the catalog.
+    editor = page.locator('[contenteditable="true"]').first
+    editor.click()
+    url = FEDIS + "/api/v1/custom_emojis"
+    with page.expect_response(
+        lambda r: r.url == url and r.request.method == "GET"
+    ) as catalog:
+        page.get_by_role("button", name="Add emojis").first.click()
+    assert catalog.value.status == 200 and catalog.value.json() == []
+    page.locator('em-emoji-picker button[aria-label="😀"]').first.click()
+    expect(editor.locator('img[alt="😀"]')).to_be_visible()
+    print("Verified cold emoji catalog and standard emoji insertion")
 
 
 def reader(sql, name):
