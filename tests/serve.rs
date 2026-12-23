@@ -1920,16 +1920,12 @@ async fn announcements_and_filters() -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
-async fn posting_defaults() -> Result<(), sqlx::Error> {
-    use serde_json::json;
+async fn grant_editor(
+    admin: &mut sqlx::PgConnection,
+    alice: i64,
+    bob: i64,
+) -> Result<(), sqlx::Error> {
     use sha2::{Digest, Sha256};
-    let _port = HTTP_PORT.lock().await;
-    let (_cluster, _server, mut admin, [alice, bob, _]) = local_accounts().await;
-    grant(&mut admin, alice, 1, "read").await;
-    grant(&mut admin, bob, 2, "read:accounts").await;
-    grant(&mut admin, alice, 3, "write").await;
     // Bob also edits Alice's locked profile.
     sqlx::query("WITH editor AS (
         INSERT INTO fedis.account_memberships(user_id,account_id,role)
@@ -1938,7 +1934,20 @@ async fn posting_defaults() -> Result<(), sqlx::Error> {
         SELECT $3,$4,editor.id,a.id,a.grant_generation,'https://a.test/end',ARRAY['read','write']
         FROM editor CROSS JOIN fedis.oauth_applications a")
         .bind(alice).bind(bob).bind(Sha256::digest(format!("{:064x}",4)).as_slice())
-        .bind(vec![4u8;32]).execute(&mut admin).await?;
+        .bind(vec![4u8;32]).execute(admin).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn posting_defaults() -> Result<(), sqlx::Error> {
+    use serde_json::json;
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, _]) = local_accounts().await;
+    grant(&mut admin, alice, 1, "read").await;
+    grant(&mut admin, bob, 2, "read:accounts").await;
+    grant(&mut admin, alice, 3, "write").await;
+    grant_editor(&mut admin, alice, bob).await?;
     let account = "/api/v1/accounts/verify_credentials";
     let preferences = "/api/v1/preferences";
     for (key, id, visibility) in [
@@ -1956,6 +1965,7 @@ async fn posting_defaults() -> Result<(), sqlx::Error> {
             feed(preferences, key, 200).1,
             json!({
                 "posting:default:visibility":source["privacy"],
+                "posting:default:quote_policy":null,
                 "posting:default:language":source["language"],
                 "posting:default:sensitive":false,
                 "reading:expand:media":"default",
@@ -8811,10 +8821,14 @@ fn profile_form(fields: &[(&str, &str)]) -> String {
 }
 
 fn profile_patch(key: u8, body: &str, status: u16) -> serde_json::Value {
+    patch_credentials(key, "multipart/form-data; boundary=android", body, status)
+}
+
+fn patch_credentials(key: u8, media: &str, body: &str, status: u16) -> serde_json::Value {
     let response = request_with_body(
         "PATCH",
         "/api/v1/accounts/update_credentials",
-        "multipart/form-data; boundary=android",
+        media,
         body,
         &format!("Authorization: Bearer {key:064x}\r\n"),
     );
@@ -9041,4 +9055,132 @@ async fn android_profile_fields() {
     }
     assert_eq!(read(), saved);
     check(patch(&[(n, ""), (v, "")]), json!([]), json!([]));
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn android_profile_settings() -> Result<(), sqlx::Error> {
+    use serde_json::json;
+    use status_http::send;
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, server, mut admin, [alice, bob, _]) = local_accounts().await;
+    grant(&mut admin, alice, 1, "write").await;
+    grant(&mut admin, alice, 2, "read").await;
+    grant(&mut admin, bob, 3, "read").await;
+    grant(&mut admin, bob, 5, "write").await;
+    grant_editor(&mut admin, alice, bob).await?;
+    let patch = |key, body: &str, status| patch_credentials(key, "application/json", body, status);
+    let read = |key| feed("/api/v1/accounts/verify_credentials", key, 200).1;
+    let prefs = |key| feed("/api/v1/preferences", key, 200).1;
+    let other = read(3);
+    let mut editor = patch(
+        4,
+        r#"{"discoverable":false,"indexable":false,"source":{"privacy":"unlisted","language":"fr","quote_policy":"public"}}"#,
+        200,
+    );
+    patch(4, r#"{"locked":false,"source":{"language":"de"}}"#, 403);
+    assert_eq!(read(4), editor);
+    patch(2, r#"{"source":{"privacy":"public"}}"#, 403);
+    let shared = profile_patch(
+        1,
+        &profile_form(&[
+            ("note", "winterberry"),
+            ("discoverable", "true"),
+            ("indexable", "true"),
+        ]),
+        200,
+    );
+    assert_eq!(shared["discoverable"], true);
+    assert_eq!(shared["source"]["indexable"], true);
+    send(
+        "/api/v1/statuses",
+        1,
+        "status=winterberry&visibility=public",
+        "public",
+    );
+    let search = |q| feed(&format!("/api/v2/search?q=winterberry{q}"), 3, 200).1;
+    assert_eq!(search("")["accounts"][0]["id"], alice.to_string());
+    assert_eq!(
+        search("+in:public")["statuses"].as_array().unwrap().len(),
+        1
+    );
+    let saved = patch(
+        1,
+        r#"{"locked":false,"discoverable":false,"indexable":false,"source":{"privacy":"private","language":"de-AT","quote_policy":"nobody"}}"#,
+        200,
+    );
+    assert_eq!(saved["locked"], false);
+    assert_eq!(saved["discoverable"], false);
+    assert_eq!(saved["source"]["indexable"], false);
+    assert_eq!(search("")["accounts"], json!([]));
+    assert_eq!(search("+in:public")["statuses"], json!([]));
+    drop(server);
+    let _server = serving(&cluster.address(5432), "one.test");
+    assert_eq!(read(2), saved);
+    let defaults = prefs(2);
+    for (field, key, value) in [
+        ("privacy", "visibility", "private"),
+        ("language", "language", "de-AT"),
+        ("quote_policy", "quote_policy", "nobody"),
+    ] {
+        assert_eq!(defaults[format!("posting:default:{key}")], value);
+        assert_eq!(saved["source"][field], value);
+    }
+    let draft = format!(
+        "status=draft&visibility={}&language={}&quote_approval_policy={}",
+        defaults["posting:default:visibility"].as_str().unwrap(),
+        defaults["posting:default:language"].as_str().unwrap(),
+        defaults["posting:default:quote_policy"].as_str().unwrap()
+    );
+    let published = send("/api/v1/statuses", 1, &draft, "draft");
+    let id = published["id"].as_str().unwrap();
+    assert_eq!(status_http::read(id, 2, 200)["visibility"], "private");
+    status_http::read(id, 3, 404);
+    let denied = patch(
+        1,
+        r#"{"locked":true,"source":{"quote_policy":"followers"}}"#,
+        422,
+    );
+    assert_eq!(denied["error"], "Unsupported quote_policy");
+    for invalid in [
+        r#"{"locked":true,"source":{"privacy":"limited"}}"#,
+        r#"{"source":{"language":"!"}}"#,
+        r#"{"source":{"quote_policy":null}}"#,
+        r#"{"source":{"privacy":null}}"#,
+        r#"{"locked":true,"locked":false}"#,
+        r#"{"source":{"language":"en","language":"fr"}}"#,
+        r#"{"source":["public","public","fr"]}"#,
+        r#"{"source":{"sensitive":true}}"#,
+        r#"{"locked":"false"}"#,
+    ] {
+        patch(1, invalid, 400);
+    }
+    profile_patch(
+        1,
+        &profile_form(&[("discoverable", "true"), ("indexable", "1")]),
+        400,
+    );
+    assert_eq!(patch(1, r#"{"locked":null,"source":null}"#, 200), saved);
+    let locked = patch(
+        1,
+        r#"{"locked":true,"indexable":true,"discoverable":true,"source":{"language":null}}"#,
+        200,
+    );
+    assert_eq!(locked["locked"], true);
+    assert_eq!(locked["source"]["language"], json!(null));
+    assert_eq!(locked["source"]["quote_policy"], "nobody");
+    assert_eq!(read(4)["source"]["indexable"], true);
+    assert_eq!(read(4)["discoverable"], true);
+    let follow = send(&format!("/api/v1/accounts/{alice}/follow"), 5, "", "follow");
+    assert_eq!(follow["requested"], true);
+    assert_eq!(follow["following"], false);
+    profile_patch(
+        1,
+        &profile_form(&[("indexable", "false"), ("discoverable", "false")]),
+        200,
+    );
+    editor["source"]["note"] = "winterberry".into();
+    assert_eq!(read(4)["source"], editor["source"]);
+    assert_eq!(read(3), other);
+    Ok(())
 }

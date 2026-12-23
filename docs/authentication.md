@@ -469,7 +469,7 @@ fields, creation time from the account ID and source fields. It uses
 GET and POST at `/oauth/userinfo` require `profile`
 and return `iss`, `sub`, `preferred_username` and `profile`.
 
-`PATCH /api/v1/accounts/update_credentials` accepts a multipart form up to
+`PATCH /api/v1/accounts/update_credentials` accepts multipart or JSON up to
 32 KiB. UTF-8 text parts include `display_name` (256 characters) and
 `note` (4096 characters). An empty name or bio clears it. Omission
 preserves it. Duplicate and unsupported parts reject the whole request.
@@ -489,6 +489,22 @@ Omitting all pairs preserves it. Credentials expose editable text in
 cards escape HTML in both strings. `verified_at` is always null and
 cannot be submitted.
 
+[Migration 0115](../migrations/0115_profile_settings.sql) accepts shared
+`discoverable` (bio search) and `indexable` (public post search) flags as
+multipart text `true` or `false`, or as JSON booleans. JSON also accepts
+`locked` for approval of new follows. Credentials return `locked` and
+`discoverable` on the account and `indexable` in `source`. A changed flag
+requires `edit_profile`. Android can echo unchanged flags when saving
+personal settings with a write grant. A denied change rejects the whole PATCH.
+
+JSON `source` saves draft defaults for the token's membership only.
+`privacy` accepts `public`, `unlisted`, `private` or `direct`. An explicit
+choice survives lock changes. `language` uses the status language syntax
+up to 64 bytes. JSON null clears it. `quote_policy` accepts `public` or
+`nobody`. Unsupported policies such as `followers` return 422. Null
+privacy or quote policy returns 400. Omitted keys, null flags and a null
+source preserve values. False explicitly disables a flag.
+
 Account verification adds draft defaults to the private `source` object.
 `GET /api/v1/preferences` requires a user bearer with `read` or
 `read:accounts`. It returns the same values under `posting:default:*`.
@@ -497,13 +513,13 @@ Account verification adds draft defaults to the private `source` object.
 | --- | --- | --- |
 | `privacy` | `posting:default:visibility` | `private` for locked profiles, `public` otherwise |
 | `language` | `posting:default:language` | JSON `null` leaves language selection to the client |
+| `quote_policy` | `posting:default:quote_policy` | JSON `null` leaves the policy unset |
 | `sensitive` | `posting:default:sensitive` | `false` |
 
 Reading defaults keep sensitive media hidden until expanded
 (`reading:expand:media` is `default`) and warnings collapsed
-(`reading:expand:spoilers` is `false`). There are no per-member overrides.
-All members of a shared profile see the same defaults, even when their
-permissions differ. [Publishing](posts.md#publishing-in-m4) still requires
+(`reading:expand:spoilers` is `false`). Reading defaults remain fixed.
+[Publishing](posts.md#publishing-in-m4) still requires
 explicit visibility and checks the caller's permissions for that audience.
 A denied private post never falls back to public.
 
