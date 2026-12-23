@@ -1,0 +1,258 @@
+import type { Account, Profile } from "./entities.ts";
+import { Failure, isFailure } from "./failure.ts";
+import { type Answer, type Attempt, send } from "./send.ts";
+import { Store, tick } from "./store.ts";
+
+const ATTEMPTS = 3;
+/** Wait at most this many seconds before a read reports the server's limit. */
+const PATIENCE = 5;
+
+/** Who uses this browser. Without `acting` the person has to choose. */
+export interface Session {
+  profiles: Profile[];
+  acting?: { membership: string; account: Account };
+}
+
+export interface Options {
+  /** Abort it when its page is left. */
+  signal?: AbortSignal | undefined;
+}
+
+export interface Received<T> extends Answer<T> {
+  store: Store;
+  asOf: number;
+}
+
+interface Opened {
+  profiles: Profile[];
+  membership?: string;
+  account?: Account;
+  access_token?: string;
+  expires_in?: number;
+}
+
+/** Everything that belongs to one acting profile and ends with it */
+class Scope {
+  readonly store = new Store();
+  readonly leave = new AbortController();
+  /** For the interface. Requests read only the plain fields below. */
+  session = $state.raw<Session>();
+  membership: string | undefined;
+  bearer: { token: string; renewAt: number } | undefined;
+  renewal: Promise<string> | undefined;
+
+  constructor(opened?: Opened) {
+    if (opened) this.accept(opened);
+  }
+
+  accept(opened: Opened): void {
+    const { profiles, membership, account, access_token, expires_in } = opened;
+    if (!membership || !account || !access_token || !expires_in) {
+      this.session = { profiles };
+      return;
+    }
+    this.session = { profiles, acting: { membership, account } };
+    this.membership = membership;
+    // Renew early. A write is sent once and must not meet an old bearer.
+    const renewAt = Date.now() + expires_in * 900;
+    this.bearer = { token: access_token, renewAt };
+  }
+}
+
+/**
+ * The only way to the API. It holds the bearer in memory, renews it and
+ * discards everything once the acting profile changes.
+ */
+export class Connection {
+  #scope = $state.raw(new Scope());
+  #opening: AbortController | undefined;
+
+  /** Undefined for visitors */
+  get session(): Session | undefined {
+    return this.#scope.session;
+  }
+
+  get store(): Store {
+    return this.#scope.store;
+  }
+
+  /**
+   * Act for a profile, or for the only one. The previous profile stays until
+   * the server has answered. A profile out of reach fails as `missing`.
+   */
+  async open(membership?: string): Promise<Session | undefined> {
+    const { signal } = this.#begin();
+    try {
+      return await send<Opened | undefined, Session | undefined>(
+        "/browser",
+        { ...opening(membership), signal },
+        ({ body }) => this.#replace(body),
+      );
+    } catch (error) {
+      if (signal.aborted || !isFailure(error, "denied")) throw error;
+      return this.#replace();
+    }
+  }
+
+  /** Sign this browser out. Nothing is discarded if that fails. */
+  async forget(): Promise<void> {
+    await send(
+      "/browser",
+      {
+        method: "POST",
+        body: { action: "forget" },
+        cookies: true,
+        signal: this.#begin().signal,
+      },
+      () => this.#replace(),
+    );
+  }
+
+  /** Read and repeat the request while that can help. */
+  async read<T, R>(
+    path: string,
+    { signal, as }: Options & Pick<Attempt, "as">,
+    keep: (received: Received<T>) => R,
+  ): Promise<R> {
+    const scope = this.#scope;
+    const stop = AbortSignal.any([
+      scope.leave.signal,
+      ...(signal ? [signal] : []),
+    ]);
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.#attempt(scope, path, { as, signal: stop }, keep);
+      } catch (error) {
+        const wait = attempt < ATTEMPTS ? delay(error, attempt) : undefined;
+        if (stop.aborted || wait === undefined) throw error;
+        // Hidden tabs slow even the shortest timer down.
+        if (wait > 0) {
+          await until(new Promise((done) => setTimeout(done, wait)), stop);
+        }
+      }
+    }
+  }
+
+  /** Send a change once. Whether to repeat it is up to the person. */
+  async write<T, R>(
+    path: string,
+    attempt: Omit<Attempt, "bearer" | "cookies">,
+    keep: (received: Received<T>) => R,
+  ): Promise<R> {
+    const scope = this.#scope;
+    const signal = AbortSignal.any([
+      scope.leave.signal,
+      ...(attempt.signal ? [attempt.signal] : []),
+    ]);
+    return this.#attempt(scope, path, { ...attempt, signal }, keep);
+  }
+
+  async #attempt<T, R>(
+    scope: Scope,
+    path: string,
+    attempt: Attempt & { signal: AbortSignal },
+    keep: (received: Received<T>) => R,
+  ): Promise<R> {
+    const bearer = scope.membership
+      ? await until(this.#bearer(scope), attempt.signal)
+      : undefined;
+    const asOf = tick();
+    try {
+      return await send<T, R>(path, { ...attempt, bearer }, (answer) =>
+        keep({ ...answer, store: scope.store, asOf }),
+      );
+    } catch (error) {
+      if (error instanceof Failure) error.asOf = asOf;
+      // Another request may have renewed it already.
+      if (isFailure(error, "expired") && scope.bearer?.token === bearer) {
+        scope.bearer = undefined;
+      }
+      throw error;
+    }
+  }
+
+  async #bearer(scope: Scope): Promise<string> {
+    if (scope.bearer && Date.now() < scope.bearer.renewAt) {
+      return scope.bearer.token;
+    }
+    scope.renewal ??= this.#renew(scope).finally(() => {
+      scope.renewal = undefined;
+    });
+    return scope.renewal;
+  }
+
+  /** Obtain the next bearer for the same profile and keep what was read. */
+  async #renew(scope: Scope): Promise<string> {
+    const { signal } = scope.leave;
+    try {
+      return await send<Opened | undefined, string>(
+        "/browser",
+        { ...opening(scope.membership), signal },
+        ({ body }) => {
+          if (!body) throw new Failure("denied");
+          if (!body.access_token) throw new Failure("missing");
+          scope.accept(body);
+          return body.access_token;
+        },
+      );
+    } catch (error) {
+      if (signal.aborted) throw error;
+      if (isFailure(error, "denied")) {
+        this.#replace(undefined, new Failure("signed-out"));
+      } else if (isFailure(error, "missing")) {
+        const rest = scope.session!.profiles.filter(
+          ({ membership }) => membership !== scope.membership,
+        );
+        this.#replace({ profiles: rest }, new Failure("removed"));
+      }
+      // Waiting requests report the reason instead of the renewal's answer.
+      throw signal.aborted ? signal.reason : error;
+    }
+  }
+
+  /** Let only the last choice of a profile count. */
+  #begin(): AbortController {
+    this.#opening?.abort();
+    return (this.#opening = new AbortController());
+  }
+
+  #replace(opened?: Opened, reason?: Failure): Session | undefined {
+    const old = this.#scope;
+    this.#scope = new Scope(opened);
+    old.leave.abort(reason);
+    old.store.clear();
+    old.bearer = undefined;
+    old.session = undefined;
+    return this.#scope.session;
+  }
+}
+
+const opening = (membership?: string): Attempt => ({
+  method: "POST",
+  body: { action: "open", membership },
+  cookies: true,
+});
+
+/** Milliseconds before another read, or undefined if it cannot help */
+function delay(error: unknown, attempt: number): number | undefined {
+  if (isFailure(error, "expired")) return 0;
+  if (!isFailure(error, "unreachable", "limited")) return undefined;
+  if (error.retryAfter !== undefined) {
+    return error.retryAfter <= PATIENCE ? error.retryAfter * 1000 : undefined;
+  }
+  return error.kind === "unreachable"
+    ? Math.random() * 1000 * 2 ** (attempt - 1)
+    : undefined;
+}
+
+/** Follow the promise until the signal aborts. */
+function until<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const stop = () => reject(signal.reason);
+    promise
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", stop));
+    if (signal.aborted) stop();
+    else signal.addEventListener("abort", stop, { once: true });
+  });
+}

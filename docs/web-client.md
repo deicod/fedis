@@ -212,6 +212,32 @@ Fedis adds an expiry and keeps it out of the page source.
   [idempotency key](posts.md#publishing-in-m4).
 - Read limits from `/api/v2/instance`. Never copy them into the client.
 
+[`web/src/api`](../web/src/api) implements this since [M11-05](tasks/m11.md#m11-05).
+[`Connection`](../web/src/api/connection.svelte.ts) sends requests for one tab.
+Routes are plain functions that take it, so each area loads only its own.
+
+| Situation | Behavior |
+| --- | --- |
+| Bearer | Renewed by the next request after nine tenths of its lifetime or after a 401. All waiting requests share the renewal. |
+| Read without a usable answer | Three attempts with full jitter of up to one and two seconds. Broken JSON and 20 seconds of silence count as no answer. |
+| `Retry-After` | A read waits up to five seconds and then repeats. Anything longer fails at once with the number of seconds. So does 429 without the header, with no number. |
+| Write | Sent once, whatever happens. After a 401 the person repeats it with a new bearer. |
+| Page left | Its signal cancels its requests and pauses. A shared renewal continues for the others. |
+| Profile changed or signed out | Requests, bearer and store go at once. A late answer finds no store. |
+| Grant ended | The same, and waiting requests report that the person is signed out |
+| Profile out of reach | The same, but the person can choose among the remaining profiles |
+
+The [store](../web/src/api/store.ts) numbers requests and removals in order.
+A slow answer cannot undo a later edit or bring back a post removed after
+it was requested. A late 404 cannot remove what a later request has loaded.
+Access may return, so a later request brings a post back.
+
+Some copies lack parts. A quoted post comes without its own quote and card
+and a post without the bio and fields of a remote author. The store keeps the
+last complete answer next to the last copy and fills the gaps, whichever
+arrived first. An empty image or a `null` card is no gap, because Fedis
+withholds both for restricted authors.
+
 ## Keeping the place
 
 Reading must not jump. New posts wait behind a control that says how many

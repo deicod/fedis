@@ -1,0 +1,152 @@
+/** The parts of the Mastodon v5.0.4 entities that Fedis sends and this client reads. */
+
+export interface Account {
+  id: string;
+  username: string;
+  /** Contains the server for remote people only. */
+  acct: string;
+  uri: string;
+  url: string;
+  display_name: string;
+  /** Untrusted HTML */
+  note: string;
+  avatar: string;
+  avatar_static: string;
+  avatar_description?: string | null;
+  header: string;
+  header_static: string;
+  fields: { name: string; value: string; verified_at: string | null }[];
+  locked: boolean;
+  bot: boolean;
+  created_at?: string;
+  /** Fedis omits counts it has not learned from the remote server yet. */
+  followers_count?: number;
+  following_count?: number;
+  statuses_count?: number;
+}
+
+export interface Relationship {
+  id: string;
+  following: boolean;
+  requested: boolean;
+  followed_by: boolean;
+  requested_by: boolean;
+  blocking: boolean;
+  blocked_by: boolean;
+  muting: boolean;
+  notifying: boolean;
+  showing_reblogs: boolean;
+}
+
+export interface Attachment {
+  id: string;
+  type: "image" | "gifv" | "video" | "audio" | "unknown";
+  url: string;
+  preview_url: string | null;
+  description: string | null;
+  meta: {
+    focus?: { x: number; y: number };
+    original?: { width?: number; height?: number; duration?: number };
+    small?: { width: number; height: number };
+  };
+}
+
+export interface Poll {
+  id: string;
+  multiple: boolean;
+  expires_at: string;
+  expired: boolean;
+  votes_count: number;
+  voters_count: number | null;
+  options: { title: string; votes_count: number | null }[];
+  voted?: boolean;
+  own_votes?: number[];
+}
+
+export interface Card {
+  url: string;
+  title: string;
+  description: string;
+  image: string | null;
+  width: number;
+  height: number;
+  provider_name: string;
+}
+
+/** Everything about a post that does not lead to another entity. */
+interface StatusCore {
+  id: string;
+  uri: string;
+  url: string | null;
+  created_at: string;
+  edited_at: string | null;
+  /** Untrusted HTML */
+  content: string;
+  spoiler_text: string;
+  sensitive: boolean;
+  language: string | null;
+  visibility: "public" | "unlisted" | "private" | "direct";
+  media_attachments: Attachment[];
+  mentions: { id: string; username: string; acct: string; url: string }[];
+  tags: { name: string; url: string }[];
+  poll: Poll | null;
+  in_reply_to_id: string | null;
+  in_reply_to_account_id: string | null;
+  replies_count: number;
+  reblogs_count: number;
+  favourites_count: number;
+  quotes_count: number;
+  /** Only for the signed-in reader */
+  favourited?: boolean;
+  reblogged?: boolean;
+  bookmarked?: boolean;
+  card?: Card | null;
+}
+
+type QuoteState =
+  "pending" | "accepted" | "denied" | "revoked" | "unauthorized";
+
+export interface Status extends StatusCore {
+  account: Account;
+  reblog: Status | null;
+  quote?: { state: QuoteState; quoted_status: Status | null };
+}
+
+/** A status in the store. It names other entities by ID. */
+export interface Post extends StatusCore {
+  account: string;
+  reblog: string | null;
+  /** Absent if there is none or if only a quoted copy is known */
+  quote?: { state: QuoteState; quoted_status: string | null };
+}
+
+export interface Revision {
+  created_at: string;
+  content: string;
+  spoiler_text: string;
+  sensitive: boolean;
+  language: string | null;
+  media_attachments: Attachment[];
+  poll: Poll | null;
+}
+
+export interface Instance {
+  domain: string;
+  title: string;
+  description: string;
+  version: string;
+  registrations: { enabled: boolean; url?: string };
+  configuration: {
+    statuses: { max_characters: number; max_media_attachments: number };
+    urls: { streaming: string };
+  };
+}
+
+/** A profile this person can act for. */
+export interface Profile {
+  membership: string;
+  account: Account;
+  role: "editor" | "manager" | "owner";
+  /** For display only. Fedis checks every request again. */
+  permissions: string[];
+}
