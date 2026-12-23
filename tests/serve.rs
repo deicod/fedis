@@ -8928,3 +8928,117 @@ async fn android_profile_text() -> Result<(), sqlx::Error> {
     assert_eq!(public(bob), other);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn android_profile_fields() {
+    use serde_json::json;
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, _]) = local_accounts().await;
+    grant(&mut admin, alice, 1, "write:accounts").await;
+    grant(&mut admin, alice, 2, "read").await;
+    let read = || feed("/api/v1/accounts/verify_credentials", 2, 200).1;
+    let public = |id| feed(&format!("/api/v1/accounts/{id}"), 0, 200).1;
+    let patch = |parts: &[(&str, &str)]| profile_patch(1, &profile_form(parts), 200);
+    let check =
+        |account: serde_json::Value, source: serde_json::Value, rendered: serde_json::Value| {
+            assert_eq!(account["source"]["fields"], source);
+            assert_eq!(account["fields"], rendered);
+            assert_eq!(read(), account);
+            let card = public(alice);
+            assert_eq!(card["fields"], rendered);
+            assert!(card.get("source").is_none());
+        };
+    let n = "fields_attributes[0][name]";
+    let v = "fields_attributes[0][value]";
+    let n1 = "fields_attributes[1][name]";
+    let v1 = "fields_attributes[1][value]";
+    let field = |name: &str, value: &str| json!({"name":name,"value":value,"verified_at":null});
+    let a = field("Site", "https://one.test/");
+    let b = field("<b>", "<img src=x>&猫");
+    let safe = field("&lt;b&gt;", "&lt;img src=x&gt;&amp;猫");
+    check(
+        patch(&[
+            (v1, "<img src=x>&猫"),
+            (n, "Site"),
+            (n1, "<b>"),
+            (v, "https://one.test/"),
+        ]),
+        json!([a, b]),
+        json!([a, safe]),
+    );
+    check(
+        patch(&[
+            (n, "<b>"),
+            (v, "<img src=x>&猫"),
+            (n1, "Site"),
+            (v1, "https://one.test/"),
+        ]),
+        json!([b, a]),
+        json!([safe, a]),
+    );
+    let four = json!([
+        field("A", "1"),
+        field("B", "2"),
+        field("C", "3"),
+        field("D", "4")
+    ]);
+    check(
+        patch(&[
+            (n, "A"),
+            (v, "1"),
+            (n1, "B"),
+            (v1, "2"),
+            ("fields_attributes[2][name]", "C"),
+            ("fields_attributes[2][value]", "3"),
+            ("fields_attributes[3][name]", "D"),
+            ("fields_attributes[3][value]", "4"),
+        ]),
+        four.clone(),
+        four,
+    );
+    assert_eq!(public(bob)["fields"], json!([]));
+    let long = "猫".repeat(255);
+    let edited = json!([field("Site", &long)]);
+    check(
+        patch(&[(n, "Site"), (v, &long)]),
+        edited.clone(),
+        edited.clone(),
+    );
+    let saved = patch(&[("display_name", "Alice")]);
+    check(saved.clone(), edited.clone(), edited);
+    for parts in [
+        vec![(n, "X")],
+        vec![(v, "Y")],
+        vec![(n, "X"), (v1, "Y")],
+        vec![(n, "X"), (v, "Y"), (n, "Z")],
+        vec![(n, "X"), (v, "Y"), (v, "Z")],
+        vec![(n1, "X"), (v1, "Y")],
+        vec![(n, " "), (v, "Y")],
+        vec![
+            (n, "X"),
+            (v, "Y"),
+            ("fields_attributes[0][verified_at]", "2025-01-01"),
+        ],
+        vec![
+            ("fields_attributes[999999999999999999999][name]", "X"),
+            (v, "Y"),
+        ],
+        vec![
+            ("fields_attributes[4][name]", "X"),
+            ("fields_attributes[4][value]", "Y"),
+        ],
+    ] {
+        profile_patch(1, &profile_form(&parts), 400);
+    }
+    let over = "x".repeat(256);
+    for (name, value) in [(&over[..], "Y"), ("X", &over[..])] {
+        profile_patch(
+            1,
+            &profile_form(&[("display_name", "Changed"), (n, name), (v, value)]),
+            400,
+        );
+    }
+    assert_eq!(read(), saved);
+    check(patch(&[(n, ""), (v, "")]), json!([]), json!([]));
+}
