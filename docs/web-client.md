@@ -83,22 +83,30 @@ experimental and `typescript-eslint` accepts versions below 6.1.
 
 ## Delivery
 
-`build.rs` embeds the built client in the binary. One file still serves
-one instance and the client always matches its server.
+[`build.rs`](../build.rs) embeds the built client in the binary and
+[`src/web.rs`](../src/web.rs) serves it. One file still serves one instance
+and the client always matches its server.
 
 - `cargo build` works without Node. Without a built client, its addresses
   return 404 as before. The [release image](../README.md#container-image)
   builds the client in a pinned Node stage and fails without it.
 - Serve the same `index.html` for every [client address](#addresses) with
   `Cache-Control: no-cache` and an ETag. Files under `/assets/` carry a
-  hash in their name and stay cached for a year. Send the precompressed
-  copy when the browser accepts it.
+  hash in their name and stay cached for a year. [Vite](../web/compress.ts)
+  adds a Brotli copy of each file that shrinks by at least a tenth. Fedis
+  sends it when the browser accepts it.
 - List the client addresses explicitly in Rust. Unknown paths keep
   returning 404. API paths never fall back to HTML.
+- Compute ETags from the content and the headers sent with it. A changed
+  policy then replaces a cached page. Answer a missing file under `/assets/`
+  with `no-store`, because another release may have it.
+- Stop the Rust build at any file in `web/dist` that has no address or
+  content type yet, such as a [service worker](tasks/m13.md#m13-07).
 - Leave personal data out of the page. It arrives through the API.
 
-Send this policy with the page. Fedis [proxies remote media](media.md#remote-cache),
-so the client never contacts another origin.
+Send this policy and `Referrer-Policy: no-referrer` with the page. Fedis
+[proxies remote media](media.md#remote-cache), so the client never contacts
+another origin.
 
 ```text
 default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:;
@@ -129,8 +137,8 @@ keep working.
 | `/bookmarks`, `/favourites`, `/lists`, `/lists/{id}`, `/follow_requests`, `/blocks`, `/mutes` | Your own collections |
 | `/publish`, `/share?text=…` | Composer. Opening it never publishes. |
 | `/authorize_interaction?uri=…` | Open a person or post another server handed over |
-| `/settings/…`, `/recover`, `/appeal`, `/about` | Your account and this instance |
-| `/admin/…` | [Staff workspace](staff-workspace.md) |
+| `/settings`, `/settings/…`, `/recover`, `/appeal`, `/about` | Your account and this instance |
+| `/admin`, `/admin/…` | [Staff workspace](staff-workspace.md) |
 
 `/signup`, `/enroll` and `/oauth/consent` remain server pages.
 

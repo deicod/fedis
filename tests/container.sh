@@ -48,5 +48,9 @@ for path in health ready; do
     curl --noproxy '*' -fsS --retry 8 --retry-all-errors --retry-delay 1 \
         --max-time 2 "http://$address/$path" >/dev/null
 done
+# The page and its hashed script must come from the embedded client.
+page=$(curl --noproxy '*' -fsS --max-time 2 "http://$address/")
+script=$(grep -om1 '/assets/[^"]*\.js' <<< "$page")
+curl --noproxy '*' -fsS --max-time 2 "http://$address$script" >/dev/null
 docker stop "$server" >/dev/null
 test "$(docker wait "$server")" = 0

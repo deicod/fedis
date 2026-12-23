@@ -40,6 +40,7 @@ mod token;
 mod totp;
 mod tracking;
 mod verification;
+mod web;
 mod webfinger;
 
 use axum::{
@@ -661,7 +662,8 @@ async fn serve_configured(
             registrations: Default::default(),
             sessions: Default::default(),
         })
-        .merge(federation);
+        .merge(federation)
+        .merge(web::routes());
     let app = cors::configured(app)?;
     axum::serve(
         listener,
