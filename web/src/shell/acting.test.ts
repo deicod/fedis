@@ -1,0 +1,187 @@
+import { beforeEach, expect, test, vi } from "vitest";
+import { Connection } from "../api/connection.svelte.ts";
+import { type Call, empty, json, lost, opened, serve } from "../api/testing.ts";
+import { act, comeBack, enter, follow, signOut } from "./acting.ts";
+import { notices } from "./notices.svelte.ts";
+
+const KEY = "fedis-profile";
+let browser: Map<string, string>;
+let assign: ReturnType<typeof vi.fn>;
+let reload: ReturnType<typeof vi.fn>;
+
+const storage = (stored: Map<string, string>) => ({
+  getItem: (key: string) => stored.get(key) ?? null,
+  setItem: (key: string, value: string) => stored.set(key, value),
+  removeItem: (key: string) => stored.delete(key),
+});
+
+/** Continue in another tab. All share what the browser stores. */
+function useTab(stored = new Map<string, string>()): Map<string, string> {
+  vi.stubGlobal("sessionStorage", storage(stored));
+  return stored;
+}
+
+beforeEach(() => {
+  browser = new Map();
+  assign = vi.fn();
+  reload = vi.fn();
+  vi.stubGlobal("localStorage", storage(browser));
+  vi.stubGlobal("location", { assign, reload });
+  useTab();
+  notices.close();
+  return () => vi.unstubAllGlobals();
+});
+
+const choice = async () => {
+  const { profiles } = await opened("unused").json();
+  return json({ profiles });
+};
+const asked = (calls: Call[]) => calls.map(({ body }) => body?.["membership"]);
+/** Answer like a person with the profiles 1 and 3. */
+const twoProfiles = () =>
+  serve(({ body }) => {
+    if (body!["action"] === "forget") return empty(204);
+    const membership = body!["membership"] as string | undefined;
+    if (!membership) return choice();
+    return ["1", "3"].includes(membership)
+      ? opened("bearer", membership)
+      : empty(404);
+  });
+const changed = (newValue: string | null, key = KEY) =>
+  ({ key, newValue }) as StorageEvent;
+const shown = (persisted: boolean) => ({ persisted }) as PageTransitionEvent;
+
+test("the choice of a profile lasts and each tab keeps its own", async () => {
+  const calls = twoProfiles();
+  const first = useTab();
+  const api = new Connection();
+  await enter(api);
+  expect(api.session).toMatchObject({ profiles: [{}, {}] });
+  expect(api.session!.acting).toBeUndefined();
+  const [one, three] = api.session!.profiles;
+  await act(api, one!);
+  expect(notices.current?.text).toBe("You now act for @person1.");
+
+  // A new tab starts with the last choice and can make another.
+  const second = useTab();
+  const other = new Connection();
+  await enter(other);
+  await act(other, three!);
+  expect(browser).toEqual(new Map([[KEY, "3"]]));
+  expect(asked(calls)).toEqual([undefined, "1", "1", "3"]);
+
+  for (const [tab, membership] of [
+    [first, "1"],
+    [second, "3"],
+  ] as const) {
+    useTab(tab);
+    const reloaded = new Connection();
+    await enter(reloaded);
+    expect(reloaded.session!.acting!.membership).toBe(membership);
+  }
+});
+
+test("a profile out of reach leads back to the choice", async () => {
+  browser.set(KEY, "9");
+  const calls = twoProfiles();
+  const api = new Connection();
+  await enter(api);
+  expect(api.session!.acting).toBeUndefined();
+  expect(asked(calls)).toEqual(["9", undefined]);
+  expect(browser).toHaveLength(0);
+
+  const [profile] = api.session!.profiles;
+  await act(api, { ...profile!, membership: "9" });
+  expect(notices.current?.text).toMatch("no longer use this profile");
+  expect(api.session!.acting).toBeUndefined();
+});
+
+test("signing out reaches every tab and every page of the past", async () => {
+  const calls = twoProfiles();
+  browser.set(KEY, "1");
+  const mine = useTab();
+  const [api, other] = [new Connection(), new Connection()];
+  await enter(api);
+  await enter(other);
+  await signOut(api);
+  expect(api.session).toBeUndefined();
+  expect(mine).toHaveLength(0);
+  expect(browser).toEqual(new Map([[KEY, ""]]));
+  expect(assign).toHaveBeenCalledWith("/");
+  expect(notices.current?.text).toBe("You signed out of this browser.");
+
+  const { store } = other;
+  useTab(new Map([[KEY, "1"]]));
+  follow(other, changed("", "fedis-scheme"));
+  expect(other.session).toBeDefined();
+  follow(other, changed(""));
+  expect(other.session).toBeUndefined();
+  expect(other.reason?.kind).toBe("signed-out");
+  expect(other.store).not.toBe(store);
+  expect(calls).toHaveLength(3);
+
+  // The browser kept this page while another one signed out.
+  browser.set(KEY, "1");
+  const past = new Connection();
+  await enter(past);
+  comeBack(past, shown(true));
+  expect(reload).not.toHaveBeenCalled();
+  browser.set(KEY, "");
+  comeBack(past, shown(false));
+  expect(past.session).toBeDefined();
+  comeBack(past, shown(true));
+  expect(past.session).toBeUndefined();
+  expect(reload).toHaveBeenCalledOnce();
+});
+
+test("a failed sign-out changes nothing", async () => {
+  browser.set(KEY, "1");
+  let online = true;
+  serve(() => (online ? opened("bearer") : lost()));
+  const api = new Connection();
+  await enter(api);
+  online = false;
+  await signOut(api);
+  expect(api.session!.acting!.membership).toBe("1");
+  expect(browser.get(KEY)).toBe("1");
+  expect(assign).not.toHaveBeenCalled();
+  expect(notices.current?.text).toBe("Fedis isn't answering.");
+});
+
+test("a visitor's tab joins a sign-in but no tab follows a profile", async () => {
+  const visitor = new Connection();
+  let calls = serve(() => empty(204));
+  await enter(visitor);
+  expect(browser).toHaveLength(0);
+  // Signing in again after the grant has ended returns to the same profile.
+  browser.set(KEY, "1");
+  await enter(visitor);
+  expect(browser).toEqual(new Map([[KEY, "1"]]));
+
+  calls = twoProfiles();
+  browser.set(KEY, "3");
+  follow(visitor, changed("3"));
+  await vi.waitFor(() => expect(visitor.session).toBeDefined());
+  expect(visitor.session!.acting!.membership).toBe("3");
+  follow(visitor, changed("1"));
+  follow(visitor, changed(null));
+  expect(visitor.session!.acting!.membership).toBe("3");
+  expect(calls).toHaveLength(1);
+});
+
+test("a browser without storage asks in each tab", async () => {
+  const blocked = () => {
+    throw new DOMException("Blocked", "SecurityError");
+  };
+  const none = { getItem: blocked, setItem: blocked, removeItem: blocked };
+  vi.stubGlobal("localStorage", none);
+  vi.stubGlobal("sessionStorage", none);
+  twoProfiles();
+  const api = new Connection();
+  await enter(api);
+  await act(api, api.session!.profiles[1]!);
+  expect(api.session!.acting!.membership).toBe("3");
+  // Nobody can tell whether it is still signed in, so ask the server.
+  comeBack(api, shown(true));
+  expect(reload).toHaveBeenCalledOnce();
+});

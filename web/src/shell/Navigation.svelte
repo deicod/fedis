@@ -1,8 +1,10 @@
 <script lang="ts">
   import { MediaQuery } from "svelte/reactivity";
+  import type { Profile } from "../api/entities.ts";
   import Icon from "../parts/Icon.svelte";
   import Menu from "../parts/Menu.svelte";
   import { shell } from "../words/shell.ts";
+  import { act, signOut } from "./acting.ts";
   import { entries, orders } from "./entries.ts";
   import { getApi } from "./places.svelte.ts";
 
@@ -16,16 +18,19 @@
 
   // The order follows the eye on both, so the markup changes with the layout.
   const wide = new MediaQuery("width >= 48rem");
+  const acting = $derived(api.session?.acting);
   const links = $derived(
-    api.session
+    acting
       ? orders[wide.current ? "rail" : "bar"].map((name) => ({
           name,
           href: entries[name],
         }))
       : [{ name: "home", href: "/" } as const],
   );
-  const acting = $derived(api.session?.acting?.account.acct);
+  const current = ({ membership }: Profile) =>
+    membership === acting?.membership;
   const words = $derived(shell());
+  const id = $props.id();
 </script>
 
 <nav aria-label={words.navigation}>
@@ -39,19 +44,39 @@
       {#snippet trigger()}
         <span class="trigger">
           <Icon name="you" />
-          {#if wide.current && acting}
-            <bdi>@{acting}</bdi>
+          {#if acting}
+            <bdi>@{acting.account.acct}</bdi>
           {:else}
             {words.you}
           {/if}
         </span>
       {/snippet}
-      {#if acting}<a href="/@{acting}">{words.profile}</a>{/if}
-      {#if api.session && !wide.current}
-        <a href={entries.lists}>{words.lists}</a>
+      {#if acting}
+        <a href="/@{acting.account.acct}">{words.profile}</a>
+        {#if !wide.current}<a href={entries.lists}>{words.lists}</a>{/if}
       {/if}
       <a href="/settings">{words.settings}</a>
       <button type="button" onclick={onshortcuts}>{words.shortcuts}</button>
+      {#if acting && api.session!.profiles.length > 1}
+        <div class="profiles" role="group" aria-labelledby={id}>
+          <p {id}>{words.actFor}</p>
+          {#each api.session!.profiles as profile (profile.membership)}
+            <button
+              type="button"
+              aria-current={current(profile) ? "true" : undefined}
+              onclick={() => current(profile) || act(api, profile)}
+            >
+              <bdi>@{profile.account.acct}</bdi>
+              {#if current(profile)}<Icon name="check" />{/if}
+            </button>
+          {/each}
+        </div>
+      {/if}
+      {#if api.session}
+        <button type="button" onclick={() => signOut(api)}>
+          {words.signOut}
+        </button>
+      {/if}
     </Menu>
   </div>
 </nav>
@@ -72,6 +97,28 @@
   nav > a:hover,
   .trigger:hover {
     color: var(--pine);
+  }
+
+  .profiles {
+    margin-block: var(--space-2);
+    padding-block: var(--space-2);
+    border-block: 1px solid var(--rule);
+
+    p {
+      padding-inline: var(--space-3);
+      color: var(--quiet);
+      font-size: var(--text-hint);
+    }
+
+    button {
+      justify-content: space-between;
+      gap: var(--space-3);
+      overflow-wrap: anywhere;
+    }
+
+    [aria-current] {
+      font-weight: 700;
+    }
   }
 
   @media (width < 48rem) {
@@ -97,7 +144,29 @@
       box-sizing: border-box;
       min-inline-size: 2.75rem;
       block-size: calc(var(--bar) - 1px);
+      padding-inline: 2px;
       border-block-start: 0 solid var(--pine);
+    }
+
+    nav > a {
+      flex: none;
+    }
+
+    /* A long handle gives way to the other entries. The menu shows all of it. */
+    .you {
+      min-inline-size: 0;
+    }
+
+    .you > :global(button),
+    .trigger,
+    .trigger bdi {
+      max-inline-size: 100%;
+    }
+
+    .trigger bdi {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
 
     nav > [aria-current] {

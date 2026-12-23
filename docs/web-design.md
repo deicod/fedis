@@ -82,6 +82,10 @@ Lists have no entry in the bottom bar. There they are in the menu behind
 "You", next to the profile, the settings and the keyboard shortcuts.
 Visitors see only "Home" and "You".
 
+The last entry names the acting profile on every page. The bar shortens a
+long handle, the menu behind it shows all of it. People with several profiles
+switch there, and everybody signs out there.
+
 Align everything to the left. Separate open rows with space and a thin
 rule. Keep shadows for menus, dialogs and notices that float above the page.
 The acting profile stays in view on every page.
@@ -167,9 +171,16 @@ first only before a deletion or a staff decision and name the effect.
 | Request refused | Fedis didn't accept this. Check it and try again. |
 | Access renewed during a change | That didn't go through. Try again. |
 | Signed out elsewhere | You're signed out. Sign in to continue. |
+| Passkey cancelled or missing | No passkey was used. Try again or use a password. |
+| Password refused, whatever the reason | This email address and password don't match. Check both. |
+| Code refused | This code doesn't work. Each one works only once, so wait for the next. |
+| Another profile chosen | You now act for @project. |
 | Access to the profile lost | You can no longer use this profile. Choose another one. |
 | Empty home | Follow someone to fill this page. Search by name or handle. |
 | Case changed by a colleague | Someone else changed this case. This is its current state. |
+
+A refused value keeps its place. Its field names the problem and takes the
+focus. Everything else that goes wrong stands above the button.
 
 Never show a status code, an internal name or an apology. Mention the text
 only while the page holds some. [`explain`](../web/src/words/failures.ts) turns

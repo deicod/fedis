@@ -1,3 +1,7 @@
+import { Failure } from "../api/failure.ts";
+import { explain } from "../words/failures.ts";
+import { preferences } from "./preferences.svelte.ts";
+
 interface Notice {
   text: string;
   undo?: (() => void) | undefined;
@@ -12,6 +16,15 @@ class Notices {
 
   show(text: string, undo?: () => void): void {
     this.current = { text, undo };
+  }
+
+  /** Say why a step failed. One that was cancelled needs no words. */
+  fail(error: unknown): void {
+    if (error instanceof Failure) {
+      this.show(explain(error, preferences.language));
+    } else if (!(error instanceof DOMException)) {
+      throw error;
+    }
   }
 
   close = (): void => {

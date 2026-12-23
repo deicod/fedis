@@ -158,6 +158,12 @@ the code of its page. A test compares the list with
 
 - Plain links and `location.assign` are the only ways to navigate. Both
   work with and without the Navigation API.
+- Who asks decides what an address shows. Visitors sign in at the address
+  of a member's page and then find that page there. Mark such a page with
+  `members`. `/` is the front door for them and home for members. Somebody
+  who has to choose a profile does so at any address.
+- A sign-in, a sign-out and another profile rebuild all pages, like a reload.
+  Nothing on screen outlives the profile it was loaded for.
 - Conversations and profiles are details. A detail keeps the list it was
   chosen from. From 72rem both are visible, below that the detail covers the
   list. The history entry remembers the list, so a reload brings both back.
@@ -213,10 +219,20 @@ lists answers and limits. `elevate` follows in [M14-01](tasks/m14.md#m14-01).
 - Ask people with several profiles which one to use. Never pick one for them.
 - A browser grant never counts as a fresh login. Changing credentials
   or team access still needs the session.
-- Remember only the last profile's membership ID in the browser. Another
-  tab can act for another profile.
+- Remember only the last profile's membership ID in the browser. Each tab
+  keeps its own through a reload, and a new tab starts with the last choice.
+  Signing out clears it, so people with several profiles choose again.
+- Signing out reaches every open tab at once. A page that the back button
+  brings back from before is loaded again. A sign-in opens the other tabs of
+  a visitor as well.
+- End a login that is still open before asking for a passkey or a password.
+  It would refuse the credentials of anybody else.
 - A visitor without a cookie gets an answer without a new session row.
   Start a session once somebody chooses to sign in.
+
+[`SignIn`](../web/src/account/SignIn.svelte) leads through the steps and
+[`acting.ts`](../web/src/shell/acting.ts) remembers the profile. Browsers that
+cannot read the server's passkey options in JSON start with the password.
 
 Persistent browser storage would hand a token to [any injected
 script](https://cheatsheetseries.owasp.org/cheatsheets/HTML5_Security_Cheat_Sheet.html#local-storage).

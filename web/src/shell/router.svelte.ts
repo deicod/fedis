@@ -1,5 +1,5 @@
 import { tick } from "svelte";
-import { open, Place } from "./places.svelte.ts";
+import { open, Place, type Reader } from "./places.svelte.ts";
 
 /** Missing in older browsers. There each link loads a page as usual. */
 const navigation = (globalThis as { navigation?: Navigation }).navigation;
@@ -23,14 +23,16 @@ export class Router {
   detail = $state.raw<Place>();
   readonly #wide = matchMedia("(width >= 72rem)");
   readonly #moved: () => void;
+  readonly #reader: Reader;
   #opener: Element | null = null;
 
   /** `moved` runs before another page begins. */
-  constructor(moved: () => void) {
+  constructor(moved: () => void, reader: Reader) {
     this.#moved = moved;
+    this.#reader = reader;
     const here = location.pathname + location.search;
     this.#show(
-      open(here) ?? new Place(here),
+      open(here, reader) ?? new Place(here),
       remembered(navigation?.currentEntry),
     );
     navigation?.addEventListener("navigate", this.#navigate);
@@ -47,7 +49,7 @@ export class Router {
   readonly #navigate = (event: NavigateEvent): void => {
     const { destination, navigationType: type } = event;
     if (!event.canIntercept || event.hashChange || type === "reload") return;
-    const next = open(destination.url);
+    const next = open(destination.url, this.#reader);
     if (!next) return;
     this.#moved();
 
@@ -72,25 +74,31 @@ export class Router {
           navigation!.updateCurrentEntry({ state: { list } });
         }
         this.#show(next, list);
-        await this.current.loaded;
-        await tick();
-        if (event.signal.aborted) return;
-        if (back instanceof HTMLElement && back !== document.body) {
-          back.focus({ preventScroll: true });
-          if (document.activeElement === back) return;
-        }
-        document
-          .querySelector<HTMLElement>(next.detail ? "#detail h1" : "#list h1")
-          ?.focus({ preventScroll: true });
+        await this.focus(back, event.signal);
       },
     });
   };
+
+  /** Return to where the person was, or begin with the title of the page. */
+  async focus(back?: Element | null, signal?: AbortSignal): Promise<void> {
+    const { current } = this;
+    await current.loaded;
+    await tick();
+    if (signal?.aborted) return;
+    if (back instanceof HTMLElement && back !== document.body) {
+      back.focus({ preventScroll: true });
+      if (document.activeElement === back) return;
+    }
+    document
+      .querySelector<HTMLElement>(current.detail ? "#detail h1" : "#list h1")
+      ?.focus({ preventScroll: true });
+  }
 
   /** Keep what is already there. */
   #show(next: Place, list: string | undefined): void {
     if (next.detail) {
       if (list !== this.list?.address)
-        this.list = list ? open(list) : undefined;
+        this.list = list ? open(list, this.#reader) : undefined;
       if (next.address !== this.detail?.address) this.detail = next;
     } else {
       if (next.address !== this.list?.address) this.list = next;

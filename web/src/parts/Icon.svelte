@@ -9,6 +9,7 @@
     write: "M5 19l1-4L16.5 4.5a2.12 2.12 0 0 1 3 3L9 18zM14 7l3 3",
     you: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4.5 20a7.5 7.5 0 0 1 15 0",
     close: "M6 6l12 12M18 6L6 18",
+    check: "M5 12.5l4.5 4.5L19 7.5",
   };
   export type IconName = keyof typeof paths;
 </script>

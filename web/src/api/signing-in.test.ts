@@ -4,8 +4,10 @@ import { empty, json, serve } from "./testing.ts";
 
 afterEach(() => vi.unstubAllGlobals());
 
-const form = (token: string) =>
-  new Response(`<form><input type="hidden" name="csrf" value="${token}">`);
+const form = (token: string, label = "Signed out") =>
+  new Response(
+    `<p>${label}</p><form><input type="hidden" name="csrf" value="${token}">`,
+  );
 
 test("each step carries the current form token", async () => {
   const publicKey = { challenge: "abc" };
@@ -50,4 +52,20 @@ test("an expired session is replaced once and a wrong code is sent once", async 
   expect(calls.map((c) => c.path)).toEqual(["/session", "/session", "/totp"]);
   serve(() => empty(429));
   await expect(signIn.code("000000")).rejects.toHaveProperty("kind", "limited");
+});
+
+test("only a complete login has to end before the next one", async () => {
+  let answers = [form("f1")];
+  let calls = serve(() => answers.shift()!);
+  await signIn.begin();
+  expect(calls.map((c) => c.path)).toEqual(["/session"]);
+
+  answers = [form("f1", "Signed in"), form("f1", "Signed in"), empty(204)];
+  calls = serve(() => answers.shift()!);
+  await signIn.begin();
+  expect(calls[2]).toMatchObject({
+    path: "/browser",
+    body: { action: "forget" },
+  });
+  expect(calls).toHaveLength(3);
 });

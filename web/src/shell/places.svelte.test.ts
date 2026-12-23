@@ -1,6 +1,10 @@
 import { readFileSync } from "node:fs";
 import { beforeEach, expect, test, vi } from "vitest";
-import { open, routes } from "./places.svelte.ts";
+import { open, type Reader, routes } from "./places.svelte.ts";
+
+vi.mock("../read/FrontDoor.svelte", () => ({ default: "door" }));
+vi.mock("../account/Choice.svelte", () => ({ default: "choice" }));
+vi.mock("./Unfinished.svelte", () => ({ default: "-" }));
 
 beforeEach(() => {
   vi.stubGlobal("location", { origin: "https://fedis.test" });
@@ -27,7 +31,7 @@ test.for<[string, Record<string, string>, boolean]>([
   ["/settings/a/b", { page: "a/b" }, false],
   ["/share?text=a%2Fb", {}, false],
 ])("%s opens a page", ([address, params, detail]) => {
-  const place = open(address)!;
+  const place = open(address, "visitor")!;
   expect(place).toMatchObject({ address, params, detail });
   expect(place.signal.aborted).toBe(false);
   place.leave();
@@ -35,14 +39,35 @@ test.for<[string, Record<string, string>, boolean]>([
 });
 
 test("a fragment is not part of the page", () => {
-  expect(open("https://fedis.test/home?a=1#content")!.address).toBe(
-    "/home?a=1",
-  );
+  const place = open("https://fedis.test/home?a=1#content", "member")!;
+  expect(place.address).toBe("/home?a=1");
 });
 
 test.for(["/signup", "/home/", "/@", "/@alex/42/more", "/@%FF", "/users/alex"])(
   "%s belongs to the server",
   (address) => {
-    expect(open(address)).toBeUndefined();
+    expect(open(address, "member")).toBeUndefined();
   },
 );
+
+test("who asks decides what an address shows", async () => {
+  const shown = async (address: string, reader: Reader) => {
+    const place = open(address, reader)!;
+    await place.loaded;
+    return [place.address, place.detail, place.area];
+  };
+  // The address stays, so the page appears there after the sign-in.
+  for (const address of ["/", "/?from=elsewhere", "/home", "/share?text=a"]) {
+    expect(await shown(address, "visitor")).toEqual([address, false, "door"]);
+  }
+  for (const reader of ["visitor", "member"] as const) {
+    expect(await shown("/@alex/42", reader)).toEqual(["/@alex/42", true, "-"]);
+    expect(await shown("/about", reader)).toEqual(["/about", false, "-"]);
+  }
+  for (const address of ["/", "/about", "/@alex/42"]) {
+    const expected = [address, false, "choice"];
+    expect(await shown(address, "undecided")).toEqual(expected);
+  }
+  expect(await shown("/", "member")).toEqual(["/home", false, "-"]);
+  expect(open("/signup", "undecided")).toBeUndefined();
+});

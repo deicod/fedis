@@ -1,34 +1,70 @@
 <script lang="ts">
+  import { onMount } from "svelte";
+  import SignIn from "../account/SignIn.svelte";
+  import type { Instance } from "../api/entities.ts";
+  import { instance } from "../api/reading.ts";
   import license from "../parts/typeface/OFL.txt?url";
+  import { getApi, getPlace } from "../shell/places.svelte.ts";
+  import { preferences } from "../shell/preferences.svelte.ts";
   import Title from "../shell/Title.svelte";
+  import { explain } from "../words/failures.ts";
   import { frontDoor } from "../words/front-door.ts";
   import { shell } from "../words/shell.ts";
+  import { signingIn } from "../words/signing-in.ts";
+
+  const api = getApi();
+  const { address, signal } = getPlace();
+  /** Or a page that needs a sign-in, at its own address */
+  const start = /^\/(\?|$)/.test(address);
 
   const words = $derived(frontDoor());
+  let server = $state.raw<Instance>();
+  onMount(() => {
+    // Signing in works without the name and the link.
+    instance(api, { signal }).then(
+      (answer) => (server = answer),
+      () => {},
+    );
+  });
 </script>
 
-<div class="door">
-  <Title text="Fedis" />
-  <p>{words.promise}</p>
+<div class={{ start }}>
+  <Title text={start ? (server?.title ?? location.host) : signingIn().title} />
+  <p>
+    {api.reason
+      ? explain(api.reason, preferences.language)
+      : start
+        ? words.promise
+        : signingIn().reason}
+  </p>
+  <SignIn />
+  {#if server?.registrations.enabled}
+    <p><a href="/signup">{signingIn().signUp}</a></p>
+  {/if}
 
-  <section>
-    <h2>{words.public}</h2>
-    <p>{words.publicText}</p>
-  </section>
-  <section class="closed">
-    <h2>{words.followers}</h2>
-    <p>{words.followersText}</p>
-  </section>
+  {#if start}
+    <section>
+      <h2>{words.public}</h2>
+      <p>{words.publicText}</p>
+    </section>
+    <section class="closed">
+      <h2>{words.followers}</h2>
+      <p>{words.followersText}</p>
+    </section>
 
-  <p class="hint">{shell().unfinishedText}</p>
-  <p class="hint"><a href={license}>{words.license}</a></p>
+    <p class="hint">{shell().unfinishedText}</p>
+    <p class="hint"><a href={license}>{words.license}</a></p>
+  {/if}
 </div>
 
 <style>
-  .door {
-    --title: var(--text-door);
+  div {
     display: grid;
     gap: var(--space-4);
+  }
+
+  .start {
+    --title: var(--text-door);
   }
 
   h2 {

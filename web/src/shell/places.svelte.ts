@@ -3,43 +3,50 @@ import type { Connection } from "../api/connection.svelte.ts";
 
 type Area = () => Promise<{ default: Component }>;
 
+/** Who asks. Somebody with several profiles is undecided until the choice. */
+export type Reader = "visitor" | "undecided" | "member";
+
 interface Route {
   area: Area;
+  /** Visitors sign in at this address and then find the page there. */
+  members?: boolean;
   /** Opens next to the list it was chosen from if there is space */
   detail?: boolean;
 }
 
 const unknown: Area = () => import("./Unknown.svelte");
 const unfinished: Area = () => import("./Unfinished.svelte");
+const frontDoor: Area = () => import("../read/FrontDoor.svelte");
+const choice: Area = () => import("../account/Choice.svelte");
 
 /** Every address in PAGES of src/web.rs, in the same notation */
 export const routes: Record<string, Route> = {
-  "/": { area: () => import("../read/FrontDoor.svelte") },
+  "/": { area: frontDoor },
   "/@{name}": { area: unfinished, detail: true },
   "/@{name}/{id}": { area: unfinished, detail: true },
-  "/home": { area: unfinished },
-  "/notifications": { area: unfinished },
-  "/search": { area: unfinished },
+  "/home": { area: unfinished, members: true },
+  "/notifications": { area: unfinished, members: true },
+  "/search": { area: unfinished, members: true },
   "/tags/{tag}": { area: unfinished },
   "/public": { area: unfinished },
   "/public/local": { area: unfinished },
-  "/bookmarks": { area: unfinished },
-  "/favourites": { area: unfinished },
-  "/lists": { area: unfinished },
-  "/lists/{id}": { area: unfinished },
-  "/follow_requests": { area: unfinished },
-  "/blocks": { area: unfinished },
-  "/mutes": { area: unfinished },
-  "/publish": { area: unfinished },
-  "/share": { area: unfinished },
-  "/authorize_interaction": { area: unfinished },
+  "/bookmarks": { area: unfinished, members: true },
+  "/favourites": { area: unfinished, members: true },
+  "/lists": { area: unfinished, members: true },
+  "/lists/{id}": { area: unfinished, members: true },
+  "/follow_requests": { area: unfinished, members: true },
+  "/blocks": { area: unfinished, members: true },
+  "/mutes": { area: unfinished, members: true },
+  "/publish": { area: unfinished, members: true },
+  "/share": { area: unfinished, members: true },
+  "/authorize_interaction": { area: unfinished, members: true },
   "/settings": { area: () => import("../account/Settings.svelte") },
   "/settings/{*page}": { area: unknown },
   "/recover": { area: unfinished },
   "/appeal": { area: unfinished },
   "/about": { area: unfinished },
-  "/admin": { area: unfinished },
-  "/admin/{*page}": { area: unknown },
+  "/admin": { area: unfinished, members: true },
+  "/admin/{*page}": { area: unknown, members: true },
 };
 
 const patterns = Object.entries(routes).map(([address, route]) => ({
@@ -92,8 +99,9 @@ export class Place {
 }
 
 /** Open an address of the client. All others belong to the server. */
-export function open(address: string): Place | undefined {
+export function open(address: string, reader: Reader): Place | undefined {
   const { pathname, search } = new URL(address, location.origin);
+  if (pathname === "/" && reader === "member") return open("/home", reader);
   for (const { route, pattern } of patterns) {
     const found = pattern.exec(pathname);
     if (!found) continue;
@@ -101,7 +109,13 @@ export function open(address: string): Place | undefined {
       const params = Object.entries(found.groups ?? {}).map(
         ([name, value]) => [name, decodeURIComponent(value)] as const,
       );
-      return new Place(pathname + search, route, Object.fromEntries(params));
+      const shown =
+        reader === "undecided"
+          ? { area: choice }
+          : reader === "visitor" && route.members
+            ? { area: frontDoor }
+            : route;
+      return new Place(pathname + search, shown, Object.fromEntries(params));
     } catch {
       // Not valid UTF-8
       return undefined;

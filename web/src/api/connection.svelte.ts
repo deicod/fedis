@@ -40,8 +40,11 @@ class Scope {
   membership: string | undefined;
   bearer: { token: string; renewAt: number } | undefined;
   renewal: Promise<string> | undefined;
+  /** Why the previous profile ended, unless somebody asked for it */
+  readonly reason: Failure | undefined;
 
-  constructor(opened?: Opened) {
+  constructor(opened?: Opened, reason?: Failure) {
+    this.reason = reason;
     if (opened) this.accept(opened);
   }
 
@@ -72,8 +75,14 @@ export class Connection {
     return this.#scope.session;
   }
 
+  /** Another profile, a sign-in and a sign-out each bring a new one. */
   get store(): Store {
     return this.#scope.store;
+  }
+
+  /** Why the person has to sign in or choose again */
+  get reason(): Failure | undefined {
+    return this.#scope.reason;
   }
 
   /**
@@ -90,8 +99,14 @@ export class Connection {
       );
     } catch (error) {
       if (signal.aborted || !isFailure(error, "denied")) throw error;
-      return this.#replace();
+      return this.#replace(undefined, new Failure("signed-out"));
     }
+  }
+
+  /** Discard everything because this browser was signed out elsewhere. */
+  end(): void {
+    this.#begin();
+    this.#replace(undefined, new Failure("signed-out"));
   }
 
   /** Sign this browser out. Nothing is discarded if that fails. */
@@ -218,7 +233,7 @@ export class Connection {
 
   #replace(opened?: Opened, reason?: Failure): Session | undefined {
     const old = this.#scope;
-    this.#scope = new Scope(opened);
+    this.#scope = new Scope(opened, reason);
     old.leave.abort(reason);
     old.store.clear();
     old.bearer = undefined;
