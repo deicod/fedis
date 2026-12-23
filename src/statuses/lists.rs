@@ -1,5 +1,9 @@
 use super::*;
-use axum::{extract::Path, http::Method};
+use crate::pagination::{Cursor, Request};
+use axum::{
+    extract::{Path, RawQuery},
+    http::Method,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -121,4 +125,118 @@ pub(crate) async fn change(
         json!({"id":id.to_string(),"title":title,"exclusive":exclusive,"replies_policy":policy})
     };
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response())
+}
+
+pub(crate) async fn index(
+    State(instance): State<Instance>,
+    path: Option<Path<String>>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let view = match path {
+        None => View::Owned,
+        Some(Path(raw)) => {
+            View::Containing(status_id(&raw).ok_or_else(|| error(StatusCode::NOT_FOUND))?)
+        }
+    };
+    read(instance, headers, query, view).await
+}
+
+pub(crate) async fn members(
+    State(instance): State<Instance>,
+    Path(raw): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let id = status_id(&raw).ok_or_else(|| error(StatusCode::NOT_FOUND))?;
+    read(instance, headers, query, View::Members(id)).await
+}
+
+enum View {
+    Owned,
+    Containing(i64),
+    Members(i64),
+}
+
+async fn read(
+    instance: Instance,
+    headers: HeaderMap,
+    query: Option<String>,
+    view: View,
+) -> Result<Response, Response> {
+    let profile = verification::profile(&instance, headers, &["read"]).await?;
+    let (path, target) = match view {
+        View::Owned => ("lists".to_owned(), None),
+        View::Containing(id) => (format!("accounts/{id}/lists"), Some(id)),
+        View::Members(id) => (format!("lists/{id}/accounts"), Some(id)),
+    };
+    let accounts = matches!(view, View::Members(_));
+    let query = query.as_deref().unwrap_or_default();
+    let request = if accounts {
+        Request::list_members(query)
+    } else {
+        Request::parse(query)
+    }
+    .ok_or_else(|| error(StatusCode::BAD_REQUEST))?;
+    let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
+    let endpoint = url::Url::parse(&format!("https://{}/api/v1/{path}", instance.domain))
+        .map_err(|_| unavailable())?;
+    let load = async {
+        let mut conn = instance.pool.acquire().await.map_err(|_| unavailable())?;
+        crate::database::check_session(&mut conn, &instance.domain)
+            .await
+            .map_err(|_| unavailable())?;
+        let digest = profile.digest.as_slice();
+        if accounts
+            && !sqlx::query_scalar::<_, bool>("SELECT fedis.owns_list($1,$2)")
+                .bind(digest)
+                .bind(target)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|_| unavailable())?
+        {
+            return Err(error(StatusCode::NOT_FOUND));
+        }
+        let mut page = request
+            .page(async move |scan| {
+                let sql = if accounts {
+                    "SELECT * FROM fedis.list_accounts($1,$2,$3,$4,$5,$6)"
+                } else {
+                    "SELECT * FROM fedis.account_lists($1,$2,$3,$4,$5,$6)"
+                };
+                let rows = sqlx::query_as::<_, (i64, Option<String>)>(sql)
+                    .bind(profile.digest.as_slice())
+                    .bind(target)
+                    .bind(scan.above.map_or(0, Cursor::get))
+                    .bind(scan.below.map(Cursor::get))
+                    .bind(scan.ascending)
+                    .bind(scan.limit as i32)
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(|_| ())?;
+                rows.into_iter()
+                    .map(|(id, body)| {
+                        let mut value = body
+                            .as_deref()
+                            .map(serde_json::from_str)
+                            .transpose()
+                            .map_err(|_| ())?;
+                        if accounts && let Some(account) = &mut value {
+                            crate::search::directory::complete_account(account).ok_or(())?;
+                        }
+                        Ok::<_, ()>((Cursor::new(id).ok_or(())?, value))
+                    })
+                    .collect()
+            })
+            .await
+            .map_err(|_| unavailable())?;
+        if accounts {
+            crate::profiles::decorate(&instance, &mut page.items).await;
+        }
+        Ok(page)
+    };
+    let page = tokio::time::timeout(Duration::from_secs(3), load)
+        .await
+        .map_err(|_| unavailable())??;
+    page_response(page, endpoint, false)
 }

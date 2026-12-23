@@ -211,6 +211,20 @@ off lists. Membership in any exclusive list removes that author's posts
 from both prepared and pulled home candidates before pagination. It leaves
 other lists, profile reads and public discovery unchanged.
 
+### Reading lists in M10-08
+
+Use a user token with `read` for all three collections. `GET /api/v1/lists`
+returns the acting account's lists. `GET /api/v1/accounts/{id}/lists`
+restricts that result to lists containing the specified account.
+`GET /api/v1/lists/{id}/accounts` returns public account cards and gives
+404 for a missing or foreign list. Both membership views require an active
+follow and a profile visible to the reader.
+
+Follow the [pagination links](identifiers.md#timeline-pagination) by list
+ID for lists and account ID for members. The default is 20. On the members
+route only, larger positive limits such as Elk's `limit=1000` are capped
+at 40. Clients that only read the first page can miss entries.
+
 ### Reply filters in M7-01
 
 Home keeps the reader's own replies, replies addressed to the reader and

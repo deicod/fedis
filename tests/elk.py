@@ -258,11 +258,55 @@ def authorize(page, cache, sql, proxy):
     check_home(page, pages, account["id"])
     publish(page, sql)
     check_picker(page)
+    check_lists(page, sql, verified.value.request.header_value("authorization"))
     assert proxy.registrations == [200]
     assert len(logins) == len(requests) == 3
     assert all(secret.encode() not in body for _, body in logins)
     assert all(secret not in data for data in requests)
     sql(f"SET ROLE fedis_operator; SELECT fedis.withdraw_client('{client}')")
+
+
+def request_json(page, url, auth, status, body=None, key=None):
+    headers = {"Authorization": auth}
+    if key:
+        headers["Idempotency-Key"] = key
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    code, result = page.evaluate(
+        """async ([url, headers, body]) => {
+            const response = await fetch(url, {headers, redirect:"error",
+                method: body ? "POST" : "GET",
+                body: body ? JSON.stringify(body) : undefined});
+            return [response.status, await response.json()];
+        }""",
+        [url, headers, body],
+    )
+    assert code == status
+    return result
+
+
+def check_lists(page, sql, auth):
+    bob = sql("SELECT id FROM fedis.accounts WHERE username='bob'")
+
+    def api(path, body=None):
+        return request_json(page, FEDIS + "/api/v1/" + path, auth, 200, body)
+
+    assert api("lists") == []
+    api(f"accounts/{bob}/follow", {})
+    entry = api("lists", {"title": "FixtureList", "exclusive": True})
+    members = f"lists/{entry['id']}/accounts"
+    api(members, {"account_ids": [bob]})
+    assert api(f"accounts/{bob}/lists") == [entry]
+    assert [a["id"] for a in api(members + "?limit=1000")] == [bob]
+    with page.expect_response(
+        lambda r: (
+            r.url.split("?")[0] == FEDIS + "/api/v1/lists" and r.request.method == "GET"
+        )
+    ) as lists:
+        page.goto(ELK + "/lists")
+    assert lists.value.json() == [entry]
+    expect(page.get_by_text("FixtureList", exact=True).first).to_be_visible()
+    print("Verified Elk lists and direct membership reads")
 
 
 def check_picker(page):
@@ -339,22 +383,7 @@ def publish(page, sql):
     expect(page.get_by_text("FixtureDraft", exact=True)).to_be_visible()
 
     def api(auth, status, *, body=None, key=None, path=""):
-        headers = {"Authorization": auth}
-        if key:
-            headers["Idempotency-Key"] = key
-        if body:
-            headers["Content-Type"] = "application/json"
-        code, result = page.evaluate(
-            """async ([url, headers, body]) => {
-                const response = await fetch(url, {headers, redirect:"error",
-                    method: body ? "POST" : "GET",
-                    body: body ? JSON.stringify(body) : undefined});
-                return [response.status, await response.json()];
-            }""",
-            [url + path, headers, body],
-        )
-        assert code == status
-        return result
+        return request_json(page, url + path, auth, status, body, key)
 
     path = "/" + post["id"]
     assert api(follower, 200, path=path)["content"] == post["content"]
