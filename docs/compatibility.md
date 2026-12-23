@@ -176,6 +176,61 @@ Remaining differences against the v5.0.4 serializers keep C01 partial.
   includes `create` only for open signup and excludes unimplemented scopes.
   Client credentials require operator enrollment.
 
+### Elk browser client baseline
+
+[M10](tasks/m10.md) starts from Fedis 0.3.5 (`cba5a45`). The probes below
+used a fresh PostgreSQL 19 database, synthetic credentials and direct HTTP
+with the configured Host. They did not run a complete Elk login or test
+a deployment's reverse proxy.
+
+- [Elk v1.0.1](https://github.com/elk-zone/elk/blob/v1.0.1/server/utils/shared.ts#L49-L76)
+  registers on its server and [requests a code](https://github.com/elk-zone/elk/blob/v1.0.1/server/api/%5Bserver%5D/login.ts#L22-L31)
+  without S256. Registration returned 200. Authorization returned 400
+  `invalid_request` for the public registration and 303 to consent with
+  S256 or after explicit enrollment of that ID. The [release token JSON](https://github.com/elk-zone/elk/blob/v1.0.1/server/api/%5Bserver%5D/oauth/%5Borigin%5D.ts#L33-L46)
+  includes `scope`. [Revision 8b6ffc7](https://github.com/elk-zone/elk/blob/8b6ffc779891afa4282fd50545e90719a5e575b7/server/api/%5Bserver%5D/oauth/%5Borigin%5D.ts#L33-L45)
+  omits it. Neither supplies `code_verifier`. Both shapes failed parsing
+  with `invalid_request`. With a dummy code and verifier, only the shape
+  without `scope` reached `invalid_grant`.
+- Browser-style `OPTIONS` with `Authorization` requested for account
+  verification and home returned 405 without CORS headers. Elk's
+  [browser client](https://github.com/elk-zone/elk/blob/v1.0.1/app/composables/masto/masto.ts#L23-L44)
+  contacts Fedis directly. The [masto.js paginator](https://github.com/neet/masto.js/blob/v7.10.0/src/adapters/action/paginator-http.ts#L18-L38)
+  needs a readable `Link` to continue.
+- Applying Elk's [character counter](https://github.com/elk-zone/elk/blob/v1.0.1/app/composables/users.ts#L73)
+  and [poll validation](https://github.com/elk-zone/elk/blob/v1.0.1/app/composables/masto/publish.ts#L50-L55)
+  to the v2 response raised JavaScript errors for missing `statuses` and
+  `polls` under `configuration`. Changing only the version string left
+  both errors unchanged. Keep the Fedis version and [tested API levels](#c01-partial-comparison).
+- Under `/api/v1/`, GET returned 405 for `lists` and `lists/1/accounts`
+  and 404 for `preferences`, `custom_emojis`, `followed_tags`,
+  `follow_requests`, `announcements` and `instance`. `GET /api/v2/filters`
+  returned 404. Elk [catches a preferences failure](https://github.com/elk-zone/elk/blob/v1.0.1/app/composables/users.ts#L153-L178)
+  and reads [visibility](https://github.com/elk-zone/elk/blob/v1.0.1/app/composables/masto/statusDrafts.ts#L16-L23)
+  and [language](https://github.com/elk-zone/elk/blob/v1.0.1/app/composables/masto/publish.ts#L20)
+  from the verified account's `source`. Fedis omits both fields in
+  [migration 0105](../migrations/0105_credential_account.sql). There is no
+  evidence Elk needs the announcements, filters or follow request indexes
+  at login.
+
+### Android profile editing baseline
+
+[Mastodon for Android v2.13.8](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/api/requests/accounts/UpdateAccountCredentials.java#L27-L87)
+sends multipart `PATCH /api/v1/accounts/update_credentials` even for
+a single display name or bio. [Preference changes](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/api/requests/accounts/UpdateAccountCredentialsPreferences.java#L9-L35)
+use JSON on the same route.
+
+On a disposable Fedis 0.3.5 (`cba5a45`) with PostgreSQL 19, replaying
+`display_name=Test` and `note=Bio` as separate multipart requests and
+a JSON preferences request with a dummy bearer returned 405, `Allow:
+GET,HEAD` and zero body bytes. The [account lookup route](../src/lib.rs)
+matches the path but has no PATCH handler. The app's
+[error parser](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/api/MastodonAPIController.java#L217-L245)
+expects an object with an `error` string. A reduced Gson 2.8.9 check
+reproduced “Error parsing an API error” for an empty response and read
+the message from `{"error":"Invalid field"}`. The [profile tasks](tasks/m10.md#m10-14)
+still need an authenticated save and a client round trip.
+
 ### C02 app verification
 
 Run both commands at `b17a3dd` with Docker and loopback port 8080 free.
