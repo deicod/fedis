@@ -121,7 +121,7 @@ fn probe_instance_response(path: &str, status: u16, uploads: bool) -> String {
                 "registrations": {"enabled": false, "oauth": false},
                 "configuration": {
                     "urls": {"streaming":"wss://one.test"},
-                    "statuses": {"max_characters":500,"max_media_attachments": if uploads {4} else {0}},
+                    "statuses": {"max_characters":5000,"max_media_attachments": if uploads {4} else {0}},
                     "polls": {"max_options":4,"max_characters_per_option":100,
                               "min_expiration":1,"max_expiration":2592000}
                 },
@@ -1780,13 +1780,22 @@ async fn composer_limits() {
         json!({"visibility":"public","status":format!("{text}é")}),
         422,
     );
-    status_http::mutate("PUT", id, 1, &format!("status={}", "é".repeat(max)), &[200]);
+    let edited = "🐾".repeat(max);
+    let form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("status", &edited)
+        .finish();
+    let result = status_http::mutate("PUT", id, 1, &form, &[200]);
+    assert_eq!(result["content"], format!("<p>{edited}</p>"));
     status_http::mutate("PUT", id, 1, &format!("status={text}x"), &[422]);
     let url = |n| format!("{} https://one.test/{}", "a".repeat(n), "b".repeat(80));
     submit(json!({"visibility":"public","status":url(max-24)}), 200);
     submit(json!({"visibility":"public","status":url(max-23)}), 422);
     submit(
-        json!({"visibility":"public","status":format!("https://one.test/{}", "b".repeat(16384))}),
+        json!({"visibility":"public","status":format!("https://one.test/{}", "b".repeat(20_000))}),
+        422,
+    );
+    submit(
+        json!({"visibility":"public","status":"x".repeat(96*1024)}),
         413,
     );
     let polls = &limits["polls"];

@@ -22,7 +22,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-const MAX_CHARACTERS: usize = 500;
+const MAX_CHARACTERS: usize = 5_000;
+const MAX_WARNING: usize = 500;
+// Allow percent-encoded four-byte scalars plus metadata and attachments.
+pub(super) const MAX_REQUEST_BYTES: usize = 96 * 1024;
 const URL_LENGTH: usize = 23;
 
 #[derive(Clone, Copy)]
@@ -61,7 +64,8 @@ impl ComposerLimits {
 }
 
 fn valid_status(text: &str) -> bool {
-    if text.trim().is_empty() || text.contains('\0') {
+    // Link discounts must not bypass the revision byte bound in 0119.
+    if text.len() > MAX_CHARACTERS * 4 || text.trim().is_empty() || text.contains('\0') {
         return false;
     }
     // Count each whitespace separator, including repeated spaces and newlines.
@@ -231,7 +235,7 @@ fn parse(limit: ComposerLimits, media: &str, body: &[u8]) -> Option<Publication>
         return None;
     };
     if !valid_status(&input.status)
-        || input.spoiler_text.chars().count() > MAX_CHARACTERS
+        || input.spoiler_text.chars().count() > MAX_WARNING
         || input.spoiler_text.contains('\0')
         || input.recipient_ids.len() > 64
     {
@@ -1312,7 +1316,7 @@ mod tests {
 
     #[test]
     fn count_scalars_and_whitespace() {
-        let text = "e\u{301}".repeat(249);
+        let text = "e\u{301}".repeat(MAX_CHARACTERS / 2 - 1);
         assert!(valid_status(&format!("{text} \n")));
         assert!(!valid_status(&format!("{text} \n ")));
         let warning = |n| {

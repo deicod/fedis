@@ -488,7 +488,9 @@ async fn serve_configured(
                 .put(statuses::edit)
                 .delete(statuses::delete)
                 .head(reject)
-                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    statuses::MAX_REQUEST_BYTES,
+                )),
         )
         .route(
             "/api/v1/statuses/{id}/preview",
@@ -563,8 +565,9 @@ async fn serve_configured(
         )
         .route(
             "/api/v1/statuses",
-            axum::routing::post(statuses::create)
-                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+            axum::routing::post(statuses::create).layer(axum::extract::DefaultBodyLimit::max(
+                statuses::MAX_REQUEST_BYTES,
+            )),
         )
         .route(
             "/api/v1/apps",
