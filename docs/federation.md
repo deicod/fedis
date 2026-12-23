@@ -513,8 +513,16 @@ Unlisted posts reverse those fields. Direct posts with silent recipients
 leave both lists empty. An edit or deletion clears the stale payload.
 Migration 0046 freezes a local Update at each subsequent edit with a
 distinct `/updates/{version}` activity URI. It inherits the previous event's
-explicit grants, publication snapshot and upper follower ID. A new follower
-cannot join delivery through an edit.
+explicit grants, publication snapshot and upper follower ID. Following
+after publication alone does not qualify an account for an edit.
+
+Migration 0123 also reaches remote accounts with evidence of a copy
+of a public or unlisted post. Count current favourites, boosts, replies,
+accepted quote relationships and remote poll participants. Resolve the
+same shared inbox only once. Keep these delivery routes out of the
+object's addressing, mentions and access grants. Recheck the relationship,
+endpoint, blocks and suspensions before sending an edit. Followers-only
+and direct posts retain their original audience rules.
 
 Migration 0047 queues a content-free Delete with a stable `/delete` URI.
 Expansion walks 64 deliveries at a time per prior version, deduplicating
@@ -522,6 +530,13 @@ by exact inbox across versions. A lost acknowledgement or a subsequent
 unfollow does not remove a destination. The post version check stops
 content sends immediately and expansion marks pending attempts cancelled.
 Delivery still uses the signed transport and its destination checks.
+
+After walking prior deliveries, expand any additional contacts in pages
+of 64 using the original publication's visibility. A contact can receive
+a Tombstone even if Fedis never sent a Create or Update there. Poll
+replacement and deletion can erase ballots before expansion. Keep only
+post and account IDs for public poll routing and remove those rows as
+deletion advances. Upgrading does not replay old edits or deletions.
 
 For incoming Deletes, `fedis.delete_note(work)` reads the authenticated
 receipt. It serializes with Create and Update on the object URI and stores
