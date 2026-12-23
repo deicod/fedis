@@ -142,7 +142,7 @@ Still images use generated previews.
 On x86-64 Linux, multipart `PATCH /api/v1/accounts/update_credentials`
 accepts one `avatar` and one `header` with filenames. Each can contain up
 to 8 MiB of still JPEG or PNG. Allow 32 KiB total for framing and text.
-The server shares four transfer slots with attachments and allows 60
+The server shares four upload slots with attachments and allows 60
 seconds to read the body. It requires both `write:accounts` and
 `write:media` (or `write`), plus `edit_profile` and `upload_media`.
 Check permissions before decoding and again under lock at publication.
@@ -265,9 +265,10 @@ Support a single byte range for seeking and bound the work per request.
 
 - **Drafts.** Require the uploading membership and current upload permission.
   Use `Cache-Control: private, no-store` even for previews.
-- **Public and unlisted posts.** Both allow anonymous reads. Only media
-  available to everyone may use a shared HTTP cache. Use short lifetimes,
-  versioned URLs and purge on removal. Previously delivered copies can persist.
+- **Public and unlisted posts.** Both allow anonymous reads. A browser may
+  keep these files for five minutes. Only media available to everyone may ever
+  use a shared HTTP cache. That needs versioned URLs and a purge on removal.
+  Previously delivered copies can persist.
 - **Followers, limited and direct posts.** Serve through Fedis with
   [`Cache-Control: private, no-store`](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2.2.5).
   Require a local session or scoped token for an eligible account, or a
@@ -281,15 +282,48 @@ again before returning headers. Use a bearer token with the upload scopes
 above for drafts or `read` or `read:statuses` for posts. Remote callers
 sign the exact request with their own actor key. An anonymous client
 receives 404 for protected media even if it retrieved the status with a
-token. The server uses `private, no-store` for all responses, including
-public files, until shared cache invalidation is available.
+token.
+
+Files of public and unlisted posts, local profile images and the
+[pictures](#pictures) of remote accounts and links carry
+`Cache-Control: private, max-age=300` and an ETag. Drafts, files of all other
+posts and every error carry `no-store`. `media_read` and `remote_file`
+decide this in the same snapshot as access. A copy in a browser can outlive an
+edit, a deletion, a block or a domain rule by five minutes. Every request
+that reaches Fedis is checked first, so a matching ETag cannot turn a 404 into
+a 304. Proxies must not store any of these responses until shared cache
+invalidation is available.
 
 GET and HEAD support `If-Match` and `If-None-Match` with a per-rendition
 ETag. GET accepts a single byte range, including open ends and suffixes,
 and a matching strong ETag in `If-Range`. An unsupported or unsatisfiable
 range returns 416 after authorization. HEAD ignores Range. Downloads
-share the four transfer slots with uploads and stream in 64 KiB chunks
-with a 60-second producer deadline.
+stream in 64 KiB chunks with a 60-second producer deadline.
+
+### Room for reads
+
+Reads have their own places apart from the four [upload slots](#initial-v2-upload-limits).
+A page asks for all its images at once, so a read waits for its turn in order
+of arrival instead of failing. Each server process applies these limits.
+
+| Limit | Value |
+| --- | --- |
+| Files being opened or sent | 16 |
+| Wait for one of these places | 5 seconds, by at most 128 reads |
+| Time before a reader counts as slow | 2 seconds |
+| Slow readers | 128 MiB of started files, each counted in full mebibytes |
+| Time to send one file | 60 seconds |
+| Time until the headers | 15 seconds for local files, 35 for remote ones |
+
+A slow reader gives its place to the next image and continues in the second
+budget. If that is used up, its connection is cut. The declared length shows
+the client that the body is incomplete. The two-second limit is below the
+five-second wait, so stuck downloads delay a page but cannot block it. With
+a [shared bucket](#shared-bucket) both budgets also bound the temporary files.
+Beyond these limits a read returns 503.
+
+Uploads and remote files share two decoders for images and one for video.
+Everyone waits up to five seconds for a turn, again in order of arrival.
 
 **Security difference.** Mastodon v5.0.4 [downloads remote media](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/concerns/remotable.rb#L10-L28)
 without [selecting a signing actor](https://github.com/mastodon/mastodon/blob/v5.0.4/app/lib/request.rb#L174-L189).
@@ -347,16 +381,61 @@ does not imply that this thumbnail crossed the federation boundary.
 
 A pending `remote_cache` row serves as one fetch job per attachment
 revision, source and signing actor. It uses a 45-second single-use lease.
-The claimant runs it inline. Readers share the four transfer slots, wait
-at most 35 seconds for headers and release connections between checks.
-Recheck access on claim, before each outbound request, after processing
-and before serving any cached bytes. A timeout returns 503.
+Up to 128 readers per process wait for missing files, at most 35 seconds
+each, and release connections between checks. They first queue per origin,
+because each origin gets one connection at a time, and then for one of four
+workers. An origin that does not answer keeps one worker, not all of them.
+The fetch continues if its reader leaves, since others wait for the
+same lease. A claimant that loses access gives the lease up. Recheck access
+on claim, before each outbound request, after processing and before serving
+any cached bytes. A timeout returns 503.
 
-Reserve up to 17 MiB per pending job against a separate 128 MiB cache.
-Limit it to 1,024 entries. Claims evict expired entries and then the
+Reserve up to 17 MiB per pending job against a separate 128 MiB cache, and
+1 MiB if only a preview can result. A claim waits while pending jobs fill the
+cache. Limit it to 1,024 entries. Claims evict expired entries and then the
 earliest expiring copies under pressure. Successful results expire after
-one day. Eviction unlinks only cache keys. The worker reconciles orphans
-after cancellation, uncertain commits or failed unlinks.
+one day. Eviction unlinks only cache keys. If it takes a file whose reader
+still waits for a place, the read starts over, at most three times. The worker
+reconciles orphans after cancellation, uncertain commits or failed unlinks.
+
+### Pictures
+
+Migration 0133 keeps remote avatars, headers and link pictures in the same
+cache as normalized previews of at most 400 pixels. The origin may send up to
+2 MiB. `picture_file` keys an entry by its address, so accounts with the
+same default picture share one copy. Fedis checks the account or post before
+and after the lookup, and the domain rules for author and address on every
+use. A picture that changes under the same address can stay for a day.
+Without a media store each view fetches the picture again, in the same queue.
+
+### Weight of a page
+
+`cargo test --locked --lib page_of_images -- --ignored` reads 20 avatars and
+20 photos of remote posts at once while four uploads hold their slots. The
+photos of 640 × 480 pixels carry synthetic noise. Results of an unoptimized
+build on x86-64 Linux with local storage and PostgreSQL 19:
+
+| Page | Origin requests | Decodes | Bytes to the client | Time |
+| --- | ---: | ---: | ---: | ---: |
+| Cold | 40 | 40 | 6.6 MiB | 7.7 s |
+| Warm | 0 | 0 | 6.6 MiB | 0.07 s |
+| Checked again with ETags | 0 | 0 | 0 | not measured |
+| Warm, behind 20 stuck downloads of 16 MiB | 0 | 0 | 6.6 MiB | 1.5 s |
+
+Twenty photographs of 1600 × 1200 pixels, 6.1 MiB as JPEG at quality 85,
+gave these renditions. JPEG previews were made from the PNG previews.
+
+| Rendition of 20 photos | Total | Median |
+| --- | ---: | ---: |
+| PNG preview at 400 pixels, as served | 3.95 MiB | 201 KiB |
+| JPEG preview at 400 pixels, quality 80 | 0.37 MiB | 18 KiB |
+| JPEG at 800 pixels, quality 80 | 1.52 MiB | 68 KiB |
+| Full PNG | 50.8 MiB | 2,270 KiB |
+
+PNG makes the previews ten times heavier than they need to be. The full files
+take most of the cache, because previews without an `icon` come from them.
+Two such pages exceed 128 MiB together with the reservations, so the first
+one is fetched again. [M11-08a](tasks/m11.md#m11-08a) proposes smaller files.
 
 Never redirect a client to the peer as a fallback. The first viewer
 waits for processing and the origin can observe the time of a cache miss.

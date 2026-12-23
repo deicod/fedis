@@ -107,6 +107,28 @@ impl Fixture {
     }
 }
 
+/// Noise on a gradient, so that a PNG of it weighs as much as a real photo.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn photo() -> Bytes {
+    static PHOTO: std::sync::LazyLock<Bytes> = std::sync::LazyLock::new(|| {
+        let mut seed = 1_u32;
+        let picture = image::RgbImage::from_fn(640, 480, |x, y| {
+            image::Rgb([x / 3, y / 2, (x + y) / 5].map(|shade| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (shade + seed % 16) as u8
+            }))
+        });
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        picture
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        jpeg.into_inner().into()
+    });
+    PHOTO.clone()
+}
+
 async fn respond(
     log: Arc<Log>,
     request: http::Request<hyper::body::Incoming>,
@@ -172,6 +194,11 @@ async fn respond(
                 .write_to(&mut png, image::ImageFormat::Png)
                 .unwrap();
             png.into_inner().into()
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        path if path.starts_with("/photo/") => {
+            response = response.header(header::CONTENT_TYPE, "image/jpeg");
+            photo()
         }
         "/removed" => {
             response = response.status(410);

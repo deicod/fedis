@@ -38,6 +38,7 @@ const LARGE: Status = Status::PAYLOAD_TOO_LARGE;
 pub(super) struct Service {
     pub(super) store: Option<Arc<Store>>,
     pub(super) slots: Arc<Semaphore>,
+    pub(super) reads: files::Reads,
 }
 
 pub(crate) fn configured_store() -> io::Result<Option<Arc<Store>>> {
@@ -56,6 +57,7 @@ impl Service {
         Self {
             store,
             slots: Arc::new(Semaphore::new(4)),
+            reads: files::Reads::new(),
         }
     }
 }

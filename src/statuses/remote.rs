@@ -528,6 +528,7 @@ async fn import(
 pub(crate) async fn preview(
     axum::extract::State(instance): axum::extract::State<Instance>,
     axum::Extension(service): axum::Extension<Option<std::sync::Arc<Service>>>,
+    axum::Extension(uploads): axum::Extension<crate::uploads::Service>,
     axum::extract::Path(raw): axum::extract::Path<String>,
     headers: axum::http::HeaderMap,
 ) -> Result<axum::response::Response, axum::response::Response> {
@@ -536,7 +537,7 @@ pub(crate) async fn preview(
     let service = service.ok_or_else(missing)?;
     let digest = if headers.contains_key(axum::http::header::AUTHORIZATION) {
         Some(
-            crate::verification::profile(&instance, headers, &["read", "read:statuses"])
+            crate::verification::profile(&instance, headers.clone(), &["read", "read:statuses"])
                 .await?
                 .digest,
         )
@@ -575,7 +576,10 @@ pub(crate) async fn preview(
         .await;
         source().await.ok_or_else(missing)?
     };
-    let result = crate::profiles::proxy_image(&service, &actor, &image).await?;
+    let result =
+        crate::uploads::files::picture(&instance, &service, &uploads, &headers, &actor, &image)
+            .await
+            .map_err(super::error)?;
     if source().await != Some((actor.clone(), image.clone())) {
         return Err(missing());
     }

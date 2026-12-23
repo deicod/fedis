@@ -328,8 +328,11 @@ async fn serve_configured(
         )
         .layer(axum::Extension(uploads.clone()));
     let update = axum::routing::patch(verification::update);
+    let image = get(profiles::image).head(reject);
+    let preview = get(statuses::remote::preview).head(reject);
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let update = update.layer(axum::Extension(uploads));
+    let [update, image, preview]: [axum::routing::MethodRouter<Instance>; 3] =
+        [update, image, preview].map(|route| route.layer(axum::Extension(uploads.clone())));
     let app = app
         .route(
             "/api/v1/polls/{id}",
@@ -447,9 +450,7 @@ async fn serve_configured(
         )
         .route(
             "/api/v1/accounts/{id}/images/{kind}",
-            get(profiles::image)
-                .head(reject)
-                .layer(axum::Extension(_verifier.clone())),
+            image.layer(axum::Extension(_verifier.clone())),
         )
         .route(
             "/api/v1/accounts/{id}/statuses",
@@ -501,9 +502,7 @@ async fn serve_configured(
         )
         .route(
             "/api/v1/statuses/{id}/preview",
-            get(statuses::remote::preview)
-                .head(reject)
-                .layer(axum::Extension(_verifier.clone())),
+            preview.layer(axum::Extension(_verifier.clone())),
         )
         .route(
             "/api/v1/statuses/{id}/context",

@@ -389,17 +389,18 @@ pub(crate) async fn decorate(instance: &Instance, accounts: &mut [Value]) {
 pub(super) async fn image(
     State(instance): State<Instance>,
     Extension(service): Extension<Federation>,
+    Extension(uploads): Extension<crate::uploads::Service>,
     Path((raw, kind)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    use crate::domain_policy::Operation;
+    use crate::{domain_policy::Operation, uploads::files::picture};
     let missing = || error(MISSING);
     let id = status_id(&raw).ok_or_else(missing)?;
     if !matches!(kind.as_str(), "avatar" | "header") {
         return Err(missing());
     }
     let service = service.ok_or_else(missing)?;
-    let token = reader(&instance, headers).await?;
+    let token = reader(&instance, headers.clone()).await?;
     let source = async |allow_refresh: bool| {
         let account = card(
             &instance,
@@ -430,52 +431,13 @@ pub(super) async fn image(
         Ok::<_, Status>((actor, src))
     };
     let (actor, src) = source(true).await.map_err(error)?;
-    let response = proxy_image(&service, &actor, &src).await?;
+    let response = picture(&instance, &service, &uploads, &headers, &actor, &src)
+        .await
+        .map_err(error)?;
     if source(false).await.map_err(error)? != (actor, src) {
         return Err(missing());
     }
     Ok(response)
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) async fn proxy_image(
-    service: &Service,
-    actor: &Url,
-    src: &Url,
-) -> Result<Response, Response> {
-    use crate::{media::images, outbound};
-    let download = async {
-        loop {
-            match service.transport.profile_image(actor, src).await {
-                Ok(response) if response.status() == 200 => return Ok(response.into_body()),
-                // Avatar and header requests often share one CDN connection slot.
-                Err(outbound::Error::Busy) => tokio::time::sleep(Duration::from_millis(100)).await,
-                _ => return Err(MISSING),
-            }
-        }
-    };
-    let bytes = timeout(Duration::from_secs(5), download)
-        .await
-        .map_err(|_| error(BUSY))?
-        .map_err(error)?;
-    #[cfg(test)]
-    let executable = std::path::PathBuf::from("target/debug/fedis")
-        .canonicalize()
-        .unwrap();
-    #[cfg(not(test))]
-    let executable = std::env::current_exe().map_err(|_| error(BUSY))?;
-    let output = images::normalize(&executable, &bytes)
-        .await
-        .map_err(|_| error(MISSING))?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, "image/png"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (header::CACHE_CONTROL, "private, no-store"),
-        ],
-        output.preview.bytes,
-    )
-        .into_response())
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
