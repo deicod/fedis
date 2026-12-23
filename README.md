@@ -3,7 +3,7 @@
 Fedis is a project to build a lightweight Fediverse server backend from
 scratch in Rust. We aim for full compatibility with Mastodon 5 and later.
 Where compatibility conflicts with security, security takes priority.
-A [web client](docs/web-client.md) is planned.
+A [web client](docs/web-client.md) is being built in [`web/`](#web-client).
 
 [Project plan](docs/README.md) · [Roadmap](docs/roadmap.md) · [One task per session](docs/tasks/README.md)
 
@@ -47,6 +47,24 @@ The guide covers Docker Compose, browser passkey enrollment, user management
 and recovery if the last administrator loses access. You can then
 [open public signup](docs/administration.md#public-signup) with email
 confirmation and a passkey.
+
+## Web client
+
+The server builds and runs without Node. For work on the client in `web/`
+use Node 24 or 26 (tested with 24.23.0 and 26.15.1) and run these commands
+from the repository root.
+
+```sh
+npm --prefix web ci
+npm --prefix web run check
+npm --prefix web test
+npm --prefix web run build
+```
+
+`check` covers types, Svelte diagnostics, lint rules and formatting. `build`
+writes to `web/dist` and fails above the [size budget](docs/web-client.md#budgets).
+`npm --prefix web run dev` starts Vite with live reload. The binary does not
+serve the client [yet](docs/tasks/m11.md#m11-02).
 
 ## Tagged releases
 
@@ -193,3 +211,5 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked -- --include-ignored
 python3 docs/tasks/brief.py --check
 ```
+
+For changes under `web/` also run the [client's commands](#web-client).
