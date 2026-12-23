@@ -2,3 +2,4 @@
 /.reference/mastodon/
 
 /target/
+/tests/__pycache__/

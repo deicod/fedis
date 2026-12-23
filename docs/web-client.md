@@ -301,15 +301,29 @@ uv run --with playwright tests/web.py fedis:local
 ```
 
 `check` covers types, Svelte diagnostics, lint rules and formatting.
-`build` fails above the size budget. `tests/web.py` extends the
-[release drill](administration.md#release-drill) with a disposable
+`build` fails above the size budget. [`tests/web.py`](../tests/web.py) extends
+the [release drill](administration.md#release-drill) with a disposable
 instance, loopback HTTPS and synthetic people. It fails on a policy
-violation, an uncaught error or a request to another origin. With `--dev`
-the instance keeps running for work with Vite.
+violation, an uncaught error or a request to another origin.
 
-Test Chromium, Firefox and WebKit. Virtual passkeys exist only in
-Chromium. Sign in with a password and an authenticator app in the others.
-Run WebKit in Playwright's container image if the host lacks its libraries.
+The drill visits Chromium, Firefox and WebKit in turn, each with an empty
+database. Name one engine after the image to run only that. Virtual
+passkeys exist only in Chromium. The others sign in with a password and an
+authenticator app. All engines run in Playwright's container image, which
+the first run downloads (2.5 GB). The container has no network. A gateway
+leads to the instance and reports every other destination.
+
+```sh
+uv run --with playwright tests/web.py fedis:local --dev
+```
+
+This keeps an instance running and opens `/usr/bin/chromium`, signed in as
+Alex. Client addresses come from Vite, everything else from Fedis. A
+changed component appears at once. The page keeps its policy except for
+inline styles, which Vite needs, and findings appear in the terminal. Any
+other browser can use the printed proxy. Close the page or press Ctrl+C
+to remove everything.
+
 Install packages from the lockfile without running their scripts. Keep
 bearers, cookies and proofs out of logs, traces and screenshots.
 

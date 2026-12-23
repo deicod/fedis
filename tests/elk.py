@@ -6,7 +6,6 @@ import json
 import os
 import re
 import secrets
-import select
 import socket
 import subprocess
 import sys
@@ -35,28 +34,7 @@ class Proxy(admin.Proxy):
             return super().do_GET()
         assert self.headers["Host"] == "one.test"
         assert urlsplit(self.path).path == "/api/v1/streaming"
-        # Relay the upgrade and frames unchanged, including subprotocols.
-        with socket.create_connection(
-            (admin.HOST, self.server.app_port), timeout=5
-        ) as peer:
-            peer.sendall(
-                self.raw_requestline
-                + b"".join(
-                    f"{k}: {v}\r\n".encode("latin1") for k, v in self.headers.items()
-                )
-                + b"\r\n"
-            )
-            self.connection.settimeout(5)
-            while True:
-                ready, _, _ = select.select([peer, self.connection], [], [], 180)
-                if not ready:
-                    return
-                for source in ready:
-                    target = peer if source is self.connection else self.connection
-                    data = source.recv(65536)
-                    if not data:
-                        return
-                    target.sendall(data)
+        self.upgrade(self.server.app_port)
 
     def write_response(self, res):
         if self.path == "/api/v1/apps" and self.command == "POST":

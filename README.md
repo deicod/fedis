@@ -63,7 +63,9 @@ npm --prefix web run build
 
 `check` covers types, Svelte diagnostics, lint rules and formatting. `build`
 writes to `web/dist` and fails above the [size budget](docs/web-client.md#budgets).
-`npm --prefix web run dev` starts Vite with live reload.
+`npm --prefix web run dev` starts Vite with live reload. To work with a
+running Fedis and synthetic people, use the
+[development mode](docs/web-client.md#checks) of `tests/web.py` instead.
 
 The next `cargo build` embeds `web/dist` in the binary, which then serves
 the client at [its addresses](docs/web-client.md#addresses). Without

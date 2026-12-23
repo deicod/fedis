@@ -12,6 +12,8 @@ import os
 import queue
 import re
 import secrets
+import select
+import signal
 import socket
 import socketserver
 import ssl
@@ -27,6 +29,10 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from playwright.sync_api import expect, sync_playwright
 
 HOST = "127.0.0.1"
+STOPS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+# Every container of this run carries the label, so sweep() finds them all.
+LABEL = "fedis.drill=" + secrets.token_hex(8)
+mailboxes = {"alex@one.test"}
 received = queue.Queue()
 redirects = queue.Queue()
 stages = queue.Queue()
@@ -80,7 +86,7 @@ class Receiver(socketserver.StreamRequestHandler):
                 if msg["Subject"] == "Create your Fedis account":
                     assert msg["To"] in ("sam@one.test", "lee@one.test")
                 else:
-                    assert msg["To"] == "alex@one.test"
+                    assert msg["To"] in mailboxes
                 if msg["Subject"] == "Passkey replaced":
                     assert "Account recovered" in msg.get_content()
                     proof = "notice"
@@ -96,6 +102,28 @@ class Receiver(socketserver.StreamRequestHandler):
                 reply("250 ok")
 
 
+class MailServer(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        # A worker that is removed during cleanup hangs up in the middle of a mail.
+        if not isinstance(sys.exception(), ConnectionError):
+            super().handle_error(request, client_address)
+
+
+def tunnel(left, right):
+    """Relay bytes both ways until one side closes or both stay quiet."""
+    for sock in (left, right):
+        sock.settimeout(5)
+    while ready := select.select([left, right], [], [], 180)[0]:
+        for source in ready:
+            # Larger than a TLS record, so nothing stays behind unseen by select.
+            data = source.recv(65536)
+            if not data:
+                return
+            (right if source is left else left).sendall(data)
+
+
 class Proxy(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -104,6 +132,18 @@ class Proxy(http.server.BaseHTTPRequestHandler):
 
     def upstream(self):
         return http.client.HTTPConnection(HOST, self.server.app_port, timeout=5)
+
+    def upgrade(self, port):
+        """Relay a WebSocket unchanged, including its subprotocols."""
+        with socket.create_connection((HOST, port), timeout=5) as peer:
+            peer.sendall(
+                self.raw_requestline
+                + b"".join(
+                    f"{k}: {v}\r\n".encode("latin1") for k, v in self.headers.items()
+                )
+                + b"\r\n"
+            )
+            tunnel(peer, self.connection)
 
     def do_GET(self):
         conn = self.upstream()
@@ -147,18 +187,47 @@ class Proxy(http.server.BaseHTTPRequestHandler):
     do_POST = do_GET
 
 
+@contextlib.contextmanager
+def uninterrupted():
+    """Finish a step that creates something before a signal unwinds the run."""
+    late = []
+    before = {
+        number: signal.signal(number, lambda *args: late.append(args))
+        for number in STOPS
+        if signal.getsignal(number) != signal.SIG_IGN
+    }
+    try:
+        yield
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
+        if late:
+            raise KeyboardInterrupt
+
+
 def docker(*args, env=None, stdin=None, fail=False):
-    result = subprocess.run(
-        ["docker", *args],
-        check=False,
-        capture_output=True,
-        text=True,
-        input=stdin,
-        env={**os.environ, **(env or {})},
-    )
+    if args[0] == "run":
+        args = ("run", "--label", LABEL, *args[1:])
+    # A new session keeps Ctrl+C in the terminal away from the Docker client.
+    with uninterrupted():
+        result = subprocess.run(
+            ["docker", *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            input=stdin,
+            env={**os.environ, **(env or {})},
+            start_new_session=True,
+        )
     if bool(result.returncode) != fail:
         raise RuntimeError("unexpected Docker command result: " + args[0])
     return result.stdout + result.stderr if args[0] == "logs" else result.stdout.strip()
+
+
+def sweep():
+    """Remove containers that an interruption kept from being registered."""
+    if left := docker("ps", "-aq", "--filter", "label=" + LABEL).split():
+        docker("rm", "-fv", *left)
 
 
 def wait_for(check):
@@ -390,7 +459,9 @@ def android_login(page, port, signup=None):
     )
 
 
-def fixture(stack, proxy_handler=Proxy, origin=None, *, media_volume=None):
+def fixture(
+    stack, proxy_handler=Proxy, origin=None, *, media_volume=None, lifetime="600"
+):
     image = sys.argv[1]
     work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
     ca = work / "ca.pem"
@@ -452,8 +523,7 @@ def fixture(stack, proxy_handler=Proxy, origin=None, *, media_volume=None):
         port = sock.getsockname()[1]
     proxy = http.server.ThreadingHTTPServer((HOST, 0), proxy_handler)
     proxy.app_port = port
-    smtp = socketserver.ThreadingTCPServer((HOST, 0), Receiver)
-    smtp.daemon_threads = True
+    smtp = MailServer((HOST, 0), Receiver)
     for server in (proxy, smtp):
         server.socket = tls.wrap_socket(server.socket, server_side=True)
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -475,7 +545,7 @@ def fixture(stack, proxy_handler=Proxy, origin=None, *, media_volume=None):
         "PGHOST=/tmp",
         "postgres:19",
         "sleep",
-        "600",
+        lifetime,
     )
     stack.callback(docker, "rm", "-fv", db)
     docker(
@@ -589,6 +659,11 @@ def browser_page(stack, rules, *, home=None):
     )
     stack.callback(browser.close)
     page = browser.new_page(ignore_https_errors=home is None)
+    return page, *virtual_passkeys(page)
+
+
+def virtual_passkeys(page):
+    """Give a Chromium page an authenticator that approves every request."""
     cdp = page.context.new_cdp_session(page)
     cdp.send("WebAuthn.enable")
     authenticator = cdp.send(
@@ -604,7 +679,7 @@ def browser_page(stack, rules, *, home=None):
             }
         },
     )
-    return page, cdp, authenticator
+    return cdp, authenticator
 
 
 def drill(stack):
