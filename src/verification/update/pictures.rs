@@ -53,7 +53,7 @@ pub(super) async fn save(
         let mut files = Vec::new();
         for (slot, input) in ["avatar", "header"].into_iter().zip(changes.images) {
             let Some(input) = input else { continue };
-            let png = images::normalize(&executable, input)
+            let image = images::normalize(&executable, input)
                 .await
                 .map_err(|e| match e {
                     images::Failure::Invalid => failure(StatusCode::UNPROCESSABLE_ENTITY),
@@ -64,8 +64,8 @@ pub(super) async fn save(
             let object = spawn_blocking(move || {
                 writer.write(
                     Storage::Durable,
-                    png.bytes.as_slice(),
-                    png.bytes.len() as u64,
+                    image.bytes.as_slice(),
+                    image.bytes.len() as u64,
                 )
             })
             .await
@@ -73,7 +73,7 @@ pub(super) async fn save(
             .map_err(|_| unavailable())?;
             files.push(json!({
                 "slot": slot, "object_key": object.key.as_str(), "bytes": object.bytes,
-                "width": png.width, "height": png.height
+                "width": image.width, "height": image.height, "type": image.mime
             }));
             keys.push(object.key);
         }

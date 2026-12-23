@@ -2,14 +2,14 @@
 //! All decoding and output verification runs inside the existing sandbox.
 use super::{
     FPS, FRAMES, UPLOAD_LIMIT, VIDEO_MS, VIDEO_PIXELS,
-    images::{self, Failure, Png},
+    images::{self, Failure, Still},
 };
 use image::{DynamicImage, RgbImage, RgbaImage};
 use std::path::Path;
 
 pub(crate) struct Video {
     pub full: VideoBytes,
-    pub preview: Png,
+    pub preview: Still,
     pub millis: i64,
     pub kind: &'static str,
 }
@@ -18,6 +18,7 @@ pub(crate) struct VideoBytes {
     pub bytes: Vec<u8>,
     pub width: u32,
     pub height: u32,
+    pub mime: &'static str,
 }
 
 pub(crate) fn candidate(input: &[u8]) -> bool {
@@ -47,17 +48,17 @@ fn unpack(mut bytes: Vec<u8>) -> Option<Video> {
     {
         return None;
     }
-    let preview = images::png(bytes.split_off(split as usize))?;
+    let preview = images::still(bytes.split_off(split as usize), images::PREVIEW_QUALITY)?;
     if preview.width > w.min(images::PREVIEW) || preview.height > h.min(images::PREVIEW) {
         return None;
     }
-    let kind = if bytes.starts_with(b"GIF89a")
+    let (kind, mime) = if bytes.starts_with(b"GIF89a")
         && bytes.ends_with(b";")
         && bytes.get(6..10)? == [w as u16, h as u16].map(u16::to_le_bytes).as_flattened()
     {
-        "gifv"
+        ("gifv", "image/gif")
     } else if bytes.starts_with(format!("YUV4MPEG2 W{w} H{h} F").as_bytes()) {
-        "video"
+        ("video", "video/x-yuv4mpeg")
     } else {
         return None;
     };
@@ -66,6 +67,7 @@ fn unpack(mut bytes: Vec<u8>) -> Option<Video> {
             bytes,
             width: w,
             height: h,
+            mime,
         },
         preview,
         millis: ms.into(),
@@ -91,12 +93,7 @@ pub(super) fn normalize(input: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let header = [output.len() as u32, first.width(), first.height(), ms];
-    let limit = images::PREVIEW;
-    if first.width().max(first.height()) > limit {
-        images::encode(&first.thumbnail(limit, limit), &mut output)?;
-    } else {
-        images::encode(&first, &mut output)?;
-    }
+    images::preview(&first, &mut output)?;
     output.extend(header.map(u32::to_be_bytes).as_flattened());
     Some(output)
 }

@@ -119,17 +119,32 @@ There is no unsandboxed fallback. Limit each child to 256 MiB of address
 space, eight CPU seconds, twelve elapsed seconds and no temporary files.
 
 Accept a single still JPEG or PNG up to 8 MiB, 8,192 pixels per axis and
-4,194,304 pixels total. Apply EXIF orientation and encode only RGBA8 pixels
-as PNG. Preserve full dimensions after orientation and fit a preview within
-400 × 400 without enlarging. Decode the generated PNGs in isolation and
-compare pixels. The parent checks framing, dimensions and chunk types and
-requires successful exit before returning both files (17 MiB total including
-framing). Treat invalid input separately from capacity, sandbox and process
-failures. Use the same private
+4,194,304 pixels total. Apply EXIF orientation, preserve full dimensions
+after it and fit a preview within 800 × 800 without enlarging.
+
+| Rendition | Format |
+| --- | --- |
+| Full file of a JPEG | JPEG at quality 90 |
+| Full file of a PNG | PNG with RGBA8 pixels, without loss |
+| Opaque preview | JPEG at quality 75 |
+| Preview with transparent pixels | PNG with RGBA8 pixels |
+
+Decode the generated files in isolation. PNG must return the same pixels and
+JPEG the same size and similar colors. The parent never decodes them. It checks
+framing and dimensions, for PNG also chunk types. A JPEG must match the output
+of our encoder byte for byte up to its scan, apart from the size, and the scan
+must run to the end without another marker. Metadata, comments and trailing data
+therefore fail. Require successful exit before returning both files (19 MiB
+total including framing). Treat invalid input separately from capacity,
+sandbox and process failures. Use the same private
 store for `serve` and `worker`. Only configured x86-64 Linux
 processes claim image work.
 
-After writing both PNGs, migration 0068 checks the leased job, live draft,
+Migration 0134 stores the type of each new file and announces it to peers.
+Files from before keep their type, address and ETag, including
+PNG previews of 400 pixels. Upgrade workers and HTTP servers together.
+
+After writing both files, migration 0068 checks the leased job, live draft,
 version and source key in the completion transaction. A changed input
 reschedules the job. Storage and processor availability failures retry
 after 30 seconds. Invalid images and normalized files exceeding the local
@@ -149,7 +164,7 @@ Check permissions before decoding and again under lock at publication.
 
 Keep originals in bounded memory. Reserve one upload slot against the
 attachment quota, normalize each image in isolation and store only its full
-PNG. Recheck actual combined usage against both quotas before commit.
+file. Recheck actual combined usage against both quotas before commit.
 Migration 0116 assigns each replacement a fresh account-owned media ID.
 The `profile_slot` column excludes current images from draft expiry.
 Clearing the uploader prevents draft edits or attachment to posts.
@@ -201,7 +216,7 @@ Discovery includes `video_frame_limit` and `video_duration_limit` (seconds).
   application metadata.
 
 Reprocess the output and compare bytes, first frame and duration before
-returning a PNG preview and full file. The parent checks framing, output
+returning a [preview](#still-image-processing) and full file. The parent checks framing, output
 signature, dimensions and duration before publication. A normalized custom
 thumbnail can replace the preview. Polling includes width, height and
 duration. MP4, audio tracks, partial GIF frames and browser playback
@@ -390,8 +405,8 @@ same lease. A claimant that loses access gives the lease up. Recheck access
 on claim, before each outbound request, after processing and before serving
 any cached bytes. A timeout returns 503.
 
-Reserve up to 17 MiB per pending job against a separate 128 MiB cache, and
-1 MiB if only a preview can result. A claim waits while pending jobs fill the
+Reserve up to 19 MiB per pending job against a separate 128 MiB cache, and
+3 MiB if only a preview can result. A claim waits while pending jobs fill the
 cache. Limit it to 1,024 entries. Claims evict expired entries and then the
 earliest expiring copies under pressure. Successful results expire after
 one day. Eviction unlinks only cache keys. If it takes a file whose reader
@@ -401,7 +416,7 @@ reconciles orphans after cancellation, uncertain commits or failed unlinks.
 ### Pictures
 
 Migration 0133 keeps remote avatars, headers and link pictures in the same
-cache as normalized previews of at most 400 pixels. The origin may send up to
+cache as normalized previews of at most 800 pixels. The origin may send up to
 2 MiB. `picture_file` keys an entry by its address, so accounts with the
 same default picture share one copy. Fedis checks the account or post before
 and after the lookup, and the domain rules for author and address on every
@@ -417,25 +432,41 @@ build on x86-64 Linux with local storage and PostgreSQL 19:
 
 | Page | Origin requests | Decodes | Bytes to the client | Time |
 | --- | ---: | ---: | ---: | ---: |
-| Cold | 40 | 40 | 6.6 MiB | 7.7 s |
-| Warm | 0 | 0 | 6.6 MiB | 0.07 s |
+| Cold | 40 | 40 | 1.0 MiB | 6.3 s |
+| Warm | 0 | 0 | 1.0 MiB | 0.06 s |
 | Checked again with ETags | 0 | 0 | 0 | not measured |
-| Warm, behind 20 stuck downloads of 16 MiB | 0 | 0 | 6.6 MiB | 1.5 s |
+| Warm, behind 20 stuck downloads of 16 MiB | 0 | 0 | 1.0 MiB | 1.5 s |
 
 Twenty photographs of 1600 × 1200 pixels, 6.1 MiB as JPEG at quality 85,
-gave these renditions. JPEG previews were made from the PNG previews.
+gave these renditions in the sandbox. PNG at 400 pixels was the format until
+migration 0134.
 
 | Rendition of 20 photos | Total | Median |
 | --- | ---: | ---: |
-| PNG preview at 400 pixels, as served | 3.95 MiB | 201 KiB |
-| JPEG preview at 400 pixels, quality 80 | 0.37 MiB | 18 KiB |
-| JPEG at 800 pixels, quality 80 | 1.52 MiB | 68 KiB |
-| Full PNG | 50.8 MiB | 2,270 KiB |
+| JPEG preview at 800 pixels, quality 75 | 1.41 MiB | 58 KiB |
+| Full JPEG, quality 90 | 7.8 MiB | 327 KiB |
+| PNG preview at 400 pixels, before | 3.95 MiB | 201 KiB |
+| Full PNG, before | 50.8 MiB | 2,270 KiB |
 
-PNG makes the previews ten times heavier than they need to be. The full files
-take most of the cache, because previews without an `icon` come from them.
-Two such pages exceed 128 MiB together with the reservations, so the first
-one is fetched again. [M11-08a](tasks/m11.md#m11-08a) proposes smaller files.
+A preview has twice the width of a phone in CSS pixels. Quality 80 would
+weigh 1.65 MiB and 960 pixels 1.93 MiB. Previews without an `icon` come from the
+full file, so both stay in the cache. Two pages of 20 photos take 18.4 MiB of its
+128 MiB, against 110 MiB before.
+`cargo test --locked --lib two_pages_of_photos -- --ignored` repeats this with
+synthetic noise.
+
+The format of a full file follows the upload, because a comparison of the
+encoder at quality 90 gave different results for photos and for the rest.
+
+| Source | Largest error of a channel | Pixels with an error above 16 |
+| --- | ---: | ---: |
+| 3 photographs | 34 | up to 0.04% |
+| 4 drawings | 45 | up to 1.23% |
+| 2 screenshots with text | 47 | up to 0.27% |
+
+Enlarged four times, photographs look the same. Drawings and text show faint
+noise along colored edges. A PNG therefore stays exact and heavy. Pages of
+large PNG photos can still push each other out of the cache.
 
 Never redirect a client to the peer as a fallback. The first viewer
 waits for processing and the origin can observe the time of a cache miss.

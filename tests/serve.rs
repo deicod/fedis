@@ -5908,7 +5908,7 @@ async fn publish_media() {
     assert!(response.contains(&format!("https://one.test/media/{id}/2/full")));
     assert!(!response.contains(source.key.as_str()));
     poll(*id, 2, 404);
-    assert!(sqlx::query_scalar::<_,bool>("SELECT count(*)=2 AND bool_and(media_id=$1 AND version=2 AND content_type='image/png' AND width=2 AND height=1) FROM fedis.media_files WHERE rendition IN ('full','preview')").bind(id).fetch_one(&mut admin).await.unwrap());
+    assert!(sqlx::query_scalar::<_,bool>("SELECT count(*)=2 AND bool_and(media_id=$1 AND version=2 AND content_type=CASE rendition WHEN 'full' THEN 'image/png' ELSE 'image/jpeg' END AND width=2 AND height=1) FROM fedis.media_files WHERE rendition IN ('full','preview')").bind(id).fetch_one(&mut admin).await.unwrap());
     fn wave(frames: u32) -> Vec<u8> {
         let mut bytes = b"RIFF".to_vec();
         bytes.extend((36 + 16 + frames * 2).to_le_bytes());
@@ -5993,7 +5993,7 @@ async fn publish_media() {
             );
             let normalized = std::fs::read(root.path().join(&files[0].0)).unwrap();
             assert!(!normalized.windows(8).any(|s| s == b"GPS_here"));
-            assert_eq!(files[1].1, "image/png");
+            assert_eq!(files[1].1, "image/jpeg");
             let preview =
                 image::load_from_memory(&std::fs::read(root.path().join(&files[1].0)).unwrap())
                     .unwrap();
@@ -6019,7 +6019,7 @@ async fn publish_media() {
         assert_eq!(normalized.len(), input.len() - 16);
         assert!(!normalized.windows(8).any(|s| s == b"GPS_here"));
         if thumbnail.is_some() {
-            assert_eq!(files[1].1, "image/png");
+            assert_eq!(files[1].1, "image/jpeg");
             assert_eq!(body["meta"]["small"]["width"], 2);
         }
     }

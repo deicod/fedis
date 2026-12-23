@@ -987,6 +987,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0133_image_reads.sql")),
             false,
         ),
+        Migration::new(
+            134,
+            "lighter images".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0134_lighter_images.sql")),
+            false,
+        ),
     ]
 }
 
@@ -1121,6 +1128,82 @@ mod tests {
         .await
         .unwrap();
         admin
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local Docker with postgres:19"]
+    async fn upgrade_older_images() -> Result<(), sqlx::Error> {
+        let cluster = Cluster::start(19);
+        let mut admin = setup(&cluster).await;
+        sqlx::query("CREATE ROLE fedis_runtime LOGIN")
+            .execute(&mut admin)
+            .await?;
+        let mut conn = connect(&cluster.primary().username("fedis_migrator"))
+            .await
+            .unwrap();
+        let prior = super::migrations()
+            .into_iter()
+            .take(133)
+            .collect::<Vec<_>>();
+        let mut runner = sqlx::migrate::Migrator::with_migrations(prior);
+        runner.dangerous_set_table_name("fedis._sqlx_migrations");
+        runner.run(&mut conn).await.unwrap();
+        // An avatar, a draft and its input, and the cache of the last release.
+        sqlx::raw_sql(
+            "INSERT INTO fedis.instance(domain) VALUES ('one.test');
+             INSERT INTO fedis.account_ids VALUES (65536,'https://one.test/a');
+             INSERT INTO fedis.accounts VALUES (65536,'local','a');
+             INSERT INTO fedis.users(email) VALUES ('a@one.test');
+             INSERT INTO fedis.account_memberships(account_id,user_id,role) VALUES (65536,1,'owner');
+             INSERT INTO fedis.media(account_id,uploader,kind,state) VALUES(65536,1,'image','ready');
+             UPDATE fedis.media SET uploader=NULL,profile_slot='avatar';
+             INSERT INTO fedis.media_files(object_key,media_id,version,rendition,byte_count,content_type) VALUES
+                 ('d'||repeat('1',64),1,1,'full',7,'image/png'),('d'||repeat('2',64),1,1,'preview',7,'image/png'),
+                 ('s'||repeat('3',64),1,2,'input',7,'application/octet-stream');
+             INSERT INTO fedis.remote_cache(source,ticket,state,expires,bytes,full_key,full_type,preview_key,preview_size) VALUES
+                 ('a',NULL,'ready',now()+'1 day',9,'c'||repeat('1',64),'image/png','c'||repeat('2',64),4),
+                 ('b',NULL,'ready',now()+'1 day',4,NULL,NULL,'c'||repeat('3',64),4),
+                 ('c',NULL,'ready',now()+'1 day',5,'c'||repeat('4',64),'audio/wav',NULL,0),
+                 ('d',NULL,'missing',now()+'1 day',0,NULL,NULL,NULL,0),
+                 ('e',gen_random_uuid(),'pending',now()+'1 day',17825792,NULL,NULL,NULL,0);
+             CREATE TEMP TABLE old_files AS SELECT * FROM fedis.media_files;
+             CREATE TEMP TABLE old_cache AS SELECT * FROM fedis.remote_cache;",
+        )
+        .execute(&mut conn)
+        .await?;
+        migrate(&mut conn, "one.test").await.unwrap();
+        for (check, expected) in [
+            ("SELECT count(*) FROM (TABLE old_files EXCEPT TABLE fedis.media_files) x", 0),
+            (
+                "SELECT count(*) FROM old_cache o JOIN fedis.remote_cache c USING(source,state,expires,bytes)
+                 WHERE (o.ticket,o.full_key,o.full_type,o.preview_key) IS NOT DISTINCT FROM
+                       (c.ticket,c.full_key,c.full_type,c.preview_key)
+                   AND c.preview_type IS NOT DISTINCT FROM CASE WHEN o.preview_size>0 THEN 'image/png' END",
+                5,
+            ),
+            (
+                "SELECT count(*) FROM fedis.cache_entry('b','https://a.test','https://a.test',true,1,false)
+                 WHERE mime='image/png' AND byte_count=4",
+                1,
+            ),
+            (
+                "SELECT count(*) FROM fedis.actor_profile('https://one.test/a') p
+                 WHERE p::jsonb->'icon'->>'mediaType'='image/png' AND p::jsonb->'image'='null'",
+                1,
+            ),
+        ] {
+            let found: i64 = sqlx::query_scalar(check).fetch_one(&mut conn).await?;
+            assert_eq!(found, expected, "{check}");
+        }
+        for refused in [
+            "UPDATE fedis.media_files SET content_type='text/html' WHERE rendition='full'",
+            "UPDATE fedis.media_files SET content_type='image/gif' WHERE rendition='preview'",
+            "UPDATE fedis.remote_cache SET preview_type='image/gif' WHERE source='b'",
+            "UPDATE fedis.remote_cache SET preview_type=NULL WHERE source='b'",
+        ] {
+            assert!(sqlx::query(refused).execute(&mut conn).await.is_err());
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1460,7 +1543,8 @@ mod tests {
                 (130, true),
                 (131, true),
                 (132, true),
-                (133, true)
+                (133, true),
+                (134, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")

@@ -1,7 +1,7 @@
 use super::Lease;
 use crate::media::{
     Key, Object, Storage, Store, UPLOAD_LIMIT,
-    images::{Failure, Png, normalize, wav},
+    images::{Failure, Still, normalize, wav},
     video,
 };
 use sqlx::PgPool;
@@ -9,18 +9,20 @@ use std::{io::Read, sync::Arc};
 
 struct File {
     object: Object,
+    mime: &'static str,
     dimensions: Option<(i32, i32)>,
     millis: Option<i64>,
 }
 
-fn save(store: &Store, png: Png) -> std::io::Result<File> {
+fn save(store: &Store, image: Still) -> std::io::Result<File> {
     Ok(File {
         object: store.write(
             Storage::Durable,
-            png.bytes.as_slice(),
-            png.bytes.len() as u64,
+            image.bytes.as_slice(),
+            image.bytes.len() as u64,
         )?,
-        dimensions: Some((png.width as i32, png.height as i32)),
+        mime: image.mime,
+        dimensions: Some((image.width as i32, image.height as i32)),
         millis: None,
     })
 }
@@ -47,7 +49,7 @@ async fn read(store: Arc<Store>, source: String, size: i64) -> Result<Vec<u8>, F
 }
 
 enum Full {
-    Image(Png),
+    Image(Still),
     Audio(Vec<u8>, i64),
     Video(video::VideoBytes, i64),
 }
@@ -78,11 +80,12 @@ async fn process(
     }
     tokio::task::spawn_blocking(move || {
         let full = match full {
-            Full::Image(png) => save(&store, png).ok()?,
+            Full::Image(image) => save(&store, image).ok()?,
             Full::Video(clip, ms) => File {
                 object: store
                     .write(Storage::Durable, clip.bytes.as_slice(), UPLOAD_LIMIT)
                     .ok()?,
+                mime: clip.mime,
                 dimensions: Some((clip.width as i32, clip.height as i32)),
                 millis: Some(ms),
             },
@@ -90,11 +93,12 @@ async fn process(
                 object: store
                     .write(Storage::Durable, bytes.as_slice(), UPLOAD_LIMIT)
                     .ok()?,
+                mime: "audio/wav",
                 dimensions: None,
                 millis: Some(ms),
             },
         };
-        match preview.map(|png| save(&store, png)).transpose() {
+        match preview.map(|image| save(&store, image)).transpose() {
             Ok(preview) => Some((std::iter::once(full).chain(preview).collect(), kind)),
             Err(_) => {
                 let _ = store.delete(&full.object.key);
@@ -147,7 +151,7 @@ pub(super) async fn run(
     let committed = job
         .finish(pool, domain, async |tx| {
             let mut query = sqlx::query_scalar(
-                "SELECT fedis.publish_media($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
+                "SELECT fedis.publish_media($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)",
             )
             .bind(job.id)
             .bind(job.generation)
@@ -165,6 +169,8 @@ pub(super) async fn run(
                 .bind(input.as_ref().and_then(|i| i.3.as_deref()))
                 .bind(files.as_ref().and_then(|f| f[0].millis))
                 .bind(video_kind)
+                .bind(files.as_ref().map(|f| f[0].mime))
+                .bind(files.as_ref().and_then(|f| f.get(1)).map(|f| f.mime))
                 .fetch_one(&mut **tx)
                 .await?;
             Ok((outcome == "changed").then_some(1))
