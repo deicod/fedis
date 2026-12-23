@@ -1,0 +1,142 @@
+import type { Connection, Options, Received } from "./connection.svelte.ts";
+import type {
+  Account,
+  Instance,
+  Relationship,
+  Revision,
+  Status,
+} from "./entities.ts";
+import { isFailure } from "./failure.ts";
+
+/** One page of a list, newest first. It can be short or empty. */
+export interface Page {
+  ids: string[];
+  /** The server is still preparing this list. Ask again later. */
+  partial: boolean;
+  /** Addresses for `page`. An empty page has none, so keep the last ones. */
+  older: string | undefined;
+  newer: string | undefined;
+}
+
+export function page(
+  api: Connection,
+  path: string,
+  options: Options = {},
+): Promise<Page> {
+  return api.read<Status[], Page>(path, options, (received) => ({
+    ids: keepAll(received.body, received),
+    partial: received.partial,
+    older: received.older,
+    newer: received.newer,
+  }));
+}
+
+export const home = (api: Connection, options?: Options) =>
+  page(api, "/api/v1/timelines/home", options);
+
+export const localPosts = (api: Connection, options?: Options) =>
+  page(api, "/api/v1/timelines/public?local=true", options);
+
+const PARTS = {
+  posts: "?exclude_replies=true",
+  replies: "",
+  media: "?only_media=true",
+};
+
+export const profilePosts = (
+  api: Connection,
+  id: string,
+  part: keyof typeof PARTS,
+  options?: Options,
+) => page(api, `${profilePath(id)}/statuses${PARTS[part]}`, options);
+
+/** Load a post into the store. One that is gone leaves it. */
+export async function post(
+  api: Connection,
+  id: string,
+  options: Options = {},
+): Promise<void> {
+  const { store } = api;
+  try {
+    await api.read<Status, void>(postPath(id), options, (received) => {
+      keepAll([received.body], received);
+    });
+  } catch (error) {
+    if (isFailure(error, "missing")) store.removePost(id);
+    throw error;
+  }
+}
+
+/** The posts before and after one in its conversation, by ID */
+export function context(
+  api: Connection,
+  id: string,
+  options: Options = {},
+): Promise<{ ancestors: string[]; descendants: string[] }> {
+  return api.read<
+    { ancestors: Status[]; descendants: Status[] },
+    { ancestors: string[]; descendants: string[] }
+  >(`${postPath(id)}/context`, options, (received) => ({
+    ancestors: keepAll(received.body.ancestors, received),
+    descendants: keepAll(received.body.descendants, received),
+  }));
+}
+
+export const history = (api: Connection, id: string, options: Options = {}) =>
+  api.read<Revision[], Revision[]>(`${postPath(id)}/history`, options, body);
+
+export const profile = (api: Connection, id: string, options: Options = {}) =>
+  api.read<Account, string>(profilePath(id), options, keepProfile);
+
+/** Find a profile by the handle in its address. */
+export const lookup = (
+  api: Connection,
+  handle: string,
+  options: Options = {},
+) =>
+  api.read<Account, string>(
+    `/api/v1/accounts/lookup?${new URLSearchParams({ acct: handle })}`,
+    options,
+    keepProfile,
+  );
+
+/** Load the relationships to at most 80 people into the store. */
+export const relationships = (
+  api: Connection,
+  ids: string[],
+  options: Options = {},
+) =>
+  api.read<Relationship[], void>(
+    `/api/v1/accounts/relationships?${new URLSearchParams(ids.map((id) => ["id[]", id]))}`,
+    options,
+    ({ body, store, asOf }) =>
+      body.forEach((one) => store.keepRelationship(one, asOf)),
+  );
+
+export const instance = (api: Connection, options: Options = {}) =>
+  api.read<Instance, Instance>("/api/v2/instance", options, body);
+
+export const unread = (api: Connection, options: Options = {}) =>
+  api.read<{ count: number }, number>(
+    "/api/v1/notifications/unread_count",
+    options,
+    ({ body }) => body.count,
+  );
+
+/** Fetch a file that needs the bearer. */
+export const file = (api: Connection, url: string, options: Options = {}) =>
+  api.read<Blob, Blob>(new URL(url).pathname, { ...options, as: "blob" }, body);
+
+const postPath = (id: string) => `/api/v1/statuses/${encodeURIComponent(id)}`;
+const profilePath = (id: string) =>
+  `/api/v1/accounts/${encodeURIComponent(id)}`;
+
+const body = <T>(received: Received<T>): T => received.body;
+
+const keepAll = (statuses: Status[], { store, asOf }: Received<unknown>) =>
+  statuses.filter((status) => store.keepPost(status, asOf)).map(({ id }) => id);
+
+const keepProfile = ({ body, store, asOf }: Received<Account>) => {
+  store.keepAccount(body, asOf, true);
+  return body.id;
+};

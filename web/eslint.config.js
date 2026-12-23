@@ -7,7 +7,7 @@ export default defineConfig(
   ts.configs.recommended,
   svelte.configs.recommended,
   {
-    files: ["**/*.svelte"],
+    files: ["**/*.svelte", "**/*.svelte.ts"],
     languageOptions: { parserOptions: { parser: ts.parser } },
   },
   // Untrusted HTML goes through the allowlist in docs/web-client.md instead.

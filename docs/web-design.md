@@ -153,12 +153,19 @@ first only before a deletion or a staff decision and name the effect.
 | --- | --- |
 | Missing team permission | Your role on @project doesn't allow this. Ask an owner. |
 | Missing or hidden post | This post is gone or not visible to you. |
+| Missing or hidden profile | This profile is gone or not visible to you. |
 | Rate limit | That was a lot in one minute. Try again in 40 seconds. |
 | Server unreachable | Fedis isn't answering. Your text is still here. |
+| Request refused | Fedis didn't accept this. Check it and try again. |
+| Access renewed during a change | That didn't go through. Try again. |
+| Signed out elsewhere | You're signed out. Sign in to continue. |
+| Access to the profile lost | You can no longer use this profile. Choose another one. |
 | Empty home | Follow someone to fill this page. Search by name or handle. |
 | Case changed by a colleague | Someone else changed this case. This is its current state. |
 
-Never show a status code, an internal name or an apology.
+Never show a status code, an internal name or an apology. Mention the text
+only while the page holds some. [`explain`](../web/src/words/failures.ts) turns
+a failed request into these texts in both languages.
 
 ## Accessibility
 
