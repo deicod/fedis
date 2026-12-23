@@ -492,6 +492,20 @@ inactive users, suspended accounts and lost memberships yield 401.
 A valid user token lacking scope yields 403. An app-only token at
 either profile endpoint yields 422.
 
+### Read-only announcements and content filters
+
+`GET /api/v1/announcements` requires a live user token with no additional
+scope restriction. `GET /api/v2/filters` also requires `read` or
+`read:filters`. The latter scope grants no notification access.
+[Notification policy](notifications.md#filtering-and-requests) and
+filtered notification requests never populate the content filter list.
+
+Fedis has no source of published announcements or account content filters.
+Both collections return `200 []` with `Cache-Control: no-store` after
+verification. Database errors return 503. Announcement dismissal and
+reactions, filter creation, editing and deletion are unsupported.
+Writes to the collection URLs return 405.
+
 ### Public application registration
 
 On the loopback server, `POST /api/v1/apps` accepts JSON or URL-encoded
@@ -507,7 +521,7 @@ is compared byte for byte at authorization and exchange. It does not
 identify a trusted application. Fragments and user information are rejected.
 The optional `website` accepts HTTP or HTTPS.
 
-The space-separated scope list accepts `read` (the default), `read:accounts`, `read:statuses`,
+The space-separated scope list accepts `read` (the default), `read:accounts`, `read:filters`, `read:statuses`,
 `write`, `write:statuses`, `write:follows`, `write:blocks`, `follow`, `push` and `profile`. Registration records requested
 scopes without granting access. The server admits ten validated attempts
 per rolling minute across the process, including failed database attempts.

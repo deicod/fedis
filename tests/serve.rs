@@ -905,7 +905,7 @@ fn metadata() -> serde_json::Value {
             "token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"],
             "code_challenge_methods_supported":["S256"],
             "prompt_values_supported":["login"],
-            "scopes_supported":["read","read:accounts","read:follows","read:statuses","read:search","read:notifications","write:notifications","profile","write:statuses","write:follows","write:blocks","write:media","write:reports","write","follow"]
+            "scopes_supported":["read","read:accounts","read:follows","read:statuses","read:search","read:filters","read:notifications","write:notifications","profile","write:statuses","write:follows","write:blocks","write:media","write:reports","write","follow"]
         })
     );
     data
@@ -1644,7 +1644,7 @@ async fn local_accounts() -> (Cluster, Server, sqlx::PgConnection, [i64; 3]) {
     let _server = serving(&cluster.address(5432), "one.test");
     register(
         "application/json",
-        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read read:accounts read:follows read:statuses read:search read:notifications write:notifications write follow write:follows write:blocks write:media write:reports write:statuses"}"#,
+        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read read:accounts read:follows read:statuses read:search read:filters read:notifications write:notifications write follow write:follows write:blocks write:media write:reports write:statuses"}"#,
         200,
     );
     let mut ids = vec![];
@@ -1843,6 +1843,58 @@ async fn custom_emojis() {
         assert!(headers.contains("content-type: application/json"));
         assert_eq!(catalog, serde_json::json!([]));
     }
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn announcements_and_filters() -> Result<(), sqlx::Error> {
+    use sha2::{Digest, Sha256};
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, _, _]) = local_accounts().await;
+    sqlx::query("SELECT fedis.enroll_client(client_id) FROM fedis.oauth_applications")
+        .execute(&mut admin)
+        .await?;
+    grant(&mut admin, alice, 1, "read").await;
+    grant(&mut admin, alice, 2, "read:filters").await;
+    grant(&mut admin, alice, 3, "read:notifications").await;
+    sqlx::query(
+        "INSERT INTO fedis.app_tokens(token_digest,application_id,grant_generation,scopes)
+        SELECT $1,id,grant_generation,ARRAY['read'] FROM fedis.oauth_applications",
+    )
+    .bind(Sha256::digest(format!("{:064x}", 4)).as_slice())
+    .execute(&mut admin)
+    .await?;
+    let announcements = "/api/v1/announcements";
+    let filters = "/api/v2/filters";
+    for path in [announcements, filters] {
+        assert_eq!(feed(path, 1, 200).1, serde_json::json!([]));
+        assert_eq!(feed(path, 2, 200).1, serde_json::json!([]));
+        feed(path, 0, 401);
+        feed(path, 4, 422);
+        let response = post_with_headers(
+            path,
+            "application/json",
+            "{}",
+            &format!("Authorization: Bearer {:064x}\r\n", 1),
+        );
+        assert!(response.starts_with("HTTP/1.1 405 "));
+    }
+    assert_eq!(feed(announcements, 3, 200).1, serde_json::json!([]));
+    feed(filters, 3, 403);
+    sqlx::query("DELETE FROM fedis.user_tokens WHERE code_digest=$1")
+        .bind(vec![1u8; 32])
+        .execute(&mut admin)
+        .await?;
+    for path in [announcements, filters] {
+        feed(path, 1, 401);
+    }
+    sqlx::query("REVOKE EXECUTE ON FUNCTION fedis.verify_token(bytea) FROM fedis_runtime")
+        .execute(&mut admin)
+        .await?;
+    for path in [announcements, filters] {
+        assert_eq!(feed(path, 2, 503).1["error"], "server_error");
+    }
+    Ok(())
 }
 
 #[tokio::test]

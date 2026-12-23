@@ -120,6 +120,10 @@ alice_id, alice = member('alice', locked: true)
 bob_id, bob = member('bob')
 _, carol = member('carol')
 
+raise unless api('GET', '/api/v1/announcements', token: alice) == []
+raise unless api('GET', '/api/v2/filters', token: alice) == []
+puts 'Announcements and content filters returned empty arrays for a user with read and write'
+
 acct = 'acct:alice@reference.test'
 finger = api('GET', "/.well-known/webfinger?resource=#{URI.encode_www_form_component(acct)}",
              type: 'application/jrd+json')

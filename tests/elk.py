@@ -1,4 +1,4 @@
-"""M10-05 through M10-10. Run with uv run --with playwright tests/elk.py IMAGE ELK_CHECKOUT."""
+"""M10-05 through M10-11. Run with uv run --with playwright tests/elk.py IMAGE ELK_CHECKOUT."""
 
 import hashlib
 import http.client
@@ -257,6 +257,8 @@ def authorize(page, cache, sql, proxy):
     page.wait_for_url(ELK + "/home")
     check_home(page, pages, account["id"])
     auth = verified.value.request.header_value("authorization")
+    for path in ("/api/v1/announcements", "/api/v2/filters"):
+        assert request_json(page, FEDIS + path, auth, 200) == []
     check_tags(page, auth)
     page.goto(ELK + "/home")
     publish(page, sql)

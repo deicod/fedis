@@ -119,7 +119,7 @@ pub(super) async fn profile(
     checked_profile(authenticate(instance, headers, false).await?, accepted)
 }
 
-fn checked_profile(identity: Identity, accepted: &[&str]) -> Result<Profile, Response> {
+fn require_user(identity: Identity) -> Result<Profile, Response> {
     let Some(profile) = identity.profile else {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -128,6 +128,11 @@ fn checked_profile(identity: Identity, accepted: &[&str]) -> Result<Profile, Res
         )
             .into_response());
     };
+    Ok(profile)
+}
+
+fn checked_profile(identity: Identity, accepted: &[&str]) -> Result<Profile, Response> {
+    let profile = require_user(identity)?;
     if !profile
         .scopes
         .iter()
@@ -181,6 +186,24 @@ pub(super) async fn account(
     let account =
         credential_account(&instance, headers, &["profile", "read", "read:accounts"]).await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(account)).into_response())
+}
+
+// Neither collection has a storage or write path. Notification policy
+// does not create content filters.
+pub(super) async fn announcements(
+    State(instance): State<Instance>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    require_user(authenticate(&instance, headers, false).await?)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(json!([]))).into_response())
+}
+
+pub(super) async fn filters(
+    State(instance): State<Instance>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    profile(&instance, headers, &["read", "read:filters"]).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(json!([]))).into_response())
 }
 
 pub(super) async fn preferences(
