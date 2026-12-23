@@ -3,7 +3,7 @@
 use crate::{
     Instance, database,
     incoming::Service,
-    outbound::discovery,
+    outbound::{Transport, discovery},
     search::directory::complete_account,
     statuses::{error, status_id},
     verification,
@@ -27,8 +27,15 @@ const CACHE: [(header::HeaderName, &str); 1] = [(header::CACHE_CONTROL, "no-stor
 pub(crate) async fn connection(
     instance: &Instance,
 ) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>, Status> {
-    let mut conn = instance.pool.acquire().await.map_err(|_| BUSY)?;
-    database::check_session(&mut conn, &instance.domain)
+    checked_connection(&instance.pool, &instance.domain).await
+}
+
+async fn checked_connection(
+    pool: &sqlx::PgPool,
+    domain: &str,
+) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>, Status> {
+    let mut conn = pool.acquire().await.map_err(|_| BUSY)?;
+    database::check_session(&mut conn, domain)
         .await
         .map_err(|_| BUSY)?;
     Ok(conn)
@@ -216,33 +223,53 @@ fn clean(actor: &Url, name: &str, doc: &Value) -> Option<Value> {
     Some(details)
 }
 
-async fn claim(instance: &Instance, id: i64, token: Option<&[u8]>) -> Option<Url> {
-    let uri: Option<String> = sqlx::query_scalar("SELECT fedis.claim_profile($1,$2,$3)")
-        .bind(id)
-        .bind(token)
-        .bind(token.is_some())
-        .fetch_one(&mut *connection(instance).await.ok()?)
-        .await
-        .ok()?;
-    discovery::endpoint(&uri?).ok()
+pub(crate) async fn refresh(instance: &Instance, service: &Service, account: &Value) {
+    if let (Some(id), Some(handle), Some(uri)) = (
+        account["id"].as_str().and_then(status_id),
+        account["acct"].as_str(),
+        account["uri"].as_str(),
+    ) {
+        refresh_actor(
+            &instance.pool,
+            &instance.domain,
+            &service.transport,
+            id,
+            handle,
+            uri,
+        )
+        .await;
+    }
 }
 
-pub(crate) async fn refresh(instance: &Instance, service: &Service, account: &Value) {
+// Only verified local bindings may supply a profile. No database connection
+// is held during the network request, including for newly imported boosts.
+pub(crate) async fn refresh_actor(
+    pool: &sqlx::PgPool,
+    domain: &str,
+    transport: &Transport,
+    id: i64,
+    handle: &str,
+    uri: &str,
+) {
     let _ = timeout(Duration::from_secs(3), async {
-        let id = status_id(account["id"].as_str()?)?;
-        let handle = account["acct"].as_str()?;
-        let (name, host) = discovery::account(handle, &instance.domain).ok()?;
+        let (name, host) = discovery::account(handle, domain).ok()?;
         // Concurrent profile and image reads should see the completed
         // refresh. Bound local coordination even for many distinct actors.
         // The database lease still limits lookups across server processes.
         static READS: [tokio::sync::Mutex<()>; 257] =
             [const { tokio::sync::Mutex::const_new(()) }; 257];
         let _guard = READS[id as usize % READS.len()].lock().await;
-        let actor = claim(instance, id, None).await?;
-        if actor.domain() != Some(host) || account["uri"] != actor.as_str() {
+        let current: Option<String> =
+            sqlx::query_scalar("SELECT fedis.claim_profile($1,NULL,false)")
+                .bind(id)
+                .fetch_one(&mut *checked_connection(pool, domain).await.ok()?)
+                .await
+                .ok()?;
+        let actor = discovery::endpoint(&current?).ok()?;
+        if actor.domain() != Some(host) || uri != actor.as_str() {
             return None;
         }
-        let doc = service.transport.public_profile(&actor, name).await?;
+        let doc = transport.public_profile(&actor, name).await?;
         // A mismatched or suspended identity invalidates the displayed card.
         let data = clean(&actor, name, &doc);
         sqlx::query("SELECT fedis.save_profile($1,$2,$3,$4)")
@@ -250,11 +277,53 @@ pub(crate) async fn refresh(instance: &Instance, service: &Service, account: &Va
             .bind(actor.as_str())
             .bind(handle)
             .bind(data.map(|v| v.to_string()))
-            .execute(&mut *connection(instance).await.ok()?)
+            .execute(&mut *checked_connection(pool, domain).await.ok()?)
             .await
             .ok()
     })
     .await;
+}
+
+// The status endpoint already returns the origin's own public account.
+// Validate it just like a lookup. Keep only the allowlisted fields and
+// require the database to match the verified handle before saving.
+pub(crate) async fn seed<'a>(
+    instance: &Instance,
+    origin: &str,
+    accounts: impl Iterator<Item = (Url, &'a Value)>,
+) {
+    let mut seen = std::collections::HashSet::new();
+    let cards: Vec<_> = accounts
+        .filter_map(|(actor, doc)| {
+            if actor.origin().ascii_serialization() != origin || seen.contains(&actor) {
+                return None;
+            }
+            let name = doc["acct"].as_str()?;
+            // Partial status accounts must not suppress a full lookup with
+            // invented zero counts or an absent avatar.
+            if !["followers_count", "following_count", "statuses_count"]
+                .iter()
+                .all(|key| doc[key].is_u64())
+            {
+                return None;
+            }
+            let details = clean(&actor, name, doc)?;
+            details["avatar"].as_str()?;
+            let handle = format!("{}@{}", name.to_ascii_lowercase(), actor.domain()?);
+            let card = json!({"actor":actor.as_str(),"handle":handle,"details":details});
+            seen.insert(actor);
+            Some(card)
+        })
+        .take(64)
+        .collect();
+    if !cards.is_empty()
+        && let Ok(mut db) = connection(instance).await
+    {
+        let _ = sqlx::query("SELECT fedis.seed_profiles($1)")
+            .bind(Value::Array(cards).to_string())
+            .execute(&mut *db)
+            .await;
+    }
 }
 
 async fn details(

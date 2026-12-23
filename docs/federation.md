@@ -102,11 +102,20 @@ Ordinary searches and lookups use cached data only. Refresh successful
 cards after five minutes and expire them after one day. Serve profile
 images through the local media policy and sandboxed PNG decoder.
 
-Status authors, including boosts and shallow quotes, carry the cached
-public card with local image URLs. Reading a timeline never fetches a
-profile from a peer. After one day, omit expired text and counts. A request
-for a known picture can refresh the card before using a new source.
-Sensitive accounts omit both images.
+Status authors, including boosts and shallow quotes, carry the public
+card with local image URLs. When importing a missing boosted original,
+look up the author's profile at its verified origin. A failed profile
+lookup does not reject the post. Concurrent profile and outbox requests
+wait for the shared origin connection within their existing deadlines.
+
+Timeline reads never issue a separate profile request to a peer. A public
+status or previously imported reply can fill a missing or expired card
+from its origin's status or context response. Require the exact status
+and actor URIs and the verified handle. Ignore accounts repeated by
+another server and preserve fresh profiles. After one day, omit expired
+text and counts. A verified author without cached details can still have
+a local avatar URL. The image route checks the current profile and media
+policy before fetching a picture. Sensitive accounts omit both images.
 
 For authenticated home, list and single-status reads, request public
 Mastodon metadata for at most 40 public posts per origin on four origins

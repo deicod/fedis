@@ -107,15 +107,19 @@ struct History<'a> {
 
 impl History<'_> {
     async fn read(&self, url: &Url) -> Option<Value> {
-        discovery::read(
-            &self.service.transport,
-            url,
-            Request::SignedGet {
+        // A simultaneous account lookup can hold the origin's only slot.
+        // Stay within recent's deadline and retry only local contention.
+        loop {
+            let request = Request::SignedGet {
                 signer: self.signer.clone(),
-            },
-        )
-        .await
-        .ok()
+            };
+            match discovery::read(&self.service.transport, url, request).await {
+                Err(discovery::Error::Transport(crate::outbound::Error::Busy)) => {
+                    tokio::time::sleep(Duration::from_millis(75)).await;
+                }
+                result => return result.ok(),
+            }
+        }
     }
 
     async fn load(

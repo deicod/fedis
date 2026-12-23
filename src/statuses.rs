@@ -597,7 +597,7 @@ async fn read(
             if single && let Some(service) = service {
                 remote::enrich(
                     service,
-                    &instance.domain,
+                    &instance,
                     std::slice::from_mut(&mut status),
                     if digest.is_some() {
                         remote::Fetch::All
@@ -918,6 +918,24 @@ pub(super) fn tag_follow(adding: bool) -> axum::routing::MethodRouter<Instance> 
     )
 }
 
+async fn decorate_authors(instance: &Instance, posts: &mut [Value]) {
+    let mut accounts = vec![];
+    for post in posts.iter_mut() {
+        accounts.push(post["account"].take());
+        if post["reblog"].is_object() {
+            accounts.push(post["reblog"]["account"].take());
+        }
+    }
+    crate::profiles::decorate(instance, &mut accounts).await;
+    let mut accounts = accounts.into_iter();
+    for post in posts.iter_mut() {
+        post["account"] = accounts.next().unwrap();
+        if post["reblog"].is_object() {
+            post["reblog"]["account"] = accounts.next().unwrap();
+        }
+    }
+}
+
 pub(super) async fn public(
     State(instance): State<Instance>,
     axum::extract::RawQuery(query): axum::extract::RawQuery,
@@ -1133,21 +1151,7 @@ async fn feed(
         .await
         .map_err(|_| unavailable())??;
     if target.is_some() {
-        let mut accounts = vec![];
-        for post in &mut page.items {
-            accounts.push(post["account"].take());
-            if post["reblog"].is_object() {
-                accounts.push(post["reblog"]["account"].take());
-            }
-        }
-        crate::profiles::decorate(&instance, &mut accounts).await;
-        let mut accounts = accounts.into_iter();
-        for post in &mut page.items {
-            post["account"] = accounts.next().unwrap();
-            if post["reblog"].is_object() {
-                post["reblog"]["account"] = accounts.next().unwrap();
-            }
-        }
+        decorate_authors(&instance, &mut page.items).await;
     }
     if let Some(service) = service {
         let fetch = if digest.is_some() {
@@ -1155,7 +1159,7 @@ async fn feed(
         } else {
             remote::Fetch::Cached
         };
-        remote::enrich(service, &instance.domain, &mut page.items, fetch).await;
+        remote::enrich(service, &instance, &mut page.items, fetch).await;
     }
     let path = target.map_or_else(
         || "timelines/public".to_owned(),
@@ -1277,13 +1281,7 @@ pub(super) async fn personal(
         .await
         .map_err(|_| unavailable())??;
     if let Some(service) = service {
-        remote::enrich(
-            &service,
-            &instance.domain,
-            &mut page.items,
-            remote::Fetch::All,
-        )
-        .await;
+        remote::enrich(&service, &instance, &mut page.items, remote::Fetch::All).await;
     }
     let path = list.map_or_else(|| "home".to_owned(), |id| format!("list/{id}"));
     let mut endpoint = url::Url::parse(&format!(

@@ -210,7 +210,14 @@ impl Transport {
     ) -> Option<serde_json::Value> {
         let mut url = actor.join("/api/v1/accounts/lookup").ok()?;
         url.query_pairs_mut().append_pair("acct", name);
-        self.public_json(actor, &url).await.ok()
+        // The app opens the profile and outbox concurrently. Wait for the
+        // existing per-origin slot within the caller's profile deadline.
+        loop {
+            match self.public_json(actor, &url).await {
+                Err(Error::Busy) => tokio::time::sleep(Duration::from_millis(75)).await,
+                result => return result.ok(),
+            }
+        }
     }
 
     pub(crate) async fn public_json(
