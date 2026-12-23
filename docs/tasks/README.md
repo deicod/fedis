@@ -1,6 +1,6 @@
 # Fedis implementation tasks
 
-The [roadmap](../roadmap.md) describes the product in nine milestones.
+The [roadmap](../roadmap.md) describes the product in ten milestones.
 Each numbered section below is a separate assignment for a fresh session.
 The first assignment is [M1-01](m1.md#m1-01). Each checkbox records its
 own result. The order below is a recommendation. Only the dependencies
@@ -17,6 +17,10 @@ on the `Requires` line are prerequisites.
 | [M7](m7.md) | Add interactions and media |
 | [M8](m8.md) | Search and deliver notifications |
 | [M9](m9.md) | Moderate, operate and recover an instance |
+| [M10](m10.md) | Sign in and publish from a self-hosted Elk web client |
+
+For the Elk work, run `python3 docs/tasks/brief.py M10-01` to start with
+browser access independently of the [Android device check](m9.md#m9-23).
 
 ## Starting a session
 
