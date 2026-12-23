@@ -1,0 +1,191 @@
+# Staff workspace
+
+## Decision
+
+Staff work in the [web client](web-client.md) under `/admin`. Reports and
+appeals wait in **one queue**. A case fits on one page and every decision
+says what it will do before anyone takes it.
+
+Follow the Mastodon v5.0.4 admin API wherever the reference has a route,
+so that existing moderation tools work with Fedis. The reference manages
+appeals, audit logs, settings and rules only through server-rendered pages.
+Add small Fedis extensions for these. The [moderation rules](moderation.md)
+stay authoritative. This document adds the interface and the missing reads.
+
+## Getting in
+
+Staff rights belong to a person and one [designated profile](moderation.md#who-can-act).
+The entry "Moderation" appears only for that profile. Opening it requires
+a login from the last five minutes and yields a [staff bearer](web-client.md#signing-in)
+for 30 minutes. The ordinary client bearer never carries admin scopes.
+When the time is up, the open case and unsent text stay on the page until
+the next login.
+
+Return the v5.0.4 [role](https://docs.joinmastodon.org/entities/Role/) on
+credential reads. Set a [permission bit](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/user_role.rb#L20-L44)
+only for work Fedis supports.
+
+| Fedis action | Permission bit |
+| --- | --- |
+| `read_report`, `assign_report`, `resolve_report`, `moderate_post` | `manage_reports` |
+| `moderate_account`, `warn` | `manage_users` |
+| `manage_domain` | `manage_federation` |
+| `review_appeal` | `manage_appeals` |
+| `read_audit` | `view_audit_log` |
+| `manage_instance` (new) | `manage_settings`, `manage_rules`, `manage_blocks` |
+
+An instance administrator gets all of these bits. Never set
+`administrator`, because clients would infer rights Fedis lacks. Staff
+with [scoped grants](moderation.md#who-can-act) get the bit and see only
+their targets.
+
+## Five places
+
+| Place | Contents | Replaces in the reference |
+| --- | --- | --- |
+| Queue | Open reports and pending appeals, oldest first | Reports, appeals |
+| People | Search, restrictions and past decisions | Accounts, strikes |
+| Servers | [Domain rules](moderation.md#domain-rules) | Federation, domain blocks |
+| Instance | Name, contact, rules, sign-up and blocked email domains | Settings, rules, email domain blocks |
+| Log | Who decided what | Action logs |
+
+The workspace opens on the queue. There is no dashboard. The number of
+waiting cases next to "Queue" is the only figure on the page.
+
+## One case, one page
+
+```text
+┌ Queue 3 ─────────────┬ @bob@peer.test ───────────────────────────────────┐
+│ Spam                 │ Reported by someone on this instance, 2 h ago     │
+│ @bob@peer.test       │ "Sends the same link to everyone."                │
+│ 2 h, 2 posts         │ Rule 3  No advertising                            │
+│                      │                                                   │
+│ Rule 1               │ ┌ Evidence ─────────────────────────────────────┐ │
+│ @eve                 │ │ Buy now example.org/x        Quiet public     │ │
+│ 5 h, you             │ └───────────────────────────────────────────────┘ │
+│                      │ Earlier decisions  Limited in May, lifted in June │
+│ Appeal               │                                                   │
+│ @dave                │ Close   Remove post   Limit   Suspend   More      │
+│ 1 day                │ Limit hides Bob from search and public feeds.     │
+│                      │ Followers keep seeing the posts.                  │
+└──────────────────────┴───────────────────────────────────────────────────┘
+```
+
+1. **Pick.** Opening a case shows its [current revision](moderation.md#case-review).
+   Taking it assigns it to you.
+2. **Read.** Public posts appear at once. Restricted or deleted evidence
+   opens one item at a time because each look is recorded.
+3. **Decide.** Selecting a decision shows its effect and the affected
+   people. A second button takes it and closes the case. If only closing
+   fails, the case stays open and names the decision already made.
+4. **Continue.** The next case opens. If a colleague was faster, show the
+   new state and keep what you typed.
+
+| Decision | Effect as shown to staff |
+| --- | --- |
+| Close | The case closes. Nobody is notified. |
+| Warn | The owners receive a notice naming the rules. |
+| Remove post | Nobody can read the post any more. |
+| Cover media | Images and videos in the post stay hidden until opened. For all posts of a profile, use the menu. |
+| Limit | Search and public feeds hide the profile. Followers keep seeing it. People must approve its new follows. |
+| Suspend | The profile and its posts disappear. Its members can no longer use it. |
+| Freeze login | This login ends everywhere. List every profile it acts for. |
+
+Offer Warn and Freeze login only for local profiles. Staff can correct the
+[category and rules](moderation.md#from-report-to-decision) of a case and
+add a private note to a decision. Everything works from the keyboard.
+
+## API contract
+
+The table compares the [v5.0.4 routes](https://github.com/mastodon/mastodon/blob/v5.0.4/config/routes/api.rb#L262-L319)
+with Fedis 0.6.2. All paths start with `/api/v1/admin` unless noted.
+
+| Route | Fedis 0.6.2 | Target |
+| --- | --- | --- |
+| `GET /reports` | 404 | Reference filters and pagination, [M14-05](tasks/m14.md#m14-05) |
+| `GET /reports/:id` | Own shape with target and post IDs | Reference entity plus Fedis fields, [M14-05](tasks/m14.md#m14-05) |
+| `PUT /reports/:id` | 405 | Change category and rules, [M14-05](tasks/m14.md#m14-05) |
+| `POST /reports/:id/{assign_to_self,unassign,resolve,reopen}` | Works, short response | Full entity, [M14-05](tasks/m14.md#m14-05) |
+| `GET /accounts`, `GET /api/v2/admin/accounts`, `GET /accounts/:id` | 404 | Reference filters and entity, [M14-08](tasks/m14.md#m14-08) |
+| `POST /accounts/:id/action` | Works, rejects reference fields such as `send_email_notification` | Accept the reference request, [M14-08](tasks/m14.md#m14-08) |
+| `POST /accounts/:id/{enable,unsensitive,unsilence,unsuspend}` | 404 | Lift every active decision of that kind, [M14-08](tasks/m14.md#m14-08) |
+| `/domain_blocks` | Works, pages by `max_id` only and rejects `limit` | Reference pagination and fields, [M14-13](tasks/m14.md#m14-13) |
+| `/email_domain_blocks` | 404 | List, create, show and delete, [M14-14](tasks/m14.md#m14-14) |
+
+Fedis extensions keep the same scopes, decimal string IDs and `Link` pages.
+
+| Route | Purpose | Task |
+| --- | --- | --- |
+| `POST /statuses/:id/action` | Remove a post or cover its media, using the reference's [action names](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/admin/moderation_action.rb#L4-L7) | [M14-07](tasks/m14.md#m14-07) |
+| `GET /appeals` | List pending and closed appeals | [M14-11](tasks/m14.md#m14-11) |
+| `GET /action_logs` | Page through the audit trail | [M14-15](tasks/m14.md#m14-15) |
+| `GET`, `PATCH /instance` and `/rules` | Read and change the instance settings and rules | [M14-02](tasks/m14.md#m14-02) |
+
+Accept the reference's admin scope for each new route when an app registers.
+Clients that never send a [revision](moderation.md#case-review) keep working.
+The workspace always sends it.
+
+### Differences we keep
+
+- **The reporter stays hidden.** `account` in a report is the actor of
+  the reporting server, as in the reference for federated reports. Other
+  reviewers appear the same way. `assigned_to_self` tells you your own cases.
+- **Evidence is logged.** `statuses` contains only posts anyone can read.
+  Restricted and deleted posts need the separate, recorded request.
+- **No personal data in lists.** `email`, `ip` and `ips` stay empty. Fedis
+  stores no client addresses and leaves login emails to the
+  [operator commands](administration.md#operator-commands-and-recovery).
+- **Decisions are independent.** Two staff members can limit the same
+  profile for different reasons. The reference routes lift all decisions
+  of one kind. The workspace can lift one of them.
+- **Freezing names a login.** A shared profile has several. `disable`
+  without `user_id` succeeds only for a profile with a single member who
+  has no other profile. `enable` ends a freeze that staff imposed. A login
+  [disabled by an operator](administration.md#operator-commands-and-recovery)
+  stays disabled. Sessions and apps never come back.
+
+## Acting on one post
+
+`moderate_post` exists as a [grant](moderation.md#who-can-act) without an
+operation. Add one for each post, bound to an optional case.
+
+- **Cover media** marks the current and later revisions as sensitive and
+  keeps the author's own marking. It can be lifted.
+- **Remove** hides the post, its history, files and boosts at once, as a
+  deletion does. For a local post keep the content for the
+  [appeal period](moderation.md#appeal-inbox-and-review) and send a
+  federated `Delete` immediately. A successful appeal restores the local
+  post. Copies elsewhere stay deleted, and the notice says so.
+- For a post from another server, remove the local copy and refuse to
+  import it again. Never send a `Delete` for it.
+
+Record the decision, audit event, notice and pending work in one
+transaction, like [decisions on accounts](moderation.md#restrictions-and-appeals).
+
+## Instance settings
+
+Keep the few settings that tell people where they are. Title, short and
+long description, contact address and profile, rules, privacy policy,
+languages and whether sign-up is open. Long texts are plain paragraphs
+with links. Serve them through the reference's
+[instance endpoints](https://docs.joinmastodon.org/methods/instance/).
+
+A rule keeps its ID. Editing one raises its revision, and
+[open cases](moderation.md#local-submission) retain the text the reporter
+saw. Changing any setting needs the new `manage_instance` action, a
+recent login and an audit event. Staff [appointments](administration.md#operator-commands-and-recovery)
+stay with the operator commands, so a stolen browser cannot create an
+administrator.
+
+## Left out
+
+| Reference feature | Reason |
+| --- | --- |
+| Measures, dimensions, retention and server checks | Operators watch [health and alerts](operations.md#health-and-alerts). |
+| Approval, rejection and deletion of accounts | Sign-up needs no approval. Suspension already hides a profile. |
+| IP blocks and email address hashes | Fedis stores no client addresses. A suspended login keeps its email taken. |
+| Limited federation with allowed domains | Fedis federates openly and restricts by rule. |
+| Trend and hashtag review | There are no trends. |
+| Roles, invitations, relays, webhooks and warning presets | Small teams decide in the queue. |
+| Announcements, custom emoji and appearance | Not needed to run an instance safely. |
+| Shared blocklists | An import must be [reviewed before it applies](moderation.md#spam-controls). Decide on that step first. |

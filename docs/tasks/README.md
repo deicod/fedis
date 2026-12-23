@@ -1,6 +1,6 @@
 # Fedis implementation tasks
 
-The [roadmap](../roadmap.md) describes the product in ten milestones.
+The [roadmap](../roadmap.md) describes the product in fourteen milestones.
 Each numbered section below is a separate assignment for a fresh session.
 The first assignment is [M1-01](m1.md#m1-01). Each checkbox records its
 own result. The order below is a recommendation. Only the dependencies
@@ -18,10 +18,23 @@ on the `Requires` line are prerequisites.
 | [M8](m8.md) | Search and deliver notifications |
 | [M9](m9.md) | Moderate, operate and recover an instance |
 | [M10](m10.md) | Publish from self-hosted Elk and edit profiles from Mastodon for Android |
+| [M11](m11.md) | Read an instance in its own web client |
+| [M12](m12.md) | Write, react and find people in the web client |
+| [M13](m13.md) | Manage sign-in, recovery and teams in the web client |
+| [M14](m14.md) | Moderate and administer in the web client |
 
-Start Elk browser access with `python3 docs/tasks/brief.py M10-01` or
-Android profile editing with `python3 docs/tasks/brief.py M10-14`.
-Both are independent of the [Android notification check](m9.md#m9-23).
+Start the web client with `python3 docs/tasks/brief.py M11-01`. The backend
+tasks [M11-03](m11.md#m11-03), [M11-08](m11.md#m11-08), [M12-01](m12.md#m12-01),
+[M12-08](m12.md#m12-08) and [M12-11](m12.md#m12-11) need no client code and
+can start at any time. All of them are independent of the
+[Android notification check](m9.md#m9-23).
+
+After [M12-04](m12.md#m12-04) members can read and write in the browser.
+The staff workspace needs only [M11-01](m11.md#m11-01) through
+[M11-09](m11.md#m11-09) to handle cases. Do M14 before M12 if moderation
+is more urgent. Reporting, answering a decision and staff alerts
+([M14-04](m14.md#m14-04), [M14-12](m14.md#m14-12), [M14-16](m14.md#m14-16))
+then wait for M12.
 
 ## Starting a session
 
@@ -57,7 +70,8 @@ branch and PR and retain the original return branch. A preview or read-only
 review never starts this workflow.
 
 Fedis is a Rust Fediverse backend. Use one package, a library and one
-binary, Tokio, Axum and SQLx with PostgreSQL 19+. Keep security ahead of
+binary, Tokio, Axum and SQLx with PostgreSQL 19+. The web client in `web/`
+uses Svelte, TypeScript and Vite. Keep security ahead of
 Mastodon compatibility. Bound concurrency and memory. Test with disposable
 data and isolated peers. Never include secrets in logs or handoffs.
 The reference is Mastodon v5.0.4. Consult specific files in the optional
@@ -70,7 +84,9 @@ decision or open question with examples. For an implementation task, add
 the focused tests, implement the behavior, exercise failure cases and run
 affected checks. For Rust changes use `cargo fmt --check`,
 `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked`
-once the package exists. Record any unavailable check explicitly.
+once the package exists. For changes under `web/` run the
+[web checks](../web-client.md#checks) once that package exists. Record any
+unavailable check explicitly.
 
 ### Context budget
 
