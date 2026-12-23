@@ -91,8 +91,8 @@ async fn profile_distribution() -> Result<(), sqlx::Error> {
         sqlx::query_scalar("SELECT fedis.reserve_profile_images(repeat('b',32)::bytea)")
             .fetch_one(&pool)
             .await?;
-    let images = json!([{"slot":"avatar","object_key":format!("d{}","a".repeat(64)),"bytes":80,"width":4,"height":3},
-        {"slot":"header","object_key":format!("d{}","b".repeat(64)),"bytes":80,"width":8,"height":4}]);
+    let images = json!([{"slot":"avatar","object_key":format!("d{}","a".repeat(64)),"bytes":80,"width":4,"height":3,"type":"image/jpeg"},
+        {"slot":"header","object_key":format!("d{}","b".repeat(64)),"bytes":80,"width":8,"height":4,"type":"image/png"}]);
     sqlx::query("SELECT fedis.update_profile_images(repeat('b',32)::bytea,NULL,NULL,NULL,NULL,NULL,NULL,$1,$2::text::jsonb)")
         .bind(reservation).bind(images.to_string()).execute(&pool).await?;
     assert_eq!(drain(&pool, "actor_update").await?, 1);
@@ -103,6 +103,12 @@ async fn profile_distribution() -> Result<(), sqlx::Error> {
         .unwrap();
     for field in ["icon", "image"] {
         assert_eq!(actor[field], update["object"][field]);
+        let mime = if field == "icon" {
+            "image/jpeg"
+        } else {
+            "image/png"
+        };
+        assert_eq!(actor[field]["mediaType"], mime);
         assert!(
             actor[field]["url"]
                 .as_str()

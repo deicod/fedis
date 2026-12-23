@@ -1550,9 +1550,14 @@ async fn remote_media_cache() -> Result<(), sqlx::Error> {
             }
         );
         if code == 200 {
-            assert_eq!(response.headers()["content-type"], "image/png");
+            // The source is an opaque PNG.
+            let (mime, magic) = match variant {
+                "full" => ("image/png", b"\x89PNG"),
+                _ => ("image/jpeg", b"\xff\xd8\xff\xe0"),
+            };
+            assert_eq!(response.headers()["content-type"], mime);
             let body = response.into_body().collect().await.unwrap().to_bytes();
-            assert!(body.starts_with(b"\x89PNG"));
+            assert!(body.starts_with(magic));
         }
         code
     };
@@ -1634,7 +1639,7 @@ async fn remote_media_cache() -> Result<(), sqlx::Error> {
     assert!(
         !sqlx::query_scalar::<_, bool>(
             "SELECT fedis.finish_remote_file($1,1,4,false,NULL,$2,'ready',
-        'c'||repeat('0',64),1,'image/png',NULL,0)"
+        'c'||repeat('0',64),1,'image/png',NULL,0,NULL)"
         )
         .bind(public)
         .bind(lease)
@@ -2242,7 +2247,7 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
     )
     .await
     .unwrap();
-    assert_eq!(image.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(image.headers()[header::CONTENT_TYPE], "image/jpeg");
     let public = "https://www.w3.org/ns/activitystreams#Public";
     let note = |n: i64, to: &str| {
         json!({"id":format!("{ACTOR}/statuses/{n}/activity"),"type":"Create","actor":ACTOR,
@@ -2626,7 +2631,7 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
     let (picture, opened) = tokio::join!(proxy(), show());
     assert_eq!(
         picture.unwrap().headers()[header::CONTENT_TYPE],
-        "image/png"
+        "image/jpeg"
     );
     assert_eq!(body(opened.unwrap()).await, profile);
     assert_eq!(count(), before + 2);
@@ -2706,7 +2711,7 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
     )
     .await
     .unwrap();
-    assert_eq!(preview.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(preview.headers()[header::CONTENT_TYPE], "image/jpeg");
     let hits = count();
     assert_eq!(body(detail().await.unwrap()).await, shown);
     assert_eq!(count(), hits);

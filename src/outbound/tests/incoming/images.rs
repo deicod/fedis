@@ -269,7 +269,11 @@ async fn page_of_images() -> Result<(), sqlx::Error> {
     let before = decoded();
     let (cold, elapsed) = page(&site, &paths, None).await;
     assert!(cold.iter().all(|reply| reply.code == 200));
-    assert!(cold.iter().all(|r| r.body.starts_with(b"\x89PNG")));
+    assert!(
+        cold.iter()
+            .all(|r| r.headers["content-type"] == "image/jpeg")
+    );
+    assert!(cold.iter().all(|r| r.body.starts_with(b"\xff\xd8")));
     assert_eq!((site.fetched(), decoded() - before), (40, 40));
     println!("cold: {} bytes in {elapsed:?}", weight(&cold));
 
@@ -327,6 +331,59 @@ async fn page_of_images() -> Result<(), sqlx::Error> {
         socket.read_to_string(&mut response).await.unwrap();
         assert!(response.starts_with("HTTP/1.1 202 "), "{response}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19 and cargo build --locked"]
+async fn two_pages_of_photos() -> Result<(), sqlx::Error> {
+    let _guard = TEST_SIGNER.lock().await;
+    let mut site = site().await?;
+    let mut pages = Vec::new();
+    for page in 0..2 {
+        let mut paths = Vec::new();
+        for n in 0..5 {
+            let name = format!("author{page}{n}");
+            let (actor, _) = site.author(&name, "https://next.test/photo/avatar").await?;
+            let files: Vec<_> = (0..4).map(|i| format!("photo/large{page}{n}{i}")).collect();
+            let post = site.note(&actor, &name, &files).await?;
+            paths.extend((1..=4).map(|n| format!("/media/r{post}-{n}/1/preview")));
+        }
+        pages.push(paths);
+    }
+    let mut cold = Vec::new();
+    for paths in &pages {
+        let (replies, elapsed) = page(&site, paths, None).await;
+        assert!(replies.iter().all(|reply| reply.code == 200));
+        println!("{} bytes in {elapsed:?}", weight(&replies));
+        cold.push(replies);
+    }
+    assert_eq!(site.fetched(), 40);
+    let kept: i64 = sqlx::query_scalar(
+        "SELECT sum(bytes)::bigint FROM fedis.remote_cache WHERE full_type='image/jpeg'",
+    )
+    .fetch_one(&mut site.admin)
+    .await?;
+    println!("{kept} bytes in the cache");
+    // Neither previews nor full files of both pages cost another request.
+    for (paths, cold) in pages.iter().zip(&cold) {
+        let (warm, _) = page(&site, paths, None).await;
+        for (a, b) in cold.iter().zip(&warm) {
+            assert_eq!((b.code, &b.body, b.tag()), (200, &a.body, a.tag()));
+        }
+        let full: Vec<_> = paths
+            .iter()
+            .map(|path| path.replace("preview", "full"))
+            .collect();
+        let (full, _) = page(&site, &full, None).await;
+        for reply in &full {
+            assert_eq!(
+                (reply.code, &reply.headers["content-type"]),
+                (200, &header::HeaderValue::from_static("image/jpeg"))
+            );
+        }
+    }
+    assert_eq!(site.fetched(), 40);
     Ok(())
 }
 

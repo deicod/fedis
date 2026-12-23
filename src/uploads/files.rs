@@ -157,14 +157,15 @@ pub(crate) async fn picture(
 ) -> Result<Response, Status> {
     let read = async {
         let Some(store) = service.store.clone() else {
-            let png = remote::uncached(federation, &service.reads.queue, author, source).await?;
+            let (bytes, mime) =
+                remote::uncached(federation, &service.reads.queue, author, source).await?;
             return Ok((
                 [
-                    (header::CONTENT_TYPE, "image/png"),
+                    (header::CONTENT_TYPE, mime),
                     (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
                     (header::CACHE_CONTROL, KEEP),
                 ],
-                png,
+                bytes,
             )
                 .into_response());
         };
@@ -195,7 +196,7 @@ async fn deliver(
     let (key, size, mime, everyone) = &info;
     if !matches!(
         mime.as_str(),
-        "image/png" | "image/gif" | "audio/wav" | "video/x-yuv4mpeg"
+        "image/png" | "image/jpeg" | "image/gif" | "audio/wav" | "video/x-yuv4mpeg"
     ) || *size <= 0
     {
         return Err(MISSING);

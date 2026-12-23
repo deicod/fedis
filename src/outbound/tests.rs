@@ -109,10 +109,15 @@ impl Fixture {
 
 /// Noise on a gradient, so that a PNG of it weighs as much as a real photo.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn photo() -> Bytes {
-    static PHOTO: std::sync::LazyLock<Bytes> = std::sync::LazyLock::new(|| {
+fn photo(large: bool) -> Bytes {
+    static PHOTOS: [std::sync::LazyLock<Bytes>; 2] = [
+        std::sync::LazyLock::new(|| draw(640, 480)),
+        std::sync::LazyLock::new(|| draw(1200, 900)),
+    ];
+    fn draw(width: u32, height: u32) -> Bytes {
         let mut seed = 1_u32;
-        let picture = image::RgbImage::from_fn(640, 480, |x, y| {
+        let picture = image::RgbImage::from_fn(width, height, |x, y| {
+            let (x, y) = (x * 640 / width, y * 480 / height);
             image::Rgb([x / 3, y / 2, (x + y) / 5].map(|shade| {
                 seed ^= seed << 13;
                 seed ^= seed >> 17;
@@ -125,8 +130,8 @@ fn photo() -> Bytes {
             .write_to(&mut jpeg, image::ImageFormat::Jpeg)
             .unwrap();
         jpeg.into_inner().into()
-    });
-    PHOTO.clone()
+    }
+    PHOTOS[usize::from(large)].clone()
 }
 
 async fn respond(
@@ -198,7 +203,7 @@ async fn respond(
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         path if path.starts_with("/photo/") => {
             response = response.header(header::CONTENT_TYPE, "image/jpeg");
-            photo()
+            photo(path.starts_with("/photo/large"))
         }
         "/removed" => {
             response = response.status(410);

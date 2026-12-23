@@ -947,6 +947,22 @@ After a dropped response the caller retried with identical activity
 bytes and a fresh signature in both formats.
 Acceptance by a running Mastodon inbox remains untested.
 
+## M11-08a local images on Mastodon
+
+Run [`bash docs/experiments/mastodon-image.sh IMAGE`](experiments/mastodon-image.sh)
+with Docker, OpenSSL and an image built from the [Dockerfile](../Dockerfile).
+It starts Fedis with a worker, PostgreSQL 19 and the pinned Mastodon v5.0.4 on
+one isolated loopback. Alice sets a JPEG avatar and publishes a JPEG photo and
+a PNG with transparency through the client API.
+
+Fedis announced `image/jpeg` for the avatar, the photo and its preview, and
+`image/png` for both files of the other image. Mastodon downloaded all of them
+over HTTPS and serialized both attachments as `image`. The photo kept
+1600 × 1200 pixels and the other image its alpha channel, each also in
+Mastodon's own small rendition. The check passes actor and post to Mastodon's
+services directly. The [pair](#two-server-scenario) covers signed fetches and
+delivery. No Mastodon page was opened in a browser.
+
 ## M8-15 notification client fixtures
 
 Fedis 0.1.0 at `671c9d2` with these tests, PostgreSQL 19, `one.test`,

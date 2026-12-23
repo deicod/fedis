@@ -341,7 +341,7 @@ async fn upload(
 struct Draft {
     file: Option<Object>,
     thumbnail: Option<Object>,
-    dimensions: Option<(i32, i32)>,
+    preview: Option<(i32, i32, &'static str)>,
     description: Option<String>,
     focus: Option<(f64, f64)>,
 }
@@ -356,7 +356,7 @@ impl Draft {
         ticket: Option<&str>,
     ) -> Result<Option<String>, Status> {
         let thumb = self.thumbnail.as_ref();
-        sqlx::query_scalar("SELECT fedis.edit_media($1,$2,false,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
+        sqlx::query_scalar("SELECT fedis.edit_media($1,$2,false,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
             .bind(digest)
             .bind(id)
             .bind(&self.description)
@@ -365,9 +365,10 @@ impl Draft {
             .bind(ticket)
             .bind(thumb.map(|o| o.key.as_str()))
             .bind(thumb.map(|o| o.bytes as i64))
-            .bind(self.dimensions.map(|d| d.0))
-            .bind(self.dimensions.map(|d| d.1))
+            .bind(self.preview.map(|p| p.0))
+            .bind(self.preview.map(|p| p.1))
             .bind(version)
+            .bind(self.preview.map(|p| p.2))
             .fetch_one(&mut *connection(instance).await?)
             .await
             .map_err(database_error)
@@ -514,17 +515,17 @@ impl Transfer<'_> {
                             return Err(LARGE);
                         }
                         let exe = std::env::current_exe().map_err(|_| BUSY)?;
-                        let png = Handle::current()
+                        let image = Handle::current()
                             .block_on(images::normalize(&exe, &data))
                             .map_err(|e| match e {
                                 images::Failure::Invalid => INVALID,
                                 images::Failure::Unavailable => BUSY,
                             })?
                             .preview;
-                        draft.dimensions = Some((png.width as i32, png.height as i32));
+                        draft.preview = Some((image.width as i32, image.height as i32, image.mime));
                         draft.thumbnail = Some(
                             store
-                                .write(Storage::Durable, png.bytes.as_slice(), MAX)
+                                .write(Storage::Durable, image.bytes.as_slice(), MAX)
                                 .map_err(|_| BUSY)?,
                         );
                     }

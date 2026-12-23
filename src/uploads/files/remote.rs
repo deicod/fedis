@@ -83,7 +83,7 @@ struct Source {
 
 struct Files {
     full: Option<(Object, &'static str)>,
-    preview: Option<Object>,
+    preview: Option<(Object, &'static str)>,
 }
 
 impl Read {
@@ -261,8 +261,8 @@ impl Read {
             Err(status) if *status == MISSING => ("missing", None, None),
             Err(_) => ("busy", None, None),
         };
-        let key = preview.map(|p| p.key.as_str());
-        let size = preview.map_or(0, |p| p.bytes as i64);
+        let key = preview.map(|(p, _)| p.key.as_str());
+        let size = preview.map_or(0, |(p, _)| p.bytes as i64);
         let query = match &self.target {
             Target::Attachment {
                 post,
@@ -271,7 +271,7 @@ impl Read {
                 small,
                 digest,
             } => sqlx::query_scalar(
-                "SELECT fedis.finish_remote_file($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+                "SELECT fedis.finish_remote_file($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
             )
             .bind(post)
             .bind(revision)
@@ -284,7 +284,7 @@ impl Read {
             .bind(full.map_or(0, |(f, _)| f.bytes as i64))
             .bind(full.map(|(_, mime)| *mime)),
             Target::Picture { author, source } => {
-                sqlx::query_scalar("SELECT fedis.finish_picture($1,$2,$3,$4,$5,$6)")
+                sqlx::query_scalar("SELECT fedis.finish_picture($1,$2,$3,$4,$5,$6,$7)")
                     .bind(author.as_str())
                     .bind(source.as_str())
                     .bind(lease)
@@ -294,16 +294,16 @@ impl Read {
         let published: bool = query
             .bind(key)
             .bind(size)
+            .bind(preview.map(|(_, mime)| *mime))
             .fetch_one(&mut *connection(&self.instance).await?)
             .await
             .map_err(|_| BUSY)?;
         // An unknown commit outcome above must not unlink a live file.
         if !published {
             self.discard(
-                full.map(|(f, _)| f)
-                    .into_iter()
+                full.into_iter()
                     .chain(preview)
-                    .map(|file| file.key.as_str().to_owned())
+                    .map(|(file, _)| file.key.as_str().to_owned())
                     .collect(),
             )
             .await;
@@ -319,7 +319,7 @@ pub(super) async fn uncached(
     queue: &Queue,
     author: &Url,
     url: &Url,
-) -> Result<Vec<u8>, Status> {
+) -> Result<(Vec<u8>, &'static str), Status> {
     let source = Source {
         id: Vec::new(),
         author: author.clone(),
@@ -396,17 +396,17 @@ async fn transfer(
 
 struct Output {
     full: Option<(Vec<u8>, &'static str)>,
-    preview: Option<Vec<u8>>,
+    preview: Option<(Vec<u8>, &'static str)>,
 }
 
 impl Output {
     fn write(self, store: &Store) -> io::Result<Files> {
-        let save =
-            |bytes: Vec<u8>| store.write(Storage::Cache, bytes.as_slice(), bytes.len() as u64);
-        let full = self
-            .full
-            .map(|(bytes, mime)| save(bytes).map(|file| (file, mime)))
-            .transpose()?;
+        let save = |(bytes, mime): (Vec<u8>, _)| {
+            store
+                .write(Storage::Cache, bytes.as_slice(), bytes.len() as u64)
+                .map(|file| (file, mime))
+        };
+        let full = self.full.map(save).transpose()?;
         match self.preview.map(save).transpose() {
             Ok(preview) => Ok(Files { full, preview }),
             Err(error) => {
@@ -437,14 +437,9 @@ async fn normalize(icon: bool, input: &[u8]) -> Result<Output, Status> {
     };
     if !icon && video::candidate(input) {
         let clip = video::convert(&exe, input).await.map_err(failure)?;
-        let mime = if clip.kind == "gifv" {
-            "image/gif"
-        } else {
-            "video/x-yuv4mpeg"
-        };
         Ok(Output {
-            full: Some((clip.full.bytes, mime)),
-            preview: Some(clip.preview.bytes),
+            full: Some((clip.full.bytes, clip.full.mime)),
+            preview: Some((clip.preview.bytes, clip.preview.mime)),
         })
     } else if !icon && input.starts_with(b"RIFF") {
         let (wav, _) = images::wav(&exe, input).await.map_err(failure)?;
@@ -455,8 +450,8 @@ async fn normalize(icon: bool, input: &[u8]) -> Result<Output, Status> {
     } else {
         let images = images::normalize(&exe, input).await.map_err(failure)?;
         Ok(Output {
-            full: (!icon).then_some((images.full.bytes, "image/png")),
-            preview: Some(images.preview.bytes),
+            full: (!icon).then_some((images.full.bytes, images.full.mime)),
+            preview: Some((images.preview.bytes, images.preview.mime)),
         })
     }
 }

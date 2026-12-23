@@ -100,7 +100,7 @@ the public Mastodon account card at the verified origin. Require the exact
 actor URI and local username. Keep the local ID and relationship state.
 Ordinary searches and lookups use cached data only. Refresh successful
 cards after five minutes and expire them after one day. Serve profile
-images through the local media policy, the sandboxed PNG decoder and the
+images through the local media policy, the sandboxed image decoder and the
 [disposable cache](media.md#pictures).
 
 Status authors, including boosts and shallow quotes, carry the public
