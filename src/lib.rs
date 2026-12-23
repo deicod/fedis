@@ -38,6 +38,7 @@ mod statuses;
 mod team;
 mod token;
 mod totp;
+mod tracking;
 mod verification;
 mod webfinger;
 

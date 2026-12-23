@@ -216,6 +216,7 @@ async fn execute(
     if matches!(op, "groups" | "group_show" | "group_accounts") {
         value = value["body"].take();
     }
+    crate::tracking::filter(&mut value);
     Ok((cache, links, Json(value)).into_response())
 }
 

@@ -35,6 +35,10 @@ Run `fedis serve` as `fedis_runtime` with the same domain on 127.0.0.1:8080.
   scheme. The port is optional. Percent-encode reserved characters in
   credentials. The initial parser accepts a single TCP host and database
   without query parameters or fragments.
+- Fedis strips [tracking parameters](docs/posts.md#tracking-parameters)
+  from links in posts by default. To keep them, set
+  `FEDIS_STRIP_TRACKING_PARAMS=false` in the runtime environment and
+  restart `fedis serve`.
 
 For a new instance with signup disabled, [configure SMTP and create the
 first administrator](docs/administration.md) with a separate operator login.

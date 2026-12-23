@@ -2303,7 +2303,7 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
     let key = result[0]["id"].as_str().unwrap();
     let root = format!("{ACTOR}/statuses/1");
     sqlx::query(
-        "UPDATE fedis.posts SET content_html='<p>https://news.test/story</p>' WHERE object_uri=$1",
+        "UPDATE fedis.posts SET content_html='<p>https://news.test/story?at_medium=social</p>' WHERE object_uri=$1",
     )
     .bind(&root)
     .execute(&mut admin)
@@ -2315,7 +2315,7 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
         json!([
             {"id":"1","visibility":"public","uri":root,"account":{"uri":ACTOR},
              "sensitive":false,"reblogs_count":3,"favourites_count":8,"quotes_count":1,"replies_count":2,
-             "card":{"type":"link","title":"Story","url":"https://news.test/story","image":"https://next.test/picture","html":"unsafe"}},
+             "card":{"type":"link","title":"Story","url":"https://news.test/story?at_medium=social","image":"https://next.test/picture","html":"unsafe"}},
             {"id":"1","visibility":"public","uri":root,"account":{"uri":owner},"reblogs_count":999}
         ]),
     );
@@ -2337,6 +2337,8 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
         format!("https://local.test/api/v1/statuses/{key}/preview")
     );
     assert_eq!(shown["card"]["html"], "");
+    assert_eq!(shown["content"], "<p>https://news.test/story</p>");
+    assert_eq!(shown["card"]["url"], "https://news.test/story");
     let preview = statuses::remote::preview(
         State(instance.clone()),
         Extension(service.clone()),

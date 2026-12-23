@@ -2285,6 +2285,64 @@ async fn local_follows() {
     send(&block, 7, 403);
 }
 
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn tracking_params() {
+    use status_http::{mutate, read, send};
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, server, mut admin, [alice, _, _]) = local_accounts().await;
+    grant(&mut admin, alice, 1, "write").await;
+    let post = |key| {
+        let form = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("status", "https://youtu.be/v?si=x&t=42")
+            .append_pair("visibility", "public")
+            .finish();
+        send("/api/v1/statuses", 1, &form, key)["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let id = post("default");
+    assert_eq!(
+        read(&id, 0, 200)["content"],
+        "<p>https://youtu.be/v?t=42</p>"
+    );
+    let edit = r#"{"status":"https://news.test/a?id=1&at_medium=social#text"}"#;
+    let updated = mutate("PUT", &id, 1, edit, &[200]);
+    assert_eq!(updated["content"], "<p>https://news.test/a?id=1#text</p>");
+    let sources: (String,String) = sqlx::query_as(
+        "SELECT r.source_text,p.source_text FROM fedis.posts p JOIN fedis.post_revisions r ON p.id=r.post_id WHERE p.id=$1")
+        .bind(id.parse::<i64>().unwrap()).fetch_one(&mut admin).await.unwrap();
+    assert_eq!(sources.0, "https://youtu.be/v?t=42");
+    assert_eq!(sources.1, "https://news.test/a?id=1#text");
+
+    drop(server);
+    let server = wait_for_server(configured(
+        &cluster.address(5432),
+        "one.test",
+        "serve",
+        &[("FEDIS_STRIP_TRACKING_PARAMS", "false")],
+    ));
+    let id = post("disabled");
+    assert_eq!(
+        read(&id, 0, 200)["content"],
+        "<p>https://youtu.be/v?si=x&amp;t=42</p>"
+    );
+    let updated = mutate("PUT", &id, 1, edit, &[200]);
+    assert_eq!(
+        updated["content"],
+        "<p>https://news.test/a?id=1&amp;at_medium=social#text</p>"
+    );
+    drop(server);
+    let _server = serving(&cluster.address(5432), "one.test");
+    let history = read(&format!("{id}/history"), 0, 200);
+    assert_eq!(history[0]["content"], "<p>https://youtu.be/v?t=42</p>");
+    assert_eq!(
+        history[1]["content"],
+        "<p>https://news.test/a?id=1#text</p>"
+    );
+}
+
 mod status_http {
     use super::*;
     pub(super) fn send(path: &str, key: u8, body: &str, retry: &str) -> serde_json::Value {
@@ -7456,7 +7514,7 @@ async fn live_notifications() -> Result<(), sqlx::Error> {
     }
     sqlx::query("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
             audience,source_text,content_html)
-            SELECT i,$1,'post'||i,'url',now(),now(),CASE WHEN i=80002 THEN 'public' ELSE 'direct' END,'word','word'
+            SELECT i,$1,'post'||i,'url',now(),now(),CASE WHEN i=80002 THEN 'public' ELSE 'direct' END,'word','<p>https://youtu.be/v?si=x&amp;t=1</p>'
             FROM generate_series(80000,80002) i").bind(carol).execute(&mut db).await?;
     sqlx::query(
         "INSERT INTO fedis.post_recipients(post_id,account_id,mentioned)
@@ -7498,6 +7556,10 @@ async fn live_notifications() -> Result<(), sqlx::Error> {
     sqlx::query("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
         audience,source_text,content_html) VALUES(80003,$1,'last','url',now(),now(),'public','last','last')").bind(alice).execute(&mut db).await?;
     let list = feed("/api/v1/notifications", 1, 200).1;
+    assert_eq!(
+        list[0]["status"]["content"],
+        "<p>https://youtu.be/v?t=1</p>"
+    );
     for (i, channel, mut sse, mut ws) in streams {
         let mut expected = vec![];
         if i == 1 || i == 4 {
