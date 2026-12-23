@@ -3495,6 +3495,47 @@ async fn public_and_profile_feeds() {
 
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn cached_list_member() -> Result<(), sqlx::Error> {
+    use status_http::send;
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, [alice, _, _]) = local_accounts().await;
+    grant(&mut db, alice, 1, "write").await;
+    grant(&mut db, alice, 2, "read").await;
+    let peer: i64 = sqlx::query_scalar(
+        "SELECT fedis.cache_actor('https://peer.test/sam','sam','peer.test',
+                                 'key','pem','https://peer.test/sam/inbox',NULL)",
+    )
+    .fetch_one(&mut db)
+    .await?;
+    sqlx::query("INSERT INTO fedis.local_follows(follower,followed,active) VALUES ($1,$2,true)")
+        .bind(alice)
+        .bind(peer)
+        .execute(&mut db)
+        .await?;
+    sqlx::query(r#"INSERT INTO fedis.remote_profiles(subject,handle,details,refreshed)
+        VALUES ($1,'sam@peer.test','{"note":"Cached bio","followers_count":17,"avatar":"https://peer.test/a.png"}',now())"#)
+        .bind(peer).execute(&mut db).await?;
+    let list = send("/api/v1/lists", 1, "title=Peers", "peers");
+    let path = format!("/api/v1/lists/{}/accounts", list["id"].as_str().unwrap());
+    send(&path, 1, &format!("account_ids[]={peer}"), "add");
+    let card = feed(&format!("/api/v1/accounts/{peer}"), 2, 200).1;
+    assert_eq!(card["note"], "Cached bio");
+    assert_eq!(feed(&path, 2, 200).1, serde_json::json!([card]));
+    sqlx::query("INSERT INTO fedis.local_blocks VALUES($1,$2)")
+        .bind(alice)
+        .bind(peer)
+        .execute(&mut db)
+        .await?;
+    assert_eq!(feed(&path, 2, 200).1, serde_json::json!([]));
+    assert_eq!(
+        feed(&format!("/api/v1/accounts/{peer}/lists"), 2, 200).1,
+        serde_json::json!([])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
 async fn exclusive_list() {
     use serde_json::json;
     use status_http::send;

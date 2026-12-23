@@ -197,7 +197,7 @@ async fn read(
         {
             return Err(error(StatusCode::NOT_FOUND));
         }
-        request
+        let mut page = request
             .page(async move |scan| {
                 let sql = if accounts {
                     "SELECT * FROM fedis.list_accounts($1,$2,$3,$4,$5,$6)"
@@ -229,7 +229,11 @@ async fn read(
                     .collect()
             })
             .await
-            .map_err(|_| unavailable())
+            .map_err(|_| unavailable())?;
+        if accounts {
+            crate::profiles::decorate(&instance, &mut page.items).await;
+        }
+        Ok(page)
     };
     let page = tokio::time::timeout(Duration::from_secs(3), load)
         .await
