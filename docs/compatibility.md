@@ -481,6 +481,14 @@ reloaded credentials and preferences. UpdateAccountCredentialsPreferences
 serialized the same settings again. The probe stubbed Android dependencies
 and transport. The full app check remains M10-18.
 
+[M10-17](tasks/m10.md#m10-17) replayed multipart avatar and header
+uploads with `cargo test --locked --test serve android_profile_images -- --ignored`
+on PostgreSQL 19 and a private filesystem store. After replacement and
+restart, credentials, public profile and lookup agreed on the URLs.
+The fetched PNGs matched the input pixels without EXIF and the old URLs
+returned 404. The test used synthetic images. Device selection and display
+remain for M10-18.
+
 ### C02 app verification
 
 Run both commands at `b17a3dd` with Docker and loopback port 8080 free.

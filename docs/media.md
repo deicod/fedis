@@ -137,6 +137,27 @@ quota fail permanently. A committed result releases staged inputs. The worker al
 files after crashes or uncertain commits.
 Still images use generated previews.
 
+### Local profile images
+
+On x86-64 Linux, multipart `PATCH /api/v1/accounts/update_credentials`
+accepts one `avatar` and one `header` with filenames. Each can contain up
+to 8 MiB of still JPEG or PNG. Allow 32 KiB total for framing and text.
+The server shares four transfer slots with attachments and allows 60
+seconds to read the body. It requires both `write:accounts` and
+`write:media` (or `write`), plus `edit_profile` and `upload_media`.
+Check permissions before decoding and again under lock at publication.
+
+Keep originals in bounded memory. Reserve one upload slot against the
+attachment quota, normalize each image in isolation and store only its full
+PNG. Recheck actual combined usage against both quotas before commit.
+Migration 0116 assigns each replacement a fresh account-owned media ID.
+The `profile_slot` column excludes current images from draft expiry.
+Clearing the uploader prevents draft edits or attachment to posts.
+Profile text, fields and image URLs change together. Replaced IDs stop
+serving immediately and follow normal retirement and backup holds.
+Failed attempts delete written files only after successful reservation
+cancellation. Orphan reconciliation handles uncertain outcomes.
+
 ### Audio processing
 
 Migration 0069 replaces `publish_image` with `publish_media`. Upgrade

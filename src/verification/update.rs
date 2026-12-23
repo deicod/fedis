@@ -2,8 +2,8 @@ use super::{credential_details, profile, unavailable};
 use crate::{Instance, database};
 use axum::{
     Json,
-    body::Bytes,
-    extract::{State, rejection::BytesRejection},
+    body::{Body, to_bytes},
+    extract::State,
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -11,8 +11,15 @@ use serde::Deserialize;
 use serde_json::{json, value::RawValue};
 use std::time::Duration;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod pictures;
+
+const TEXT_LIMIT: usize = 32 * 1024;
+const FILE_LIMIT: usize = 8 * 1024 * 1024;
+
 #[derive(Default)]
 struct Changes<'a> {
+    images: [Option<&'a [u8]>; 2],
     locked: Option<bool>,
     discoverable: Option<bool>,
     indexable: Option<bool>,
@@ -84,8 +91,12 @@ fn settings(body: &[u8]) -> Option<Changes<'_>> {
     })
 }
 
-// Android sends UTF-8 text parts with optional byte lengths. Accept only
-// this subset so files, ambiguous dispositions and truncated forms fail closed.
+// Keep file bytes opaque. Only text values and part headers require UTF-8.
+fn split<'a>(input: &'a [u8], marker: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
+    let pos = memchr::memmem::find(input, marker)?;
+    Some((&input[..pos], &input[pos + marker.len()..]))
+}
+
 fn part_name(headers: &str, size: usize) -> Option<String> {
     let mut fields = HeaderMap::new();
     for line in headers.split("\r\n") {
@@ -101,8 +112,37 @@ fn part_name(headers: &str, size: usize) -> Option<String> {
     {
         return None;
     }
-    if let Some(media) = fields.get(header::CONTENT_TYPE) {
-        let media = media.to_str().ok()?.parse::<mime::Mime>().ok()?;
+    if fields.contains_key("content-transfer-encoding") {
+        return None;
+    }
+    let disposition =
+        std::str::from_utf8(fields.get(header::CONTENT_DISPOSITION)?.as_bytes()).ok()?;
+    let (kind, param) = disposition.split_once(';')?;
+    if !kind.eq_ignore_ascii_case("form-data") {
+        return None;
+    }
+    let media = fields
+        .get(header::CONTENT_TYPE)
+        .map(|h| h.to_str().ok()?.parse::<mime::Mime>().ok());
+    if let Some((name, filename)) = param.split_once(';') {
+        let name = name.trim().strip_prefix("name=\"")?.strip_suffix('"')?;
+        let filename = filename
+            .trim()
+            .strip_prefix("filename=\"")?
+            .strip_suffix('"')?;
+        if !matches!(name, "avatar" | "header")
+            || filename.contains('"')
+            || !matches!(
+                media??.essence_str(),
+                "image/png" | "image/jpeg" | "application/octet-stream"
+            )
+        {
+            return None;
+        }
+        return Some(name.to_owned());
+    }
+    if let Some(media) = media {
+        let media = media?;
         if media.essence_str() != "text/plain"
             || media
                 .get_param(mime::CHARSET)
@@ -111,18 +151,14 @@ fn part_name(headers: &str, size: usize) -> Option<String> {
             return None;
         }
     }
-    if fields.contains_key("content-transfer-encoding") {
-        return None;
-    }
-    let disposition = fields.get(header::CONTENT_DISPOSITION)?.to_str().ok()?;
-    let (kind, param) = disposition.split_once(';')?;
-    if !kind.eq_ignore_ascii_case("form-data") {
-        return None;
-    }
     let name = param.trim().strip_prefix("name=")?;
     match name {
         "display_name" | "note" | "discoverable" | "indexable" => Some(name.to_owned()),
-        _ => name.strip_prefix('"')?.strip_suffix('"').map(str::to_owned),
+        _ => name
+            .strip_prefix('"')?
+            .strip_suffix('"')
+            .filter(|n| !matches!(*n, "avatar" | "header"))
+            .map(str::to_owned),
     }
 }
 
@@ -148,49 +184,60 @@ fn parse<'a>(headers: &HeaderMap, body: &'a [u8]) -> Option<Changes<'a>> {
     {
         return None;
     }
-    let body = std::str::from_utf8(body).ok()?;
-    if body.contains('\0') {
-        return None;
-    }
     let marker = format!("--{boundary}");
-    let mut rest = body.strip_prefix(&marker)?;
+    let mut rest = body.strip_prefix(marker.as_bytes())?;
     let delimiter = format!("\r\n{marker}");
     let mut changes = Changes::default();
     // Bound storage before looking at client indexes. Parts may arrive in any order.
     let mut pairs = [(None, None); 4];
     let mut count = 0;
     loop {
-        let (part, tail) = rest.strip_prefix("\r\n")?.split_once(&delimiter)?;
-        let (headers, value) = part.split_once("\r\n\r\n")?;
-        match part_name(headers, value.len())?.as_str() {
-            "display_name" if changes.name.is_none() && value.chars().count() <= 256 => {
-                changes.name = Some(value)
-            }
-            "note" if changes.note.is_none() && value.chars().count() <= 4096 => {
-                changes.note = Some(value)
-            }
-            "discoverable" if changes.discoverable.is_none() => {
-                changes.discoverable = Some(value.parse().ok()?)
-            }
-            "indexable" if changes.indexable.is_none() => {
-                changes.indexable = Some(value.parse().ok()?)
-            }
-            part if value.chars().count() <= 255 => {
-                let (index, key) = part.strip_prefix("fields_attributes[")?.split_once("][")?;
-                let [digit @ b'0'..=b'3'] = index.as_bytes() else {
-                    return None;
-                };
-                let i = usize::from(digit - b'0');
-                count = count.max(i + 1);
-                match key {
-                    "name]" if pairs[i].0.is_none() => pairs[i].0 = Some(value),
-                    "value]" if pairs[i].1.is_none() => pairs[i].1 = Some(value),
-                    _ => return None,
-                }
-            }
-            _ => return None,
+        let (part, tail) = split(rest.strip_prefix(b"\r\n")?, delimiter.as_bytes())?;
+        let (headers, value) = split(part, b"\r\n\r\n")?;
+        if headers.len() > 4096 {
+            return None;
         }
-        if matches!(tail, "--" | "--\r\n") {
+        let name = part_name(std::str::from_utf8(headers).ok()?, value.len())?;
+        if matches!(name.as_str(), "avatar" | "header") {
+            let slot = usize::from(name == "header");
+            if changes.images[slot].replace(value).is_some() {
+                return None;
+            }
+        } else {
+            let value = std::str::from_utf8(value).ok()?;
+            if value.contains('\0') {
+                return None;
+            }
+            match name.as_str() {
+                "display_name" if changes.name.is_none() && value.chars().count() <= 256 => {
+                    changes.name = Some(value)
+                }
+                "note" if changes.note.is_none() && value.chars().count() <= 4096 => {
+                    changes.note = Some(value)
+                }
+                "discoverable" if changes.discoverable.is_none() => {
+                    changes.discoverable = Some(value.parse().ok()?)
+                }
+                "indexable" if changes.indexable.is_none() => {
+                    changes.indexable = Some(value.parse().ok()?)
+                }
+                part if value.chars().count() <= 255 => {
+                    let (index, key) = part.strip_prefix("fields_attributes[")?.split_once("][")?;
+                    let [digit @ b'0'..=b'3'] = index.as_bytes() else {
+                        return None;
+                    };
+                    let i = usize::from(digit - b'0');
+                    count = count.max(i + 1);
+                    match key {
+                        "name]" if pairs[i].0.is_none() => pairs[i].0 = Some(value),
+                        "value]" if pairs[i].1.is_none() => pairs[i].1 = Some(value),
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if matches!(tail, b"--" | b"--\r\n") {
             break;
         }
         rest = tail;
@@ -217,16 +264,56 @@ fn parse<'a>(headers: &HeaderMap, body: &'a [u8]) -> Option<Changes<'a>> {
 pub(crate) async fn update(
     State(instance): State<Instance>,
     headers: HeaderMap,
-    body: Result<Bytes, BytesRejection>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    axum::Extension(service): axum::Extension<crate::uploads::Service>,
+    body: Body,
 ) -> Result<Response, Response> {
     let cache = [(header::CACHE_CONTROL, "no-store")];
     let error = |status, message: &str| {
         (status, cache.clone(), Json(json!({"error":message}))).into_response()
     };
     let actor = profile(&instance, headers.clone(), &["write", "write:accounts"]).await?;
-    let body = body.map_err(|e| error(e.status(), "Invalid request body"))?;
-    let changes = parse(&headers, &body)
-        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "Invalid profile settings"))?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let _slot = service.slots.try_acquire().map_err(|_| unavailable())?;
+    let large = || error(StatusCode::PAYLOAD_TOO_LARGE, "Profile too large");
+    let limit = if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        && headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<mime::Mime>().ok())
+            .is_some_and(|m| m.essence_str() == "multipart/form-data")
+    {
+        TEXT_LIMIT + 2 * FILE_LIMIT
+    } else {
+        TEXT_LIMIT
+    };
+    let body = tokio::time::timeout(Duration::from_secs(60), to_bytes(body, limit))
+        .await
+        .map_err(|_| error(StatusCode::REQUEST_TIMEOUT, "Request timed out"))?
+        .map_err(|_| large())?;
+    let changes = parse(&headers, &body).ok_or_else(|| {
+        if body.len() > TEXT_LIMIT {
+            large()
+        } else {
+            error(StatusCode::BAD_REQUEST, "Invalid profile settings")
+        }
+    })?;
+    let mut overhead = body.len();
+    for file in changes.images.iter().flatten() {
+        if file.len() > FILE_LIMIT {
+            return Err(large());
+        }
+        overhead -= file.len();
+    }
+    if overhead > TEXT_LIMIT {
+        return Err(large());
+    }
+    if changes.images.iter().any(Option::is_some) {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        return pictures::save(&instance, &service, &actor.digest, changes).await;
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        return Err(unavailable());
+    }
     if !matches!(
         changes.source.quote_policy.as_deref(),
         None | Some("public" | "nobody")

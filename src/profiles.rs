@@ -80,7 +80,9 @@ pub(super) async fn show(
         refresh(&instance, &service, &account).await;
         account = load().await.map_err(error)?;
     }
-    decorate(&instance, std::slice::from_mut(&mut account)).await;
+    if account["acct"].as_str().is_some_and(|s| s.contains('@')) {
+        decorate(&instance, std::slice::from_mut(&mut account)).await;
+    }
     Ok((CACHE, Json(account)).into_response())
 }
 
@@ -252,25 +254,29 @@ pub(crate) async fn refresh(instance: &Instance, service: &Service, account: &Va
 async fn details(
     instance: &Instance,
     ids: &[i64],
+    directory: bool,
 ) -> Result<Vec<(i64, String, String, String)>, Status> {
-    sqlx::query_as("SELECT * FROM fedis.profile_details($1)")
-        .bind(ids)
-        .fetch_all(&mut *connection(instance).await?)
-        .await
-        .map_err(|_| BUSY)
+    sqlx::query_as(if directory {
+        "SELECT * FROM fedis.directory_details($1)"
+    } else {
+        "SELECT * FROM fedis.profile_details($1)"
+    })
+    .bind(ids)
+    .fetch_all(&mut *connection(instance).await?)
+    .await
+    .map_err(|_| BUSY)
 }
 
 // Ordinary searches only consult cached fields for already authorized rows.
 pub(crate) async fn decorate(instance: &Instance, accounts: &mut [Value]) {
     let ids: Vec<_> = accounts
         .iter()
-        .filter(|a| a["acct"].as_str().is_some_and(|s| s.contains('@')))
         .filter_map(|a| status_id(a["id"].as_str()?))
         .collect();
     if ids.is_empty() {
         return;
     }
-    let Ok(rows) = details(instance, &ids).await else {
+    let Ok(rows) = details(instance, &ids, true).await else {
         return;
     };
     for (id, actor, handle, body) in rows {
@@ -282,16 +288,18 @@ pub(crate) async fn decorate(instance: &Instance, accounts: &mut [Value]) {
         let Ok(Value::Object(mut fields)) = serde_json::from_str(&body) else {
             continue;
         };
-        for key in ["avatar", "header"] {
-            if fields.remove(key).is_some_and(|v| v.is_string())
-                && cfg!(all(target_os = "linux", target_arch = "x86_64"))
-            {
-                let url = format!(
-                    "https://{}/api/v1/accounts/{id}/images/{key}",
-                    instance.domain
-                );
-                fields.insert(key.into(), json!(url));
-                fields.insert(format!("{key}_static"), json!(url));
+        if handle.contains('@') {
+            for key in ["avatar", "header"] {
+                if fields.remove(key).is_some_and(|v| v.is_string())
+                    && cfg!(all(target_os = "linux", target_arch = "x86_64"))
+                {
+                    let url = format!(
+                        "https://{}/api/v1/accounts/{id}/images/{key}",
+                        instance.domain
+                    );
+                    fields.insert(key.into(), json!(url));
+                    fields.insert(format!("{key}_static"), json!(url));
+                }
             }
         }
         for account in accounts.iter_mut().filter(matches) {
@@ -325,7 +333,10 @@ pub(super) async fn image(
             "read:accounts",
         )
         .await?;
-        let (_, uri, _, body) = details(&instance, &[id]).await?.pop().ok_or(MISSING)?;
+        let (_, uri, _, body) = details(&instance, &[id], false)
+            .await?
+            .pop()
+            .ok_or(MISSING)?;
         let data: Value = serde_json::from_str(&body).map_err(|_| MISSING)?;
         let actor = discovery::endpoint(&uri).map_err(|_| MISSING)?;
         let src = discovery::endpoint(data[&kind].as_str().ok_or(MISSING)?).map_err(|_| MISSING)?;

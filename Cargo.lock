@@ -1158,6 +1158,7 @@ dependencies = [
  "image",
  "lettre",
  "libc",
+ "memchr",
  "mime",
  "multer",
  "openssl",
