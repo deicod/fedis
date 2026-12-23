@@ -519,10 +519,18 @@ Account verification adds draft defaults to the private `source` object.
 | `language` | `posting:default:language` | JSON `null` leaves language selection to the client |
 | `quote_policy` | `posting:default:quote_policy` | JSON `null` leaves the policy unset |
 | `sensitive` | `posting:default:sensitive` | `false` |
+| `home_order` | `reading:home:order` | `activity` sorts by the time of the boost |
+
+Save a personal [home feed order](timelines.md#home-feed-order) with
+`PATCH /api/v1/accounts/update_credentials` and the JSON body
+`{"source":{"home_order":"original"}}`. Use `"activity"` to switch back.
+The choice applies across clients using that membership. Other members
+of a shared account keep their own preference. Omitting the field
+preserves the current value. Null and unknown values return 400.
 
 Reading defaults keep sensitive media hidden until expanded
 (`reading:expand:media` is `default`) and warnings collapsed
-(`reading:expand:spoilers` is `false`). Reading defaults remain fixed.
+(`reading:expand:spoilers` is `false`). These two defaults remain fixed.
 [Publishing](posts.md#publishing-in-m4) still requires
 explicit visibility and checks the caller's permissions for that audience.
 A denied private post never falls back to public.

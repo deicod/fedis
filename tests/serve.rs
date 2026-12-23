@@ -1977,6 +1977,7 @@ async fn posting_defaults() -> Result<(), sqlx::Error> {
                 "posting:default:quote_policy":null,
                 "posting:default:language":source["language"],
                 "posting:default:sensitive":false,
+                "reading:home:order":"activity",
                 "reading:expand:media":"default",
                 "reading:expand:spoilers":false
             })
@@ -3589,6 +3590,127 @@ fn feed(path: &str, key: u8, code: u16) -> (String, serde_json::Value) {
         headers.to_owned(),
         serde_json::from_str::<serde_json::Value>(body).unwrap(),
     )
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn home_by_original_date() {
+    use status_http::{mutate, read, send};
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
+    defer_home(&mut admin).await;
+    for (account, key) in [(alice, 1), (bob, 2), (carol, 3)] {
+        grant(&mut admin, account, key, "write").await;
+    }
+    sqlx::query(
+        "UPDATE fedis.user_tokens SET scopes=ARRAY['read','write'] WHERE scopes=ARRAY['write']",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    send(&format!("/api/v1/accounts/{bob}/follow"), 1, "", "follow");
+    let publish = |key, name: &str| {
+        send(
+            "/api/v1/statuses",
+            key,
+            &format!("status={name}&visibility=public"),
+            name,
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let boost = |id: &str| {
+        mutate("POST", &format!("{id}/reblog"), 2, "", &[200])["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let ids = |query: &str| {
+        home(query, 1, 200)
+            .1
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let oldest = publish(2, "oldest");
+    let old = publish(3, "old");
+    let middle = publish(1, "middle");
+    let recent = publish(3, "recent");
+    let newest = publish(2, "newest");
+    // Both wrappers are newer than the top item, in reverse original order.
+    let b = boost(&recent);
+    let a = boost(&old);
+    let standard = [&a, &b, &newest, &middle, &oldest].map(String::as_str);
+    let expected = [&newest, &b, &middle, &a, &oldest].map(String::as_str);
+    assert_eq!(ids(""), standard);
+    assert_eq!(home("", 1, 200).1[0], read(&a, 1, 200));
+    assert_eq!(ids("?home_order=original"), expected);
+    assert_eq!(ids(""), standard);
+    assert!(
+        home("?home_order=original&limit=2", 1, 200)
+            .0
+            .contains("home_order=original")
+    );
+    home("?home_order=nonsense", 1, 400);
+    home("?home_order=original&home_order=activity", 1, 400);
+    let order = |choice: &str| {
+        patch_credentials(
+            1,
+            "application/json",
+            &format!(r#"{{"source":{{"home_order":"{choice}"}}}}"#),
+            200,
+        )
+    };
+    assert_eq!(order("original")["source"]["home_order"], "original");
+    assert_eq!(
+        feed("/api/v1/preferences", 1, 200).1["reading:home:order"],
+        "original"
+    );
+    assert_eq!(ids("?home_order=activity"), standard);
+    assert_eq!(ids(""), expected);
+    let (links, first) = home("?limit=2", 1, 200);
+    assert_eq!(first[0]["id"], newest);
+    assert_eq!(first[1]["id"], b);
+    assert_eq!(first[1]["reblog"]["id"], recent);
+    assert_eq!(first[1]["created_at"], first[1]["reblog"]["created_at"]);
+    assert_ne!(first[1]["created_at"], read(&b, 1, 200)["created_at"]);
+    assert!(links.contains(&format!("max_id={b}")));
+    assert!(links.contains(&format!("min_id={newest}")));
+    assert_eq!(ids(&format!("?max_id={b}&limit=2")), expected[2..4]);
+    assert_eq!(ids(&format!("?max_id={a}")), expected[4..]);
+    assert_eq!(ids(&format!("?min_id={a}&limit=2")), expected[1..3]);
+    assert_eq!(ids(&format!("?since_id={a}&limit=2")), expected[..2]);
+    assert_eq!(ids(&format!("?max_id={b}&min_id={a}")), expected[2..3]);
+    assert_eq!(
+        ids(&format!("?min_id={a}&since_id={middle}")),
+        expected[..2]
+    );
+    assert_eq!(
+        ids("?exclude_reblogs=true&limit=3"),
+        [&newest, &middle, &oldest].map(String::as_str)
+    );
+    // The fallback path and the prepared entries must agree.
+    sqlx::query("DELETE FROM fedis.home_entries WHERE account_id=$1")
+        .bind(alice)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(ids(""), expected);
+    assert_eq!(ids(&format!("?max_id={newest}&limit=1")), expected[1..2]);
+    // The original and its boost share the first key but remain distinct.
+    send(&format!("/api/v1/accounts/{carol}/follow"), 1, "", "also");
+    assert_eq!(ids(&format!("?max_id={b}&limit=1")), [recent.as_str()]);
+    assert_eq!(ids(&format!("?min_id={recent}&limit=1")), [b.as_str()]);
+    send(&format!("/api/v1/accounts/{carol}/unfollow"), 1, "", "undo");
+    mutate("POST", &format!("{recent}/unreblog"), 2, "", &[200]);
+    assert_eq!(ids(&format!("?max_id={b}")), expected[2..]);
+    assert_eq!(order("activity")["source"]["home_order"], "activity");
+    assert_eq!(ids(""), [&a, &newest, &middle, &oldest].map(String::as_str));
+    send(&format!("/api/v1/accounts/{bob}/unfollow"), 1, "", "stop");
+    assert!(ids(&format!("?home_order=original&max_id={a}")).is_empty());
 }
 
 #[tokio::test]
@@ -9267,10 +9389,12 @@ async fn android_profile_settings() -> Result<(), sqlx::Error> {
     let other = read(3);
     let mut editor = patch(
         4,
-        r#"{"discoverable":false,"indexable":false,"source":{"privacy":"unlisted","language":"fr","quote_policy":"public"}}"#,
+        r#"{"discoverable":false,"indexable":false,"source":{"privacy":"unlisted","language":"fr","quote_policy":"public","home_order":"original"}}"#,
         200,
     );
     patch(4, r#"{"locked":false,"source":{"language":"de"}}"#, 403);
+    assert_eq!(prefs(4)["reading:home:order"], "original");
+    assert_eq!(prefs(2)["reading:home:order"], "activity");
     assert_eq!(read(4), editor);
     patch(2, r#"{"source":{"privacy":"public"}}"#, 403);
     let shared = profile_patch(
@@ -9339,6 +9463,8 @@ async fn android_profile_settings() -> Result<(), sqlx::Error> {
         r#"{"source":{"language":"!"}}"#,
         r#"{"source":{"quote_policy":null}}"#,
         r#"{"source":{"privacy":null}}"#,
+        r#"{"source":{"home_order":null}}"#,
+        r#"{"source":{"home_order":"invalid"}}"#,
         r#"{"locked":true,"locked":false}"#,
         r#"{"source":{"language":"en","language":"fr"}}"#,
         r#"{"source":["public","public","fr"]}"#,
