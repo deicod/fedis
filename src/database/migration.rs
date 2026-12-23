@@ -860,6 +860,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0116_profile_images.sql")),
             false,
         ),
+        Migration::new(
+            117,
+            "incoming responses".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0117_incoming_responses.sql")),
+            false,
+        ),
     ]
 }
 
@@ -994,6 +1001,53 @@ mod tests {
         .await
         .unwrap();
         admin
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local Docker with postgres:19"]
+    async fn upgrade_pending_inbox() -> Result<(), sqlx::Error> {
+        let cluster = Cluster::start(19);
+        let mut admin = setup(&cluster).await;
+        sqlx::query("CREATE ROLE fedis_runtime LOGIN")
+            .execute(&mut admin)
+            .await?;
+        let mut conn = connect(&cluster.primary().username("fedis_migrator"))
+            .await
+            .unwrap();
+        let prior = super::migrations()
+            .into_iter()
+            .take(116)
+            .collect::<Vec<_>>();
+        let mut runner = sqlx::migrate::Migrator::with_migrations(prior);
+        runner.dangerous_set_table_name("fedis._sqlx_migrations");
+        runner.run(&mut conn).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO fedis.instance(domain) VALUES ('one.test');
+             SELECT fedis.accept_inbox('https://peer.test/a','key','https://one.test/inbox',
+                 convert_to(jsonb_build_object('type',k)::text,'UTF8'))
+             FROM unnest(ARRAY['Accept','Reject','Delete','Update']) k;
+             SELECT * FROM fedis.claim_jobs('inbox',1);
+             CREATE TEMP TABLE old_jobs AS SELECT * FROM fedis.jobs WHERE kind='inbox';",
+        )
+        .execute(&mut conn)
+        .await?;
+        migrate(&mut conn, "one.test").await.unwrap();
+        let kinds: Vec<String> = sqlx::query_scalar(
+            "SELECT j.kind FROM fedis.jobs j JOIN old_jobs o USING(id,work_id,generation,run_at)
+             WHERE j.lease_until IS NOT DISTINCT FROM o.lease_until ORDER BY j.id",
+        )
+        .fetch_all(&mut conn)
+        .await?;
+        assert_eq!(
+            kinds,
+            [
+                "incoming_response",
+                "incoming_response",
+                "incoming_response",
+                "inbox"
+            ]
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -1265,7 +1319,8 @@ mod tests {
                 (113, true),
                 (114, true),
                 (115, true),
-                (116, true)
+                (116, true),
+                (117, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
