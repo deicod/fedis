@@ -1,4 +1,4 @@
-"""M10-05 through M10-09. Run with uv run --with playwright tests/elk.py IMAGE ELK_CHECKOUT."""
+"""M10-05 through M10-10. Run with uv run --with playwright tests/elk.py IMAGE ELK_CHECKOUT."""
 
 import hashlib
 import http.client
@@ -262,6 +262,7 @@ def authorize(page, cache, sql, proxy):
     publish(page, sql)
     check_picker(page)
     check_lists(page, sql, auth)
+    check_follow_requests(page, sql, auth, account["id"])
     assert proxy.registrations == [200]
     assert len(logins) == len(requests) == 3
     assert all(secret.encode() not in body for _, body in logins)
@@ -333,6 +334,21 @@ def check_lists(page, sql, auth):
     assert lists.value.json() == [entry]
     expect(page.get_by_text("FixtureList", exact=True).first).to_be_visible()
     print("Verified Elk lists and direct membership reads")
+
+
+def check_follow_requests(page, sql, auth, target):
+    requester = reader(sql, "dave")
+    sql("UPDATE fedis.accounts SET locked=true WHERE username='alex'")
+    url = FEDIS + "/api/v1/follow_requests"
+    account = FEDIS + "/api/v1/accounts/" + target
+    assert request_json(page, url, auth, 200) == []
+    request_json(page, account + "/follow", requester, 200, {})
+    pending = request_json(page, url, auth, 200)
+    assert [a["acct"] for a in pending] == ["dave"]
+    assert request_json(page, url, requester, 200) == []
+    request_json(page, account + "/unfollow", requester, 200, {})
+    assert request_json(page, url, auth, 200) == []
+    print("Verified incoming follow requests directly from Elk's origin")
 
 
 def check_picker(page):

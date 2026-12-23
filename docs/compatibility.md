@@ -364,6 +364,19 @@ the fixture found no publish widget. Visiting Hashtags via Elk's navigation
 and returning home allowed publication on two clean builds. Direct Home
 editor availability remains open for M10-13.
 
+### M10-10 Incoming follow requests
+
+In the [isolated Elk v1.0.1 drill](administration.md#elk-browser-drill),
+direct browser calls from Elk's origin returned Dave's account to Alex
+after Dave requested to follow Alex's locked profile. Dave's own collection
+was empty. Withdrawing the request emptied Alex's collection. This checks
+the API directly and leaves Elk's decision UI unverified.
+
+The HTTP tests also paged across a withdrawal with notification jobs
+deferred and listed an imported requester from a simulated inbox.
+[Replacement requests](accounts.md#individual-permissions) required
+the current generation for a decision.
+
 ### Android profile editing baseline
 
 [Mastodon for Android v2.13.8](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/api/requests/accounts/UpdateAccountCredentials.java#L27-L87)
