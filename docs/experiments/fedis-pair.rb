@@ -299,3 +299,43 @@ if FEDIS_READER
     end
   end
 end
+
+unless FEDIS_READER
+  # The worker must close hidden polls without another vote or an edit.
+  poll = api(ALICE, 'statuses', :Post, { visibility: 'public', status: SecureRandom.hex,
+    poll: { options: %w[one two], multiple: false, hide_totals: true, expires_in: 600 } })
+  poll = api(ALICE, "statuses/#{poll.fetch('id')}")
+  remote = observe('Create', poll.fetch('uri')).last
+  question = api(BOB, "statuses/#{remote}").fetch('poll')
+  api(BOB, "polls/#{question.fetch('id')}/votes", :Post, { 'choices[]' => [1] })
+  measure('Hidden vote') { -> { scalar('SELECT votes FROM fedis.polls WHERE post_id=$1', poll.fetch('id')) == '1' } }
+  DB.exec_params("UPDATE fedis.polls SET expires_at=now()-interval '1 second' WHERE post_id=$1", [poll.fetch('id')])
+  observe('Update', poll.fetch('uri'))
+  measure('Final tally') do
+    lambda do
+      current = api(BOB, "statuses/#{remote}").fetch('poll')
+      current.fetch('expired') && current.dig('options', 1, 'votes_count') == 1
+    end
+  end
+
+  post = api(ALICE, 'statuses', :Post, { visibility: 'public', quote_approval_policy: 'public',
+                                         status: "Hello @bob@reader.test #{SecureRandom.hex}" })
+  post = api(ALICE, "statuses/#{post.fetch('id')}")
+  remote = observe('Create', post.fetch('uri')).last
+  raise unless api(BOB, "statuses/#{remote}").fetch('mentions').any? { |m| m.fetch('username') == 'bob' }
+  quote = api(BOB, 'statuses', :Post, { visibility: 'public', status: SecureRandom.hex, quoted_status_id: remote })
+  path = "statuses/#{quote.fetch('id')}"
+  measure('Fedis quote approval', limit: 60) { -> { api(BOB, path).dig('quote', 'state') == 'accepted' } }
+  item = scalar('SELECT id FROM fedis.posts WHERE object_uri=$1', quote.fetch('uri'))
+  api(ALICE, "statuses/#{item}/quote/revoke", :Post)
+  measure('Fedis quote withdrawal', limit: 60) { -> { api(BOB, path).dig('quote', 'state') == 'revoked' } }
+
+  name = "Alice #{SecureRandom.hex(3)}"
+  api(ALICE, 'accounts/update_credentials', :Patch, { display_name: name, note: 'New bio' })
+  measure('Profile Update') do
+    lambda do
+      updated = api(BOB, "accounts/#{alice}")
+      updated.fetch('display_name') == name && updated.fetch('note').include?('New bio')
+    end
+  end
+end

@@ -47,6 +47,14 @@ applying results. Missing Creates, concurrent edits and failed origin
 reads retry after 2, 4, 8, 16, 32 and 64 seconds. After that budget,
 a still unresolved receipt is discarded without changing the post.
 
+The worker schedules `poll_close` by local poll ID and expiry. It queues
+the final tally on the current post version. The `expand` worker resolves
+outstanding mentions before expanding the publication, quote changes and
+tallies. `incoming_activity` also handles verified QuoteRequests, including
+signed reads of same-origin instruments. `quote_revoke` walks previous
+deliveries and public contacts in batches of 64. Actor Updates use the
+existing `actor_update` queue for profile saves and moderation changes.
+
 In M4, `fedis.post_events` records one ID per post and version, without
 copying content. After writing the post, call `posts::store::record_event`
 and pass its ID to `jobs::enqueue` in the same transaction. Roll back on

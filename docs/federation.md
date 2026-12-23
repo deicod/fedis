@@ -42,7 +42,11 @@ The internal `actors::document` lookup takes the full URI. A local
 The instance `Application` uses `https://<stored-domain>/actor` without
 a login. Each actor has its own `#main-key`, inbox and collections. They
 share `https://<stored-domain>/inbox`. Publish the local account's lock
-setting as `manuallyApprovesFollowers`.
+setting as `manuallyApprovesFollowers`. Include the display name, escaped
+bio, public fields, avatar, header, discovery and indexing preferences.
+Saving public profile changes queues one signed Person Update per account
+and transaction for eligible remote followers. Its object uses the same
+public profile as a fresh actor lookup. Private defaults stay local.
 
 On first lookup, store an RSA-3072 private key as PKCS#8 encrypted with
 XChaCha20-Poly1305 under a dedicated random 32-byte application secret.
@@ -313,6 +317,7 @@ For notes, require an origin consistent with the actor and a matching
 | Incoming activity | Required check and effect |
 | --- | --- |
 | `Follow` | Target a local actor. Record a pending request for a locked profile. Send `Accept` or `Reject` according to the owner's decision and policy. |
+| [`QuoteRequest`](posts.md#remote-quote-requests-in-m7-06) | Verify the requester, commentary and local target. Apply the target's policy and return the decision to the requester. |
 | `Accept` or `Reject` of a follow | Match the target actor and the exact outstanding `Follow`. A delayed reply cannot approve a later request. |
 | `Create` | Store the note once. Determine the [audience](posts.md#who-can-read-a-post) from verified addressing. A mention in the text grants no access. |
 | [`Update`](https://www.w3.org/TR/activitypub/#update-activity-inbox) | Require the stored author and the same object URI. Reject changes of author and stale edits. Reconcile ambiguous versions with the origin before replacing content. |
@@ -484,8 +489,11 @@ the receiving authority can reject an ambiguous Note already in flight.
 For visible totals on local polls, coalesce votes into the existing
 expansion job. Walk the publication snapshot in pages of 64, also
 including voters on public and unlisted posts. Each Update uses the
-current event and total as its identity. Skip superseded sends. The
-ordinary delivery and deletion checks still apply. For remote totals,
+current event and total as its identity. Skip superseded sends. At expiry
+send a distinct final Question Update with `closed` and the final totals,
+including hidden totals and polls with no votes. Schedule existing open
+local polls on upgrade. The ordinary delivery and deletion checks still
+apply. For remote totals,
 use authenticated Question Updates with signed origin reconciliation
 when the timestamp is ambiguous. A tally without an edit timestamp
 preserves the known publication or edit time.
@@ -511,8 +519,15 @@ inbox of the author of its public or unlisted remote parent, even without
 a follow. The parent determines the recipient. A matching qualified
 `@user@host` in the reply also adds a Mention tag and the actor URI to
 `cc` on both the activity and its object. Without that handle the route
-stays silent. Other handles in the text do not add destinations. The
-migration never replays old posts.
+stays silent.
+
+Migration 0127 also recognizes up to 16 distinct, fully qualified remote
+handles in the text of each new public or unlisted post or edit. Confirm
+unknown handles through WebFinger and actor discovery before expansion.
+Each eligible mention gets a personal delivery, a Mention tag and a
+`cc` entry. Removing a mention on edit keeps a silent route for the
+existing copy. Text never grants access to a restricted post. The
+migration does not replay old posts.
 
 Migration 0044 freezes the Create and embedded Note at publication. Both
 use the same UTC publication time and addressing. A followers-only post

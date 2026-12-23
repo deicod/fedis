@@ -66,8 +66,16 @@ impl Service {
             Some("Flag") => Attempt::new("report"),
             Some("Follow") => Attempt::new("follow"),
             Some("Announce") => Attempt::new("post"),
-            Some("Create" | "Update") => {
-                let object = &doc["object"];
+            // Charge the request now. The worker checks content and recipients
+            // against the authenticated Note once it has resolved the URI.
+            Some("QuoteRequest") if doc["instrument"].is_string() => Attempt::new("post"),
+            Some("Create" | "Update" | "QuoteRequest") => {
+                let key = if doc["type"] == "QuoteRequest" {
+                    "instrument"
+                } else {
+                    "object"
+                };
+                let object = &doc[key];
                 let tags = &object["tag"];
                 let count = tags.as_array().map_or_else(
                     || usize::from(tags["type"] == "Mention"),
@@ -75,7 +83,7 @@ impl Service {
                 );
                 Attempt::post(
                     object["content"].as_str().unwrap_or_default(),
-                    count.max(explicit_recipients(&doc, proof.actor.as_str())),
+                    count.max(explicit_recipients(&doc, key, proof.actor.as_str())),
                 )
             }
             _ => Attempt::new("inbox"),
@@ -137,8 +145,8 @@ impl Service {
 // Mirror record_create: only fall back to the envelope when neither
 // addressing field occurs on the object. Explicit recipients can trigger
 // notifications without a Mention tag or visible handle.
-fn explicit_recipients(doc: &Value, sender: &str) -> usize {
-    let object = &doc["object"];
+fn explicit_recipients(doc: &Value, key: &str, sender: &str) -> usize {
+    let object = &doc[key];
     let source = if object.get("to").is_some() || object.get("cc").is_some() {
         object
     } else {
@@ -182,6 +190,12 @@ fn activity(body: &[u8]) -> Option<Value> {
             .is_some_and(|s| !s.is_empty() && s.len() <= 2048)
     };
     let valid = match doc.get("type").and_then(Value::as_str) {
+        Some("QuoteRequest") => {
+            doc.get("object").is_some_and(identifier)
+                && doc
+                    .get("instrument")
+                    .is_some_and(|v| identifier(v) || v.get("id").is_some_and(identifier))
+        }
         Some("Flag") => {
             let reference = |v: &Value| identifier(v) || v.get("id").is_some_and(identifier);
             doc.get("object").is_some_and(|o| {
@@ -206,17 +220,31 @@ fn activity(body: &[u8]) -> Option<Value> {
 mod tests {
     use super::*;
     #[test]
+    fn quote_request_admission() {
+        let mut doc = serde_json::json!({"id":"https://peer.test/request","type":"QuoteRequest",
+            "actor":"https://peer.test/a","object":"https://local.test/post"});
+        assert!(activity(doc.to_string().as_bytes()).is_none());
+        doc["instrument"] = serde_json::json!("https://peer.test/post");
+        assert!(activity(doc.to_string().as_bytes()).is_some());
+        doc["instrument"] = serde_json::json!({"id":"https://peer.test/post","type":"Note","to":"https://local.test/b"});
+        assert!(activity(doc.to_string().as_bytes()).is_some());
+        assert_eq!(
+            explicit_recipients(&doc, "instrument", "https://peer.test/a"),
+            1
+        );
+    }
+    #[test]
     fn address_only_mentions() {
         let actor = "https://peer.test/users/a";
         let alice = "https://local.test/users/alice";
         let bob = "https://local.test/users/bob";
         let mut doc = serde_json::json!({"object":{"content":"hi"},"to":alice,
             "cc":[alice,bob,format!("{actor}/followers"),"https://www.w3.org/ns/activitystreams#Public"]});
-        assert_eq!(explicit_recipients(&doc, actor), 2);
+        assert_eq!(explicit_recipients(&doc, "object", actor), 2);
         doc["object"]["cc"] = serde_json::json!([bob]);
-        assert_eq!(explicit_recipients(&doc, actor), 1);
+        assert_eq!(explicit_recipients(&doc, "object", actor), 1);
         doc["object"]["to"] = serde_json::json!(alice);
-        assert_eq!(explicit_recipients(&doc, actor), 2);
+        assert_eq!(explicit_recipients(&doc, "object", actor), 2);
     }
 
     #[test]

@@ -118,7 +118,8 @@ pub(crate) fn build(
     let router = Router::new()
         .route("/actor", actor.clone())
         .route("/users/{name}", actor.clone())
-        .route("/users/{name}/statuses/{id}", actor)
+        .route("/users/{name}/statuses/{id}", actor.clone())
+        .route("/users/{name}/statuses/{id}/quotes/{quote}", actor)
         .route("/inbox", post(handle))
         .route("/actor/inbox", post(handle))
         .route("/users/{name}/inbox", post(handle))
@@ -172,7 +173,12 @@ impl Service {
         }
         let uri = format!("https://{}{}", self.domain, request.uri().path());
         if request.uri().path().contains("/statuses/") {
-            let note: Option<String> = sqlx::query_scalar("SELECT fedis.read_note($1,$2)")
+            let note: Option<String> =
+                sqlx::query_scalar(if request.uri().path().contains("/quotes/") {
+                    "SELECT fedis.read_quote_authorization($1,$2)"
+                } else {
+                    "SELECT fedis.read_note($1,$2)"
+                })
                 .bind(uri)
                 .bind(proof.as_ref().map(|p| p.actor.as_str()))
                 .fetch_one(&self.pool)

@@ -17,6 +17,8 @@ def api(token, path, verb = :Get, form = nil, expected: 200)
   if form&.key?(:poll)
     req['Content-Type'] = 'application/json'
     req.body = JSON.generate(form)
+  elsif path == 'accounts/update_credentials'
+    req.set_form(form.transform_keys(&:to_s).to_a, 'multipart/form-data')
   elsif form
     req.set_form_data(form)
   end

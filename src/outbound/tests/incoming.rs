@@ -3386,3 +3386,5 @@ async fn public_copy_delivery() -> Result<(), sqlx::Error> {
     assert!(next().await?.is_none());
     Ok(())
 }
+
+mod distribution;
