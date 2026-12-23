@@ -1,4 +1,4 @@
-"""M10-05 through M10-07. Run with uv run --with playwright tests/elk.py IMAGE ELK_CHECKOUT."""
+"""M10-05 through M10-09. Run with uv run --with playwright tests/elk.py IMAGE ELK_CHECKOUT."""
 
 import hashlib
 import http.client
@@ -256,9 +256,12 @@ def authorize(page, cache, sql, proxy):
     )
     page.wait_for_url(ELK + "/home")
     check_home(page, pages, account["id"])
+    auth = verified.value.request.header_value("authorization")
+    check_tags(page, auth)
+    page.goto(ELK + "/home")
     publish(page, sql)
     check_picker(page)
-    check_lists(page, sql, verified.value.request.header_value("authorization"))
+    check_lists(page, sql, auth)
     assert proxy.registrations == [200]
     assert len(logins) == len(requests) == 3
     assert all(secret.encode() not in body for _, body in logins)
@@ -283,6 +286,29 @@ def request_json(page, url, auth, status, body=None, key=None):
     )
     assert code == status
     return result
+
+
+def check_tags(page, auth):
+    def api(path, body=None):
+        return request_json(page, FEDIS + "/api/v1/" + path, auth, 200, body)
+
+    assert api("followed_tags") == []
+    api("tags/CAFE%CC%81/follow", {})
+    api("tags/caf%C3%A9/follow", {})
+    tags = api("followed_tags")
+    assert [tag["name"] for tag in tags] == ["café"]
+    with page.expect_response(
+        lambda r: (
+            r.url.split("?")[0] == FEDIS + "/api/v1/followed_tags"
+            and r.request.method == "GET"
+        )
+    ) as response:
+        page.locator('a[href="/hashtags"]:visible').first.click()
+    assert response.value.json() == tags
+    expect(page.locator("h4").get_by_text("café", exact=True).first).to_be_visible()
+    api("tags/caf%C3%A9/unfollow", {})
+    assert api("followed_tags") == []
+    print("Verified Elk hashtag card and direct follow and unfollow")
 
 
 def check_lists(page, sql, auth):

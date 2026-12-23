@@ -348,6 +348,22 @@ asks for 1,000 entries. Fedis [caps the page](timelines.md#reading-lists-in-m10-
 at 40. The HTTP test followed member cursors. The drill did not verify
 Elk's member editor or its handling of larger lists.
 
+### M10-09 Followed hashtags
+
+In the [isolated browser drill](administration.md#elk-browser-drill),
+direct API requests from Elk's origin followed both decomposed and
+composed forms of `café`. Elk v1.0.1 with masto.js 7.10.0 displayed a
+single card on its Hashtags page. A direct unfollow left an empty array.
+The HTTP test followed [page links](timelines.md#followed-hashtags-in-m10-09)
+across an unfollow. The browser check covered one page.
+
+With the same Elk build, the previous drill from `92e1c4e` passed on
+that commit but timed out waiting for the Home editor with the new
+endpoint. After signing in, paging through Home and reloading directly,
+the fixture found no publish widget. Visiting Hashtags via Elk's navigation
+and returning home allowed publication on two clean builds. Direct Home
+editor availability remains open for M10-13.
+
 ### Android profile editing baseline
 
 [Mastodon for Android v2.13.8](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/api/requests/accounts/UpdateAccountCredentials.java#L27-L87)
