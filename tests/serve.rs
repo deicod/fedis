@@ -3676,6 +3676,88 @@ async fn exclusive_list() {
 
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn followed_tags() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use status_http::send;
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, _]) = local_accounts().await;
+    sqlx::query("SELECT fedis.enroll_client(client_id) FROM fedis.oauth_applications")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    for (account, key, scope) in [
+        (alice, 1, "write"),
+        (alice, 2, "read:follows"),
+        (bob, 3, "read"),
+        (alice, 4, "follow"),
+        (alice, 5, "read"),
+    ] {
+        grant(&mut admin, account, key, scope).await;
+    }
+    let path = "/api/v1/followed_tags";
+    feed(path, 0, 401);
+    feed(path, 1, 403);
+    feed(&format!("{path}?limit=41"), 2, 400);
+    feed(&format!("{path}?max_id=1&max_id=2"), 2, 400);
+    sqlx::query(
+        "INSERT INTO fedis.app_tokens(token_digest,application_id,grant_generation,scopes)
+        SELECT $1,id,grant_generation,ARRAY['read'] FROM fedis.oauth_applications",
+    )
+    .bind(Sha256::digest(format!("{:064x}", 6)).as_slice())
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    feed(path, 6, 422);
+    send("/api/v1/tags/CAFE%CC%81/follow", 1, "", "first");
+    send("/api/v1/tags/Rust/follow", 1, "", "second");
+    send("/api/v1/tags/caf%C3%A9/follow", 1, "", "repeat");
+    let all = feed(path, 2, 200).1;
+    assert_eq!(all.as_array().unwrap().len(), 2);
+    assert_eq!(all[0]["name"], "rust");
+    assert_eq!(
+        all[1],
+        json!({"id":"café","name":"café","url":"https://one.test/tags/caf%C3%A9",
+        "following":true,"featuring":false,"history":[]})
+    );
+    assert_eq!(feed(path, 3, 200).1, json!([]));
+    let next = |headers: &str| {
+        headers
+            .split_once("<https://one.test")
+            .unwrap()
+            .1
+            .split_once(">; rel=\"next\"")
+            .unwrap()
+            .0
+            .to_owned()
+    };
+    let (headers, page) = feed(&format!("{path}?limit=1"), 4, 200);
+    assert_eq!(page, json!([all[0]]));
+    let older = next(&headers);
+    assert!(older.starts_with(&format!("{path}?limit=1&max_id=")));
+    send("/api/v1/tags/rust/unfollow", 1, "", "remove");
+    let (headers, page) = feed(&older, 5, 200);
+    assert_eq!(page, json!([all[1]]));
+    assert_eq!(feed(path, 5, 200).1, page);
+    let end = next(&headers);
+    let (headers, empty) = feed(&end, 2, 200);
+    assert_eq!(empty, json!([]));
+    assert!(!headers.contains("link:"));
+    send("/api/v1/tags/new/follow", 1, "", "new");
+    assert_eq!(
+        feed(&end.replace("max_id", "min_id"), 2, 200).1[0]["name"],
+        "new"
+    );
+    sqlx::query("DELETE FROM fedis.user_tokens WHERE token_digest=$1")
+        .bind(Sha256::digest(format!("{:064x}", 2)).as_slice())
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    feed(path, 2, 401);
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
 async fn hashtag_feeds() {
     use status_http::{mutate, send};
     let _port = HTTP_PORT.lock().await;

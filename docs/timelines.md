@@ -256,6 +256,20 @@ Home reads current public matches for the account's tags, skips exclusive
 authors and unions IDs with all other sources before limiting the page.
 Following a tag grants no additional access to a post.
 
+### Followed hashtags in M10-09
+
+`GET /api/v1/followed_tags` requires a profile token with `read`,
+`read:follows` or `follow`. The normalized name identifies the tag across
+profiles and appears percent-encoded in its local URL. Fedis returns an
+empty history and `featuring: false` because it does not track those features.
+
+Migration 0111 assigns numeric IDs to follow rows, including existing
+rows whose original follow dates are unknown. Use the [pagination
+links](identifiers.md#timeline-pagination) to traverse those IDs in
+descending order (20 by default, up to 40). Repeating a follow preserves
+its position. Unfollowing removes the row and leaves its cursor usable.
+A subsequent follow gets a new position.
+
 ## PostgreSQL 19 experiment
 
 Run the [SQL script](experiments/timelines.sql) in a disposable, empty

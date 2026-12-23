@@ -692,6 +692,61 @@ pub(super) async fn tag(
     feed(instance, headers, query, None, Some(name), None).await
 }
 
+pub(super) async fn followed_tags(
+    State(instance): State<Instance>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    use crate::pagination::{Cursor, Request};
+
+    let profile =
+        verification::profile(&instance, headers, &["read", "read:follows", "follow"]).await?;
+    let request = Request::parse(query.as_deref().unwrap_or_default())
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST))?;
+    let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
+    let endpoint = url::Url::parse(&format!("https://{}/api/v1/followed_tags", instance.domain))
+        .map_err(|_| unavailable())?;
+    let load = async {
+        let mut conn = instance.pool.acquire().await.map_err(|_| ())?;
+        crate::database::check_session(&mut conn, &instance.domain)
+            .await
+            .map_err(|_| ())?;
+        request
+            .page(async move |scan| {
+                let rows = sqlx::query_as::<_, (i64, String)>(
+                    "SELECT * FROM fedis.followed_tags($1,$2,$3,$4,$5)",
+                )
+                .bind(profile.digest.as_slice())
+                .bind(scan.above.map_or(0, Cursor::get))
+                .bind(scan.below.map(Cursor::get))
+                .bind(scan.ascending)
+                .bind(scan.limit as i32)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(|_| ())?;
+                rows.into_iter()
+                    .map(|(id, name)| {
+                        let url =
+                            url::Url::parse(&format!("https://{}/tags/{name}", instance.domain))
+                                .map_err(|_| ())?;
+                        let tag = json!({
+                            "id": name, "name": name, "url": url.as_str(),
+                            "history": [], "following": true, "featuring": false
+                        });
+                        Ok::<_, ()>((Cursor::new(id).ok_or(())?, Some(tag)))
+                    })
+                    .collect()
+            })
+            .await
+            .map_err(|_| ())
+    };
+    let page = tokio::time::timeout(Duration::from_secs(3), load)
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())?;
+    page_response(page, endpoint, false)
+}
+
 pub(super) fn tag_follow(adding: bool) -> axum::routing::MethodRouter<Instance> {
     axum::routing::post(
         move |State(instance): State<Instance>,
