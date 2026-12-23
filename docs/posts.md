@@ -131,8 +131,9 @@ readers with interaction permission receive the account's `reblogged`,
 Migration 0107 adds the public author summary and the lists required by
 Mastodon for Android to the shared status response, including embedded
 statuses. Account creation time comes from the Fedis account ID. The
-profile note and image URLs are empty. `mentions` and `emojis` are empty
-arrays. `tags` includes up to 40 [normalized hashtags](timelines.md#hashtag-feeds-in-m6-07)
+profile note and image URLs are empty. `emojis` is empty. Migration 0121
+includes a remote parent author in `mentions` when the parent is readable
+and the reply explicitly mentions that author. `tags` includes up to 40 [normalized hashtags](timelines.md#hashtag-feeds-in-m6-07)
 in name order to bound the number of repeated URLs.
 
 ### Editing local text and reading history

@@ -491,6 +491,14 @@ always use personal inboxes. `outbound::wire_payload` removes blind fields
 recursively before serialization. The public API still accepts only local
 recipient IDs.
 
+Migration 0121 routes a new public or unlisted reply to the personal
+inbox of the author of its public or unlisted remote parent, even without
+a follow. The parent determines the recipient. A matching qualified
+`@user@host` in the reply also adds a Mention tag and the actor URI to
+`cc` on both the activity and its object. Without that handle the route
+stays silent. Other handles in the text do not add destinations. The
+migration never replays old posts.
+
 Migration 0044 freezes the Create and embedded Note at publication. Both
 use the same UTC publication time and addressing. A followers-only post
 names only the actor's `/followers` collection in `to` and leaves `cc` empty.
