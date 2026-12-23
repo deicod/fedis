@@ -42,7 +42,10 @@ impl Card {
         if c["type"] != "link" || row["sensitive"] != false {
             return None;
         }
-        let link = discovery::endpoint(c["url"].as_str()?).ok()?;
+        let mut link = discovery::endpoint(c["url"].as_str()?).ok()?;
+        if let Some(clean) = crate::tracking::card(link.as_str()) {
+            link = discovery::endpoint(&clean).ok()?;
+        }
         let image = discovery::endpoint(c["image"].as_str()?).ok()?;
         let text = |key: &str, limit| {
             let raw = c[key].as_str().unwrap_or_default();

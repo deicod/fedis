@@ -15,12 +15,33 @@ to the original. A favourite is a relationship between an account and a post.
 | Access | `audience`, `quote_policy` | Apply the author's rules when reading or interacting with the post. |
 | Links | `reply_to_uri`, `boost_of_id` | Resolve the parent URI on each read. |
 
-For a **local post**, keep the original text for [editing](https://docs.joinmastodon.org/methods/statuses/#source)
+For a **local post**, keep the published text for [editing](https://docs.joinmastodon.org/methods/statuses/#source)
 and render the HTML body on write. For a **remote post**, store the
 [sanitized HTML](https://docs.joinmastodon.org/spec/activitypub/#sanitization)
 once. Leave the local composition source empty. Derive origin from the author.
 Keep viewer-specific data such as quote previews and favourite flags out of
 the stored HTML.
+
+## Tracking parameters
+
+By default, Fedis removes known tracking parameters from links in post
+text. The [rules](../src/tracking/rules.rs) cover campaign parameters
+such as `at_*` and `utm_*` on all sites. Others depend on the host. For
+example, `https://youtu.be/abc?si=share&t=42` becomes
+`https://youtu.be/abc?t=42`. The `si` rule applies only to YouTube and
+Spotify. Parameter names are percent-decoded and matched without regard
+to ASCII case. A semicolon can separate multiple fields, so the filter
+leaves query fields containing one alone.
+
+Local posts and edits pass input validation before filtering. The cleaned
+text becomes the stored source and supplies the HTML for federation.
+Fedis also filters visible links on status reads, including older posts,
+imported posts, revisions and link previews. Reads leave stored content,
+signed inbox messages and object identifiers intact.
+
+Set `FEDIS_STRIP_TRACKING_PARAMS=false` or `0` on each `serve` process and
+restart it to disable both steps. This cannot restore parameters already
+removed from local source text.
 
 ## Local text posts in M4
 
@@ -54,7 +75,8 @@ reserved as `https://{domain}/users/{handle}` at creation in
 from the same server instant. Preserve them and the identity fields throughout
 the active lifetime of the post.
 
-Require nonblank plain text and explicit visibility. Preserve the source.
+Require nonblank plain text and explicit visibility. Preserve the source
+after [link filtering](#tracking-parameters).
 Escape HTML metacharacters in text, convert line breaks to `<br>` and
 wrap in `<p>`. For example, `a < b` renders as `<p>a &lt; b</p>`.
 Store a plain warning, boolean sensitivity and optional language tag with

@@ -271,6 +271,7 @@ pub(crate) fn route(
                         }
                     }
                 }
+                crate::tracking::filter(&mut rows);
                 if let Some(accounts) = rows["accounts"].as_array_mut() {
                     crate::profiles::decorate(&instance, accounts).await;
                 }

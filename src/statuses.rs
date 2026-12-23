@@ -333,7 +333,8 @@ pub(super) async fn create(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split(';').next())
         .ok_or_else(invalid)?;
-    let post = parse(limit, media.trim(), &body).ok_or_else(invalid)?;
+    let mut post = parse(limit, media.trim(), &body).ok_or_else(invalid)?;
+    crate::tracking::source(&mut post.source);
     crate::abuse::Attempt::post(&post.source, post.recipients.len())
         .local(&instance, &profile.digest)
         .await?;
@@ -469,8 +470,9 @@ async fn mutate(
         verification::profile(&instance, headers.clone(), &["write", "write:statuses"]).await?;
     let id = status_id(&raw).ok_or_else(|| error(StatusCode::NOT_FOUND))?;
     let query = if let Some((limit, body)) = edit {
-        let edit =
+        let mut edit =
             edit_text(&headers, &body).ok_or_else(|| error(StatusCode::UNPROCESSABLE_ENTITY))?;
+        crate::tracking::source(&mut edit.status);
         crate::abuse::Attempt::post(&edit.status, 0)
             .local(&instance, &profile.digest)
             .await?;
@@ -696,6 +698,7 @@ pub(crate) fn render(
     }
     let mut status: Value = serde_json::from_str(row.try_get("payload")?)
         .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+    crate::tracking::filter(&mut status);
     if history {
         return Ok(Some(status));
     }

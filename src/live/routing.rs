@@ -455,7 +455,10 @@ impl Writer {
                 continue;
             }
             let payload = if t.alert() {
-                row.get::<String, _>("payload")
+                let Ok(alert) = crate::tracking::notification(row.get("payload")) else {
+                    return;
+                };
+                alert
             } else if row.get::<bool, _>("removed") {
                 if t.event != "delete" {
                     continue;
