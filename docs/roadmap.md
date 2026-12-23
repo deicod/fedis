@@ -101,9 +101,10 @@ deadline. These are initial test settings. Revisit them with measurements.
 | --- | --- | --- |
 | `GET /health` | `200` and plain text `OK`, as in [Mastodon](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/health_controller.rb#L3-L6) | Still `200` while the process can respond |
 | `GET /ready` | `200` when the instance can serve requests | `503` within a bounded deadline |
+| `GET /api/v1/instance` | `200` and the public [legacy subset](compatibility.md#m10-12-legacy-instance-discovery) | `503` and a generic JSON error |
 | `GET /api/v2/instance` | `200` and the JSON subset below, without authentication | `503` and a generic JSON error |
 
-For [instance discovery](https://docs.joinmastodon.org/methods/instance/)
+For v2 [instance discovery](https://docs.joinmastodon.org/methods/instance/)
 start with `domain`, `title`, `version`, `registrations.enabled`,
 `configuration` and `api_versions`. Default the title to the domain.
 Report the Fedis build version, keep registration closed and return empty
