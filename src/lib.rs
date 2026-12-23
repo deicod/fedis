@@ -246,7 +246,14 @@ async fn serve_configured(
     use statuses::interactions::{change, saved};
     let app = notifications::routes()
         .merge(push::routes())
-        .route("/api/v2/instance", instance);
+        .route("/api/v2/instance", instance)
+        .route(
+            "/api/v1/custom_emojis",
+            // Fedis has no listed local emoji. Attachments are never catalog entries.
+            get(|| async { ([(header::CACHE_CONTROL, "no-store")], Json(json!([]))) })
+                .head(reject)
+                .fallback(reject),
+        );
     let directory = std::sync::Arc::new(search::Executor::new(pool.clone()));
     let app = app
         .route(

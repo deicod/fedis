@@ -326,6 +326,17 @@ public post. Conflicting fields and the unsupported `followers` policy
 returned 422. Replaying a separate keyed private submission returned
 the same ID and stored one post. See [policy mapping](posts.md#local-quotes-in-m7-04).
 
+### M10-07 Custom emoji catalog
+
+On Fedis 0.3.5 (`db9fdc0`), anonymous `GET /api/v1/custom_emojis`
+returned 404. At `a0ce6d7` both anonymous and bearer requests returned
+200 with JSON `[]`. Fedis has no listed local emoji.
+
+In the [isolated browser drill](administration.md#elk-browser-drill)
+with PostgreSQL 19, Elk v1.0.1 (masto.js 7.10.0) fetched the empty
+catalog on the first opening of the picker. Selecting 😀 inserted
+the standard emoji into the home editor.
+
 ### Android profile editing baseline
 
 [Mastodon for Android v2.13.8](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/api/requests/accounts/UpdateAccountCredentials.java#L27-L87)
