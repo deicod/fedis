@@ -150,35 +150,39 @@ an account or post exists. Requests for ActivityPub documents keep their
 
 ## Signing in
 
-**Proposal.** The page never stores a token. It keeps a short-lived bearer
-in memory and asks for a new one after a reload. RFC 10017 describes this
-arrangement as a [token-mediating backend](https://www.rfc-editor.org/rfc/rfc10017.html#name-token-mediating-backend).
+The page never stores a token. It keeps a short-lived bearer in memory and
+asks for a new one after a reload. RFC 10017 describes this arrangement as a
+[token-mediating backend](https://www.rfc-editor.org/rfc/rfc10017.html#name-token-mediating-backend).
 Every API route keeps its single authorization path, the bearer.
 
 | Credential | Where it lives | What it allows | Initial lifetime |
 | --- | --- | --- | --- |
 | [Browser session](authentication.md#m3-07-session-interface) | Existing `__Host-fedis` cookie | Sign in, change credentials, approve apps | Unchanged |
-| Browser grant | New `__Host-fedis-web` cookie with `HttpOnly` and `SameSite=Strict` | Obtain a client bearer after a reload | 30 days after last use |
+| Browser grant | `__Host-fedis-web` cookie with `HttpOnly` and `SameSite=Strict` | Obtain a client bearer after a reload | 30 days after last use, 400 days in total |
 | Client bearer | Memory of one tab | Ordinary client scopes for one profile | One hour |
 | Staff bearer | Memory of one tab | Admin scopes for the designated profile | 30 minutes, never renewed silently |
 
-Add `POST /browser` with JSON actions like the existing
-[session endpoints](authentication.md#m3-08-passkeys). Require the
-configured `Origin` on every action.
+`POST /browser` takes JSON actions like the existing
+[session endpoints](authentication.md#m3-08-passkeys) and requires the
+configured `Origin` on each. The [interface](authentication.md#m11-03-browser-grants)
+lists answers and limits. `elevate` follows in [M14-01](tasks/m14.md#m14-01).
 
 | Action | Needs | Result |
 | --- | --- | --- |
 | `remember` | Signed-in session and CSRF header | Sets the grant cookie for this browser |
 | `open`, optional `membership` | Grant cookie | Client bearer, that profile's credential account and all profiles with role and effective permissions |
 | `elevate` | Session, CSRF header, a login verified within five minutes and a live [appointment](moderation.md#who-can-act) | Staff bearer |
-| `forget` | Grant cookie | Ends the grant and all its bearers |
+| `forget` | Nothing | Signs this browser out. Ends the grant, all its bearers and an open session |
 
 - The instance's own pages are the first party and need no consent screen.
-  Reserve one application row for them. No other client can use it.
+  Application 0 is reserved for them. No other client can use it.
 - Store digests only. End the grant and its bearers on sign-out, login
   disablement and [account recovery](authentication.md#m3-17-account-recovery).
   Losing a membership ends the bearers for that profile. Removing a staff
   appointment ends the staff bearer.
+- Sign out of both cookies at once. A session left open could otherwise
+  create the next grant on a shared computer.
+- Ask people with several profiles which one to use. Never pick one for them.
 - A browser grant never counts as a fresh login. Changing credentials
   or team access still needs the session.
 - Remember only the last profile's membership ID in the browser. Another

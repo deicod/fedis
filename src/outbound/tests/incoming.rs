@@ -913,7 +913,7 @@ pub(super) async fn owner(admin: &mut sqlx::PgConnection) -> Result<(), sqlx::Er
          INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,
              grant_generation,callback,scopes)
          SELECT repeat('b',32)::bytea,repeat('c',32)::bytea,m.id,a.id,a.grant_generation,
-             a.callbacks[1],a.scopes FROM fedis.account_memberships m CROSS JOIN fedis.oauth_applications a;"
+             a.callbacks[1],a.scopes FROM fedis.account_memberships m JOIN fedis.oauth_applications a ON a.id>0;"
     ).execute(admin).await?;
     Ok(())
 }
@@ -1850,7 +1850,7 @@ async fn profile_updates() -> Result<(), sqlx::Error> {
         INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,
              grant_generation,callback,scopes)
         SELECT repeat('d',32)::bytea,repeat('e',32)::bytea,m.membership_id,a.id,a.grant_generation,
-             a.callbacks[1],ARRAY['admin:write'] FROM fedis.staff_profiles m CROSS JOIN fedis.oauth_applications a;
+             a.callbacks[1],ARRAY['admin:write'] FROM fedis.staff_profiles m JOIN fedis.oauth_applications a ON a.id>0;
         SELECT fedis.cache_actor('https://peer.test/users/bob','bob','peer.test','key','pem',
             'https://peer.test/users/bob/inbox',NULL);
         INSERT INTO fedis.local_follows(follower,followed,active)

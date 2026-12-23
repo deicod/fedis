@@ -1,5 +1,5 @@
 //! Browser session storage. Only the authentication layer may assert a completed login.
-use crate::Instance;
+use crate::{Instance, browser};
 use axum::{
     body::Bytes,
     extract::State,
@@ -11,7 +11,7 @@ use sqlx::PgConnection;
 use std::time::Instant;
 use subtle::ConstantTimeEq;
 
-const NAME: &str = "__Host-fedis";
+pub(super) const NAME: &str = "__Host-fedis";
 const FLAGS: &str = "Path=/; Secure; HttpOnly; SameSite=Lax";
 const DENIED: StatusCode = StatusCode::FORBIDDEN;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
@@ -89,13 +89,23 @@ pub(super) fn single(headers: &HeaderMap, key: HeaderName) -> Result<&str, Statu
 }
 
 pub(super) fn session_id(headers: &HeaderMap, domain: &str) -> Result<Option<String>, StatusCode> {
+    secret_cookie(headers, domain, NAME)
+}
+
+pub(super) fn secret_cookie(
+    headers: &HeaderMap,
+    domain: &str,
+    wanted: &str,
+) -> Result<Option<String>, StatusCode> {
     if single(headers, HOST)? != domain {
         return Err(DENIED);
     }
     let mut found = None;
     for line in headers.get_all(COOKIE) {
         for pair in line.to_str().map_err(|_| DENIED)?.split(';') {
-            if let Some((NAME, value)) = pair.trim().split_once('=') {
+            if let Some((name, value)) = pair.trim().split_once('=')
+                && name == wanted
+            {
                 if found.is_some()
                     || value.len() != 64
                     || !value.bytes().all(|c| c.is_ascii_hexdigit())
@@ -171,12 +181,18 @@ pub(super) fn protected(
     token: &str,
 ) -> Result<String, StatusCode> {
     let id = session_id(headers, domain)?.ok_or(DENIED)?;
-    if single(headers, ORIGIN)? != format!("https://{domain}")
-        || !bool::from(csrf(&id).as_bytes().ct_eq(token.as_bytes()))
-    {
+    own_origin(headers, domain)?;
+    if !bool::from(csrf(&id).as_bytes().ct_eq(token.as_bytes())) {
         return Err(DENIED);
     }
     Ok(id)
+}
+
+pub(super) fn own_origin(headers: &HeaderMap, domain: &str) -> Result<(), StatusCode> {
+    if single(headers, ORIGIN)? != format!("https://{domain}") {
+        return Err(DENIED);
+    }
+    Ok(())
 }
 
 pub(super) async fn logout(
@@ -195,16 +211,15 @@ pub(super) async fn logout(
         return Err(DENIED);
     }
     let id = protected(&headers, &instance.domain, &token)?;
-    let ended: bool = sqlx::query_scalar("SELECT fedis.logout($1)")
-        .bind(digest(&id))
-        .fetch_one(&instance.pool)
-        .await
-        .map_err(|_| UNAVAILABLE)?;
-    Ok(clear(if ended {
+    let web = browser::grant(&headers, &instance.domain)?;
+    let ended = browser::sign_out(&instance.pool, Some(&id), web.as_deref()).await?;
+    let mut response = clear(if ended {
         StatusCode::NO_CONTENT
     } else {
         DENIED
-    }))
+    });
+    browser::clear(&mut response);
+    Ok(response)
 }
 
 pub(super) fn json_post<T: serde::de::DeserializeOwned>(

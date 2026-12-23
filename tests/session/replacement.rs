@@ -85,14 +85,14 @@ pub(super) async fn exercise(
             VALUES ('client',sha256('secret'),'app','{test}','{read}');
          INSERT INTO fedis.authorization_codes
             SELECT sha256(('code'||m.id)::bytea),m.id,a.id,0,'test',a.scopes,NULL,now()+interval '1 minute'
-            FROM fedis.account_memberships m, fedis.oauth_applications a;
+            FROM fedis.account_memberships m JOIN fedis.oauth_applications a ON a.id>0;
          INSERT INTO fedis.user_tokens
             SELECT sha256(m.id::text::bytea),sha256(('used'||m.id)::bytea),m.id,a.id,0,'test',NULL,a.scopes
-            FROM fedis.account_memberships m, fedis.oauth_applications a;
+            FROM fedis.account_memberships m JOIN fedis.oauth_applications a ON a.id>0;
          INSERT INTO fedis.pending_authorizations(digest,session_digest,application_id,
             grant_generation,callback,scopes,require_login,created_at,expires_at)
             SELECT sha256(s.digest),s.digest,a.id,0,'test',a.scopes,false,now(),now()+interval '1 minute'
-            FROM fedis.browser_sessions s, fedis.oauth_applications a WHERE s.user_id IS NOT NULL;
+            FROM fedis.browser_sessions s JOIN fedis.oauth_applications a ON a.id>0 WHERE s.user_id IS NOT NULL;
          UPDATE fedis.users SET active_password='old', staged_password='staged', staged_totp='pending',
             staged_session=(SELECT digest FROM fedis.browser_sessions WHERE user_id=users.id),
             totp='seed', totp_step=1 WHERE email='jo@fedis.test';

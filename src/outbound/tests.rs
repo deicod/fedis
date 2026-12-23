@@ -1261,7 +1261,7 @@ async fn domain_admin(db: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
              grant_generation,callback,scopes)
          SELECT repeat('d',32)::bytea,repeat('e',32)::bytea,m.id,a.id,a.grant_generation,
              a.callbacks[1],ARRAY['admin:write:domain_blocks']
-         FROM fedis.account_memberships m CROSS JOIN fedis.oauth_applications a;"
+         FROM fedis.account_memberships m JOIN fedis.oauth_applications a ON a.id>0;"
     ).execute(db).await?;
     Ok(())
 }

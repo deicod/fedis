@@ -216,7 +216,8 @@ may finish. Subsequent requests read the new state on the primary.
 
 Call `database::accounts::disable` on a dedicated operator connection at
 Read Committed. `fedis.disable_user(user_id)` locks a pending or active
-login, including a sole owner. It clears sessions, pending proofs, staged
+login, including a sole owner. It clears sessions, [browser
+grants](authentication.md#m11-03-browser-grants), pending proofs, staged
 factors, invitations in both directions, codes and user grants across
 all profiles. It records the database login, user ID, previous state and
 time in private `fedis.disablement_history` in the same transaction.

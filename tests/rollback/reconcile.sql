@@ -50,7 +50,7 @@ BEGIN
     ASSERT NOT EXISTS (SELECT FROM fedis.posts WHERE deleted_at IS NULL);
     ASSERT NOT EXISTS (SELECT FROM fedis.account_memberships WHERE user_id=2);
     ASSERT EXISTS (SELECT FROM fedis.account_memberships WHERE user_id=1 AND role='owner');
-    ASSERT NOT EXISTS (SELECT FROM fedis.user_tokens);
+    ASSERT NOT EXISTS (SELECT FROM fedis.issued_tokens);
     ASSERT NOT EXISTS (SELECT FROM fedis.push_subscriptions);
     ASSERT NOT EXISTS (SELECT FROM fedis.authorization_codes);
     ASSERT NOT EXISTS (SELECT FROM fedis.users WHERE state<>'disabled' OR recovery_link IS NOT NULL

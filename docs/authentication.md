@@ -22,6 +22,8 @@ connected. An app requesting `write` can never override a team restriction.
 | Authorization request | Browser session, client, callback, scopes, state and PKCE parameters | One short-lived interaction per tab |
 | Authorization code | Approved request and selected membership | Short-lived and single-use |
 | User token | Client, membership and approved scopes | Until revoked |
+| [Browser grant](#m11-03-browser-grants) | User and one browser | 30 days after last use, 400 days in total, sign-out or revocation |
+| Client bearer | Browser grant and membership | One hour |
 | App token | Client and approved app scopes | Until revoked, with no acting user or profile |
 
 ## Signing in and recovering access
@@ -42,7 +44,7 @@ permit [passkey replacement](#m3-17-account-recovery).
 | First enrollment | Operator handoff secret plus confirmation from the provisioned mailbox, then registration of a user-verified passkey | Bind both proofs to that pending user and one protected browser interaction. Activate and consume both atomically with registration. End the interaction and require a new login. |
 | Normal login | Passkey with user verification, or email and password followed by registered TOTP or security key | Rotate into an authenticated session with live membership rights. Password alone creates only a pending challenge. Consume pending state on completion. |
 | Add a method | Repeat a complete login in this session within five minutes of the change | Rotate on reauthentication. Enable a password only with a confirmed second factor. Verify possession of each new factor. Keep other sessions and grants. |
-| Session ends | CSRF-protected logout, 30 minutes idle or 12 hours from login, whichever comes first | Drop that session and its pending interactions only. Activity extends only the idle deadline. Rotation cannot extend the absolute deadline. |
+| Session ends | CSRF-protected logout, 30 minutes idle or 12 hours from login, whichever comes first | Drop that session and its pending interactions only. Logout also ends this browser's [grant](#m11-03-browser-grants). Activity extends only the idle deadline. Rotation cannot extend the absolute deadline. |
 | Lost factor | Use another complete login method to sign in normally. To replace lost credentials require both a verified mailbox link and an unused offline recovery code. | Either recovery proof alone grants nothing. Both permit only enrollment of a replacement verified passkey. Apply the reset below. Without both, deny reset. |
 | Disable login | Audited local operator action | Block all memberships immediately, even for a sole owner. Cancel pending invitations to and from this user, bootstrap and recovery proofs, sessions, pending interactions, authorization codes and user grants across profiles. Deny login and recovery. |
 
@@ -152,6 +154,43 @@ Run `cargo test --locked --test session -- --ignored` with local Docker,
 PostgreSQL 19 image, Python 3 and OpenSSL. Two independent test cookie jars
 trust a disposable certificate for `https://fedis.test`. The test maps that
 origin's port 443 to a private ephemeral loopback TLS listener.
+
+### M11-03 browser grants
+
+The [web client](web-client.md#signing-in) keeps its bearer in memory.
+`POST /browser` hands out the next one after a reload. Send JSON with one
+`action` from the instance's own origin. Unknown fields are refused.
+
+| Action | Success | Otherwise |
+| --- | --- | --- |
+| `remember` with the session cookie and `X-CSRF-Token` | 204 and the `__Host-fedis-web` cookie. Ends the grant this browser held before. | 403 without a completed login |
+| `open` with an optional `membership` ID | 200 as below | 204 for a visitor without the cookie, 403 and a cleared cookie once the grant has ended, 404 for a profile out of reach |
+| `forget` | 204 and both cookies cleared, even if nothing was left | |
+
+`open` returns `profiles` with `membership`, `account`, `role` and the
+effective `permissions` of each profile the person can act for. The acting
+profile comes first, then the others by ID, 100 at most. With a `membership`
+or a single profile the answer also holds `access_token`, `token_type`,
+`scope`, `expires_in`, `membership` and the credential `account`. Without
+`access_token` the person has to choose or has no profile left. The scopes
+are always `read write follow push`.
+
+[Migration 0131](../migrations/0131_browser_grants.sql) stores digests only.
+One person keeps 32 browsers and one grant 32 live bearers. The browser
+unused for longest and the oldest bearer make room. `POST /logout`, login
+disablement and [account recovery](#m3-17-account-recovery) also end the
+grant. A lost membership, changed rights and a suspension end the bearers
+for that profile and keep the grant.
+
+Tokens live in `fedis.issued_tokens`. Everything reads them through the view
+`fedis.user_tokens`, which hides expired rows, or through `fedis.verify_token`.
+API requests, streams and push thus share one deadline. A request that
+passed its last check before the deadline may finish. Streams close within
+about a second. Only bearers of application 0 expire. A constraint keeps the
+tokens of other clients free of a deadline.
+
+`tests/browser.rs` covers the interface, the limits, expiry for each kind of
+reader and the races with every revocation in both orders.
 
 ### M3-08 passkeys
 
@@ -452,8 +491,8 @@ Authorization header. Form and JSON share the secret check and grant
 transaction. Missing and incorrect proofs both return `invalid_grant` in
 that transaction.
 
-`fedis.exchange_code` consumes the code and stores a fresh bearer digest in
-`fedis.user_tokens` with the membership, application generation and approved
+`fedis.exchange_code` consumes the code and stores a fresh bearer digest
+through `fedis.user_tokens` with the membership, application generation and approved
 scopes. The row retains the code digest, callback and challenge so a verified
 replay can revoke just that grant even after the code's original deadline.
 An invalid or reused code returns `invalid_grant`.

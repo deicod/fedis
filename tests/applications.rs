@@ -87,7 +87,7 @@ async fn public_applications_preserve_metadata_and_protect_credentials() {
 
     let duplicate = sqlx::query(
         "INSERT INTO fedis.oauth_applications (client_id, secret_digest, name, callbacks, scopes)
-         SELECT client_id, secret_digest, name, callbacks, scopes FROM fedis.oauth_applications LIMIT 1",
+         SELECT client_id, secret_digest, name, callbacks, scopes FROM fedis.oauth_applications WHERE id>0 LIMIT 1",
     ).execute(&mut db).await.unwrap_err();
     assert!(duplicate.as_database_error().unwrap().is_unique_violation());
     for statement in [
@@ -171,7 +171,7 @@ async fn enrollment_is_operator_only_and_transactional() {
         }
     }
 
-    let state = "SELECT confidential, grant_generation FROM fedis.oauth_applications ORDER BY id";
+    let state = "SELECT confidential, grant_generation FROM fedis.oauth_applications WHERE id>0 ORDER BY id";
     let mut tx = operator.begin().await.unwrap();
     sqlx::query(enroll)
         .bind(id)

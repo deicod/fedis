@@ -6,6 +6,7 @@ mod support;
 mod abuse;
 pub mod actors;
 mod authorize;
+mod browser;
 pub mod config;
 mod cors;
 pub mod database;
@@ -402,6 +403,10 @@ async fn serve_configured(
             axum::routing::post(enroll::inspect).layer(axum::extract::DefaultBodyLimit::max(256)),
         )
         .route("/session", get(session::show).head(reject))
+        .route(
+            "/browser",
+            axum::routing::post(browser::handle).layer(axum::extract::DefaultBodyLimit::max(256)),
+        )
         .route(
             "/logout",
             axum::routing::post(session::logout).layer(axum::extract::DefaultBodyLimit::max(1024)),

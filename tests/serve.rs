@@ -633,7 +633,7 @@ async fn public_registration() {
     }
     register(media, &input.to_string(), 429);
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.oauth_applications")
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fedis.oauth_applications WHERE id>0")
             .fetch_one(&mut admin)
             .await
             .unwrap(),
@@ -1231,12 +1231,12 @@ async fn authorization_tabs() {
     invalid(&body.replace("a.test", "A.test"));
     invalid(&body.replace(&a, &b).replace(secret, other_secret));
     // Fail the INSERT after DELETE, then retry the very same code.
-    sqlx::query("ALTER TABLE fedis.user_tokens ADD CONSTRAINT fail_insert CHECK(false)")
+    sqlx::query("ALTER TABLE fedis.issued_tokens ADD CONSTRAINT fail_insert CHECK(false)")
         .execute(&mut admin)
         .await
         .unwrap();
     assert!(send(&body).starts_with("HTTP/1.1 503"));
-    sqlx::query("ALTER TABLE fedis.user_tokens DROP CONSTRAINT fail_insert")
+    sqlx::query("ALTER TABLE fedis.issued_tokens DROP CONSTRAINT fail_insert")
         .execute(&mut admin)
         .await
         .unwrap();
@@ -1708,7 +1708,7 @@ async fn grant(admin: &mut sqlx::PgConnection, account: i64, key: u8, scope: &st
     use sha2::{Digest, Sha256};
     sqlx::query("INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
             SELECT $1,$2,m.id,a.id,a.grant_generation,'https://a.test/end',ARRAY[$3::text]
-            FROM fedis.account_memberships m CROSS JOIN fedis.oauth_applications a WHERE m.account_id=$4")
+            FROM fedis.account_memberships m JOIN fedis.oauth_applications a ON a.id>0 WHERE m.account_id=$4")
             .bind(Sha256::digest(format!("{key:064x}")).as_slice()).bind(vec![key;32]).bind(scope).bind(account).execute(admin).await.unwrap();
 }
 // Keep publication and cancellation assertions independent of worker polling.
@@ -1883,7 +1883,7 @@ async fn announcements_and_filters() -> Result<(), sqlx::Error> {
     use sha2::{Digest, Sha256};
     let _port = HTTP_PORT.lock().await;
     let (_cluster, _server, mut admin, [alice, _, _]) = local_accounts().await;
-    sqlx::query("SELECT fedis.enroll_client(client_id) FROM fedis.oauth_applications")
+    sqlx::query("SELECT fedis.enroll_client(client_id) FROM fedis.oauth_applications WHERE id>0")
         .execute(&mut admin)
         .await?;
     grant(&mut admin, alice, 1, "read").await;
@@ -1891,7 +1891,7 @@ async fn announcements_and_filters() -> Result<(), sqlx::Error> {
     grant(&mut admin, alice, 3, "read:notifications").await;
     sqlx::query(
         "INSERT INTO fedis.app_tokens(token_digest,application_id,grant_generation,scopes)
-        SELECT $1,id,grant_generation,ARRAY['read'] FROM fedis.oauth_applications",
+        SELECT $1,id,grant_generation,ARRAY['read'] FROM fedis.oauth_applications WHERE id>0",
     )
     .bind(Sha256::digest(format!("{:064x}", 4)).as_slice())
     .execute(&mut admin)
@@ -1941,7 +1941,7 @@ async fn grant_editor(
         SELECT user_id,$1,'editor' FROM fedis.account_memberships WHERE account_id=$2 RETURNING id)
         INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
         SELECT $3,$4,editor.id,a.id,a.grant_generation,'https://a.test/end',ARRAY['read','write']
-        FROM editor CROSS JOIN fedis.oauth_applications a")
+        FROM editor JOIN fedis.oauth_applications a ON a.id>0")
         .bind(alice).bind(bob).bind(Sha256::digest(format!("{:064x}",4)).as_slice())
         .bind(vec![4u8;32]).execute(admin).await?;
     Ok(())
@@ -3541,7 +3541,7 @@ async fn mixed_home() {
     sqlx::query("INSERT INTO fedis.account_memberships(user_id,account_id,role) SELECT user_id,$1,'editor' FROM fedis.account_memberships WHERE account_id=$2").bind(alice).bind(carol).execute(&mut admin).await.unwrap();
     sqlx::query("INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
         SELECT $1,$2,m.id,a.id,a.grant_generation,'https://a.test/end',ARRAY['read']
-        FROM fedis.account_memberships m CROSS JOIN fedis.oauth_applications a WHERE m.account_id=$3 AND m.role='editor'")
+        FROM fedis.account_memberships m JOIN fedis.oauth_applications a ON a.id>0 WHERE m.account_id=$3 AND m.role='editor'")
         .bind(<sha2::Sha256 as sha2::Digest>::digest(format!("{:064x}",5)).as_slice()).bind(vec![5u8;32]).bind(alice).execute(&mut admin).await.unwrap();
     let editor = [&public, &own].map(|id| read(id, 5, 200));
     assert!(
@@ -4090,7 +4090,7 @@ async fn followed_tags() {
     use status_http::send;
     let _port = HTTP_PORT.lock().await;
     let (_cluster, _server, mut admin, [alice, bob, _]) = local_accounts().await;
-    sqlx::query("SELECT fedis.enroll_client(client_id) FROM fedis.oauth_applications")
+    sqlx::query("SELECT fedis.enroll_client(client_id) FROM fedis.oauth_applications WHERE id>0")
         .execute(&mut admin)
         .await
         .unwrap();
@@ -4110,7 +4110,7 @@ async fn followed_tags() {
     feed(&format!("{path}?max_id=1&max_id=2"), 2, 400);
     sqlx::query(
         "INSERT INTO fedis.app_tokens(token_digest,application_id,grant_generation,scopes)
-        SELECT $1,id,grant_generation,ARRAY['read'] FROM fedis.oauth_applications",
+        SELECT $1,id,grant_generation,ARRAY['read'] FROM fedis.oauth_applications WHERE id>0",
     )
     .bind(Sha256::digest(format!("{:064x}", 6)).as_slice())
     .execute(&mut admin)
@@ -7147,7 +7147,7 @@ async fn notification_requests() -> Result<(), sqlx::Error> {
         SELECT $1,user_id,'editor' FROM fedis.account_memberships WHERE account_id=$2 RETURNING id)
         INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
         SELECT $3,$4,m.id,a.id,a.grant_generation,'https://a.test/end',ARRAY['read']
-        FROM member m CROSS JOIN fedis.oauth_applications a")
+        FROM member m JOIN fedis.oauth_applications a ON a.id>0")
         .bind(alice).bind(bob).bind(key(3)).bind(vec![3u8;32]).execute(&mut db).await?;
     sqlx::query("UPDATE fedis.user_tokens SET scopes=ARRAY['read','write']")
         .execute(&mut db)
@@ -7253,7 +7253,7 @@ async fn notification_requests() -> Result<(), sqlx::Error> {
     .await?;
     sqlx::query("INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
         SELECT $1,$2,m.id,a.id,a.grant_generation,'https://a.test/end',ARRAY['read','write']
-        FROM fedis.account_memberships m CROSS JOIN fedis.oauth_applications a WHERE m.role='editor'")
+        FROM fedis.account_memberships m JOIN fedis.oauth_applications a ON a.id>0 WHERE m.role='editor'")
         .bind(key(4)).bind(vec![4u8;32]).execute(&mut db).await?;
     assert_eq!(
         policy(4).fetch_one(&mut db).await?.as_deref(),
@@ -7339,7 +7339,7 @@ async fn individual_notifications() -> Result<(), sqlx::Error> {
         SELECT $1,user_id,'editor' FROM fedis.account_memberships WHERE account_id=$2 RETURNING id)
         INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
         SELECT $3,$4,m.id,a.id,a.grant_generation,'https://a.test/end',ARRAY['read','write']
-        FROM member m CROSS JOIN fedis.oauth_applications a")
+        FROM member m JOIN fedis.oauth_applications a ON a.id>0")
         .bind(alice).bind(bob).bind(Sha256::digest(format!("{:064x}",5)).as_slice()).bind(vec![5u8;32]).execute(&mut db).await?;
     sqlx::query("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
             audience,source_text,content_html)
@@ -7614,7 +7614,7 @@ async fn live_notifications() -> Result<(), sqlx::Error> {
         SELECT $1,user_id,'editor' FROM fedis.account_memberships WHERE account_id=$2 RETURNING id)
         INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
         SELECT $3,$4,m.id,a.id,a.grant_generation,'https://a.test/end',ARRAY['read']
-        FROM member m CROSS JOIN fedis.oauth_applications a")
+        FROM member m JOIN fedis.oauth_applications a ON a.id>0")
         .bind(alice).bind(bob).bind(key(5).as_slice()).bind(vec![5u8;32]).execute(&mut db).await?;
     for (path, i) in [("user/notification", 2), ("user", 1)] {
         probe(
@@ -8393,7 +8393,7 @@ async fn freeze_login() -> Result<(), sqlx::Error> {
         VALUES($1,$2,'editor') RETURNING id)
         INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
         SELECT $3,$4,m.id,a.id,a.grant_generation,'https://a.test/end',ARRAY['read','push']
-        FROM member m CROSS JOIN fedis.oauth_applications a")
+        FROM member m JOIN fedis.oauth_applications a ON a.id>0")
         .bind(bob).bind(person).bind(digest(5).as_slice()).bind(vec![5u8;32]).execute(&mut db).await?;
     sqlx::query(
         "INSERT INTO fedis.push_subscriptions(token_digest,sealed,preferences) VALUES($1,$2,'{}')",
@@ -8562,7 +8562,7 @@ async fn suspend_profile() -> Result<(), sqlx::Error> {
         SELECT $1,user_id,'manager' FROM fedis.account_memberships WHERE account_id=$2 RETURNING id)
         INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
         SELECT $3,$4,m.id,a.id,a.grant_generation,'https://a.test/end',ARRAY['read','push']
-        FROM member m CROSS JOIN fedis.oauth_applications a")
+        FROM member m JOIN fedis.oauth_applications a ON a.id>0")
         .bind(bob).bind(alice).bind(digest(6).as_slice()).bind(vec![6u8;32]).execute(&mut db).await?;
     sqlx::query(
         "INSERT INTO fedis.push_subscriptions(token_digest,sealed,preferences) VALUES($1,$2,'{}')",
@@ -9165,7 +9165,7 @@ async fn android_profile_text() -> Result<(), sqlx::Error> {
     use sha2::{Digest, Sha256};
     let _port = HTTP_PORT.lock().await;
     let (cluster, server, mut admin, [alice, bob, _]) = local_accounts().await;
-    sqlx::query("SELECT fedis.enroll_client(client_id) FROM fedis.oauth_applications")
+    sqlx::query("SELECT fedis.enroll_client(client_id) FROM fedis.oauth_applications WHERE id>0")
         .execute(&mut admin)
         .await?;
     grant(&mut admin, alice, 1, "write").await;
@@ -9173,7 +9173,7 @@ async fn android_profile_text() -> Result<(), sqlx::Error> {
     grant(&mut admin, alice, 3, "read").await;
     sqlx::query(
         "INSERT INTO fedis.app_tokens(token_digest,application_id,grant_generation,scopes)
-        SELECT $1,id,grant_generation,ARRAY['read'] FROM fedis.oauth_applications",
+        SELECT $1,id,grant_generation,ARRAY['read'] FROM fedis.oauth_applications WHERE id>0",
     )
     .bind(Sha256::digest(format!("{:064x}", 4)).as_slice())
     .execute(&mut admin)
