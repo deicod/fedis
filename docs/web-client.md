@@ -161,8 +161,11 @@ alone. The answer then reveals nothing about whether an account or post exists.
 - Documents keep their [signature checks](federation.md#request-signatures-and-remote-fetches)
   at both addresses. The signature covers the address that was asked for.
 - A peer may name a local post by its page in a reply, like, boost, quote or
-  report. Fedis replaces it with the identity as soon as the activity arrives.
+  report and when it answers a quote request. Fedis replaces it with the identity as soon as the activity arrives.
   Search accepts [both addresses](search.md#explicit-resolution-in-m8-05).
+- A profile keeps its identity after a change of its handle, but its page follows.
+  The document at `/@name` belongs to whoever has that handle now. The page of a
+  post always uses the handle in its identity.
 - The page of a boost has the ID of the boost and shows the original.
 
 ## Moving between pages

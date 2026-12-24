@@ -182,6 +182,42 @@ async fn web_addresses() -> Result<(), sqlx::Error> {
     settle(&mut admin).await;
     assert_eq!(known(&mut admin).await, (0, 1, 1, 1, 1));
 
+    // Bob approves a quote of his reply and withdraws that again.
+    let quoted = format!("{ACTOR}/statuses/1");
+    let quoting: i64 = sqlx::query_scalar(
+        "SELECT fedis.publish(repeat('b',32)::bytea,NULL,'quote','',false,'en','public','{}',NULL,id)
+         FROM fedis.posts WHERE object_uri=$1",
+    )
+    .bind(&quoted)
+    .fetch_one(&mut admin)
+    .await?;
+    let quote = format!("https://local.test/@alice/{quoting}");
+    let proof = format!("https://peer.test/proof/{quoting}");
+    for (state, doc) in [
+        (
+            "accepted",
+            json!({"id":format!("{proof}#accept"),"type":"Accept","actor":ACTOR,"result":proof,
+                "object":{"id":format!("{alice}/statuses/{quoting}/quote-request"),"type":"QuoteRequest",
+                    "actor":alice,"instrument":quote,"object":quoted}}),
+        ),
+        (
+            "revoked",
+            json!({"id":format!("{proof}#delete"),"type":"Delete","actor":ACTOR,
+                "object":{"id":proof,"type":"QuoteAuthorization","attributedTo":ACTOR,
+                    "interactingObject":quote,"interactionTarget":quoted}}),
+        ),
+    ] {
+        settle(&mut admin).await;
+        send(doc).await;
+        settle(&mut admin).await;
+        let now: String =
+            sqlx::query_scalar("SELECT state FROM fedis.post_quotes WHERE post_id=$1")
+                .bind(quoting)
+                .fetch_one(&mut admin)
+                .await?;
+        assert_eq!(now, state);
+    }
+
     // Search finds our own posts by either address without asking anybody.
     let signer = Signer::fixture();
     let executor = crate::search::Executor::new(pool.clone());
@@ -242,6 +278,16 @@ async fn web_addresses() -> Result<(), sqlx::Error> {
     );
     assert_eq!(find(&page).await, None);
     assert_eq!(read(&format!("/@alice/{post}"), true).await.0, 404);
+    // A page follows a new handle, while the identity keeps the old one.
+    sqlx::query("UPDATE fedis.accounts SET username='jo' WHERE username='alice'")
+        .execute(&mut admin)
+        .await?;
+    let document = read("/users/alice", true).await;
+    let doc: serde_json::Value = serde_json::from_slice(&document.1).unwrap();
+    assert_eq!(doc["url"], "https://local.test/@jo");
+    assert_eq!(read("/@jo", true).await, document);
+    assert_eq!(read("/@alice", true).await.0, 404);
+    assert_eq!(read(&format!("/@alice/{quiet}"), true).await.0, 200);
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     server.abort();

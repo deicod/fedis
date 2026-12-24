@@ -180,6 +180,15 @@ impl Service {
         }
         // The signature covers the address that the peer asked for.
         let path = request.uri().path();
+        if let Some(name) = path.strip_prefix("/@").filter(|name| !name.contains('/')) {
+            // A page has the current handle, which can differ from the identity.
+            let identity: Option<String> = sqlx::query_scalar("SELECT fedis.webfinger($1)")
+                .bind(name)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|_| BUSY)?;
+            return self.actor(&identity.ok_or(StatusCode::NOT_FOUND)?).await;
+        }
         let path = addresses::document(path).unwrap_or_else(|| path.to_owned());
         let uri = format!("https://{}{path}", self.domain);
         if path.contains("/statuses/") {
@@ -199,8 +208,12 @@ impl Service {
             )
                 .into_response());
         }
+        self.actor(&uri).await
+    }
+
+    async fn actor(&self, uri: &str) -> Result<Response, StatusCode> {
         let mut db = self.pool.acquire().await.map_err(|_| BUSY)?;
-        let doc = actors::document(&mut db, &uri, &self.wrapping_key)
+        let doc = actors::document(&mut db, uri, &self.wrapping_key)
             .await
             .map_err(|_| BUSY)?
             .ok_or(StatusCode::NOT_FOUND)?;

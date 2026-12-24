@@ -1,6 +1,8 @@
 //! Local profiles and posts have a permanent ActivityPub identity and an
 //! address for people. Each follows from the other without a lookup, so an
-//! answer never tells whether an account or a post exists.
+//! answer never tells whether an account or a post exists. Only a profile with
+//! a new handle needs one, because its page has the new and its identity the
+//! old handle. `incoming` does that once it knows who is asking.
 use crate::{incoming, web::list};
 use axum::{
     extract::{Request, State},
@@ -72,6 +74,9 @@ const REFERENCES: &[&str] = &[
     "id",
     "object",
     "inReplyTo",
+    "instrument",
+    "interactingObject",
+    "interactionTarget",
     "quote",
     "quoteUri",
     "quoteUrl",
@@ -225,7 +230,7 @@ mod tests {
         let identity = "https://one.test/users/alex/statuses/42";
         let other = "https://two.test/@alex/42";
         let document = |post: &str| {
-            json!({"type":"Flag","object":["https://one.test/users/alex",post,{"id":post}],
+            json!({"type":"Flag","instrument":post,"interactingObject":post,"interactionTarget":post,"object":["https://one.test/users/alex",post,{"id":post}],
             "nested":{"object":{"inReplyTo":post,"quoteUrl":post,"content":address,"url":address,
                 "tag":[{"type":"Link","href":post,"name":address}],"attachment":[address]}}})
         };
