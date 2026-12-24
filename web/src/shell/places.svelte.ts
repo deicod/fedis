@@ -58,14 +58,14 @@ const patterns = Object.entries(routes).map(([address, route]) => ({
   ),
 }));
 
-/** A list that returns to the same post by itself */
+/** A page that returns to the same post by itself */
 export interface Keeper {
   /** Put the position into the current history entry. */
   save(): void;
   /** Return to the position after a detail has covered the list. */
-  restore(): void;
-  /** Begin again with the newest posts. */
-  restart(): void;
+  restore?(): void;
+  /** Begin the list again with the newest posts. */
+  restart?(): void;
 }
 
 /** An opened address with everything that ends when it is left */
@@ -81,6 +81,8 @@ export class Place {
   /** Set by the page itself */
   title = $state("");
   keeper: Keeper | undefined;
+  /** Takes the focus instead of the title */
+  start: HTMLElement | undefined;
   readonly #leave = new AbortController();
 
   constructor(

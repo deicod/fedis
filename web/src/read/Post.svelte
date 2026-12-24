@@ -1,5 +1,6 @@
 <script lang="ts">
-  import type { Account } from "../api/entities.ts";
+  import type { Snippet } from "svelte";
+  import type { Account, Post } from "../api/entities.ts";
   import Avatar from "../parts/Avatar.svelte";
   import Button from "../parts/Button.svelte";
   import Icon from "../parts/Icon.svelte";
@@ -7,7 +8,7 @@
   import { getApi } from "../shell/places.svelte.ts";
   import { preferences } from "../shell/preferences.svelte.ts";
   import { words } from "../words/post.ts";
-  import { when } from "../words/time.ts";
+  import { exact, when } from "../words/time.ts";
   import Content from "./Content.svelte";
   import { personAddress, postAddress, visible } from "./links.ts";
   import Media from "./Media.svelte";
@@ -20,8 +21,10 @@
     id: string;
     /** Inside another post, which already explains why it is there */
     quoted?: boolean;
+    /** Ends the one post somebody has opened. It also shows the exact time. */
+    details?: Snippet<[Post]>;
   }
-  let { id, quoted = false }: Props = $props();
+  let { id, quoted = false, details }: Props = $props();
   const uid = $props.id();
   const { store, session } = getApi();
 
@@ -83,7 +86,9 @@
       <p class="facts">
         <a href={postAddress(author.acct, post.id)}>
           <time datetime={post.created_at}>
-            {when(post.created_at, now(), preferences.language)}
+            {details
+              ? exact(post.created_at, preferences.language)
+              : when(post.created_at, now(), preferences.language)}
           </time>
         </a>
         <span class="audience"><Icon name={post.visibility} />{audience}</span>
@@ -131,6 +136,7 @@
         </div>
       {/if}
     {/if}
+    {@render details?.(post)}
   </article>
 {/if}
 

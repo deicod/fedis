@@ -41,6 +41,7 @@ export class Router {
     if (!next) return;
     this.#moved();
     this.list?.keeper?.save();
+    this.detail?.keeper?.save();
     const { position } = recall();
     const past =
       type === "traverse"
@@ -63,10 +64,14 @@ export class Router {
     const keeper = beside ? this.list?.keeper : undefined;
     // Somebody who asks for the list on screen wants to see its beginning.
     const again = !still && !past ? keeper : undefined;
-    // A list of posts finds its place by itself, as soon as it is visible.
+    // Posts find their place by themselves, as soon as they are visible. The
+    // window belongs to the list, unless a detail covers it or stands alone.
     const finds =
-      (wide || !next.detail) &&
-      (still ? wide || keeper : (again ?? past?.position));
+      next.detail && !(wide && list)
+        ? past?.seen
+        : still
+          ? wide || keeper
+          : (again ?? past?.position);
 
     event.intercept({
       focusReset: "manual",
@@ -80,13 +85,16 @@ export class Router {
         this.#show(next, list, past && !still);
         await this.focus(back, event.signal);
         if (event.signal.aborted) return;
-        if (again) again.restart();
-        else if (still && !next.detail && !wide) keeper?.restore();
+        if (again) again.restart?.();
+        else if (still && !next.detail && !wide) keeper?.restore?.();
       },
     });
   };
 
-  /** Return to where the person was, or begin with the title of the page. */
+  /**
+   * Return to where the person was, or begin with the title of the page or
+   * whatever the page has put in its place.
+   */
   async focus(back?: Element | null, signal?: AbortSignal): Promise<void> {
     const { current } = this;
     await current.loaded;
@@ -96,9 +104,9 @@ export class Router {
       back.focus({ preventScroll: true });
       if (document.activeElement === back) return;
     }
-    document
-      .querySelector<HTMLElement>(current.detail ? "#detail h1" : "#list h1")
-      ?.focus({ preventScroll: true });
+    const title = current.detail ? "#detail h1" : "#list h1";
+    const start = current.start ?? document.querySelector<HTMLElement>(title);
+    start?.focus({ preventScroll: true });
   }
 
   /** Keep what is already there. */

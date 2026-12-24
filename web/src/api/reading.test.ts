@@ -85,10 +85,22 @@ test("a post is edited, then deleted, and older answers change nothing", async (
     "missing",
   );
   thread.release(json({ ancestors: [status("7")], descendants: [] }));
-  expect(await slowThread).toEqual({ ancestors: [], descendants: [] });
+  expect(await slowThread).toEqual({ ancestors: [], replies: new Map() });
   expect(content()).toBeUndefined();
   // The boost goes with its original.
   expect(api.store.post("9")).toBeUndefined();
+});
+
+test("a post leaves with its conversation, but not for lack of an answer", async () => {
+  const answers = [json([status("7")]), empty(400), empty(404)];
+  serve(() => answers.shift()!);
+  const api = new Connection();
+  await reading.home(api);
+  const context = () => reading.context(api, "7");
+  await expect(context()).rejects.toHaveProperty("kind", "refused");
+  expect(api.store.post("7")).toBeDefined();
+  await expect(context()).rejects.toHaveProperty("kind", "missing");
+  expect(api.store.post("7")).toBeUndefined();
 });
 
 test("a late 404 does not remove what a later request loaded", async () => {
@@ -131,7 +143,12 @@ test("each route has its address", async () => {
       return json([{ id: "2", following: true }]);
     }
     if (path.endsWith("/context")) {
-      return json({ ancestors: [status("5")], descendants: [status("8")] });
+      const descendants = [
+        status("8", { in_reply_to_id: "7" }),
+        status("9", { in_reply_to_id: "8", visibility: "private" }),
+        status("10", { in_reply_to_id: "7" }),
+      ];
+      return json({ ancestors: [status("5")], descendants });
     }
     if (path.endsWith("/unread_count")) return json({ count: 3 });
     if (path.startsWith("/media/")) return new Response("image");
@@ -145,7 +162,16 @@ test("each route has its address", async () => {
   await reading.profilePosts(api, "2", "media");
   expect(await reading.context(api, "7")).toEqual({
     ancestors: ["5"],
-    descendants: ["8"],
+    replies: new Map([
+      [
+        "7",
+        [
+          { id: "8", visibility: "public" },
+          { id: "10", visibility: "public" },
+        ],
+      ],
+      ["8", [{ id: "9", visibility: "private" }]],
+    ]),
   });
   expect(await reading.history(api, "7")).toEqual([]);
   expect(await reading.profile(api, "2")).toBe("2");

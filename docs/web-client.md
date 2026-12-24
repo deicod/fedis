@@ -168,9 +168,9 @@ the code of its page. A test compares the list with
   chosen from. From 72rem both are visible, below that the detail covers the
   list. The history entry remembers the list, so a reload brings both back.
   Without the Navigation API a detail stands alone.
-- A new page starts with the focus on its title. On return from a detail
-  the focus goes back to the link that opened it. On return to a list of posts
-  it goes to the first post on screen.
+- A new page starts with the focus on its title and a conversation on the
+  chosen post. On return from a detail the focus goes back to the link that
+  opened it. On return to a list of posts it goes to the first post on screen.
 - A list of posts [returns to its place](#keeping-the-place) by itself. The
   browser scrolls all other pages.
 - A component finds the connection with `getApi()` and its page with
@@ -328,6 +328,23 @@ for the newest posts and a text for an empty list.
 - An empty page ends a list, a short one does not. An empty 206 is asked for
   again up to three times, then a button offers another attempt.
 
+[`Conversation.svelte`](../web/src/read/Conversation.svelte) keeps its place by
+the same rules, in the second pane or in the window.
+
+- The chosen post appears first. A post from a list is there at once. Whatever
+  surrounds it follows, because the
+  [search for remote replies](federation.md#remote-profile-views) can take six
+  seconds. Neither the post nor the focus moves then. Below a parent the page
+  is always long enough for that.
+- The history entry remembers the posts on screen. Back, forward and reload
+  return there.
+- A boost leads to the conversation of its original.
+- The server ends a branch after 16 levels and a conversation after 64 replies.
+  `replies_count` counts every public reply, so the page knows which branches
+  continue and links to them. It cannot tell how many replies are hidden.
+- The page never mentions a parent out of reach. Fedis names none, whether it is
+  deleted or hidden.
+
 We do not use `content-visibility`. Its [estimated heights](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/content-visibility)
 would move the page, and 400 posts do not need it.
 
@@ -414,10 +431,10 @@ Start with these limits and adjust them with measurements from
 The start is `index.html` and home with their static imports. Any other area is
 a dynamic import with whatever it adds to the start. A build above a limit
 writes no files. In Chromium the [drill](#checks) measures all others but the
-response to a tap. On 2026-12-24 home took 45.6 KiB and showed its first post
-after 1.4 s and two round trips. Nothing shifted while reading 400 posts, which
-held 15.4 MiB of script memory. After 5,000 posts it was 15.9 MiB and back at the
-top 16.5 MiB.
+response to a tap. On 2026-12-24 home took 46.3 KiB and showed its first post
+after 1.3 s and two round trips. Nothing shifted while reading 400 posts, which
+held 15.7 MiB of script memory. After 5,000 posts it was 16.6 MiB and back at the
+top 16.4 MiB.
 
 ## Checks
 

@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { when } from "./time.ts";
+import { exact, when } from "./time.ts";
 
 const now = new Date(2026, 11, 24, 12).getTime();
 const at = (...date: [number, number, number, number, number?]) =>
@@ -17,4 +17,10 @@ test.for([
 ] as const)("%s is %s", ([time, english, german]) => {
   expect(when(time, now, "en")).toBe(english);
   expect(when(time, now, "de")).toBe(german);
+});
+
+test("the opened post names its day and minute", () => {
+  const time = new Date(2026, 11, 24, 9, 5).toISOString();
+  expect(exact(time, "de")).toBe("24. Dezember 2026 um 09:05");
+  expect(exact(time, "en")).toMatch(/^December 24, 2026 at 9:05\sAM$/);
 });

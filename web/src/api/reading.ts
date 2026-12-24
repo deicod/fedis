@@ -56,30 +56,57 @@ export async function post(
   id: string,
   options: Options = {},
 ): Promise<void> {
-  const { store } = api;
-  try {
-    await api.read<Status, void>(postPath(id), options, (received) => {
+  await orGone(api, id, () =>
+    api.read<Status, void>(postPath(id), options, (received) => {
       keepAll([received.body], received);
-    });
+    }),
+  );
+}
+
+async function orGone<T>(
+  { store }: Connection,
+  id: string,
+  read: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await read();
   } catch (error) {
     if (isFailure(error, "missing")) store.removePost(id, error.asOf);
     throw error;
   }
 }
 
-/** The posts before and after one in its conversation, by ID */
-export function context(
+/** What surrounds a post in its conversation */
+export interface Context {
+  /** From the oldest to the one that the post answers */
+  ancestors: string[];
+  /** The replies to each post that has some */
+  replies: Map<string, Pick<Status, "id" | "visibility">[]>;
+}
+
+/** Load the posts around one. If that one is gone, it leaves the store. */
+export async function context(
   api: Connection,
   id: string,
   options: Options = {},
-): Promise<{ ancestors: string[]; descendants: string[] }> {
-  return api.read<
-    { ancestors: Status[]; descendants: Status[] },
-    { ancestors: string[]; descendants: string[] }
-  >(`${postPath(id)}/context`, options, (received) => ({
-    ancestors: keepAll(received.body.ancestors, received),
-    descendants: keepAll(received.body.descendants, received),
-  }));
+): Promise<Context> {
+  const path = `${postPath(id)}/context`;
+  type Answer = { ancestors: Status[]; descendants: Status[] };
+  return orGone(api, id, () =>
+    api.read<Answer, Context>(path, options, (received) => {
+      const { ancestors, descendants } = received.body;
+      const kept = new Set(keepAll(descendants, received));
+      const replies: Context["replies"] = new Map();
+      for (const { id, visibility, in_reply_to_id: parent } of descendants) {
+        if (!parent || !kept.has(id)) continue;
+        replies.set(parent, [
+          ...(replies.get(parent) ?? []),
+          { id, visibility },
+        ]);
+      }
+      return { ancestors: keepAll(ancestors, received), replies };
+    }),
+  );
 }
 
 export const history = (api: Connection, id: string, options: Options = {}) =>

@@ -1,5 +1,12 @@
 import type { Language } from "../shell/preferences.svelte.ts";
 
+/** For the one post somebody has opened */
+export const exact = (time: string, language: Language): string =>
+  new Intl.DateTimeFormat(language, {
+    dateStyle: "long",
+    timeStyle: "short",
+  }).format(new Date(time));
+
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;

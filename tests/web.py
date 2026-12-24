@@ -714,6 +714,22 @@ def seed_samples(world, page, bearer):
         )["id"]
         for name, sample in samples.items()
     }
+    # Both versions of the picture stay readable to the same people.
+    draft = {
+        "status": "First words",
+        "visibility": "private",
+        "media_ids": [
+            upload(page, bearer, png(30, 20, (9, 9, 99)), "image/png", "Old")
+        ],
+    }
+    number = call(page, "POST", "/api/v1/statuses", draft, bearer=bearer)["id"]
+    edit = {
+        "status": "Better words",
+        "media_ids": draft["media_ids"],
+        "media_attributes": [{"id": draft["media_ids"][0], "description": "New"}],
+    }
+    call(page, "PUT", f"/api/v1/statuses/{number}", edit, bearer=bearer)
+    world.samples["revised"] = number
 
 
 def seed_strangers(world):
@@ -997,7 +1013,7 @@ def look(world, page):
             - link "alex @alex":
               - /url: /@alex
           - paragraph:
-            - link /now|ago/:
+            - link /20\\d\\d at/:
               - time
             - text: Limited
           - paragraph: Sample photo
@@ -1294,7 +1310,7 @@ def read_home(world, page):
     assert place[0] == story(320) and -32 < place[1] < -28, f"stopped at {place}"
     expect(fresh).to_have_count(0)
 
-    article = page.locator(f"[data-id='{place[0]}'] article")
+    article = page.locator(f"#list [data-id='{place[0]}'] article")
     link = article.get_by_role("link").filter(has=page.locator("time"))
     link.evaluate("node => node.click()")
     path = f"/@team/{place[0]}"
@@ -1360,7 +1376,7 @@ def read_home(world, page):
     number = int(place[0])
     rewrite(world, number + 2)
     delete(world, number, number + 1)
-    row = "[data-id='{}']".format
+    row = "#list [data-id='{}']".format
     follows = page.evaluate(
         "row => document.querySelector(row).getBoundingClientRect().top",
         row(number - 1),
@@ -1417,7 +1433,7 @@ def read_home(world, page):
     )
     beside = page.locator("#detail article")
     expect(beside).to_contain_text("Hot off the press")
-    expect(page.locator("#detail h1")).to_be_focused()
+    expect(beside).to_be_focused()
     page.locator("#list h1").focus()
     last = page.get_by_text("No older posts")
     leap(page, "End", last)
@@ -1490,6 +1506,186 @@ def read_home(world, page):
     world.sql("UPDATE fedis.posting_defaults SET home_order='activity'")
 
 
+def seed_conversations(world):
+    """Add a long branch, many replies and replies whose parent is out of reach."""
+    # Number, parent and audience of posts by the team
+    posts = [(n, n - 1 if n > 1 else None, "public") for n in range(1, 21)]
+    posts += [(100, None, "public")] + [(n, 100, "public") for n in range(101, 171)]
+    posts += [(201, None, "direct"), (202, 201, "public")]
+    posts += [(203, None, "public"), (204, 203, "public"), (301, 300, "public")]
+    uri = "'https://one.test/users/team/statuses/'||200000+"
+    afar = "https://peer.test/users/carol/statuses/300"
+    rows = ",".join(
+        f"({n},{'NULL::text' if parent is None else repr(afar) if parent == 300 else uri + str(parent)},'{audience}')"
+        for n, parent, audience in posts
+    )
+    world.sql(f"""INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,
+                received_at,audience,content_html)
+            SELECT 200300,account_id,'{afar}','https://peer.test/@carol/300',now(),now(),
+                'public','<p>Afar</p>' FROM fedis.remote_actors WHERE handle='carol@peer.test';
+        INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,
+                received_at,audience,source_text,content_html,reply_to_uri)
+            SELECT 200000+n,a.id,{uri}n,{uri}n,now(),now(),audience,'-',
+                CASE WHEN n IN (202,204) THEN '<p>Answer</p>'
+                    ELSE '<p>Part '||n||repeat(' and on',n*7%40)||'</p>' END,parent
+            FROM fedis.accounts a, (VALUES {rows}) r(n,parent,audience)
+            WHERE a.username='team';""")
+    delete(world, 200203)
+
+
+def part(number):
+    return str(200000 + number)
+
+
+def parts(page):
+    """The posts of the open conversation"""
+    return page.locator("#detail [data-id]")
+
+
+def opened(page, number, count):
+    """Wait until a conversation is complete and return the chosen post."""
+    at(page, f"/@team/{number}", "Conversation")
+    expect(parts(page)).to_have_count(count)
+    article = page.locator(f"#detail [data-id='{number}'] article")
+    expect(article).to_be_focused()
+    return article
+
+
+def rests(page, article, top, why, tries=5):
+    """Expect a post at the same height five times. A return may take longer."""
+    calm = 0
+    for _ in range(tries):
+        now = article.bounding_box()["y"]
+        calm = calm + 1 if abs(now - top) <= 1 else 0
+        if calm == 5:
+            return
+        page.wait_for_timeout(50)
+    raise AssertionError(f"{why}: the post moved from {top} to {now}")
+
+
+def converse(world, browser, page):
+    """Open conversations from a list and by address."""
+    seed_conversations(world)
+    context = f"**/api/v1/statuses/{part(10)}/context"
+    waiting = []
+    for size in ((1280, 720), (390, 844)):
+        page.set_viewport_size({"width": size[0], "height": size[1]})
+        page.goto(FEDIS + "/home")
+        at(page, "/home", "Home")
+        expect(page.locator("#list article").first).to_be_visible()
+        # The rest can take six seconds. Hold it back for as long as it takes.
+        page.route(context, lambda route: waiting.append(route))
+        page.evaluate(f"location.assign('/@team/{part(10)}')")
+        article = opened(page, part(10), 1)
+        expect(article).to_be_in_viewport()
+        for _ in range(100):
+            if waiting:
+                break
+            page.wait_for_timeout(50)
+        page.wait_for_timeout(300)
+        top = article.bounding_box()["y"]
+        waiting.pop().continue_()
+        opened(page, part(10), 20)
+        rests(page, article, top, f"late context at {size[0]}")
+        expect(page.locator("#list")).to_be_visible(visible=size[0] > 1000)
+        page.unroute(context)
+
+        # Go on with a reply far below and return to it.
+        reply = page.locator(f"#detail [data-id='{part(15)}'] article")
+        link = reply.get_by_role("link").filter(has=page.locator("time"))
+        link.evaluate("node => node.scrollIntoView({block: 'center'})")
+        page.wait_for_timeout(300)
+        top = reply.bounding_box()["y"]
+        link.click()
+        opened(page, part(15), 20)
+        page.go_back()
+        at(page, f"/@team/{part(10)}", "Conversation")
+        rests(page, reply, top, f"back at {size[0]}", tries=100)
+        page.reload()
+        expect(parts(page)).to_have_count(20)
+        rests(page, reply, top, f"reload at {size[0]}", tries=100)
+        focused = "document.activeElement.closest('[data-id]').dataset.id"
+        assert page.evaluate(focused) != part(10), "the focus is out of sight"
+
+    page.set_viewport_size({"width": 1280, "height": 720})
+    page.goto(f"{FEDIS}/@team/{part(1)}")
+    opened(page, part(1), 17)
+    expect(page.get_by_text("Reply to @team")).to_have_count(13)
+    sides = [parts(page).nth(n).bounding_box()["x"] for n in range(17)]
+    assert sides[0] < sides[1] < sides[2] < sides[3] == sides[4] == sides[16]
+    inspect(page)
+    more = page.get_by_role("link", name="More replies to @team")
+    expect(more).to_have_attribute("href", f"/@team/{part(17)}")
+    more.press("Enter")
+    opened(page, part(17), 20)
+    earlier = page.get_by_role("link", name="Show earlier posts")
+    expect(earlier).to_have_count(0)
+    page.goto(f"{FEDIS}/@team/{part(20)}")
+    opened(page, part(20), 17)
+    expect(page.locator("#detail")).to_contain_text("No replies yet")
+    earlier.press("Enter")
+    opened(page, part(4), 20)
+
+    page.goto(f"{FEDIS}/@team/{part(100)}")
+    article = opened(page, part(100), 65)
+    expect(article).to_contain_text("70 replies")
+    expect(page.locator("#detail")).to_contain_text("doesn't show all replies")
+
+    # A boost has no replies of its own.
+    bearer = act(page)["access_token"]
+    path = f"/api/v1/statuses/{part(10)}/reblog"
+    boost = call(page, "POST", path, bearer=bearer)["id"]
+    page.goto(f"{FEDIS}/@team/{boost}")
+    article = opened(page, boost, 20)
+    expect(article).to_contain_text("sam @sam boosted this")
+
+    # Nothing tells a hidden parent from a deleted one.
+    pages = []
+    for number in (202, 204):
+        withheld(page, part(number - 1))
+        page.goto(f"{FEDIS}/@team/{part(number)}")
+        opened(page, part(number), 1)
+        expect(page.locator("#detail")).to_contain_text("No replies yet")
+        pages.append(page.locator("#detail").aria_snapshot())
+    assert pages[0].replace(part(202), part(204)) == pages[1]
+
+    # The server of this post does not answer. What is known appears anyway.
+    page.goto(f"{FEDIS}/@carol@peer.test/{part(300)}")
+    expect(parts(page)).to_have_count(2)
+    expect(page.locator("#detail")).to_contain_text("Part 301")
+
+    page.route(context, lambda route: route.abort())
+    page.goto(f"{FEDIS}/@team/{part(10)}")
+    expect(page.locator("#detail")).to_contain_text("Fedis isn't answering.")
+    page.unroute(context)
+    press(page, "Try again")
+    opened(page, part(10), 20)
+
+    visitor = new_context(world, browser).new_page()
+    visitor.goto(f"{FEDIS}/@team/{part(10)}")
+    opened(visitor, part(10), 20)
+    inspect(visitor)
+    visitor.context.close()
+
+
+def versions(world, page):
+    """Read the earlier words of a restricted post and return what they show."""
+    article = show(page, world.samples["revised"])
+    expect(article).to_contain_text("Better words")
+    expect(article).to_contain_text("Edited on")
+    press(article, "Show earlier versions")
+    dialog = page.get_by_role("dialog", name="Earlier versions")
+    expect(dialog).to_contain_text("First words")
+    expect(dialog).not_to_contain_text("Better words")
+    assert loaded(dialog.get_by_role("img", name="Old")).startswith("blob:")
+    inspect(page)
+    found = dialog.aria_snapshot()
+    page.keyboard.press("Escape")
+    expect(page.locator("dialog")).to_have_count(0)
+    expect(article.get_by_role("button", name="earlier versions")).to_be_focused()
+    return found
+
+
 def measure(world, member):
     """Compare a cold start and a long list with docs/web-client.md#budgets."""
     page = member.context.new_page()
@@ -1542,7 +1738,7 @@ def measure(world, member):
     leap(page, "End", page.get_by_text("No older posts"))
     page.wait_for_timeout(TIDY)
     many = held() - before
-    leap(page, "Home", page.locator(f"[data-id='{top}']"))
+    leap(page, "Home", page.locator(f"#list [data-id='{top}']"))
     page.wait_for_timeout(TIDY)
     back = held() - before
     say(f"After 5,000 posts {many:.1f} MiB, back at the top {back:.1f} MiB")
@@ -1967,6 +2163,11 @@ def rehearse(world, browser):
     expect(article).to_contain_text("Your image has no description.")
     inspect(page)
     withheld(other, world.samples["photo"])
+    world.versions = versions(world, page)
+    withheld(other, world.samples["revised"])
+    history = f"/api/v1/statuses/{world.samples['revised']}/history"
+    team = act(other, membership(choice, "team"))["access_token"]
+    call(other, "GET", history, status=404, bearer=team)
     article = show(other, world.strangers["unauthorized"])
     text = "The quoted post is gone or not visible to you."
     expect(article).to_contain_text(text)
@@ -2002,6 +2203,8 @@ def rehearse(world, browser):
     look(world, follower)
     look_afar(world, follower)
     read_parts(world, follower)
+    assert versions(world, follower) == world.versions
+    converse(world, browser, follower)
     # From here on this browser lacks the Navigation API.
     explore(follower)
     lock_out(world, follower, sam)
