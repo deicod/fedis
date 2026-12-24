@@ -65,7 +65,7 @@
       return hold();
     }
     y = scrollY;
-    // The beginning of the list is no place to return to.
+    // The beginning of the list alone is no place to return to.
     seen = y > 0 || !feed.complete ? onScreen(rows()) : [];
   }
 
@@ -144,7 +144,8 @@
     // Until then the entry knows more than this page.
     if (!feed.pages.length) return;
     look();
-    if (seen.length && focusMoved(seen, rows())) {
+    // A post with the focus is a place to return to, even in the beginning.
+    if (focusMoved(seen, rows())) {
       // Other posts can have moved as well since the last look.
       hold();
       seen = onScreen(rows());
@@ -191,8 +192,6 @@
     look();
     fill();
   }}
-  onscrollend={save}
-  onpagehide={save}
 />
 <svelte:document onvisibilitychange={() => live && check()} />
 

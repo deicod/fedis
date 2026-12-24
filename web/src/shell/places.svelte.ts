@@ -60,7 +60,7 @@ const patterns = Object.entries(routes).map(([address, route]) => ({
 
 /** A page that returns to the same post by itself */
 export interface Keeper {
-  /** Put the position into the current history entry. */
+  /** Put the position into the current history entry. The router asks for it. */
   save(): void;
   /** Return to the position after a detail has covered the list. */
   restore?(): void;

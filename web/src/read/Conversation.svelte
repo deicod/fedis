@@ -182,11 +182,7 @@
   place.keeper = { save };
 </script>
 
-<svelte:window
-  onscrollcapture={look}
-  onscrollendcapture={save}
-  onpagehide={save}
-/>
+<svelte:window onscrollcapture={look} />
 
 {#snippet details(post: Loaded)}<Details {post} />{/snippet}
 

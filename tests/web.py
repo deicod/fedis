@@ -1274,12 +1274,13 @@ def delete(world, *numbers):
 def wheel(page, distance):
     """Scroll like a person and wait until the page stands still."""
     page.mouse.move(300, 200)
+    before = start = page.evaluate("scrollY")
     page.mouse.wheel(0, distance)
-    before = None
-    for _ in range(100):
+    for tries in range(100):
         page.wait_for_timeout(50)
         now = page.evaluate("scrollY")
-        if now == before:
+        # A busy browser begins late. At an end the page never moves.
+        if now == before and (now != start or tries > 10):
             return
         before = now
 
@@ -1571,6 +1572,13 @@ def in_list(page, number):
     return page.locator(f"#list [data-id='{number}'] > article")
 
 
+def visit_home(page):
+    """Open home anew. WebKit keeps the place if the address stays the same."""
+    page.goto(FEDIS + "/settings")
+    page.goto(FEDIS + "/home")
+    expect(page.locator("#list article").first).to_be_visible()
+
+
 def begin(page):
     """Focus the first post that begins on screen, once there is one."""
     for _ in range(100):
@@ -1593,12 +1601,21 @@ def use_keys(world, browser, page):
     """Move through lists and conversations with j and k."""
     for size in ((1280, 720), (390, 844)):
         page.set_viewport_size({"width": size[0], "height": size[1]})
-        page.goto(FEDIS + "/home")
-        expect(page.locator("#list article").first).to_be_visible()
+        visit_home(page)
         write_more(page, "Show 1 new post")
         first = begin(page)
         assert first["before"] is None and page.evaluate("scrollY") == 0
         tap(page, "k", first["id"])
+        # Even the beginning is a place to return to once a post has the focus.
+        # The page needs a moment to remember it. People take longer.
+        page.wait_for_timeout(200)
+        page.reload()
+        expect(in_list(page, first["id"])).to_be_focused()
+        page.get_by_role("link", name="Search").click()
+        at(page, "/search", "Search")
+        page.go_back()
+        expect(in_list(page, first["id"])).to_be_focused()
+        assert page.evaluate("scrollY") == 0
         beside = page.locator("#detail [data-id]")
         if size[0] > 1000:
             # A post stays open in the second column.
@@ -1673,8 +1690,7 @@ def use_keys(world, browser, page):
 
     # A post can also disappear while it has the focus.
     page.set_viewport_size({"width": 1280, "height": 720})
-    page.goto(FEDIS + "/home")
-    expect(page.locator("#list article").first).to_be_visible()
+    visit_home(page)
     wheel(page, 6000)
     begin(page)
     waiting = []
@@ -2235,6 +2251,15 @@ def explore(page):
     stays(page, place, "back with a new page")
     page.reload()
     stays(page, place, "reload of a new page")
+    visit_home(page)
+    begin(page)
+    # WebKit throws if a page changes its history entry too often.
+    here, moved = keep_down(page, "j", 150)
+    assert moved == 150, f"j stopped after {moved} posts"
+    page.keyboard.press("o")
+    expect(page.locator("#detail article").first).to_be_focused()
+    page.go_back()
+    expect(in_list(page, here["id"])).to_be_focused()
     page.close()
 
 

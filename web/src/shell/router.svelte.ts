@@ -3,6 +3,9 @@ import { navigation, recall, remember } from "./memory.ts";
 import { bookmark } from "./moving.ts";
 import { open, Place, type Reader } from "./places.svelte.ts";
 
+/** A place is saved once the reader has paused this long, in milliseconds. */
+const PAUSE = 100;
+
 /**
  * The pages on screen. A detail keeps the list it was chosen from. The
  * browser handles links, history and scrolling and leaves the rest to us.
@@ -13,6 +16,8 @@ export class Router {
   readonly #wide = matchMedia("(width >= 72rem)");
   readonly #moved: () => void;
   readonly #reader: Reader;
+  readonly #stop = new AbortController();
+  #pause: ReturnType<typeof setTimeout> | undefined;
   /** Finds whatever opened the detail. */
   #opener = bookmark(null);
 
@@ -25,7 +30,13 @@ export class Router {
       open(here, reader) ?? new Place(here),
       navigation && recall().list,
     );
-    navigation?.addEventListener("navigate", this.#navigate);
+    const { signal } = this.#stop;
+    navigation?.addEventListener("navigate", this.#navigate, { signal });
+    // Without the Navigation API a link leaves the page right after this.
+    addEventListener("click", this.#save, { signal });
+    // The second pane scrolls by itself. Older browsers lack `scrollend`.
+    addEventListener("scroll", this.#rest, { capture: true, signal });
+    addEventListener("focusin", this.#rest, { signal });
   }
 
   get current(): Place {
@@ -33,8 +44,25 @@ export class Router {
   }
 
   stop(): void {
-    navigation?.removeEventListener("navigate", this.#navigate);
+    this.#stop.abort();
+    clearTimeout(this.#pause);
   }
+
+  /**
+   * WebKit allows 100 changes of an entry in ten seconds. A key that is held
+   * takes more steps. `pagehide` is too late. Firefox forgets what it learns then
+   * if the page reloads, and WebKit changes the entry that comes next.
+   */
+  readonly #rest = (): void => {
+    clearTimeout(this.#pause);
+    this.#pause = setTimeout(this.#save, PAUSE);
+  };
+
+  readonly #save = (): void => {
+    clearTimeout(this.#pause);
+    this.list?.keeper?.save();
+    this.detail?.keeper?.save();
+  };
 
   readonly #navigate = (event: NavigateEvent): void => {
     const { destination, navigationType: type } = event;
@@ -42,8 +70,7 @@ export class Router {
     const next = open(destination.url, this.#reader);
     if (!next) return;
     this.#moved();
-    this.list?.keeper?.save();
-    this.detail?.keeper?.save();
+    this.#save();
     const { position } = recall();
     const past =
       type === "traverse"

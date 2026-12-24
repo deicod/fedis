@@ -322,12 +322,15 @@ for the newest posts and a text for an empty list.
   could be too short for a post to reach its place.
 - The [history entry](../web/src/shell/memory.ts) keeps these posts, the address
   of their page, the newest post on offer and the reader's account ID. Back,
-  forward and reload start there. Another profile starts at the top.
+  forward and reload start there. Another profile starts at the top. The router
+  saves all this 100 ms after the last scroll or change of focus, because browsers
+  limit how often a page may do so. It never waits for `pagehide`. Firefox forgets
+  such a change on reload, and WebKit applies it to the entry it goes back to.
 - The newest page has no address that lasts, only its neighbor below knows one.
   A list therefore loads two pages at once. Without a second page it looks for the
   post in up to ten pages from the top.
-- A list left at its top remembers nothing and begins with the newest posts.
-  So does "Home" when home is already open.
+- A list left at its top without the focus on a post remembers nothing and begins
+  with the newest posts. So does "Home" when home is already open.
 - Home counts newer posts once a minute and when its tab becomes visible, until
   [M11-14](tasks/m11.md#m11-14) connects the stream. After 60 it says "60+". Other
   lists look only after a return.
@@ -452,9 +455,9 @@ Start with these limits and adjust them with measurements from
 The start is `index.html` and home with their static imports. Any other area is
 a dynamic import with whatever it adds to the start. A build above a limit
 writes no files. In Chromium the [drill](#checks) measures all others but the
-response to a tap. On 2026-12-24 home took 47.1 KiB and showed its first post
+response to a tap. On 2026-12-24 home took 47.2 KiB and showed its first post
 after 1.4 s and two round trips. Nothing shifted while reading 400 posts, which
-held 15.9 MiB of script memory. After 5,000 posts it was 16.9 MiB and back at the
+held 15.9 MiB of script memory. After 5,000 posts it was 17.0 MiB and back at the
 top 16.7 MiB.
 
 ## Checks
