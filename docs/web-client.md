@@ -166,6 +166,9 @@ alone. The answer then reveals nothing about whether an account or post exists.
 - A profile keeps its identity after a change of its handle, but its page follows.
   The document at `/@name` belongs to whoever has that handle now. The page of a
   post always uses the handle in its identity.
+- Fedis has no way yet to change the handle of a local profile. The redirect must
+  not look it up, so it would lead to the page of the old handle. A task that adds
+  such a change also has to lead that page to the new one.
 - The page of a boost has the ID of the boost and shows the original.
 
 ## Moving between pages
