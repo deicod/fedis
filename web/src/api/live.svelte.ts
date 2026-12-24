@@ -138,6 +138,8 @@ export class Live {
       if (held) this.#failures = 0;
       this.#open = false;
       const pause = Math.min(PAUSE, SECOND * 2 ** this.#failures++);
+      // The pause can last longer than an outage may go unmentioned.
+      this.#outage ??= setTimeout(() => (this.down = true), OUTAGE);
       this.#retry = setTimeout(this.#connect, Math.random() * pause);
     };
     try {
@@ -249,7 +251,7 @@ export class Live {
         .refresh(page.gap !== gap)
         // Nobody asked for this. If it fails, the next look makes up for it.
         .then(
-          () => (page.gap = gap),
+          () => (page.gap = Math.max(page.gap, gap)),
           () => {},
         )
         .finally(() => (page.busy = false));

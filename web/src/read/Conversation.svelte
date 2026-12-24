@@ -29,6 +29,8 @@
   const id = place.params["id"]!;
 
   let around = $state.raw<Context>();
+  /** It is there, but the chosen post is not. */
+  let early: Context | undefined;
   let failure = $state.raw<unknown>();
   /** A boost leads to the conversation of its original. */
   const root = $derived(store.post(id)?.reblog ?? id);
@@ -43,26 +45,32 @@
     () => ({
       posts: [
         id,
-        ...(around?.ancestors ?? []),
-        ...[...(around?.replies.values() ?? [])].flat().map(({ id }) => id),
+        ...[around, early].flatMap((context) => [
+          ...(context?.ancestors ?? []),
+          ...[...(context?.replies.values() ?? [])].flat().map(({ id }) => id),
+        ]),
       ],
     }),
     signal,
   );
 
+  const surround = async (id: string) =>
+    (early = await context(api, id, { signal }));
+
   async function load() {
     failure = undefined;
     const own = post(api, id, { signal });
-    let rest = context(api, id, { signal });
+    let rest = surround(id);
     // One failure is enough. A post from a list needs no fresh copy.
     own.catch(() => {});
     rest.catch(() => {});
     try {
       if (!there) await own;
-      if (root !== id) rest = context(api, root, { signal });
+      if (root !== id) rest = surround(root);
       // The chosen post finds its place before anything surrounds it.
       await tick();
       around = await rest;
+      early = undefined;
     } catch (error) {
       failure = error;
     }
@@ -76,11 +84,13 @@
     if (failure || !around) return;
     const current = looking();
     try {
-      const [rest] = await Promise.all([
-        context(api, root, { signal }),
+      await Promise.all([
         post(api, id, { signal }),
+        // Show it at once. The store keeps only what a page needs.
+        context(api, root, { signal }).then((rest) => {
+          if (current()) around = rest;
+        }),
       ]);
-      if (current()) around = rest;
     } catch (error) {
       if (isFailure(error, "missing") && current()) failure = error;
       throw error;

@@ -2526,6 +2526,43 @@ def as_new(page, changes):
     raise AssertionError(f"after {changes}: {found} instead of {wanted}")
 
 
+def outpace(world, context, team):
+    """Get the replies long before the post they answer. They must stay."""
+
+    def publish(text, parent=None):
+        body = {"status": text, "visibility": "public", "in_reply_to_id": parent}
+        return team("POST", "/statuses", {k: v for k, v in body.items() if v})["id"]
+
+    def delay(post):
+        """Refuse this post once. The store tidies up before the next attempt."""
+        refused = []
+
+        def answer(route):
+            if refused:
+                return route.continue_()
+            refused.append(True)
+            route.fulfill(status=503, headers={"Retry-After": "2"})
+
+        page.route(f"**/api/v1/statuses/{post}", answer)
+        return refused
+
+    question = publish("A question")
+    answers = [publish("An answer", question)]
+    page = context.new_page()
+    refused = delay(question)
+    page.goto(f"{FEDIS}/@team/{question}")
+    reply = "[data-id='{}']".format
+    expect(page.locator(reply(answers[0]))).to_be_visible(timeout=10_000)
+    assert refused, "the post was not asked for"
+    page.unroute_all()
+    refused = delay(question)
+    answers.append(publish("Another answer", question))
+    expire(world, world.people["sam"])
+    expect(page.locator(reply(answers[1]))).to_be_visible(timeout=10_000)
+    assert refused, "the post was not asked for again"
+    page.close()
+
+
 def follow_live(world, browser, context):
     """Learn of changes at once and make up for everything that a gap has hidden."""
     elsewhere, alex, team = author(world, browser)
@@ -2589,6 +2626,8 @@ def follow_live(world, browser, context):
     expect(in_list(page, old[3])).to_have_count(0, timeout=20_000)
     as_new(page, "the end of a bearer")
     assert len(sockets) > count, "the connection outlived its bearer"
+
+    outpace(world, context, team)
 
     # A sleeping computer reads nothing, so Fedis has to give up on it.
     count = len(sockets)

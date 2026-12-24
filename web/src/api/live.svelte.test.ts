@@ -309,3 +309,17 @@ test("only a connection that held for ten seconds starts over", async () => {
   await pass(1000);
   expect(sockets).toHaveLength(4);
 });
+
+test("a long pause after a short connection is mentioned in time", async () => {
+  vi.spyOn(Math, "random").mockReturnValue(LAST);
+  const { live } = await start();
+  for (const pause of [1, 2, 4, 8, 16, 32]) {
+    newest().onclose!();
+    await pass(pause * 1000);
+  }
+  newest().onopen!();
+  expect(live.down).toBe(false);
+  newest().onclose!();
+  await pass(15_000);
+  expect(live.down).toBe(true);
+});
