@@ -984,6 +984,31 @@ give the same results on Fedis. One difference is intentional. If a thread
 arrives backwards, Mastodon's source settles only the direct reply once a parent
 is known. Fedis takes the whole rest of the thread along.
 
+## M11-12b remote profiles
+
+A test build of Fedis read two people from the pinned Mastodon v5.0.4 over HTTPS in
+one isolated network. The first had 73 posts with replies to somebody else, public
+and unlisted threads, boosts of posts and of replies, four pictures, followers-only
+replies and a deleted reply. The second had two posts and then 70 replies. We compared
+address, audience, boosted post, number of files and order with what Mastodon shows a
+visitor.
+
+| Part | Mixed, 66 visible | Two posts and 70 replies |
+| --- | --- | --- |
+| With replies | Same | Same |
+| Media | Same | Same |
+| Posts, first visit | 19 later posts of two threads missing, one reply too many | Same, after an empty page |
+| Posts, second visit | One reply too many | Same |
+
+A thread joins the posts only once its beginning is here. Both threads began on the
+last outbox page. The reply too many answered a post that was deleted later. Mastodon
+then sends `"inReplyTo":null`, although it still treats the post as a reply itself.
+
+Fedis's web client and Elk v1.0.1 showed all posts of each page in Chromium 161. Elk
+takes an empty page for the end. "Posts" of the second person stayed empty there until
+"With replies" had loaded them. Unlisted boosts are still not imported. We did not run
+Mastodon for Android.
+
 ## M8-15 notification client fixtures
 
 Fedis 0.1.0 at `671c9d2` with these tests, PostgreSQL 19, `one.test`,

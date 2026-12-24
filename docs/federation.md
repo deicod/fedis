@@ -149,17 +149,29 @@ visible descendants depth first so that each branch stays together.
 
 Authenticated account timelines can fetch the first Mastodon outbox page
 and older pages with the instance signature. A local `max_id` must identify
-a readable public status by that actor. Derive the remote cursor from its
-URI, including the wrapper URI for a boost. Construct the URL on the verified
-actor origin. Never forward a user token or follow an arbitrary page link.
-Cache attempts by account, cursor and filter for two minutes. A request
+a readable public or unlisted status by that actor. Derive the remote cursor
+from its URI, including the wrapper URI for a boost. Construct the URL on the
+verified actor origin. Never forward a user token or follow an arbitrary page
+link. Cache attempts by account, cursor and filter for two minutes. A request
 has ten seconds and can inspect up to three pages of 20 activities when
 earlier pages yield nothing. Anonymous, pinned and newer-page requests
 read local data only.
 
+Import public and unlisted Notes from these pages, replies included, whichever
+part of the profile asks. Refuse other audiences and posts addressed to local
+people. Store the HTTPS address of a parent without fetching it and refuse
+replies that name it in any other way. A reply to an unknown post shows no
+parent and stays out of the posts without replies.
+"Posts" and "With replies" search separately, because a page of replies ends
+the search for one and not for the other. Migration 0138 keeps how far a search
+came if it found no match in three pages, in time or before the peer failed.
+The empty page then has links that go on from there. At the end of the outbox
+it has none.
+
 For a public Announce, use a stored public original or fetch the original
 Mastodon Create independently at its origin. Verify its author and WebFinger
-binding. Ignore inline content and unavailable or restricted originals.
+binding. The original can be a reply. Ignore inline content and unavailable or
+restricted originals.
 Check blocks, suspensions, tombstones and prior Undo activities before
 creating a wrapper. Local IDs retain their sequence suffix. For whole-second
 publication times, recover the millisecond from a matching Mastodon status

@@ -342,8 +342,11 @@ for the newest posts and a text for an empty list.
 - Home counts newer posts once a minute and when its tab becomes visible, until
   [M11-14](tasks/m11.md#m11-14) connects the stream. After 60 it says "60+". Other
   lists look only after a return.
-- An empty page ends a list, a short one does not. An empty 206 is asked for
-  again up to three times, then a button offers another attempt.
+- A page without links ends a list, a short one does not. An empty 206 is asked
+  for again up to three times, then a button offers another attempt.
+- An empty page with links leads on. Fedis has then searched up to 60 activities on
+  another server. The list ends after five such pages in a row, so nobody makes
+  Fedis read the whole history of somebody who only replies.
 
 [`Conversation.svelte`](../web/src/read/Conversation.svelte) keeps its place by
 the same rules, in the second pane or in the window.

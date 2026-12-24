@@ -81,6 +81,44 @@ test("pages follow each other until an empty one", async () => {
   expect(calls).toHaveLength(4);
 });
 
+test("empty pages with links lead on to older posts", async () => {
+  /** Each search passes 60 replies. Only then it links to the next. */
+  const replies = (last: number) => {
+    calls = serve(({ path }) => {
+      const below = Number(
+        new URL(path, "https://fedis.test").searchParams.get("max_id") ?? 1000,
+      );
+      if (below <= last) return answer({ path });
+      const link = `<https://fedis.test${HOME}?`;
+      return json([], 200, {
+        Link: `${link}max_id=${below - 60}>; rel="next", ${link}min_id=${below - 60}>; rel="prev"`,
+      });
+    });
+  };
+  posts = numbers(25, 1);
+  replies(1000 - 4 * 60);
+  const { feed } = open();
+  await down(feed, 4);
+  expect(feed.ids).toEqual([]);
+  expect(feed.complete).toBe(true);
+  expect(feed.below.waits).toBe(true);
+  await down(feed, 1);
+  expect(feed.ids).toEqual(ids(25, 6));
+  expect(feed.complete).toBe(true);
+  await feed.newer();
+  expect(calls).toHaveLength(5);
+  await down(feed, 2);
+  expect(feed.ids).toEqual(ids(25, 1));
+  expect(feed.below.reached).toBe(true);
+
+  // Nobody waits for the whole history of somebody who only replies.
+  replies(0);
+  const endless = open().feed;
+  await down(endless, 10);
+  expect(endless.below.reached).toBe(true);
+  expect(calls).toHaveLength(6);
+});
+
 test("the far end leaves the list and comes back", async () => {
   const { feed } = open();
   await down(feed, 22);

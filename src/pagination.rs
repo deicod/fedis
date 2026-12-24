@@ -181,6 +181,13 @@ impl Request {
 }
 
 impl<T> Page<T> {
+    /// An empty page ends a list. Link past what was searched if more can follow.
+    pub(crate) fn lead_on(&mut self, oldest: Cursor) {
+        if self.items.is_empty() {
+            (self.newest, self.oldest) = (Some(oldest), Some(oldest));
+        }
+    }
+
     /// HTTP Link value. Supply a trusted endpoint with only validated filters,
     /// excluding credentials and pagination parameters.
     pub fn link(&self, endpoint: &Url) -> Option<String> {

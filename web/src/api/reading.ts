@@ -13,7 +13,10 @@ export interface Page {
   ids: string[];
   /** The server is still preparing this list. Ask again later. */
   partial: boolean;
-  /** Addresses for `page`. An empty page has none, so keep the last ones. */
+  /**
+   * Addresses for `page`. At the end of a list an empty page has none, so keep
+   * the last ones. With them a search for older posts goes on.
+   */
   older: string | undefined;
   newer: string | undefined;
 }

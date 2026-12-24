@@ -3,6 +3,7 @@ use super::{Instance, Service, connection, discovery, status_id};
 use crate::{actors::Signer, outbound::Request, statuses::StatusFilter};
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
+use sqlx::Row;
 use std::{collections::HashSet, time::Duration};
 use tokio::time::timeout;
 use url::Url;
@@ -49,6 +50,9 @@ fn page_id(collection: &str, raw: &str) -> Option<Option<i64>> {
     page.then_some(before)
 }
 
+/// Import older posts for this page of a profile. If the search ends early
+/// without a match, return the oldest status it passed. The next page can go
+/// on from there.
 pub(crate) async fn recent(
     instance: &Instance,
     service: &Service,
@@ -56,21 +60,27 @@ pub(crate) async fn recent(
     token: &[u8],
     before: Option<i64>,
     filter: &StatusFilter,
-) {
+) -> Option<i64> {
     let originals = filter.exclude || filter.media;
+    let before = before.unwrap_or(0);
+    let mut reached = None;
+    let mut claimed = false;
     let _ = timeout(Duration::from_secs(10), async {
-        let (uri, anchor): (String, Option<String>) =
-            sqlx::query_as("SELECT * FROM fedis.claim_history($1,$2,$3,$4,$5,$6)")
+        let (uri, anchor, earlier): (Option<String>, Option<String>, Option<i64>) =
+            sqlx::query_as("SELECT * FROM fedis.claim_history($1,$2,$3,$4,$5,$6,$7)")
                 .bind(id)
                 .bind(token)
-                .bind(before.unwrap_or(0))
+                .bind(before)
                 .bind(originals)
                 .bind(filter.media)
                 .bind(filter.quotes)
+                .bind(filter.replies)
                 .fetch_optional(&mut *connection(instance).await.ok()?)
                 .await
                 .ok()??;
-        let actor = discovery::endpoint(&uri).ok()?;
+        reached = earlier;
+        let actor = discovery::endpoint(&uri?).ok()?;
+        claimed = true;
         if actor.query().is_some() || actor.domain() == Some(instance.domain.as_str()) {
             return None;
         }
@@ -90,10 +100,28 @@ pub(crate) async fn recent(
             actor,
             signer,
         }
-        .load(cursor, before.unwrap_or(0), filter)
+        .load(cursor, before, filter, &mut reached)
         .await
     })
     .await;
+    if claimed && let Some(oldest) = reached {
+        // Without this only the first reader within two minutes can go on.
+        let _ = timeout(Duration::from_secs(1), async {
+            sqlx::query("SELECT fedis.save_history($1,$2,$3,$4,$5,$6,$7)")
+                .bind(id)
+                .bind(before)
+                .bind(originals)
+                .bind(filter.media)
+                .bind(filter.quotes)
+                .bind(filter.replies)
+                .bind(oldest)
+                .execute(&mut *connection(instance).await.ok()?)
+                .await
+                .ok()
+        })
+        .await;
+    }
+    reached
 }
 
 struct History<'a> {
@@ -127,6 +155,7 @@ impl History<'_> {
         mut cursor: Option<i64>,
         before: i64,
         filter: &StatusFilter,
+        reached: &mut Option<i64>,
     ) -> Option<()> {
         let doc = self.read(&self.actor).await?;
         let collection = format!("{}/outbox", self.actor.as_str().trim_end_matches('/'));
@@ -164,7 +193,7 @@ impl History<'_> {
                     continue;
                 };
                 if activity["actor"] != self.actor.as_str()
-                    || !public(activity)
+                    || !public_or_unlisted(activity)
                     || cursor.is_some_and(|before| n >= before)
                     || !event.ends_with("/activity")
                 {
@@ -173,9 +202,8 @@ impl History<'_> {
                 let note = &activity["object"];
                 if activity["type"] == "Create"
                     && note["type"] == "Note"
-                    && public(note)
+                    && public_or_unlisted(note)
                     && note["attributedTo"] == self.actor.as_str()
-                    && note["inReplyTo"].is_null()
                     && note["id"].as_str() == event.strip_suffix("/activity")
                 {
                     objects.push(note["id"].as_str()?);
@@ -191,6 +219,7 @@ impl History<'_> {
                 } else if !filter.exclude
                     && !filter.media
                     && activity["type"] == "Announce"
+                    && public(activity)
                     && let Some(src) = note.as_str().and_then(|s| discovery::endpoint(s).ok())
                     && let Some(host) = src.domain()
                 {
@@ -229,26 +258,32 @@ impl History<'_> {
                     .fetch_all(&mut *connection(self.instance).await.ok()?)
                     .await
                     .ok()?;
-                if filter
-                    .clone()
-                    .batch(&rows, true)
-                    .ok()?
-                    .iter()
-                    .any(|(_, v)| v.is_some())
-                {
+                let found = filter.clone().batch(&rows, true).ok()?;
+                if found.iter().zip(&rows).any(|((_, item), row)| {
+                    item.is_some() && !(filter.replies && row.get::<bool, _>("reply"))
+                }) {
+                    *reached = None;
                     return Some(());
                 }
+                // Oldest last. A visible status can start the next search.
+                if let Some((oldest, _)) = found.last() {
+                    *reached = Some(reached.map_or(oldest.get(), |id| id.min(oldest.get())));
+                }
             }
-            let next = page_id(&collection, page["next"].as_str()?)??;
-            if cursor.is_some_and(|n| next >= n)
-                || items
-                    .last()
-                    .and_then(|v| remote_id(&self.actor, v["id"].as_str()?))
-                    != Some(next)
-            {
-                return None;
+            let next = page["next"]
+                .as_str()
+                .and_then(|raw| page_id(&collection, raw)?)
+                .filter(|next| cursor.is_none_or(|n| *next < n))
+                .filter(|next| {
+                    let last = items.last().and_then(|v| v["id"].as_str());
+                    last.and_then(|raw| remote_id(&self.actor, raw)) == Some(*next)
+                });
+            if next.is_none() {
+                // This was the last page.
+                *reached = None;
+                return Some(());
             }
-            cursor = Some(next);
+            cursor = next;
         }
         Some(())
     }
@@ -283,7 +318,6 @@ impl History<'_> {
             || note["type"] != "Note"
             || note["id"] != uri
             || !public(note)
-            || !note["inReplyTo"].is_null()
         {
             return None;
         }

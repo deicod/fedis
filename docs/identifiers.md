@@ -129,6 +129,8 @@ leave a short or empty page even if more records exist beyond the budget.
 not use it up.
 `Page::link` omits links on empty pages. Otherwise it starts a fresh older
 range below the oldest returned key and a newer range above the newest.
+`Page::lead_on` gives an empty page of a [remote profile](federation.md#remote-profile-views)
+links around the oldest status that was searched.
 Pass the trusted endpoint URL with only validated non-pagination filters.
 
 ## Verification

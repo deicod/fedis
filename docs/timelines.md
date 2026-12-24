@@ -237,6 +237,8 @@ all of them before the SQL limit, so any number of other posts can lie between
 two matches. Migration 0137 does the same for boosts of posts the reader cannot
 see, with or without a filter. It asks for the domain of each remote original on
 its own, because `effective_accounts` can make PostgreSQL check every account.
+An empty page has links only while the [search in a remote
+outbox](federation.md#remote-profile-views) can go on.
 
 `exclude_replies` follows Mastodon and differs from the one for
 [home](#reply-filters-in-m7-01). A reply stays among the posts if it continues

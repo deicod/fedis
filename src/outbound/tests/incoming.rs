@@ -2393,6 +2393,483 @@ async fn remote_profile_parts() -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+// Bob and Sam post once a minute. Their outboxes answer every cursor, as those
+// of Mastodon do.
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
+async fn remote_outbox_replies() -> Result<(), sqlx::Error> {
+    use crate::statuses;
+    use axum::{
+        Extension,
+        extract::{Path, RawQuery, State},
+        http::HeaderMap,
+    };
+    use serde_json::Value;
+    let _guard = TEST_SIGNER.lock().await;
+    let (_cluster, mut admin, pool) = local_database().await;
+    owner(&mut admin).await?;
+    sqlx::query("UPDATE fedis.user_tokens SET token_digest=sha256(repeat('b',64)::bytea)")
+        .execute(&mut admin)
+        .await?;
+    let sam = "https://peer.test/users/sam";
+    let jo = "https://next.test/users/jo";
+    let mut people = vec![];
+    for (actor, name, host) in [
+        (ACTOR, "bob", "peer.test"),
+        (sam, "sam", "peer.test"),
+        (jo, "jo", "next.test"),
+    ] {
+        people.push(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT fedis.cache_actor($1,$2,$3,$1 || '#key','pem',$1 || '/inbox',NULL)",
+            )
+            .bind(actor)
+            .bind(name)
+            .bind(host)
+            .fetch_one(&pool)
+            .await?,
+        );
+    }
+    let [bob, chatty, author] = people[..] else {
+        unreachable!()
+    };
+    // The reader follows Bob and wants to hear of every new post.
+    sqlx::query(
+        "INSERT INTO fedis.local_follows(follower,followed,active,notify)
+        SELECT id,$1,true,true FROM fedis.accounts WHERE kind='local'",
+    )
+    .bind(bob)
+    .execute(&mut admin)
+    .await?;
+    let alice: String = sqlx::query_scalar(
+        "SELECT i.actor_uri FROM fedis.account_ids i JOIN fedis.accounts a USING(id) WHERE a.kind='local'",
+    )
+    .fetch_one(&mut admin)
+    .await?;
+    let public = "https://www.w3.org/ns/activitystreams#Public";
+    let start = 1_767_225_600_000_i64;
+    let number = |n: i64| (start + n * 60_000) << 16;
+    let uri = |actor: &str, n: i64| format!("{actor}/statuses/{}", number(n));
+    let stamp = |n: i64| {
+        chrono::DateTime::from_timestamp_millis(start + n * 60_000)
+            .unwrap()
+            .to_rfc3339()
+    };
+    let note = |actor: &str, n: i64, parent: Option<String>, to: Value, cc: Value| {
+        json!({"id":format!("{}/activity",uri(actor,n)),"type":"Create","actor":actor,"to":to,"cc":cc,
+            "object":{"type":"Note","attributedTo":actor,"id":uri(actor,n),"to":to,"cc":cc,
+            "published":stamp(n),"content":"<p>Hello</p>","sensitive":false,"inReplyTo":parent}})
+    };
+    let open = |actor: &str, n: i64, parent: Option<String>| {
+        note(actor, n, parent, json!([public]), json!([]))
+    };
+    let import = async |admin: &mut sqlx::PgConnection, doc: Value| {
+        let work: i64 = sqlx::query_scalar(
+            "INSERT INTO fedis.inbox(sender,key_id,target,body)
+            VALUES($1,'key','https://local.test/inbox',$2) RETURNING id",
+        )
+        .bind(doc["actor"].as_str().unwrap())
+        .bind(doc.to_string().into_bytes())
+        .fetch_one(admin)
+        .await?;
+        sqlx::query_scalar::<_, Option<i64>>("SELECT fedis.import_note($1)")
+            .bind(work)
+            .fetch_one(&pool)
+            .await
+    };
+    const DELETE: &str = "UPDATE fedis.posts SET deleted_at=now(),version=version+1,url=NULL,
+        published_at=NULL,received_at=NULL,content_html=NULL,spoiler_text=NULL,sensitive=NULL,
+        audience=NULL WHERE object_uri=ANY($1)";
+
+    // Known before anybody opens the profile: Jo's posts, one of them deleted, and
+    // two replies of Bob, one of them deleted as well.
+    for n in (2..=59).step_by(3).chain([100, 101]) {
+        import(&mut admin, open(jo, n, None)).await?;
+    }
+    let root = import(&mut admin, open(jo, -1, None)).await?.unwrap();
+    import(&mut admin, open(ACTOR, 4, Some(uri(jo, -1)))).await?;
+    import(&mut admin, open(ACTOR, 7, Some(uri(jo, -1)))).await?;
+    sqlx::query(DELETE)
+        .bind(vec![uri(jo, 101), uri(ACTOR, 7)])
+        .execute(&mut admin)
+        .await?;
+
+    // Three outbox pages with a post, a reply and a boost in turn.
+    let (mut outbox, mut posts, mut replies, mut boosts, mut photos) =
+        (vec![], vec![], vec![], vec![], vec![]);
+    for n in (0..60).rev() {
+        match n % 3 {
+            0 => {
+                let mut doc = open(ACTOR, n, None);
+                if n == 30 {
+                    // Quiet public
+                    doc = note(ACTOR, n, None, json!([]), json!([public]));
+                }
+                if n % 4 == 0 {
+                    doc["object"]["attachment"] = json!([{"type":"Document","url":"https://peer.test/picture","name":"Photo"}]);
+                    photos.push(uri(ACTOR, n));
+                }
+                posts.push(uri(ACTOR, n));
+                outbox.push(doc);
+            }
+            1 => {
+                let parent = match n {
+                    // The author goes on with a post of the last page.
+                    55 => uri(ACTOR, 3),
+                    52 => uri(jo, 101),
+                    n if n < 40 => uri(jo, -1),
+                    n => format!("https://next.test/unknown/{n}"),
+                };
+                let doc = open(ACTOR, n, Some(parent.clone()));
+                outbox.push(match n {
+                    49 => note(
+                        ACTOR,
+                        n,
+                        Some(parent),
+                        json!([format!("{ACTOR}/followers")]),
+                        json!([]),
+                    ),
+                    46 => note(ACTOR, n, Some(parent), json!([public]), json!([alice])),
+                    43 => {
+                        let mut doc = doc;
+                        doc["object"]["attributedTo"] = json!(jo);
+                        doc
+                    }
+                    40 => {
+                        let mut doc = doc;
+                        doc["object"]["bcc"] = json!([alice]);
+                        doc
+                    }
+                    37 => note(ACTOR, n, Some(parent), json!([]), json!([public])),
+                    // No address that Fedis can keep
+                    34 => open(ACTOR, n, Some("http://next.test/old".into())),
+                    31 => {
+                        let mut doc = doc;
+                        doc["object"]["inReplyTo"] = json!([parent]);
+                        doc
+                    }
+                    _ => doc,
+                });
+                if ![49, 46, 43, 40, 34, 31, 7].contains(&n) {
+                    replies.push(uri(ACTOR, n));
+                }
+            }
+            _ => {
+                let id = format!("{}/activity", uri(ACTOR, n));
+                outbox.push(
+                    json!({"type":"Announce","id":id,"actor":ACTOR,"to":[public],
+                    "cc":[format!("{ACTOR}/followers")],"published":stamp(n),"object":uri(jo,n)}),
+                );
+                boosts.push(id);
+            }
+        }
+    }
+    let Fixture { transport, log } = Fixture::start().await;
+    let put = |target: String, doc| {
+        log.documents
+            .lock()
+            .unwrap()
+            .insert(target, ("application/activity+json", doc));
+    };
+    let publish = |actor: &str, items: &[Value]| {
+        let path = actor.strip_prefix("https://peer.test").unwrap();
+        let outbox = format!("{actor}/outbox");
+        put(
+            path.to_owned(),
+            json!({"id":actor,"type":"Person","outbox":outbox}),
+        );
+        let id = |item: &Value| {
+            let raw = item["id"]
+                .as_str()
+                .unwrap()
+                .strip_suffix("/activity")
+                .unwrap();
+            raw.rsplit('/').next().unwrap().to_owned()
+        };
+        for at in 0..=items.len() {
+            let query = |before: &str| format!("max_id={before}&page=true");
+            let own = match at {
+                0 => "page=true".to_owned(),
+                _ => query(&id(&items[at - 1])),
+            };
+            let page = &items[at..items.len().min(at + 20)];
+            let next = (page.len() == 20).then(|| format!("{outbox}?{}", query(&id(&page[19]))));
+            put(
+                format!("{path}/outbox?{own}"),
+                json!({"id":format!("{outbox}?{own}"),"type":"OrderedCollectionPage",
+                    "partOf":outbox,"orderedItems":page,"next":next}),
+            );
+        }
+    };
+    publish(ACTOR, &outbox);
+    let domain = "local.test".to_owned();
+    let (_, service) = crate::incoming::build(
+        pool.clone(),
+        domain.clone(),
+        [1; 32].into(),
+        true,
+        transport,
+    );
+    let instance = preview_instance(pool.clone(), domain);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", "b".repeat(64)).parse().unwrap(),
+    );
+    let body = async |response: axum::response::Response| -> Value {
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+    };
+    let uris = |items: &Value| -> Vec<String> {
+        let items = items.as_array().unwrap().iter();
+        items
+            .map(|p| p["uri"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // One page of a profile and the address of the next one
+    let read = async |id: i64, query: &str, headers: &HeaderMap| {
+        let response = statuses::account(
+            Extension(service.clone()),
+            State(instance.clone()),
+            Path(id.to_string()),
+            RawQuery(Some(query.to_owned())),
+            headers.clone(),
+        )
+        .await
+        .map_err(|r| r.status().as_u16())?;
+        let next = response.headers().get(header::LINK).map(|link| {
+            let link = link.to_str().unwrap();
+            let next = link.split_once(">; rel=\"next\"").unwrap().0;
+            next.split_once('?').unwrap().1.to_owned()
+        });
+        Ok::<_, u16>((body(response).await, next))
+    };
+    let walk = async |id: i64, query: &str| {
+        let (mut seen, mut query) = (vec![], query.to_owned());
+        for _ in 0..20 {
+            let (page, next) = read(id, &query, &headers).await.unwrap();
+            seen.extend(uris(&page));
+            let Some(next) = next else { return seen };
+            query = next;
+        }
+        panic!("no end: {seen:?}");
+    };
+    let sorted = |lists: &[&Vec<String>]| {
+        let mut all: Vec<_> = lists.iter().flat_map(|l| l.iter().cloned()).collect();
+        // The minute is in the ID.
+        all.sort_by_key(|uri| {
+            let id = uri.strip_suffix("/activity").unwrap_or(uri);
+            std::cmp::Reverse(id.rsplit('/').next().unwrap().parse::<i64>().unwrap())
+        });
+        all
+    };
+    // Whatever the earlier deliveries queued
+    let side_effects = async |admin: &mut sqlx::PgConnection| {
+        sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM fedis.jobs),(SELECT count(*) FROM fedis.live_changes),
+                (SELECT count(*) FROM fedis.notifications),(SELECT count(*) FROM fedis.inbox)",
+        )
+        .fetch_one(admin)
+        .await
+    };
+    let before = side_effects(&mut admin).await?;
+
+    // Nobody but a signed-in reader asks the peer.
+    assert_eq!(
+        uris(&read(bob, "", &HeaderMap::new()).await.unwrap().0),
+        [uri(ACTOR, 4)]
+    );
+    assert!(log.requests.lock().unwrap().is_empty());
+    // The first part imports the replies for the others.
+    let thread = vec![uri(ACTOR, 55)];
+    let first = walk(bob, "exclude_replies=true").await;
+    // The end of the thread came before its beginning, so this walk missed it.
+    assert_eq!(first, sorted(&[&posts, &boosts]));
+    assert_eq!(walk(bob, "").await, sorted(&[&posts, &replies, &boosts]));
+    assert_eq!(
+        walk(bob, "exclude_replies=true").await,
+        sorted(&[&posts, &boosts, &thread])
+    );
+    assert_eq!(walk(bob, "only_media=true").await, photos);
+    assert_eq!(
+        walk(bob, "exclude_reblogs=true").await,
+        sorted(&[&posts, &replies])
+    );
+    // A page backwards has the same order.
+    let all = sorted(&[&posts, &replies, &boosts]);
+    let (page, _) = read(bob, "min_id=1&limit=40", &headers).await.unwrap();
+    assert_eq!(uris(&page), all[all.len() - 40..]);
+    // No old reply rings, moves a stream or leaves work behind.
+    assert_eq!(side_effects(&mut admin).await?, before);
+    let shown = |items: &Value, n: i64| {
+        let items = items.as_array().unwrap().iter();
+        items
+            .clone()
+            .find(|p| p["uri"] == uri(ACTOR, n))
+            .cloned()
+            .unwrap()
+    };
+    let older = format!("limit=40&max_id={}", number(60));
+    let (page, _) = read(bob, &older, &headers).await.unwrap();
+    assert_eq!(shown(&page, 37)["visibility"], "unlisted");
+    assert_eq!(shown(&page, 37)["in_reply_to_id"], root.to_string());
+    assert_eq!(
+        shown(&page, 37)["in_reply_to_account_id"],
+        author.to_string()
+    );
+    // Unknown and deleted parents look the same.
+    for n in [58, 52] {
+        assert!(shown(&page, n)["in_reply_to_id"].is_null());
+    }
+    let parent: String =
+        sqlx::query_scalar("SELECT reply_to_uri FROM fedis.posts WHERE object_uri=$1")
+            .bind(uri(ACTOR, 58))
+            .fetch_one(&mut admin)
+            .await?;
+    assert_eq!(parent, "https://next.test/unknown/58");
+    // Home and the conversation of the known parent keep their order.
+    let mut home = vec![];
+    let mut query = "limit=40".to_owned();
+    loop {
+        let response = statuses::personal(
+            Extension(service.clone()),
+            None,
+            State(instance.clone()),
+            RawQuery(Some(query)),
+            headers.clone(),
+        )
+        .await
+        .unwrap();
+        let page = body(response).await;
+        let Some(last) = page.as_array().unwrap().last() else {
+            break;
+        };
+        query = format!("limit=40&max_id={}", last["id"].as_str().unwrap());
+        home.extend(uris(&page));
+    }
+    // Home leaves out replies to people the reader does not follow.
+    assert_eq!(home, sorted(&[&posts, &boosts, &thread]));
+    let context = statuses::context(
+        Extension(service.clone()),
+        State(instance.clone()),
+        Path(root.to_string()),
+        headers.clone(),
+    )
+    .await
+    .unwrap();
+    let mut below = uris(&body(context).await["descendants"]);
+    below.reverse();
+    let known: Vec<_> = (0..40)
+        .filter(|n| n % 3 == 1 && ![34, 31, 7].contains(n))
+        .rev()
+        .map(|n| uri(ACTOR, n))
+        .collect();
+    assert_eq!(below, known);
+
+    // Somebody else wrote 130 replies since the last post. Each search passes
+    // 60 of them and leaves an address for the next one.
+    let mut outbox: Vec<_> = (1..=130)
+        .rev()
+        .map(|n| open(sam, n, Some(format!("https://next.test/unknown/{n}"))))
+        .collect();
+    let mut photo = open(sam, 0, None);
+    photo["object"]["attachment"] =
+        json!([{"type":"Document","url":"https://peer.test/picture","name":"Photo"}]);
+    outbox.push(photo);
+    publish(sam, &outbox);
+    let count = || log.requests.lock().unwrap().len();
+    for part in ["exclude_replies=true", "only_media=true"] {
+        // Neither part knows what the other one found.
+        sqlx::raw_sql(
+            "SET session_replication_role=replica;
+            CREATE TEMP TABLE gone AS SELECT p.id,p.object_uri FROM fedis.posts p
+                JOIN fedis.account_ids i ON i.id=p.author_id
+                WHERE i.actor_uri='https://peer.test/users/sam';
+            DELETE FROM fedis.remote_documents WHERE post_id IN (SELECT id FROM gone);
+            DELETE FROM fedis.incoming_notes WHERE uri IN (SELECT object_uri FROM gone);
+            DELETE FROM fedis.posts WHERE id IN (SELECT id FROM gone);
+            DROP TABLE gone;
+            SET session_replication_role=DEFAULT",
+        )
+        .execute(&mut admin)
+        .await?;
+        let start = count();
+        let (page, next) = read(chatty, part, &headers).await.unwrap();
+        assert_eq!(page, json!([]));
+        // The person and three pages
+        assert_eq!(count(), start + 4);
+        let next = next.unwrap();
+        assert!(next.contains(part), "{next}");
+        // The next reader gets the same answer without another request.
+        let again = read(chatty, part, &headers).await.unwrap();
+        assert_eq!(again, (json!([]), Some(next.clone())));
+        assert_eq!(count(), start + 4);
+        // Nobody else learns of a search.
+        let visitor = read(chatty, part, &HeaderMap::new()).await.unwrap();
+        assert_eq!(visitor.0, json!([]));
+        let (page, next) = read(chatty, &next, &headers).await.unwrap();
+        assert_eq!(page, json!([]));
+        let (page, next) = read(chatty, &next.unwrap(), &headers).await.unwrap();
+        assert_eq!(uris(&page), [uri(sam, 0)]);
+        let end = read(chatty, &next.unwrap(), &headers).await.unwrap();
+        assert_eq!(end, (json!([]), None));
+    }
+    assert_eq!(walk(chatty, "").await.len(), 131);
+
+    // A peer that stops halfway still leaves an address to go on from.
+    let forget = async |admin: &mut sqlx::PgConnection| {
+        sqlx::query("DELETE FROM fedis.profile_history")
+            .execute(admin)
+            .await
+    };
+    forget(&mut admin).await?;
+    let second = format!("/users/sam/outbox?max_id={}&page=true", number(111));
+    let lost = log.documents.lock().unwrap().remove(&second);
+    assert!(lost.is_some());
+    sqlx::query(DELETE)
+        .bind(vec![uri(sam, 0)])
+        .execute(&mut admin)
+        .await?;
+    let (page, next) = read(chatty, "exclude_replies=true", &headers)
+        .await
+        .unwrap();
+    assert_eq!(page, json!([]));
+    let last: i64 = sqlx::query_scalar("SELECT id FROM fedis.posts WHERE object_uri=$1")
+        .bind(uri(sam, 111))
+        .fetch_one(&mut admin)
+        .await?;
+    assert!(next.unwrap().ends_with(&format!("max_id={last}")));
+    // Without any answer everything known stays readable.
+    forget(&mut admin).await?;
+    log.documents.lock().unwrap().clear();
+    assert_eq!(walk(chatty, "").await.len(), 130);
+    assert_eq!(
+        read(chatty, "exclude_replies=true", &headers)
+            .await
+            .unwrap(),
+        (json!([]), None)
+    );
+
+    // A blocked or suspended person is gone, and nobody asks the peer.
+    forget(&mut admin).await?;
+    let start = count();
+    sqlx::query(
+        "INSERT INTO fedis.local_blocks SELECT id,$1 FROM fedis.accounts WHERE kind='local'",
+    )
+    .bind(chatty)
+    .execute(&mut admin)
+    .await?;
+    sqlx::query("UPDATE fedis.accounts SET suspended=true WHERE id=$1")
+        .bind(bob)
+        .execute(&mut admin)
+        .await?;
+    for id in [bob, chatty] {
+        assert_eq!(read(id, "", &headers).await, Err(404));
+    }
+    assert_eq!(count(), start);
+    assert_eq!(side_effects(&mut admin).await?.2, before.2);
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test]
 #[ignore = "requires Docker with postgres:19 and cargo build --locked"]
@@ -2545,9 +3022,9 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
     wrong["object"]["attributedTo"] = json!("https://peer.test/users/other");
     let mut foreign = note(3, public);
     foreign["object"]["id"] = json!("https://next.test/untrusted");
-    let mut unlisted = note(4, &format!("{ACTOR}/followers"));
-    unlisted["cc"] = json!([public]);
-    unlisted["object"]["cc"] = json!([public]);
+    // Public only for the activity
+    let mut uneven = note(4, &format!("{ACTOR}/followers"));
+    uneven["cc"] = json!([public]);
     let ap = "application/activity+json";
     put(
         "/users/bob",
@@ -2559,7 +3036,7 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
         ap,
         json!({
         "id":format!("{ACTOR}/outbox?page=true"),"type":"OrderedCollectionPage","partOf":format!("{ACTOR}/outbox"),
-        "orderedItems":[wrong,foreign,unlisted,note(5,"https://peer.test/followers"),note(6,public),note(1,public),note(1,public)]}),
+        "orderedItems":[wrong,foreign,uneven,note(5,"https://peer.test/followers"),note(6,public),note(1,public),note(1,public)]}),
     );
     sqlx::query("INSERT INTO fedis.deleted_notes(author,uri) VALUES($1,$2)")
         .bind(id)
@@ -2616,7 +3093,8 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
     }
     {
         let requests = log.requests.lock().unwrap();
-        assert_eq!(requests.len(), 7);
+        // Each part of a profile has a search of its own.
+        assert_eq!(requests.len(), 9);
         assert!(
             requests
                 .iter()
@@ -2694,6 +3172,7 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
         json!({"type":"Create","actor":owner,
         "id":format!("{original}/activity"),"to":[public],"object":{
         "id":original,"type":"Note","to":[public],"attributedTo":owner,"published":"2026-01-02T00:00:00Z",
+        "inReplyTo":"https://next.test/users/jo/statuses/98",
         "content":"<p>Independent source</p>","sensitive":false}}),
     );
     put(
