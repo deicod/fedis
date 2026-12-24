@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Attachment } from "../api/entities.ts";
   import Button from "../parts/Button.svelte";
+  import Loading from "../parts/Loading.svelte";
   import { notices } from "../shell/notices.svelte.ts";
   import { getApi, getPlace } from "../shell/places.svelte.ts";
   import { words } from "../words/post.ts";
@@ -23,13 +24,17 @@
   const preview = $derived(attachment.preview_url ?? attachment.url);
   /** Fedis does not know the type of remote files. Try them as images. */
   let pictured = $state(true);
+  /** The preview of a sound or a video says nothing about the file itself. */
+  let viewable = $state(true);
   let playable = $state(true);
-  let playing = $state(false);
+  /** Somebody asked for the file. Whatever shows it takes the focus. */
+  let asked = $state(false);
   let open = $state(false);
 
   const picture = $derived(type !== "audio" && pictured);
+  const image = $derived(picture && type !== "video" && viewable);
   const sound = $derived(
-    playable && (type === "audio" || (type === "unknown" && !pictured)),
+    playable && (type === "audio" || (type === "unknown" && !image)),
   );
   /** Known sizes keep the page still while the image loads. */
   const size = $derived.by(() => {
@@ -41,12 +46,11 @@
   });
   const { x, y } = $derived(meta.focus ?? { x: 0, y: 0 });
 
-  /** The player takes the place of the button that asked for it. */
-  function start(player: HTMLAudioElement) {
-    if (!playing) return;
-    player.focus();
-    // Whatever keeps it from starting also shows in the player.
-    player.play().catch(() => {});
+  function arrive(node: HTMLElement) {
+    if (!asked) return;
+    node.focus();
+    // Whatever keeps a sound from starting also shows in the player.
+    if (node instanceof HTMLAudioElement) node.play().catch(() => {});
   }
 
   const download = () =>
@@ -55,7 +59,7 @@
     );
 </script>
 
-{#snippet image()}
+{#snippet thumbnail()}
   <File url={preview} {restricted} onfail={() => (pictured = false)}>
     {#snippet children(src)}
       <img
@@ -71,13 +75,13 @@
 {/snippet}
 
 <div class="attachment">
-  {#if picture && type === "video"}
+  {#if picture && !image}
     <div
       class="picture"
       style:--shape={size?.shape}
       style:--width={size?.width}
     >
-      {@render image()}
+      {@render thumbnail()}
     </div>
   {:else if picture}
     <button
@@ -88,32 +92,38 @@
       aria-haspopup="dialog"
       onclick={() => (open = true)}
     >
-      {@render image()}
+      {@render thumbnail()}
       {#if type === "gifv"}<span>{words().animation}</span>{/if}
     </button>
   {:else if description}
     <p>{description}</p>
   {/if}
 
-  {#if sound && (playing || type === "unknown")}
-    <File url={attachment.url} {restricted} onfail={() => (playable = false)}>
+  {#if sound && (asked || type === "unknown")}
+    <File
+      url={attachment.url}
+      {restricted}
+      accept={type === "unknown" ? "audio/" : undefined}
+      onfail={() => (playable = false)}
+    >
+      {#snippet waiting()}<Loading />{/snippet}
       {#snippet children(src)}
         <audio
           {src}
           controls
           aria-label={words().sound}
           onerror={() => (playable = false)}
-          {@attach start}
+          {@attach arrive}
         ></audio>
       {/snippet}
     </File>
   {:else if sound}
-    <Button onclick={() => (playing = true)}>{words().playSound}</Button>
-  {:else if !picture || type === "video"}
+    <Button onclick={() => (asked = true)}>{words().playSound}</Button>
+  {:else if !image}
     <p class="hint">
       {type === "video" ? words().video : words().unplayable}
     </p>
-    <Button onclick={download}>{words().download}</Button>
+    <Button onclick={download} {@attach arrive}>{words().download}</Button>
   {/if}
 
   {#if own && !description && (type === "image" || type === "gifv")}
@@ -122,7 +132,15 @@
 </div>
 
 {#if open}
-  <Viewer {attachment} {restricted} onclose={() => (open = false)} />
+  <Viewer
+    {attachment}
+    {restricted}
+    onclose={() => (open = false)}
+    onfail={() => {
+      open = viewable = false;
+      asked = true;
+    }}
+  />
 {/if}
 
 <style>

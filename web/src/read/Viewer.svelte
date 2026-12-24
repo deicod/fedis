@@ -2,54 +2,41 @@
   import type { Attachment } from "../api/entities.ts";
   import Dialog from "../parts/Dialog.svelte";
   import Loading from "../parts/Loading.svelte";
-  import { preferences } from "../shell/preferences.svelte.ts";
-  import { explain } from "../words/failures.ts";
   import { words } from "../words/post.ts";
-  import { Failure } from "../api/failure.ts";
   import File from "./File.svelte";
 
   interface Props {
     attachment: Attachment;
     restricted: boolean;
     onclose: () => void;
+    /** The file is gone or no image. */
+    onfail: () => void;
   }
-  let { attachment, restricted, onclose }: Props = $props();
-  let progress = $state<"loading" | "ready" | "failed">("loading");
+  let { attachment, restricted, onclose, onfail }: Props = $props();
+  let ready = $state(false);
   /** Shown pixel by pixel instead of fitting the window */
   let actual = $state(false);
 </script>
 
 <Dialog title={words().image} large {onclose}>
   <div class={{ actual }}>
-    {#if progress === "failed"}
-      <p>
-        {explain(new Failure("missing"), preferences.language, {
-          about: "file",
-        })}
-      </p>
-    {:else}
-      {#if progress === "loading"}<Loading />{/if}
-      <File
-        url={attachment.url}
-        {restricted}
-        onfail={() => (progress = "failed")}
-      >
-        {#snippet children(src)}
-          <button
-            type="button"
-            aria-pressed={actual}
-            onclick={() => (actual = !actual)}
-          >
-            <img
-              {src}
-              alt={attachment.description || words().image}
-              onload={() => (progress = "ready")}
-              onerror={() => (progress = "failed")}
-            />
-          </button>
-        {/snippet}
-      </File>
-    {/if}
+    {#if !ready}<Loading />{/if}
+    <File url={attachment.url} {restricted} {onfail}>
+      {#snippet children(src)}
+        <button
+          type="button"
+          aria-pressed={actual}
+          onclick={() => (actual = !actual)}
+        >
+          <img
+            {src}
+            alt={attachment.description || words().image}
+            onload={() => (ready = true)}
+            onerror={onfail}
+          />
+        </button>
+      {/snippet}
+    </File>
   </div>
   {#if attachment.description}
     <p class="description">{attachment.description}</p>

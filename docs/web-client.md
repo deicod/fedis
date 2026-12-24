@@ -339,8 +339,10 @@ no attribute has that name any more.
 
 [`File.svelte`](../web/src/read/File.svelte) gives an element the address of a
 file and releases copies in memory. A sign-out rebuilds all pages and thus
-releases every copy. Fedis names no type for remote files. The client tries them
-as an image, then as sound and finally offers a download.
+releases every copy. Fedis names no type for remote files. The client shows their
+preview as an image. If that or the full-size view fails, it fetches the file and
+reads the type that Fedis has verified. Sound gets a player, anything else a
+download. Browsers disagree on whether such a file fails in an `audio` element.
 
 ## Attachments
 

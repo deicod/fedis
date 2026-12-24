@@ -24,26 +24,24 @@ export function disarm(html: string): string {
 }
 
 /** What each element becomes. Of all others only the contents remain. */
-const KEPT: Record<string, keyof HTMLElementTagNameMap> = {
-  p: "p",
-  div: "div",
-  br: "br",
-  ul: "ul",
-  ol: "ol",
-  li: "li",
-  blockquote: "blockquote",
-  pre: "pre",
-  code: "code",
-  em: "em",
-  i: "em",
-  strong: "strong",
-  b: "strong",
-  del: "del",
-  s: "del",
-  ...Object.fromEntries(
-    [1, 2, 3, 4, 5, 6].map((level) => [`h${level}`, "p" as const]),
-  ),
-};
+const KEPT = new Map<string, keyof HTMLElementTagNameMap>([
+  ["p", "p"],
+  ["div", "div"],
+  ["br", "br"],
+  ["ul", "ul"],
+  ["ol", "ol"],
+  ["li", "li"],
+  ["blockquote", "blockquote"],
+  ["pre", "pre"],
+  ["code", "code"],
+  ["em", "em"],
+  ["i", "em"],
+  ["strong", "strong"],
+  ["b", "strong"],
+  ["del", "del"],
+  ["s", "del"],
+  ...["h1", "h2", "h3", "h4", "h5", "h6"].map((name) => [name, "p"] as const),
+]);
 /** Their contents are no text of the post. */
 const DROPPED =
   "script, style, title, template, noscript, noembed, noframes, iframe, object, textarea, select";
@@ -94,7 +92,7 @@ export function rebuild(
         continue;
       }
       const container = node.matches(CONTAINERS);
-      const name = KEPT[node.localName];
+      const name = KEPT.get(node.localName);
       if (!name || (container && nested === NESTED)) {
         copy(node, to, depth + 1, nested);
         continue;

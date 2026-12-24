@@ -120,6 +120,10 @@ ANATOMY = """() => {
         length: text.textContent.length,
     };
 }"""
+# The container has no sound device. Firefox would call every sound broken.
+SILENCE = """HTMLMediaElement.prototype.play = async function () {
+    this.dataset.played = "";
+}"""
 # Whether an address of a file in memory still leads to an image.
 ALIVE = """src => new Promise(done => {
     const image = new Image();
@@ -621,7 +625,7 @@ HOSTILE = {
         <form action="https://elsewhere.test/"><input name="childNodes"><input name="localName"
         autofocus onfocus="window.ran = 'focus'"><button>Sign in</button></form>
         <details open ontoggle="window.ran = 'toggle'"><summary>More</summary>text</details>
-        <p>The end</p>""",
+        <constructor>built in</constructor><p>The end</p>""",
     "links": """<p><a href="javascript:window.ran='link'">script</a>
         <a href=" java&#10;script:window.ran='link'">broken script</a>
         <a href="data:text/html,<script>1</script>">data</a> <a href="/settings">relative</a>
@@ -710,9 +714,9 @@ def seed_strangers(world):
             SELECT {number},account_id,'https://peer.test/notes/{number}',
                 'https://peer.test/@a1ex/{number}',now(),now(),'public',$body${html}$body$
             FROM fedis.remote_actors WHERE handle='a1ex@peer.test';""")
-    files = [{"name": "A harbor"}, {"name": "Rain on a roof"}, {"name": "A model"}]
+    files = ["A bell", "Rain on a roof", "A model", "A film"]
     world.sql(f"""INSERT INTO fedis.remote_documents
-            VALUES ({world.strangers["files"]},1,'{json.dumps(files)}');""")
+            VALUES ({world.strangers["files"]},1,'{json.dumps([{"name": name} for name in files])}');""")
     for name in quotes:
         target = world.posts["alex", "private" if name == "unauthorized" else "public"]
         accepted = name in ("accepted", "unauthorized")
@@ -912,7 +916,7 @@ def resist(world, page):
         assert found["deepest"] <= 4, f"{name} nests {found['deepest']} blocks"
         inspect(page)
         if name == "scripts":
-            for text in ("Before", "after", "The end"):
+            for text in ("Before", "after", "built in", "The end"):
                 expect(article).to_contain_text(text)
             for text in ("window", "display", "hidden", "drawn", "Sign in"):
                 expect(article).not_to_contain_text(text)
@@ -1017,6 +1021,7 @@ def look(world, page):
     press(article, "Play sound")
     player = article.locator("audio")
     expect(player).to_be_focused()
+    expect(player).to_have_attribute("data-played", "")
     expect(player).to_have_attribute("src", re.compile("^blob:"))
     expect(player).to_have_js_property("duration", 1)
     inspect(page)
@@ -1033,9 +1038,13 @@ def look(world, page):
 
 def look_afar(world, page):
     """Fedis names no type for remote files. Try them until one way works."""
+    thumbnail = {"content_type": "image/png", "body": png(40, 30, (9, 99, 199))}
     answers = {
-        "1/1/preview": {"content_type": "image/png", "body": png(40, 30, (9, 99, 199))},
+        "1/1/preview": thumbnail,
+        "1/1/full": {"content_type": "audio/wav", "body": wav()},
         "2/1/full": {"content_type": "audio/wav", "body": wav()},
+        "4/1/preview": thumbnail,
+        "4/1/full": {"content_type": "video/x-yuv4mpeg", "body": clip()},
     }
 
     def answer(route):
@@ -1044,13 +1053,32 @@ def look_afar(world, page):
 
     page.route("**/media/r*/**", answer)
     article = show(page, world.strangers["files"])
-    loaded(article.get_by_role("button", name="A harbor").locator("img"))
+    loaded(article.get_by_role("button", name="A bell").locator("img"))
     expect(article).to_contain_text("Rain on a roof")
-    expect(article.locator("audio")).to_have_js_property("duration", 1)
+    players = article.locator("audio")
+    expect(players).to_have_js_property("duration", 1)
     expect(article).to_contain_text("A model")
     expect(article).to_contain_text("This browser can't show this file.")
     inspect(page)
-    press(article, "Download")
+    downloads = article.get_by_role("button", name="Download")
+    expect(downloads).to_have_count(1)
+    # A picture of a sound or a film leads to the file itself.
+    article.get_by_role("button", name="A bell").press("Enter")
+    expect(players).to_have_count(2)
+    expect(players.first).to_be_focused()
+    expect(players.first).to_have_attribute("data-played", "")
+    expect(players.last).not_to_have_attribute("data-played", "")
+    expect(players.first).to_have_js_property("duration", 1)
+    article.get_by_role("button", name="A film").press("Enter")
+    expect(downloads).to_have_count(2)
+    expect(downloads.last).to_be_focused()
+    expect(page.locator("dialog")).to_have_count(0)
+    for name in ("A bell", "A film"):
+        loaded(article.get_by_role("img", name=name))
+    inspect(page)
+    with page.expect_download():
+        downloads.last.press("Enter")
+    downloads.first.press("Enter")
     notice = page.get_by_role("status")
     expect(notice).to_contain_text("This file is gone or can't be loaded.")
     page.unroute("**/media/r*/**")
@@ -1557,6 +1585,7 @@ def rehearse(world, browser):
     context.close()
 
     reader = new_context(world, browser)
+    reader.add_init_script(SILENCE)
     follower = reader.new_page()
     follower.goto(FEDIS)
     sign_in(follower, sam)
