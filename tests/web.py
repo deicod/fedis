@@ -2512,7 +2512,7 @@ def as_new(page, changes):
     """Show what waits and compare the list with one that was just opened."""
     first = """() => [...document.querySelectorAll("#list [data-id]")].slice(0, 10)
         .map(row => [row.dataset.id, row.querySelector("article").innerText
-            .replace(/\\d+ (second|minute)s? ago/, "")])"""
+            .replace(/\\bnow\\b|\\d+ (second|minute)s? ago/, "")])"""
     other = page.context.new_page()
     visit_home(other)
     fresh = page.get_by_role("button", name="new post")
@@ -2608,7 +2608,8 @@ def follow_live(world, browser, context):
 
     old = [publish(f"Number {n}") for n in range(6)]
     private = publish("For followers", alex, "private")
-    expect(fresh).to_have_text("Show 7 new posts")
+    # The page stops counting after three requests, however few posts they bring.
+    expect(fresh).to_have_text(re.compile(r"Show 7\+? new posts"))
     as_new(page, "seven posts")
 
     # Nobody can tell the page what happens during a restart.
@@ -2626,6 +2627,10 @@ def follow_live(world, browser, context):
     expect(in_list(page, old[3])).to_have_count(0, timeout=20_000)
     as_new(page, "the end of a bearer")
     assert len(sockets) > count, "the connection outlived its bearer"
+
+    # The new connection has never carried this post.
+    team("DELETE", f"/statuses/{old[2]}")
+    expect(in_list(page, old[2])).to_have_count(0)
 
     outpace(world, context, team)
 

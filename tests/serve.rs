@@ -4930,8 +4930,6 @@ async fn live_routing() {
             recipient_id: None,
             event: event.into(),
             version: if event == "delete" { 2 } else { 1 },
-            previous_audience: None,
-            previous_recipients: None,
         }])
     };
     let first = publish("first", "private");
@@ -5005,6 +5003,14 @@ async fn live_routing() {
         (deleted.event, deleted.payload),
         ("delete", first.to_string())
     );
+    // Alice may read the post again. Her connection has never carried it.
+    let mut removed = std::collections::HashSet::new();
+    for _ in 0..2 {
+        let item = timeout(LIMIT, blocked.recv()).await.unwrap().unwrap();
+        assert_eq!((item.event, item.payload), ("delete", first.to_string()));
+        removed.insert(item.channel);
+    }
+    assert_eq!(removed, std::collections::HashSet::from([Home, List(list)]));
     let next = publish("next", "public");
     router.route(change(next, "create")).await;
     let mut channels = std::collections::HashSet::new();
@@ -5056,11 +5062,10 @@ async fn live_routing() {
     );
 }
 
-#[tokio::test]
-#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
-async fn websocket_and_sse_subscriptions() {
+mod event_stream {
+    use super::*;
     use std::io::{BufRead, BufReader};
-    fn line(stream: &mut BufReader<TcpStream>) -> String {
+    pub(super) fn line(stream: &mut BufReader<TcpStream>) -> String {
         let mut line = String::new();
         assert_ne!(stream.read_line(&mut line).unwrap(), 0);
         line.strip_suffix('\n')
@@ -5068,11 +5073,11 @@ async fn websocket_and_sse_subscriptions() {
             .trim_end_matches('\r')
             .to_owned()
     }
-    fn open(path: &str) -> BufReader<TcpStream> {
+    pub(super) fn open(path: &str, key: u8) -> BufReader<TcpStream> {
         // HTTP/1.0 uses EOF framing. Split even short SSE fields across reads.
         let mut socket = TcpStream::connect(HTTP).unwrap();
         socket.set_read_timeout(Some(LIMIT)).unwrap();
-        write!(socket,"GET /api/v1/streaming/{path} HTTP/1.0\r\nHost: one.test\r\nAuthorization: Bearer {:064x}\r\n\r\n",3).unwrap();
+        write!(socket,"GET /api/v1/streaming/{path} HTTP/1.0\r\nHost: one.test\r\nAuthorization: Bearer {key:064x}\r\n\r\n").unwrap();
         let mut stream = BufReader::with_capacity(3, socket);
         assert!(line(&mut stream).contains(" 200 "));
         let mut content = false;
@@ -5086,15 +5091,22 @@ async fn websocket_and_sse_subscriptions() {
         assert!(content);
         stream
     }
-    fn event(stream: &mut BufReader<TcpStream>, expected: &str, data: &str) {
+    pub(super) fn event(stream: &mut BufReader<TcpStream>, expected: &str, data: &str) {
         assert_eq!(line(stream), format!("event: {expected}"));
         assert_eq!(line(stream), format!("data: {data}"));
         assert_eq!(line(stream), "");
     }
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn websocket_and_sse_subscriptions() {
+    use event_stream::{event, line, open};
     use futures_util::{SinkExt, StreamExt};
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use status_http::{mutate, read, send};
+    use std::io::BufRead;
     use tokio_tungstenite::{
         connect_async,
         tungstenite::{Error, Message, client::IntoClientRequest},
@@ -5133,14 +5145,21 @@ async fn websocket_and_sse_subscriptions() {
         &format!("/api/v1/streaming/list?list={list}&access_token={:064x}", 4),
         403,
     );
-    let mut home = open("user");
+    let opened = std::time::Instant::now();
+    let (mut quiet, _) = connect_async(format!(
+        "ws://{HTTP}/api/v1/streaming?access_token={:064x}",
+        3
+    ))
+    .await
+    .unwrap();
+    let mut home = open("user", 3);
     home.get_ref()
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
     assert_eq!(line(&mut home), ": heartbeat");
     assert_eq!(line(&mut home), "");
     home.get_ref().set_read_timeout(Some(LIMIT)).unwrap();
-    let mut listed = open(&format!("list?list={list}"));
+    let mut listed = open(&format!("list?list={list}"), 3);
     let url = format!("ws://{HTTP}/api/v1/streaming");
     for (query, code) in [
         (format!("stream=user&access_token={:064x}", 1), 401),
@@ -5244,6 +5263,10 @@ async fn websocket_and_sse_subscriptions() {
         frame(&mut socket).await,
         json!({"stream":["list",list],"event":"delete","payload":id})
     );
+    // Without a subscription only pings reach this socket.
+    let ping = tokio::time::timeout(Duration::from_secs(35), quiet.next()).await;
+    assert!(matches!(ping, Ok(Some(Ok(Message::Ping(_))))), "{ping:?}");
+    assert!(opened.elapsed() >= Duration::from_secs(29));
     sqlx::query("DELETE FROM fedis.user_tokens WHERE token_digest=$1")
         .bind(Sha256::digest(protocol).as_slice())
         .execute(&mut admin)
@@ -5252,11 +5275,14 @@ async fn websocket_and_sse_subscriptions() {
     disconnected(&mut socket).await;
     assert!(listed.fill_buf().unwrap().is_empty());
     grant(&mut admin, alice, 3, "read").await;
-    let mut idle = open("user");
+    let mut idle = open("user", 3);
     let start = server.terminate();
     assert!(idle.fill_buf().unwrap().is_empty());
     server.assert_drained(start, &mut admin).await;
 }
+
+#[path = "serve/deletions.rs"]
+mod deletions;
 
 #[cfg(all(target_os = "linux", not(debug_assertions)))]
 #[path = "serve/feed_load.rs"]
@@ -5893,8 +5919,6 @@ async fn boost_delivery() {
             recipient_id: None,
             version,
             event: event.into(),
-            previous_audience: None,
-            previous_recipients: None,
         }])
     };
     router.route(change(post, 1, "create")).await;
@@ -8623,8 +8647,6 @@ async fn live_notifications() -> Result<(), sqlx::Error> {
             recipient_id: Some(alice),
             version: 1,
             event: "notification".into(),
-            previous_audience: None,
-            previous_recipients: None,
         }]))
         .await;
     sqlx::query("DELETE FROM fedis.user_tokens WHERE token_digest=$1")

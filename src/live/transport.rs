@@ -1,4 +1,4 @@
-use super::{Channel, Connection, Delivery, POLL, Reader, Router, Writer};
+use super::{Channel, Connection, Delivery, POLL, Reader, Router, Writer, routing::WAIT};
 use crate::Instance;
 use axum::{
     extract::{
@@ -11,15 +11,23 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
     },
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, Weak};
-use tokio::{
-    sync::{OnceCell, mpsc, oneshot},
-    task::JoinSet,
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicBool, Ordering},
 };
+use tokio::{
+    sync::{Mutex, OnceCell, mpsc, oneshot},
+    task::JoinSet,
+    time::{Duration, Instant, MissedTickBehavior, interval_at, timeout},
+};
+
+/// As often as Mastodon's `streaming/index.js`. Proxies commonly end a
+/// connection that has been quiet for a minute.
+const PING: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Default)]
 pub(crate) struct Service(Arc<OnceCell<Running>>);
@@ -233,8 +241,30 @@ struct Command {
     list: Option<String>,
 }
 
+/// Ping until the client has left the previous ping unanswered or takes no more.
+async fn keep_alive(output: &Mutex<impl Sink<Message> + Unpin>, alive: &AtomicBool) {
+    let mut beat = interval_at(Instant::now() + PING, PING);
+    beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        beat.tick().await;
+        if !alive.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let ping = async {
+            let mut output = output.lock().await;
+            output.send(Message::Ping(Default::default())).await
+        };
+        if !matches!(timeout(WAIT, ping).await, Ok(Ok(()))) {
+            return;
+        }
+    }
+}
+
 async fn session(socket: WebSocket, router: Weak<Router>, id: Connection, writer: Writer) {
-    let (mut output, mut input) = socket.split();
+    let (output, mut input) = socket.split();
+    let output = Arc::new(Mutex::new(output));
+    let alive = AtomicBool::new(true);
+    let sink = output.clone();
     let send = writer.run(async move |d: Delivery| {
         let stream = match d.channel {
             Channel::Notifications => json!(["user:notification"]),
@@ -245,13 +275,12 @@ async fn session(socket: WebSocket, router: Weak<Router>, id: Connection, writer
         if frame.len() > 256 * 1024 {
             return Err(());
         }
-        output
-            .send(Message::Text(frame.into()))
-            .await
-            .map_err(|_| ())
+        let mut sink = sink.lock().await;
+        sink.send(Message::Text(frame.into())).await.map_err(|_| ())
     });
-    let receive = async move {
+    let receive = async {
         while let Some(Ok(message)) = input.next().await {
+            alive.store(true, Ordering::Relaxed);
             let text = match message {
                 Message::Text(text) => text,
                 Message::Ping(_) | Message::Pong(_) => continue,
@@ -277,7 +306,7 @@ async fn session(socket: WebSocket, router: Weak<Router>, id: Connection, writer
             }
         }
     };
-    tokio::select! { _ = send => (), _ = receive => () }
+    tokio::select! { _ = send => (), _ = receive => (), _ = keep_alive(&output, &alive) => () }
 }
 
 #[tokio::test]
@@ -297,4 +326,30 @@ async fn stalled_body_discards_canceled_delivery() {
     }
     drop(tx);
     assert!(stream.next().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_sockets_are_pinged() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sink = futures_util::sink::unfold(tx, async |tx, ping| tx.send(ping).map(|()| tx));
+    let (output, alive) = (Mutex::new(Box::pin(sink)), AtomicBool::new(true));
+    let start = Instant::now();
+    let answer = async {
+        for beat in 1..=3 {
+            assert_eq!(rx.recv().await, Some(Message::Ping(Default::default())));
+            assert_eq!(start.elapsed(), PING * beat);
+            alive.store(beat < 3, Ordering::Relaxed);
+        }
+        std::future::pending::<()>().await
+    };
+    tokio::select! { _ = keep_alive(&output, &alive) => (), _ = answer => () }
+    // The third ping went unanswered.
+    assert_eq!(start.elapsed(), PING * 4);
+
+    // Somebody else holds the socket, because the client reads nothing.
+    let _writing = output.lock().await;
+    alive.store(true, Ordering::Relaxed);
+    let start = Instant::now();
+    keep_alive(&output, &alive).await;
+    assert_eq!(start.elapsed(), PING + WAIT);
 }

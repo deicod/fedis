@@ -1046,8 +1046,6 @@ async fn live_readers() -> Result<(), sqlx::Error> {
             recipient_id: None,
             version: 1,
             event: "create".into(),
-            previous_audience: None,
-            previous_recipients: None,
         }])
     };
     assert!(publish(1).await?);

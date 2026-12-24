@@ -432,10 +432,10 @@ the connection before it accepts it. Lists follow in
   covers everything that arrives within a short time. It waits 0.25 to 1.25 seconds
   at random, so the followers of a popular person do not all ask at once.
 - **Every minute** each page reads what it has on screen again, with or without a
-  connection. Fedis announces the deletion of a post only to a connection that
-  has carried this post before. It never announces that access has ended or that
-  the author of a post in a conversation or profile, whom the reader does not
-  follow, has edited it.
+  connection. Fedis [announces](streaming.md#deletions-in-m11-14a) edits and
+  deletions of posts that belong in home, and deletions also to the people a
+  post was addressed to. It never announces that access has ended, or what
+  happens to other posts in a conversation or profile.
 - **After a gap** Fedis [replays nothing](streaming.md#recovering-from-a-gap). A list
   then keeps only the pages on screen and reads them again. The others return
   through the links of their neighbors. Conversations, profiles and the unread

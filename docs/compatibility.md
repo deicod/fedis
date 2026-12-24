@@ -714,7 +714,7 @@ cover the fixture only. Neither server matched the singular Haus.
 | --- | --- | --- |
 | 1 | [User authorization](authentication.md#mastodon-5-client-contract) | [C09](#c09-browser-authorization) exercised the browser flow. Check released mobile clients next. |
 | 2 | [Federation](federation.md#receiving-an-activity) | Run the two-server scenario below in both directions. |
-| 3 | [Timelines](timelines.md#other-timelines-and-mastodon-compatibility) and [streaming](streaming.md#mastodon-5-client-contract) | Check page boundaries, filters and reconnects. Compare WebSocket and SSE events for creates, edits and deletes. Repeat after access changes. |
+| 3 | [Timelines](timelines.md#other-timelines-and-mastodon-compatibility) and [streaming](streaming.md#mastodon-5-client-contract) | Check page boundaries, filters and reconnects. Compare WebSocket and SSE events for creates and edits. [Deletions](streaming.md#deletions-in-m11-14a) are compared. Repeat after access changes. |
 | 4 | [Posts](posts.md#replies-quotes-and-boosts) and [media](media.md#mastodon-client-contract) | Check replies, boosts, quotes, polls, ordered attachments, edits and the visibility of embedded content. |
 | 5 | [Search](search.md#mastodon-client-contract) and [notifications](notifications.md#reading-and-grouping) | Compare result visibility, grouping, filters, read markers and counts before and after blocks. |
 | 6 | [Moderation](moderation.md#from-report-to-decision) | Verify reports, staff scopes, suspensions, appeals and the contents of forwarded reports per destination. |
