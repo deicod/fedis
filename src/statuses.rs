@@ -1038,10 +1038,11 @@ impl StatusFilter {
     ) -> Result<Vec<(crate::pagination::Cursor, Option<Value>)>, sqlx::Error> {
         let mut items = render_batch(rows, authenticated)?;
         for (_, item) in &mut items {
-            if item.as_ref().is_some_and(|v| {
-                (self.replies && !v["in_reply_to_id"].is_null())
-                    || (self.media && v["media_attachments"].as_array().is_none_or(Vec::is_empty))
-            }) {
+            if self.media
+                && item
+                    .as_ref()
+                    .is_some_and(|v| v["media_attachments"].as_array().is_none_or(Vec::is_empty))
+            {
                 *item = None;
             }
             if self.quotes
@@ -1131,17 +1132,23 @@ async fn feed(
                 if target.is_some() && filter.pinned {
                     return Ok::<_, sqlx::Error>(vec![]);
                 }
-                let rows = sqlx::query("SELECT * FROM fedis.feed_page($1,$2,$3,$4,$5,$6,$7,$8)")
-                    .bind(digest.as_ref().map(|d| d.as_slice()))
-                    .bind(scan.above.map_or(0, Cursor::get))
-                    .bind(scan.below.map(Cursor::get))
-                    .bind(scan.ascending)
-                    .bind(scan.limit as i32)
-                    .bind(target)
-                    .bind(kind.as_deref())
-                    .bind(tag.as_deref())
-                    .fetch_all(&mut *conn)
-                    .await?;
+                let rows = sqlx::query(
+                    "SELECT * FROM fedis.feed_page($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+                )
+                .bind(digest.as_ref().map(|d| d.as_slice()))
+                .bind(scan.above.map_or(0, Cursor::get))
+                .bind(scan.below.map(Cursor::get))
+                .bind(scan.ascending)
+                .bind(scan.limit as i32)
+                .bind(target)
+                .bind(kind.as_deref())
+                .bind(tag.as_deref())
+                .bind(filter.replies)
+                .bind(filter.media)
+                .bind(filter.exclude)
+                .bind(filter.quotes)
+                .fetch_all(&mut *conn)
+                .await?;
                 filter.batch(&rows, digest.is_some())
             })
             .await

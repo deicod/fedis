@@ -363,7 +363,9 @@ needs status read and write scopes, and the parent must be readable at
 publication. The reply has its own audience. Migration 0057 stores the
 parent URI, including unresolved HTTPS `inReplyTo` values from new remote
 Creates. No fetch is triggered. Local Notes send the link only for public
-or unlisted parents. Edits preserve the relationship.
+or unlisted parents. Edits preserve the relationship. Deletion clears the
+link. The tombstone keeps whether the post answered somebody else, which
+[profiles](timelines.md#public-and-profile-reads) need for the rest of a thread.
 
 Status reads expose `in_reply_to_id` and `in_reply_to_account_id` only for
 readable parents. `GET /api/v1/statuses/{id}/context` requires access to the

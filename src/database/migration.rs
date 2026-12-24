@@ -1001,6 +1001,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0135_profile_answers.sql")),
             false,
         ),
+        Migration::new(
+            136,
+            "profile parts".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0136_profile_parts.sql")),
+            false,
+        ),
     ]
 }
 
@@ -1210,6 +1217,74 @@ mod tests {
         ] {
             assert!(sqlx::query(refused).execute(&mut conn).await.is_err());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local Docker with postgres:19"]
+    async fn upgrade_profile_parts() -> Result<(), sqlx::Error> {
+        let cluster = Cluster::start(19);
+        let mut admin = setup(&cluster).await;
+        sqlx::query("CREATE ROLE fedis_runtime LOGIN")
+            .execute(&mut admin)
+            .await?;
+        let mut conn = connect(&cluster.primary().username("fedis_migrator"))
+            .await
+            .unwrap();
+        let prior = super::migrations()
+            .into_iter()
+            .take(135)
+            .collect::<Vec<_>>();
+        let mut runner = sqlx::migrate::Migrator::with_migrations(prior);
+        runner.dangerous_set_table_name("fedis._sqlx_migrations");
+        runner.run(&mut conn).await.unwrap();
+        // Post n of account a is https://one.test/n. The parent comes last.
+        sqlx::raw_sql(
+            "INSERT INTO fedis.instance(domain) VALUES ('one.test');
+             INSERT INTO fedis.account_ids VALUES (65536,'https://one.test/a'),(65537,'https://peer.test/b');
+             INSERT INTO fedis.accounts VALUES (65536,'local','a'),(65537,'remote','b');
+             INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,source_text,
+                 content_html,audience,boost_of_id,reply_to_uri)
+             SELECT 70000+n,a,'https://one.test/'||n,'url',now(),now(),
+                 CASE WHEN a=65536 AND boost IS NULL THEN 'x' END,CASE WHEN boost IS NULL THEN 'x' ELSE '' END,
+                 'public',70000+boost,'https://one.test/'||parent
+             FROM (VALUES (1,65536,NULL,NULL),(2,65536,NULL,1),(3,65536,NULL,2),(4,65537,NULL,1),
+                 (5,65536,NULL,4),(6,65536,NULL,5),(7,65536,NULL,99),(8,65536,4,NULL),(9,65536,NULL,8),
+                 (10,65536,NULL,NULL),(11,65536,NULL,10),(12,65537,NULL,NULL),(13,65537,NULL,12),
+                 (14,65536,NULL,14)) v(n,a,boost,parent) ORDER BY n;
+             UPDATE fedis.posts SET deleted_at=now(),version=2,url=NULL,published_at=NULL,received_at=NULL,
+                 source_text=NULL,content_html=NULL,spoiler_text=NULL,sensitive=NULL,audience=NULL WHERE id=70010;
+             UPDATE fedis.posts SET version=2 WHERE id IN (70003,70013);
+             INSERT INTO fedis.remote_documents VALUES
+                 (70004,1,'[]'),(70012,1,'[{\"url\":\"https://peer.test/i\"}]'),(70013,1,'[{\"url\":\"https://peer.test/i\"}]');
+             INSERT INTO fedis.users(email) VALUES ('a@one.test');
+             INSERT INTO fedis.account_memberships(account_id,user_id,role) VALUES (65536,1,'owner');
+             INSERT INTO fedis.media(account_id,uploader,kind,state) VALUES (65536,1,'image','ready');
+             INSERT INTO fedis.post_media(post_id,revision,position,media_id,file_version) VALUES (70002,1,1,1,1),(70003,1,1,1,1);
+             CREATE TEMP TABLE old_search AS SELECT * FROM fedis.post_search;
+             CREATE TEMP TABLE old_jobs AS SELECT * FROM fedis.jobs;",
+        )
+        .execute(&mut conn)
+        .await?;
+        migrate(&mut conn, "one.test").await.unwrap();
+        for (check, expected) in [
+            ("answers_others IS NOT TRUE", vec![1, 2, 3, 8, 12, 13]),
+            ("has_media", vec![2, 12]),
+        ] {
+            let found: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT id-70000 FROM fedis.posts WHERE deleted_at IS NULL AND {check} ORDER BY id"
+            )))
+            .fetch_all(&mut conn)
+            .await?;
+            assert_eq!(found, expected, "{check}");
+        }
+        let changed: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM (TABLE old_search EXCEPT TABLE fedis.post_search) x)
+                  + (SELECT count(*) FROM (TABLE fedis.jobs EXCEPT TABLE old_jobs) x)",
+        )
+        .fetch_one(&mut conn)
+        .await?;
+        assert_eq!(changed, 0);
         Ok(())
     }
 
@@ -1552,7 +1627,8 @@ mod tests {
                 (132, true),
                 (133, true),
                 (134, true),
-                (135, true)
+                (135, true),
+                (136, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
