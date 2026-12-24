@@ -9,7 +9,12 @@
   import Loading from "../parts/Loading.svelte";
   import { recall, remember, type Seen } from "../shell/memory.ts";
   import { focusMoved, onScreen, scroller } from "../shell/moving.ts";
-  import { getApi, getLive, getPlace } from "../shell/places.svelte.ts";
+  import {
+    getApi,
+    getLive,
+    getPlace,
+    getSignIn,
+  } from "../shell/places.svelte.ts";
   import { preferences } from "../shell/preferences.svelte.ts";
   import Title from "../shell/Title.svelte";
   import { explain } from "../words/failures.ts";
@@ -25,6 +30,7 @@
   const api = getApi();
   const { store } = api;
   const place = getPlace();
+  const signIn = getSignIn();
   const { signal } = place;
   const id = place.params["id"]!;
 
@@ -308,6 +314,8 @@
   >
     {#if !isFailure(failure, "missing")}
       <Button main={!chosen} onclick={retry}>{shell().retry}</Button>
+    {:else if signIn}
+      <Button main onclick={signIn}>{shell().signIn}</Button>
     {/if}
   </Empty>
 {/snippet}

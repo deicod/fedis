@@ -22,6 +22,7 @@ const home: Area = () => import("../read/Home.svelte");
 const profile: Area = () => import("../read/Profile.svelte");
 const conversation: Area = () => import("../read/Conversation.svelte");
 const choice: Area = () => import("../account/Choice.svelte");
+const signIn: Area = () => import("../account/SignIn.svelte");
 
 /** Every address in PAGES of src/web.rs, in the same notation */
 export const routes: Record<string, Route> = {
@@ -118,6 +119,11 @@ export class Place {
     return this.#leave.signal;
   }
 
+  /** Whether visitors sign in on this page itself */
+  get door(): boolean {
+    return this.#route.area === frontDoor;
+  }
+
   /** Whether both show parts of one page, such as the media of a profile */
   shares(other: Place): boolean {
     return (
@@ -158,10 +164,16 @@ export function open(address: string, reader: Reader): Place | undefined {
   return undefined;
 }
 
+/** The sign-in alone. It opens above a page, whose address stays. */
+export const openSignIn = () => new Place("", { area: signIn });
+
 /** The one way to the API for everything in the shell */
 export const [getApi, setApi] = createContext<Connection>();
 /** Undefined until somebody acts for a profile */
 export const [getLive, setLive] = createContext<Live | undefined>();
+
+/** Opens the sign-in above the page. Undefined for everybody but visitors. */
+export const [getSignIn, setSignIn] = createContext<(() => void) | undefined>();
 
 /** The place a component belongs to */
 export const [getPlace, setPlace] = createContext<Place>();

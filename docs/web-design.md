@@ -80,7 +80,8 @@ profiles then notice the wrong sender before they publish.
 
 Lists have no entry in the bottom bar. There they are in the menu behind
 "You", next to the profile, the settings and the keyboard shortcuts.
-Visitors see only "Home" and "You".
+Visitors see only "Home", "Sign in" and "You". "Sign in" is absent where the page
+itself is the sign-in.
 
 The last entry names the acting profile on every page. The bar shortens a
 long handle, the menu behind it shows all of it. People with several profiles
@@ -225,6 +226,9 @@ first only before a deletion or a staff decision and name the effect.
 
 A refused value keeps its place. Its field names the problem and takes the
 focus. Everything else that goes wrong stands above the button.
+
+A visitor finds a button to sign in below the text for a missing or hidden post or
+profile. It is there in both cases, so it reveals nothing.
 
 Never show a status code, an internal name or an apology. Mention the text
 only while the page holds some. [`explain`](../web/src/words/failures.ts) turns

@@ -182,6 +182,10 @@ the code of its page. A test compares the list with
   of a member's page and then find that page there. Mark such a page with
   `members`. `/` is the front door for them and home for members. Somebody
   who has to choose a profile does so at any address.
+- Every other page offers visitors the [sign-in](#signing-in) in a dialog above
+  it. The address stays and the history gets no entry. Nothing has to remember where
+  somebody came from, and no link can lead them elsewhere. A step back closes the
+  dialog together with its page, a reload closes it alone.
 - A sign-in, a sign-out and another profile rebuild all pages, like a reload.
   Nothing on screen outlives the profile it was loaded for.
 - Conversations and profiles are details. A detail keeps the list it was
@@ -265,7 +269,8 @@ lists answers and limits. `elevate` follows in [M14-01](tasks/m14.md#m14-01).
   Start a session once somebody chooses to sign in.
 
 [`SignIn`](../web/src/account/SignIn.svelte) leads through the steps and
-[`acting.ts`](../web/src/shell/acting.ts) remembers the profile. Browsers that
+[`acting.ts`](../web/src/shell/acting.ts) remembers the profile. A page opens the
+dialog with `getSignIn()`, which is undefined for everybody but visitors. Browsers that
 cannot read the server's passkey options in JSON start with the password.
 
 Persistent browser storage would hand a token to [any injected
@@ -508,13 +513,14 @@ three engines.
 
 ## Budgets
 
-[M11-15](tasks/m11.md#m11-15) measured reading on 2026-12-24. The limits stay,
+[M11-15](tasks/m11.md#m11-15) measured reading on 2026-12-24. The sizes include the
+sign-in on every page from [M11-15a](tasks/m11.md#m11-15a). The limits stay,
 because writing still has to fit in. [M12-18](tasks/m12.md#m12-18) measures again.
 
 | Measure | Limit | Reading |
 | --- | --- | --- |
-| Script and styles before the first post of a signed-in member | 80 KiB with Brotli | 49.8 KiB |
-| Each further area, loaded on demand | 60 KiB with Brotli | 4.7 KiB at most |
+| Script and styles before the first post of a signed-in member | 80 KiB with Brotli | 50.0 KiB |
+| Each further area, loaded on demand | 60 KiB with Brotli | 5.0 KiB at most |
 | Cold start to the first post in Chromium with fourfold CPU slowdown, 1.6 Mbit/s and 150 ms round trips | 2.5 s | 1.3 to 1.6 s |
 | API round trips in sequence before the first post | 2 | 2 |
 | [Response](https://web.dev/articles/inp) to a tap or key, in Chromium with fourfold CPU slowdown | 200 ms | 112 ms at most |

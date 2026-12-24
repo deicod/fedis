@@ -13,6 +13,7 @@ export const shell = catalog({
     profile: "Profile",
     actFor: "Act for",
     acting: (handle: string) => `You now act for @${handle}.`,
+    signIn: "Sign in",
     signOut: "Sign out",
     signedOut: "You signed out of this browser.",
     offline:
@@ -57,6 +58,7 @@ export const shell = catalog({
     profile: "Profil",
     actFor: "Handeln für",
     acting: (handle: string) => `Du handelst jetzt für @${handle}.`,
+    signIn: "Anmelden",
     signOut: "Abmelden",
     signedOut: "Du hast dich in diesem Browser abgemeldet.",
     offline:

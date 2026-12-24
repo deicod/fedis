@@ -1,9 +1,10 @@
 import { readFileSync } from "node:fs";
 import { beforeEach, expect, test, vi } from "vitest";
-import { open, type Reader, routes } from "./places.svelte.ts";
+import { open, openSignIn, type Reader, routes } from "./places.svelte.ts";
 
 vi.mock("../read/FrontDoor.svelte", () => ({ default: "door" }));
 vi.mock("../account/Choice.svelte", () => ({ default: "choice" }));
+vi.mock("../account/SignIn.svelte", () => ({ default: "sign-in" }));
 vi.mock("../read/Home.svelte", () => ({ default: "home" }));
 vi.mock("../read/Profile.svelte", () => ({ default: "profile" }));
 vi.mock("./Unfinished.svelte", () => ({ default: "-" }));
@@ -73,6 +74,21 @@ test("who asks decides what an address shows", async () => {
   }
   expect(await shown("/", "member")).toEqual(["/home", false, "home"]);
   expect(open("/signup", "undecided")).toBeUndefined();
+});
+
+test("a page without the sign-in offers it above itself", async () => {
+  const has = (address: string, reader: Reader) => open(address, reader)!.door;
+  for (const address of ["/", "/home", "/lists/1"]) {
+    expect(has(address, "visitor")).toBe(true);
+    expect(has(address, "member")).toBe(false);
+    expect(has(address, "undecided")).toBe(false);
+  }
+  for (const address of ["/@alex", "/@alex/42", "/about", "/settings/a"]) {
+    expect(has(address, "visitor")).toBe(false);
+  }
+  const above = openSignIn();
+  await above.loaded;
+  expect([above.area, above.door]).toEqual(["sign-in", false]);
 });
 
 test("only the parts of one profile share a page", () => {
