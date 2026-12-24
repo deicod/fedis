@@ -2,6 +2,9 @@
 export const navigation = (globalThis as { navigation?: Navigation })
   .navigation;
 
+/** The posts on screen and how far each was from the upper edge */
+export type Seen = [id: string, offset: number][];
+
 /** Where a list of posts was left. It holds no more than IDs and addresses. */
 export interface Position {
   /** The profile that was reading. Nobody else continues there. */
@@ -10,8 +13,7 @@ export interface Position {
   from: string | undefined;
   /** The newest post on offer and the address of whatever follows it */
   head: { id: string; newer: string };
-  /** The posts on screen and how far each was from the upper edge */
-  seen: [id: string, offset: number][];
+  seen: Seen;
 }
 
 /** What a history entry knows about its page */
@@ -19,6 +21,8 @@ export interface Memory {
   /** The list a detail was chosen from */
   list?: string | undefined;
   position?: Position | undefined;
+  /** Where a conversation was left */
+  seen?: Seen | undefined;
 }
 
 /**

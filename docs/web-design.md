@@ -116,6 +116,20 @@ and handle, time and audience, then text, media, quote and actions.
 - Tell authors when their own image lacks a description. Do not
   comment on the images of others.
 
+## A conversation
+
+The posts before the chosen one stand above it in one line, the replies below.
+The chosen post alone shows its exact time, its counts and when it was edited.
+Leave out a count of zero. A thicker rule ends the post.
+
+- Each reply stands further to the side than the post it answers, up to three
+  levels. Below that, a line above the reply names whom it answers.
+- Name what the page leaves out. "Show earlier posts" stands above the first
+  post and "More replies to @eve" below a branch that continues. If the chosen
+  post itself has more replies, say so and link to it on its own server.
+- Earlier versions open in a window of their own, the last one first. Whoever
+  reads the post may read them.
+
 ## Color and type
 
 | Token | Light | Dark | Use |
