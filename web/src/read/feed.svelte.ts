@@ -13,6 +13,9 @@ const ATTEMPTS = 4;
 /** Loads the newest page of a list */
 export type First = (api: Connection, options: Options) => Promise<Page>;
 
+/** Look this many pages down for a post without the address of its page. */
+const SEARCHED = 10;
+
 /** One end of the list and the request for whatever follows there */
 export class End {
   loading = $state(false);
@@ -40,6 +43,8 @@ export class Feed {
   readonly #first: First;
   /** The first page to show, unless it is the newest */
   #from: string | undefined;
+  /** Posts to look for if there is no such address */
+  #sought: string[];
   readonly #signal: AbortSignal;
 
   /** All posts in the list that still exist */
@@ -62,6 +67,7 @@ export class Feed {
     this.#signal = signal;
     this.#head = position?.head;
     this.#from = position?.from;
+    this.#sought = position?.seen.map(([id]) => id) ?? [];
   }
 
   /** Whether the list begins with the newest post on offer */
@@ -74,13 +80,10 @@ export class Feed {
   older = (): Promise<void> =>
     this.#extend(this.below, async () => {
       const last = this.pages.at(-1);
-      let next = this.#cut(await this.#prepared(last?.older ?? this.#from));
-      // The remembered page can be gone with all of its posts.
-      if (!last && !next.older && this.#from) {
-        this.#from = this.#head = undefined;
-        next = await this.#prepared();
-      }
+      const kept = last ? undefined : await this.#remembered();
+      const next = kept ?? (await this.#prepared(last?.older));
       if (last !== this.pages.at(-1)) return;
+      if (!last && !kept) this.#from = this.#head = undefined;
       if (!next.older) {
         this.below.reached = true;
         return;
@@ -143,7 +146,7 @@ export class Feed {
   find(id: string): Pick<Position, "from" | "head"> | undefined {
     const at = this.pages.findIndex(({ ids }) => ids.includes(id));
     if (at < 0 || !this.#head) return undefined;
-    // The newest page has no address of its own, only its neighbors know one.
+    // The newest page has no address of its own. Its neighbor knows one.
     const from =
       this.pages[at - 1]?.older ?? this.pages[at + 1]?.newer ?? this.#from;
     return { from, head: this.#head };
@@ -159,6 +162,24 @@ export class Feed {
     } finally {
       end.loading = false;
     }
+  }
+
+  /** The page that was left, unless it is gone with all of its posts */
+  async #remembered(): Promise<Page | undefined> {
+    if (this.#from) {
+      const page = await this.#prepared(this.#from);
+      if (page.older) return this.#cut(page);
+    } else if (this.#sought.length) {
+      let page = await this.#prepared();
+      for (let n = 1; page.older; n++) {
+        if (page.ids.some((id) => this.#sought.includes(id))) {
+          return this.#cut(page);
+        }
+        if (n === SEARCHED) break;
+        page = await this.#prepared(page.older);
+      }
+    }
+    return undefined;
   }
 
   /** Without an address the newest page */

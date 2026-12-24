@@ -102,11 +102,14 @@
     height = frame.offsetHeight;
   }
 
-  /** Stay two screens ahead in both directions. */
+  /**
+   * Stay two screens ahead in both directions. The second page also knows how
+   * to find the first one again after newer posts have arrived.
+   */
   function fill() {
     if (!frame.checkVisibility()) return;
     const { top, bottom } = list.getBoundingClientRect();
-    if (bottom < 3 * innerHeight) void feed.older();
+    if (bottom < 3 * innerHeight || feed.pages.length < 2) void feed.older();
     if (top > -2 * innerHeight) void feed.newer();
   }
 

@@ -160,6 +160,37 @@ test.for(["1000", "981", "980", "941"])(
   },
 );
 
+test.for([
+  { all: 1000, id: "990" },
+  { all: 15, id: "3" },
+])("post $id returns although its page has no address", async ({ all, id }) => {
+  posts = numbers(all, 1);
+  const { feed } = open();
+  await feed.older();
+  const position = left(feed, id);
+  expect(position.from).toBeUndefined();
+  posts = numbers(all + 45, 1);
+  const { feed: next } = open(position);
+  await next.older();
+  expect(next.ids).toContain(id);
+  while (!next.complete) await next.newer();
+  expect(next.ids[0]).toBe(String(all));
+  await next.check();
+  expect(next.fresh).toEqual(ids(all + 45, all + 1));
+});
+
+test("the search for a post ends", async () => {
+  const { feed } = open();
+  await feed.older();
+  const position = left(feed, "990");
+  posts = numbers(2000, 1);
+  const { feed: next } = open(position);
+  await next.older();
+  expect(next.ids).toEqual(ids(2000, 1981));
+  expect(next.complete).toBe(true);
+  expect(calls).toHaveLength(12);
+});
+
 test("the newest post on offer disappears while the page is away", async () => {
   const { feed } = open();
   await down(feed, 3);

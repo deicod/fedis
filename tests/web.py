@@ -1412,6 +1412,18 @@ def read_home(world, page):
     expect(page.locator(row(mine[2]))).to_have_count(0)
     assert page.evaluate("scrollY") == 0
 
+    # The start page shows the same list, but each entry has its own place.
+    page.goto(FEDIS)
+    expect(page.locator("#list article").first).to_be_visible()
+    wheel(page, 3000)
+    place = page.evaluate(PLACE)
+    page.get_by_role("link", name="Home").click()
+    at(page, "/home", "Home")
+    expect(page.locator("#list article").first).to_be_in_viewport()
+    page.go_back()
+    at(page, "/", "Home")
+    stays(page, place, "back to the start page")
+
     answers = [(206, []), (200, [])]
     page.route(
         "**/api/v1/timelines/home*",

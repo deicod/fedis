@@ -308,6 +308,9 @@ for the newest posts and a text for an empty list.
 - The [history entry](../web/src/shell/memory.ts) keeps these posts, the address
   of their page, the newest post on offer and the reader's account ID. Back,
   forward and reload start there. Another profile starts at the top.
+- The newest page has no address that lasts, only its neighbor below knows one.
+  A list therefore loads two pages at once. Without a second page it looks for the
+  post in up to ten pages from the top.
 - A list left at its top remembers nothing and begins with the newest posts.
   So does "Home" when home is already open.
 - Home counts newer posts once a minute and when its tab becomes visible, until
@@ -401,7 +404,7 @@ Start with these limits and adjust them with measurements from
 The start is `index.html` and home with their static imports. Any other area is
 a dynamic import with whatever it adds to the start. A build above a limit
 writes no files. In Chromium the [drill](#checks) measures all others but the
-response to a tap. On 2026-12-24 home took 45.2 KiB and showed its first post
+response to a tap. On 2026-12-24 home took 45.3 KiB and showed its first post
 after 1.3 s and two round trips. Nothing shifted while reading 400 posts, which
 held 15 MiB of script memory.
 

@@ -76,7 +76,8 @@ export class Router {
           const kept = { list, position: beside ? position : undefined };
           remember(next.detail ? kept : {});
         }
-        this.#show(next, list);
+        // Two entries can lead to one list. Each has its own position.
+        this.#show(next, list, past && !still);
         await this.focus(back, event.signal);
         if (event.signal.aborted) return;
         if (again) again.restart();
@@ -101,13 +102,13 @@ export class Router {
   }
 
   /** Keep what is already there. */
-  #show(next: Place, list: string | undefined): void {
+  #show(next: Place, list: string | undefined, anew = false): void {
     if (next.detail) {
       if (list !== this.list?.address)
         this.list = list ? open(list, this.#reader) : undefined;
       if (next.address !== this.detail?.address) this.detail = next;
     } else {
-      if (next.address !== this.list?.address) this.list = next;
+      if (anew || next.address !== this.list?.address) this.list = next;
       this.detail = undefined;
     }
   }
