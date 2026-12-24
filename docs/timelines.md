@@ -234,7 +234,9 @@ Both feeds allow anonymous reads. A supplied token requires `read` or
 Profiles accept `exclude_replies`, `only_media`, `exclude_reblogs` and
 `exclude_quotes`, the public feeds only the last two. Migration 0136 applies
 all of them before the SQL limit, so any number of other posts can lie between
-two matches. Only boosts of posts the reader cannot see drop out later.
+two matches. Migration 0137 does the same for boosts of posts the reader cannot
+see, with or without a filter. It asks for the domain of each remote original on
+its own, because `effective_accounts` can make PostgreSQL check every account.
 
 `exclude_replies` follows Mastodon and differs from the one for
 [home](#reply-filters-in-m7-01). A reply stays among the posts if it continues
