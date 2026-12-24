@@ -5,6 +5,7 @@
   import Loading from "../parts/Loading.svelte";
   import { Failure } from "../api/failure.ts";
   import { type Position, recall, remember } from "../shell/memory.ts";
+  import { focusMoved, onScreen } from "../shell/moving.ts";
   import { notices } from "../shell/notices.svelte.ts";
   import { getApi, getPlace } from "../shell/places.svelte.ts";
   import { preferences } from "../shell/preferences.svelte.ts";
@@ -51,6 +52,7 @@
   let width = 0;
   let height = 0;
 
+  const rows = () => [...list.children] as HTMLElement[];
   const row = (id: string) =>
     list.querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"]`);
 
@@ -63,25 +65,8 @@
       return hold();
     }
     y = scrollY;
-    // The beginning of the list is no place to return to.
-    seen = y > 0 || !feed.complete ? onScreen() : [];
-  }
-
-  function onScreen(): Position["seen"] {
-    const rows = list.children;
-    let at = 0;
-    for (let end = rows.length; at < end;) {
-      const middle = (at + end) >> 1;
-      if (rows[middle]!.getBoundingClientRect().bottom > 0) end = middle;
-      else at = middle + 1;
-    }
-    const found: Position["seen"] = [];
-    for (const node of [...rows].slice(at)) {
-      const { top } = node.getBoundingClientRect();
-      if (found.length && top >= innerHeight) break;
-      found.push([(node as HTMLElement).dataset["id"]!, top]);
-    }
-    return found;
+    // The beginning of the list alone is no place to return to.
+    seen = y > 0 || !feed.complete ? onScreen(rows()) : [];
   }
 
   /** Put the page back after a change, before anybody can see it. */
@@ -121,11 +106,10 @@
     }
     hold();
     // The keyboard continues here as well, unless somebody was faster.
-    const node = seen[0] && row(seen[0][0]);
+    const node = seen[0] && row(seen[0][0])?.querySelector("article");
     const idle = [document.body, frame.querySelector("h1")];
-    if (node && idle.some((one) => one === document.activeElement)) {
-      node.tabIndex = -1;
-      node.focus({ preventScroll: true });
+    if (idle.some((one) => one === document.activeElement)) {
+      node?.focus({ preventScroll: true });
     }
     check();
   }
@@ -160,6 +144,12 @@
     // Until then the entry knows more than this page.
     if (!feed.pages.length) return;
     look();
+    // A post with the focus is a place to return to, even in the beginning.
+    if (focusMoved(seen, rows())) {
+      // Other posts can have moved as well since the last look.
+      hold();
+      seen = onScreen(rows());
+    }
     const found = seen[0] && feed.find(seen[0][0]);
     remember({ position: found && { reader, seen, ...found } });
   }
@@ -202,8 +192,6 @@
     look();
     fill();
   }}
-  onscrollend={save}
-  onpagehide={save}
 />
 <svelte:document onvisibilitychange={() => live && check()} />
 
@@ -304,7 +292,7 @@
   }
 
   /* Whatever gets the focus stays clear of the control above. */
-  li :global(:is(a, button)) {
+  li :global(:is(a, button, article)) {
     scroll-margin-block-start: 4rem;
   }
 

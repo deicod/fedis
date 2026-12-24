@@ -53,6 +53,12 @@
       ? quote.quoted_status
       : undefined,
   );
+  /** A post takes the focus as a whole. A quoted one belongs to another. */
+  const part = $derived(
+    quoted
+      ? { "aria-label": words().quote }
+      : { "aria-labelledby": uid, tabindex: -1 },
+  );
   let open = $state(false);
 </script>
 
@@ -62,11 +68,7 @@
 {/snippet}
 
 {#if post && author}
-  <article
-    class={{ restricted }}
-    aria-label={quoted ? words().quote : undefined}
-    aria-labelledby={quoted ? undefined : uid}
-  >
+  <article class={{ restricted }} {...part}>
     {#if booster}
       <p class="boost">
         <Icon name="boost" />

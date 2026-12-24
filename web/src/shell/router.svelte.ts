@@ -1,6 +1,10 @@
 import { tick } from "svelte";
 import { navigation, recall, remember } from "./memory.ts";
+import { bookmark } from "./moving.ts";
 import { open, Place, type Reader } from "./places.svelte.ts";
+
+/** A place is saved once the reader has paused this long, in milliseconds. */
+const PAUSE = 100;
 
 /**
  * The pages on screen. A detail keeps the list it was chosen from. The
@@ -12,7 +16,10 @@ export class Router {
   readonly #wide = matchMedia("(width >= 72rem)");
   readonly #moved: () => void;
   readonly #reader: Reader;
-  #opener: Element | null = null;
+  readonly #stop = new AbortController();
+  #pause: ReturnType<typeof setTimeout> | undefined;
+  /** Finds whatever opened the detail. */
+  #opener = bookmark(null);
 
   /** `moved` runs before another page begins. */
   constructor(moved: () => void, reader: Reader) {
@@ -23,7 +30,13 @@ export class Router {
       open(here, reader) ?? new Place(here),
       navigation && recall().list,
     );
-    navigation?.addEventListener("navigate", this.#navigate);
+    const { signal } = this.#stop;
+    navigation?.addEventListener("navigate", this.#navigate, { signal });
+    // Without the Navigation API a link leaves the page right after this.
+    addEventListener("click", this.#save, { signal });
+    // The second pane scrolls by itself. Older browsers lack `scrollend`.
+    addEventListener("scroll", this.#rest, { capture: true, signal });
+    addEventListener("focusin", this.#rest, { signal });
   }
 
   get current(): Place {
@@ -31,8 +44,25 @@ export class Router {
   }
 
   stop(): void {
-    navigation?.removeEventListener("navigate", this.#navigate);
+    this.#stop.abort();
+    clearTimeout(this.#pause);
   }
+
+  /**
+   * WebKit allows 100 changes of an entry in ten seconds. A key that is held
+   * takes more steps. `pagehide` is too late. Firefox forgets what it learns then
+   * if the page reloads, and WebKit changes the entry that comes next.
+   */
+  readonly #rest = (): void => {
+    clearTimeout(this.#pause);
+    this.#pause = setTimeout(this.#save, PAUSE);
+  };
+
+  readonly #save = (): void => {
+    clearTimeout(this.#pause);
+    this.list?.keeper?.save();
+    this.detail?.keeper?.save();
+  };
 
   readonly #navigate = (event: NavigateEvent): void => {
     const { destination, navigationType: type } = event;
@@ -40,8 +70,7 @@ export class Router {
     const next = open(destination.url, this.#reader);
     if (!next) return;
     this.#moved();
-    this.list?.keeper?.save();
-    this.detail?.keeper?.save();
+    this.#save();
     const { position } = recall();
     const past =
       type === "traverse"
@@ -58,10 +87,15 @@ export class Router {
     const beside = list !== undefined && list === this.list?.address;
     // Only the second pane changes. The list must not move.
     const still = beside && (next.detail || this.detail !== undefined);
-    if (still && !this.detail) this.#opener = document.activeElement;
-    const back = still && !next.detail ? this.#opener : null;
+    const { activeElement } = document;
+    if (still && (!this.detail || activeElement?.closest("#list"))) {
+      this.#opener = bookmark(activeElement);
+    }
+    const back = still && !next.detail ? this.#opener() : null;
     const wide = this.#wide.matches;
     const keeper = beside ? this.list?.keeper : undefined;
+    // Firefox moves the window on return to this entry, unless it knows better.
+    if (still && wide && keeper) history.scrollRestoration = "manual";
     // Somebody who asks for the list on screen wants to see its beginning.
     const again = !still && !past ? keeper : undefined;
     // Posts find their place by themselves, as soon as they are visible. The

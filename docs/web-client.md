@@ -169,8 +169,10 @@ the code of its page. A test compares the list with
   list. The history entry remembers the list, so a reload brings both back.
   Without the Navigation API a detail stands alone.
 - A new page starts with the focus on its title and a conversation on the
-  chosen post. On return from a detail the focus goes back to the link that
-  opened it. On return to a list of posts it goes to the first post on screen.
+  chosen post. On return from a detail the focus goes back to the link or post
+  that opened it. If that post is gone, the next one has taken its place. On
+  return to a list of posts the focus goes to the post that had it, or to the
+  first one on screen.
 - A list of posts [returns to its place](#keeping-the-place) by itself. The
   browser scrolls all other pages.
 - A component finds the connection with `getApi()` and its page with
@@ -184,6 +186,9 @@ the code of its page. A test compares the list with
 
 WebKit reports the state of a history entry from before its last update as
 `destination.getState()`. The router reads it from `navigation.entries()`.
+Firefox restores the scroll position of an entry although the router asked it not
+to. The router therefore sets `history.scrollRestoration` to `manual` before it
+leaves an entry whose list stays on screen.
 
 ## Signing in
 
@@ -308,20 +313,24 @@ for the newest posts and a text for an empty list.
   decide the order, so the saved home order applies. Whole pages leave at the
   far end and return through the links of their neighbors.
 - The list remembers which posts are on screen and how far each is from the
-  upper edge. After any change the first one that still exists returns there
-  before the browser paints. This covers new pages, edits, deletions, fonts,
-  another width and a post that covered the list on a phone.
+  upper edge, beginning with the post that has the focus. After any change the
+  first one that still exists returns there before the browser paints. This
+  covers new pages, edits, deletions, fonts, another width and a post that
+  covered the list on a phone.
 - The browser's own scroll anchoring is off, so all engines behave alike. An
   empty area as high as the screen follows each open end. Without it a page
   could be too short for a post to reach its place.
 - The [history entry](../web/src/shell/memory.ts) keeps these posts, the address
   of their page, the newest post on offer and the reader's account ID. Back,
-  forward and reload start there. Another profile starts at the top.
+  forward and reload start there. Another profile starts at the top. The router
+  saves all this 100 ms after the last scroll or change of focus, because browsers
+  limit how often a page may do so. It never waits for `pagehide`. Firefox forgets
+  such a change on reload, and WebKit applies it to the entry it goes back to.
 - The newest page has no address that lasts, only its neighbor below knows one.
   A list therefore loads two pages at once. Without a second page it looks for the
   post in up to ten pages from the top.
-- A list left at its top remembers nothing and begins with the newest posts.
-  So does "Home" when home is already open.
+- A list left at its top without the focus on a post remembers nothing and begins
+  with the newest posts. So does "Home" when home is already open.
 - Home counts newer posts once a minute and when its tab becomes visible, until
   [M11-14](tasks/m11.md#m11-14) connects the stream. After 60 it says "60+". Other
   lists look only after a return.
@@ -344,6 +353,21 @@ the same rules, in the second pane or in the window.
   continue and links to them. It cannot tell how many replies are hidden.
 - The page never mentions a parent out of reach. Fedis names none, whether it is
   deleted or hidden.
+
+[`moving.ts`](../web/src/shell/moving.ts) moves the focus with `j` and `k`. It
+finds the posts of any page as `[data-id] > article`, so a new list needs only
+this markup. Quoted posts lack it.
+
+- The keys work in the pane with the focus, otherwise in the detail or the list.
+  They continue from the post with the focus. If it is off screen or there is none,
+  they begin with the first post whose beginning is on screen.
+- A post that is not completely in sight moves to the upper edge. Its
+  `scroll-margin` and the `scroll-padding` around it leave space for whatever
+  covers the edges. All other posts get the focus without moving the page.
+- A deleted post takes the focus along, but not its place. The next key goes to
+  one of its neighbors.
+- `o` opens the post around the focus. Enter does so only on the post itself,
+  because inside it belongs to links and buttons.
 
 We do not use `content-visibility`. Its [estimated heights](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/content-visibility)
 would move the page, and 400 posts do not need it.
@@ -431,10 +455,10 @@ Start with these limits and adjust them with measurements from
 The start is `index.html` and home with their static imports. Any other area is
 a dynamic import with whatever it adds to the start. A build above a limit
 writes no files. In Chromium the [drill](#checks) measures all others but the
-response to a tap. On 2026-12-24 home took 46.3 KiB and showed its first post
-after 1.3 s and two round trips. Nothing shifted while reading 400 posts, which
-held 15.7 MiB of script memory. After 5,000 posts it was 16.6 MiB and back at the
-top 16.4 MiB.
+response to a tap. On 2026-12-24 home took 47.2 KiB and showed its first post
+after 1.4 s and two round trips. Nothing shifted while reading 400 posts, which
+held 15.9 MiB of script memory. After 5,000 posts it was 17.0 MiB and back at the
+top 16.7 MiB.
 
 ## Checks
 

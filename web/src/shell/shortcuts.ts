@@ -5,7 +5,10 @@ export interface Shortcut {
   name: keyof ReturnType<typeof shell>["keys"];
   /** Single keys such as "/" and sequences such as "g h" */
   keys: string[];
-  run: () => void;
+  /** Repeat it while the key is held. */
+  held?: boolean;
+  /** Return `false` to leave the key to the browser. */
+  run: (event: KeyboardEvent) => unknown;
 }
 
 /** How long the second key of a sequence may take, in milliseconds */
@@ -19,7 +22,7 @@ const TYPING =
  */
 export function listen(all: Shortcut[]): (event: KeyboardEvent) => void {
   const actions = new Map(
-    all.flatMap(({ keys, run }) => keys.map((key) => [key, run])),
+    all.flatMap((shortcut) => shortcut.keys.map((key) => [key, shortcut])),
   );
   let first = { key: "", at: -PAUSE };
   return (event) => {
@@ -30,7 +33,7 @@ export function listen(all: Shortcut[]): (event: KeyboardEvent) => void {
       event.metaKey ||
       event.altKey ||
       event.isComposing ||
-      event.repeat ||
+      (event.repeat && !actions.get(event.key)?.held) ||
       (event.target as Element).closest?.(TYPING) ||
       document.querySelector(":modal")
     ) {
@@ -42,9 +45,8 @@ export function listen(all: Shortcut[]): (event: KeyboardEvent) => void {
       ? { key: "", at: -PAUSE }
       : { key: event.key, at: event.timeStamp };
     const action = actions.get(known ? sequence : event.key);
-    if (!action) return;
+    if (!action || action.run(event) === false) return;
     // The key must not end up in the field that the action opens.
     event.preventDefault();
-    action();
   };
 }

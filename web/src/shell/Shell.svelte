@@ -4,6 +4,7 @@
   import { comeBack, enter, follow, last } from "./acting.ts";
   import { entries } from "./entries.ts";
   import Failed from "./Failed.svelte";
+  import * as moving from "./moving.ts";
   import Notice from "./Notice.svelte";
   import { notices } from "./notices.svelte.ts";
   import Pages from "./Pages.svelte";
@@ -24,6 +25,9 @@
     run: () => location.assign(entries[name]),
   });
   const shortcuts: Shortcut[] = [
+    { name: "next", keys: ["j"], held: true, run: () => moving.move(1) },
+    { name: "previous", keys: ["k"], held: true, run: () => moving.move(-1) },
+    { name: "open", keys: ["o", "Enter"], run: moving.openPost },
     { ...go("home"), keys: ["g h"] },
     { ...go("search"), keys: ["s", "/"] },
     { ...go("inbox"), keys: ["g n"] },
@@ -49,6 +53,7 @@
     )}
   onpageshow={(event) => comeBack(api, event)}
 />
+<svelte:document onfocusin={moving.follow} />
 
 {#await started}
   <main><Loading /></main>

@@ -2,7 +2,10 @@
 export const navigation = (globalThis as { navigation?: Navigation })
   .navigation;
 
-/** The posts on screen and how far each was from the upper edge */
+/**
+ * The posts on screen and how far each was from the upper edge. The one with
+ * the focus comes first.
+ */
 export type Seen = [id: string, offset: number][];
 
 /** Where a list of posts was left. It holds no more than IDs and addresses. */

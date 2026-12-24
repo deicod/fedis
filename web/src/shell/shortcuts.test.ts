@@ -5,6 +5,7 @@ import { listen } from "./shortcuts.ts";
 const home = vi.fn();
 const inbox = vi.fn();
 const write = vi.fn();
+const next = vi.fn();
 interface Event extends KeyboardEventInit {
   after?: number;
   field?: boolean;
@@ -21,6 +22,7 @@ beforeEach(() => {
     { name: "home", keys: ["g h"], run: home },
     { name: "inbox", keys: ["g n"], run: inbox },
     { name: "write", keys: ["n"], run: write },
+    { name: "next", keys: ["j"], held: true, run: next },
   ]);
   let now = 5000;
   /** Whether the key was taken */
@@ -74,12 +76,25 @@ test.for([
   expect(write).not.toHaveBeenCalled();
 });
 
+test("a key that is held repeats only what allows it", () => {
+  expect([press("j"), press("j", { repeat: true })]).toEqual([true, true]);
+  expect(next).toHaveBeenCalledTimes(2);
+  press("n", { repeat: true });
+  expect(write).not.toHaveBeenCalled();
+});
+
+test("a key stays with the browser if there is nothing to do", () => {
+  next.mockReturnValue(false);
+  expect(press("j")).toBe(false);
+  expect(next).toHaveBeenCalledOnce();
+});
+
 test("a dialog and the switch silence all keys", () => {
   modal = {};
-  expect(press("n")).toBe(false);
+  expect([press("n"), press("j", { repeat: true })]).toEqual([false, false]);
   modal = null;
   preferences.choose("keys", "off");
-  expect(press("n")).toBe(false);
+  expect([press("n"), press("j", { repeat: true })]).toEqual([false, false]);
   preferences.choose("keys", "on");
   expect(press("n")).toBe(true);
 });

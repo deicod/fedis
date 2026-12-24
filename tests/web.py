@@ -141,6 +141,26 @@ PLACE = """() => {
         .find(node => node.getBoundingClientRect().bottom > 0);
     return node && [node.dataset.id, node.getBoundingClientRect().top];
 }"""
+# The post with the focus, its neighbors and whether something covers its beginning
+# or its end. A post that is higher than the space for it needs no visible end.
+FOCUSED = """() => {
+    const post = document.activeElement;
+    if (!post.matches("[data-id] > article")) return null;
+    const posts = [...post.closest("#list, #detail")
+        .querySelectorAll("[data-id] > article")];
+    const [before, id, after] = [-1, 0, 1]
+        .map(step => posts[posts.indexOf(post) + step]?.parentElement.dataset.id);
+    const {left, right, top, bottom} = post.getBoundingClientRect();
+    const covered = y => [left + 14, right - 14]
+        .some(x => !post.contains(document.elementFromPoint(x, y)));
+    const hidden = [covered(top + 2) || covered(top + 30),
+        bottom - top < innerHeight - 140 && covered(bottom - 2)];
+    return {before, id, after, hidden, pane: post.closest("section").id};
+}"""
+# The first post whose beginning is on screen
+BEGINS = """() => [...document.querySelectorAll("#list [data-id] > article")]
+    .filter(post => post.getBoundingClientRect().top < innerHeight)
+    .find(post => post.getBoundingClientRect().top >= 0)?.parentElement.dataset.id"""
 # How far the page moved by itself, and when the first post arrived
 OBSERVE = """window.shifted = 0;
 if (PerformanceObserver.supportedEntryTypes.includes("layout-shift"))
@@ -494,12 +514,18 @@ def press(page, name):
     page.get_by_role("button", name=name, exact=True).press("Enter")
 
 
-def enter_password(page, email, password):
+def choose_password(page):
+    """Return the form with its fields. Without passkeys they are already there."""
     form = page.get_by_role("form", name="Sign in")
     expect(form).to_be_visible()
     if form.get_by_role("button", name="Use a password instead").is_visible():
         press(form, "Use a password instead")
         expect(form.get_by_label("Email address")).to_be_focused()
+    return form
+
+
+def enter_password(page, email, password):
+    form = choose_password(page)
     form.get_by_label("Email address").fill(email)
     form.get_by_label("Password").fill(password)
     form.get_by_label("Password").press("Enter")
@@ -1248,12 +1274,13 @@ def delete(world, *numbers):
 def wheel(page, distance):
     """Scroll like a person and wait until the page stands still."""
     page.mouse.move(300, 200)
+    before = start = page.evaluate("scrollY")
     page.mouse.wheel(0, distance)
-    before = None
-    for _ in range(100):
+    for tries in range(100):
         page.wait_for_timeout(50)
         now = page.evaluate("scrollY")
-        if now == before:
+        # A busy browser begins late. At an end the page never moves.
+        if now == before and (now != start or tries > 10):
             return
         before = now
 
@@ -1331,7 +1358,7 @@ def read_home(world, page):
     at(page, "/home", "Home")
     stays(page, place, "back from another page")
     # The keyboard continues at the same post as well.
-    assert page.evaluate("document.activeElement.dataset.id") == place[0]
+    assert page.evaluate(FOCUSED)["id"] == place[0]
     page.go_back()
     page.go_forward()
     at(page, "/home", "Home")
@@ -1504,6 +1531,261 @@ def read_home(world, page):
             "data-id", story(5)
         )
     world.sql("UPDATE fedis.posting_defaults SET home_order='activity'")
+
+
+def focused(page, whole=True):
+    """The post with the focus, which nothing may hide"""
+    found = page.evaluate(FOCUSED)
+    assert found, "no post has the focus"
+    hidden = found["hidden"] if whole else found["hidden"][:1]
+    assert not any(hidden), f"something covers {found}"
+    return found
+
+
+def tap(page, key, expected):
+    """Press a key and expect the focus on this post."""
+    page.keyboard.press(key)
+    found = focused(page)
+    assert found["id"] == expected, f"{key} led to {found} instead of {expected}"
+    return found
+
+
+def keep_down(page, key, count):
+    """Hold a key until the focus has moved this often or cannot go on."""
+    last, back = focused(page), "before" if key == "j" else "after"
+    moved = still = 0
+    while moved < count and still < 50:
+        # Playwright marks every further press as a repetition.
+        page.keyboard.down(key)
+        page.wait_for_timeout(30)
+        now = focused(page)
+        if now["id"] == last["id"]:
+            still += 1
+            continue
+        assert now[back] == last["id"], f"{key} skipped from {last} to {now}"
+        last, still, moved = now, 0, moved + 1
+    page.keyboard.up(key)
+    return last, moved
+
+
+def in_list(page, number):
+    return page.locator(f"#list [data-id='{number}'] > article")
+
+
+def visit_home(page):
+    """Open home anew. WebKit keeps the place if the address stays the same."""
+    page.goto(FEDIS + "/settings")
+    page.goto(FEDIS + "/home")
+    expect(page.locator("#list article").first).to_be_visible()
+
+
+def begin(page):
+    """Focus the first post that begins on screen, once there is one."""
+    for _ in range(100):
+        if first := page.evaluate(BEGINS):
+            return tap(page, "j", first)
+        page.wait_for_timeout(50)
+    raise AssertionError("no post is on screen")
+
+
+def write_more(page, expected):
+    """Others publish a post and the page learns of it."""
+    words = {"status": "Just in", "visibility": "public"}
+    bearer = act(page)["access_token"]
+    call(page, "POST", "/api/v1/statuses", words, bearer=bearer)
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    expect(page.get_by_role("button", name="new post")).to_have_text(expected)
+
+
+def use_keys(world, browser, page):
+    """Move through lists and conversations with j and k."""
+    for size in ((1280, 720), (390, 844)):
+        page.set_viewport_size({"width": size[0], "height": size[1]})
+        visit_home(page)
+        write_more(page, "Show 1 new post")
+        first = begin(page)
+        assert first["before"] is None and page.evaluate("scrollY") == 0
+        tap(page, "k", first["id"])
+        # Even the beginning is a place to return to once a post has the focus.
+        # The page needs a moment to remember it. People take longer.
+        page.wait_for_timeout(200)
+        page.reload()
+        expect(in_list(page, first["id"])).to_be_focused()
+        page.get_by_role("link", name="Search").click()
+        at(page, "/search", "Search")
+        page.go_back()
+        expect(in_list(page, first["id"])).to_be_focused()
+        assert page.evaluate("scrollY") == 0
+        beside = page.locator("#detail [data-id]")
+        if size[0] > 1000:
+            # A post stays open in the second column.
+            page.keyboard.press("o")
+            expect(beside.locator("article")).to_be_focused()
+            # A boost leads to its original.
+            open_first = beside.get_attribute("data-id")
+            in_list(page, first["id"]).focus()
+        far, moved = keep_down(page, "j", 60)
+        assert moved == 60, f"j stopped after {moved} posts"
+        if size[0] > 1000:
+            expect(beside).to_have_attribute("data-id", open_first)
+            page.keyboard.press("o")
+            at(page, f"/@team/{far['id']}", "Conversation")
+            page.go_back()
+            expect(beside).to_have_attribute("data-id", open_first)
+            page.go_back()
+            at(page, "/home", "Home")
+            expect(in_list(page, far["id"])).to_be_focused()
+        near, moved = keep_down(page, "k", 100)
+        assert near["id"] == first["id"] and moved == 60, f"k led to {near}"
+
+        # Someone who scrolls away begins again with what is on screen.
+        wheel(page, 6000)
+        here = begin(page)
+        assert here["id"] != first["after"]
+        write_more(page, "Show 2 new posts")
+        assert focused(page)["id"] == here["id"], "a new post moved the focus"
+        # Open it and go on from there, also after a reload.
+        page.keyboard.press("o")
+        path = f"/@team/{here['id']}"
+        at(page, path, "Conversation")
+        expect(page.locator("#detail article")).to_be_focused()
+        page.go_back()
+        at(page, "/home", "Home")
+        article = in_list(page, here["id"])
+        expect(article).to_be_focused()
+        here = tap(page, "j", here["after"])
+        page.keyboard.press("Enter")
+        at(page, f"/@team/{here['id']}", "Conversation")
+        page.reload()
+        at(page, f"/@team/{here['id']}", "Conversation")
+        page.go_back()
+        article = in_list(page, here["id"])
+        expect(article).to_be_focused()
+        focused(page)
+        # Inside a post Enter follows the link, but `o` still opens the post.
+        page.keyboard.press("Tab")
+        expect(article.get_by_role("link").first).to_be_focused()
+        page.keyboard.press("Enter")
+        at(page, "/@team", "@team")
+        page.go_back()
+        expect(article.get_by_role("link").first).to_be_focused()
+        page.keyboard.press("o")
+        at(page, f"/@team/{here['id']}", "Conversation")
+        page.go_back()
+        expect(article.get_by_role("link").first).to_be_focused()
+
+        # The opened post is gone. The next one has taken its place.
+        here = tap(page, "j", here["after"])
+        delete(world, here["id"])
+        page.keyboard.press("o")
+        expect(page.locator("#detail")).to_contain_text("is gone")
+        page.go_back()
+        at(page, "/home", "Home")
+        expect(in_list(page, here["after"])).to_be_focused()
+        # The page stays where it was, so the end can be out of sight.
+        assert focused(page, whole=False)["before"] == here["before"]
+        tap(page, "k", here["before"])
+        here = tap(page, "j", here["after"])
+        tap(page, "j", here["after"])
+
+    # A post can also disappear while it has the focus.
+    page.set_viewport_size({"width": 1280, "height": 720})
+    visit_home(page)
+    wheel(page, 6000)
+    begin(page)
+    waiting = []
+    for key, side in (("j", "after"), ("k", "before")):
+        here = focused(page)
+        # Either answer tells the page that the post is gone.
+        address = re.compile(f"/statuses/{here['id']}(/context)?$")
+        page.route(address, lambda route: waiting.append(route))
+        delete(world, here["id"])
+        page.keyboard.press("o")
+        expect(page.locator("#detail article")).to_be_focused()
+        article = in_list(page, here["id"])
+        article.focus()
+        for _ in range(100):
+            if len(waiting) == 2:
+                break
+            page.wait_for_timeout(50)
+        while waiting:
+            waiting.pop().continue_()
+        expect(article).to_have_count(0)
+        assert page.evaluate("document.activeElement === document.body")
+        tap(page, key, here[side])
+        page.unroute(address)
+
+    # A dialog and the switch in the settings silence the keys.
+    here = focused(page)
+    page.keyboard.press("?")
+    dialog = page.get_by_role("dialog", name="Keyboard shortcuts")
+    expect(dialog).to_contain_text("j Go to the next post")
+    expect(dialog).to_contain_text("o or Enter Open the post")
+    page.keyboard.press("j")
+    expect(dialog.get_by_role("button", name="Close")).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(page.locator("dialog")).to_have_count(0)
+    assert focused(page)["id"] == here["id"]
+    # The end of the list
+    leap(page, "End", page.get_by_text("No older posts"))
+    wheel(page, 0)
+    page.keyboard.press("j")
+    last, _ = keep_down(page, "j", 100)
+    assert last["after"] is None
+    tap(page, "j", last["id"])
+    page.goto(FEDIS + "/settings")
+    page.get_by_role("checkbox").press("Space")
+    page.goto(FEDIS + "/home")
+    article = page.locator("#list article").first
+    expect(article).to_be_visible()
+    page.keyboard.press("j")
+    assert page.evaluate("document.activeElement === document.body")
+    article.focus()
+    for key in ("j", "o", "Enter"):
+        page.keyboard.press(key)
+    expect(article).to_be_focused()
+    at(page, "/home", "Home")
+    page.goto(FEDIS + "/settings")
+    page.get_by_role("checkbox").press("Space")
+
+    # Visitors read a list below the fields of the sign-in.
+    visitor = new_context(world, browser).new_page()
+    visitor.goto(FEDIS)
+    expect(visitor.locator("#list article").first).to_be_visible()
+    field = choose_password(visitor).get_by_label("Email address")
+    field.press("j")
+    expect(field).to_have_value("j")
+    expect(field).to_be_focused()
+    visitor.context.close()
+
+
+def use_keys_beside(page):
+    """Move through the posts of a conversation in both layouts."""
+    for size in ((1280, 720), (390, 844)):
+        page.set_viewport_size({"width": size[0], "height": size[1]})
+        page.goto(FEDIS + "/home")
+        expect(page.locator("#list article").first).to_be_visible()
+        page.evaluate("path => location.assign(path)", f"/@team/{part(10)}")
+        article = opened(page, part(10), 20)
+        kept = page.evaluate(PLACE)
+        order = parts(page).evaluate_all("all => all.map(one => one.dataset.id)")
+        last, moved = keep_down(page, "j", 100)
+        assert last["id"] == order[-1] == part(20) and moved == 10
+        assert last["pane"] == "detail"
+        first, moved = keep_down(page, "k", 100)
+        assert first["id"] == order[0] == part(1) and moved == 19
+        if size[0] > 1000:
+            assert page.evaluate(PLACE) == kept, "the list moved as well"
+        # Go on from a reply after a visit to it.
+        reply, _ = keep_down(page, "j", 12)
+        page.keyboard.press("Enter")
+        opened(page, reply["id"], 20)
+        page.go_back()
+        at(page, f"/@team/{part(10)}", "Conversation")
+        article = page.locator(f"#detail [data-id='{reply['id']}'] > article")
+        expect(article).to_be_focused()
+        tap(page, "j", reply["after"])
+    page.set_viewport_size({"width": 1280, "height": 720})
 
 
 def seed_conversations(world):
@@ -1969,6 +2251,15 @@ def explore(page):
     stays(page, place, "back with a new page")
     page.reload()
     stays(page, place, "reload of a new page")
+    visit_home(page)
+    begin(page)
+    # WebKit throws if a page changes its history entry too often.
+    here, moved = keep_down(page, "j", 150)
+    assert moved == 150, f"j stopped after {moved} posts"
+    page.keyboard.press("o")
+    expect(page.locator("#detail article").first).to_be_focused()
+    page.go_back()
+    expect(in_list(page, here["id"])).to_be_focused()
     page.close()
 
 
@@ -2197,6 +2488,7 @@ def rehearse(world, browser):
     bearer = act(follower)["access_token"]
     assert home(follower, bearer) == samples | set(world.posts.values())
     read_home(world, follower)
+    use_keys(world, browser, follower)
     if browser.browser_type.name == "chromium":
         measure(world, follower)
     resist(world, follower)
@@ -2205,6 +2497,7 @@ def rehearse(world, browser):
     read_parts(world, follower)
     assert versions(world, follower) == world.versions
     converse(world, browser, follower)
+    use_keys_beside(follower)
     # From here on this browser lacks the Navigation API.
     explore(follower)
     lock_out(world, follower, sam)

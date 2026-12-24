@@ -60,6 +60,7 @@
   kbd {
     display: inline-block;
     min-inline-size: 1.75rem;
+    padding-inline: var(--space-1);
     border: 1px solid var(--edge);
     border-radius: var(--space-1);
     color: var(--ink);
