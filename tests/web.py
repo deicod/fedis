@@ -80,7 +80,7 @@ INSPECT = """async () => {
         const {left, right} = node.getBoundingClientRect();
         return left < 0 || right > innerWidth;
     }).map(node => `outside ${name(node)}`);
-    const cut = controls.filter(node => node.matches("nav > a"))
+    const cut = controls.filter(node => node.matches("nav > :is(a, button)"))
         .filter(node => node.scrollWidth > node.offsetWidth)
         .map(node => `cut ${name(node)}`);
     const wide = document.scrollingElement.scrollWidth > innerWidth;
@@ -217,6 +217,8 @@ WORDS = {
     "en": {
         "conversation": "Conversation",
         "home": "Home",
+        "sign_in": "Sign in",
+        "hidden": "This post is gone or not visible to you.",
         "passkey": "Sign in with a passkey",
         "instead": "Use a password instead",
         "email": "Email address",
@@ -231,6 +233,8 @@ WORDS = {
     "de": {
         "conversation": "Unterhaltung",
         "home": "Start",
+        "sign_in": "Anmelden",
+        "hidden": "Dieser Beitrag ist weg oder für dich nicht sichtbar.",
         "passkey": "Mit Passkey anmelden",
         "instead": "Passwort verwenden",
         "email": "E-Mail-Adresse",
@@ -2082,7 +2086,7 @@ def seed_profiles(world):
             FROM generate_series(1,45) n;""")
 
 
-def nobody(page, name):
+def nobody(page, name, visitor=False):
     """Expect the same words whoever is missing and return them."""
     page.goto(f"{FEDIS}/@{name}")
     at(page, f"/@{name}", f"@{name}")
@@ -2090,7 +2094,11 @@ def nobody(page, name):
     expect(main).to_contain_text("This profile is gone or not visible to you.")
     search = main.get_by_role("link", name=f"Search for @{name}")
     query = urlencode({"q": "@" + name})
-    expect(search).to_have_attribute("href", "/search?" + query)
+    if visitor:
+        expect(main.get_by_role("button", name="Sign in")).to_be_visible()
+        expect(search).to_have_count(0)
+    else:
+        expect(search).to_have_attribute("href", "/search?" + query)
     expect(page.get_by_role("article")).to_have_count(0)
     return main.aria_snapshot().replace(query, "").replace(name, "")
 
@@ -2260,7 +2268,10 @@ def profiles(world, browser, context):
         follows = reader.locator("#detail").get_by_text("You follow this person.")
         expect(follows).to_have_count(1 if reader is page else 0)
     inspect(visitor)
-    nobody(visitor, "mia@peer.test")
+    words = [
+        nobody(visitor, name + "@peer.test", visitor=True) for name in ("mia", "nil")
+    ]
+    assert words[0] == words[1], "a hidden profile differs from a missing one"
     for name in ("noa@peer.test", "pia@peer.test"):
         visitor.goto(f"{FEDIS}/@{name}")
         at(visitor, f"/@{name}", "@" + name, name.split("@")[0])
@@ -3118,17 +3129,32 @@ def tell(world, browser, language):
     scene = set_scene(world, browser)
     alex = world.people["alex"]
     size = (1280, 720) if keyboard else (390, 844)
-    context = new_context(
-        world,
-        browser,
-        locale=language,
-        viewport=dict(zip(("width", "height"), size)),
-    )
-    context.add_init_script(ANSWERS)
-    page = context.new_page()
-    slow = None
-    if browser.browser_type.name == "chromium":
-        slow = context.new_cdp_session(page)
+    page = slow = None
+    slowest = 0
+
+    def visit():
+        """Take a browser that has never been here."""
+        nonlocal page, slow
+        context = new_context(
+            world,
+            browser,
+            locale=language,
+            viewport=dict(zip(("width", "height"), size)),
+        )
+        context.add_init_script(ANSWERS)
+        page = context.new_page()
+        if browser.browser_type.name == "chromium":
+            slow = context.new_cdp_session(page)
+        # Only the keyboard run of Chromium has a passkey.
+        if keyboard and alex.passkey:
+            cdp, authenticator = admin.virtual_passkeys(page)
+            credential = {"credential": alex.passkey}
+            cdp.send("WebAuthn.addCredential", authenticator | credential)
+            # Fedis refuses a counter that does not rise, so the next browser goes on.
+            alex.passkey["signCount"] += 1
+        throttle(4)
+        page.goto(FEDIS)
+        at(page, "/", "one.test")
 
     def throttle(rate):
         if slow:
@@ -3139,6 +3165,12 @@ def tell(world, browser, language):
         inspect(page)
         throttle(4)
 
+    def load(step):
+        """Load another page. The measurement would begin again with it."""
+        nonlocal slowest
+        slowest = max(slowest, page.evaluate("slowest"))
+        step()
+
     def use(control, key="Tab"):
         if keyboard:
             reach(page, control, key)
@@ -3147,77 +3179,149 @@ def tell(world, browser, language):
             control.click()
 
     def fill(label, text):
-        field = page.get_by_label(label)
+        field = page.get_by_role("dialog").get_by_label(label)
         if keyboard:
             reach(page, field)
         else:
             field.click()
         page.keyboard.type(text)
 
-    def button(name):
-        return page.get_by_role("button", name=name, exact=True)
+    def button(name, area="main"):
+        return page.get_by_role(area).get_by_role("button", name=name, exact=True)
 
-    def link(name):
-        return page.get_by_role("navigation").get_by_role("link", name=name)
+    def ask(start):
+        """Open the sign-in. It covers the page and begins with its first step."""
+        use(start)
+        dialog = page.get_by_role("dialog", name=words.sign_in)
+        expect(dialog.locator("form").locator("input, button").first).to_be_focused()
+        return dialog
 
-    throttle(4)
-    sockets = []
-    page.on("websocket", sockets.append)
+    def enter(start, interrupted=False):
+        """Sign in above the page and choose the team. The address stays."""
+        address = page.url
+        entries = page.evaluate("history.length")
+        dialog = ask(start)
+        for last in (False, True) if interrupted else (True,):
+            if keyboard and alex.passkey:
+                if last:
+                    use(button(words.passkey, "dialog"))
+            else:
+                if button(words.instead, "dialog").is_visible():
+                    use(button(words.instead, "dialog"))
+                fill(words.email, alex.email)
+                fill(words.password, alex.password)
+                page.keyboard.press("Enter")
+                expect(dialog.get_by_label(words.code)).to_be_focused()
+                if last:
+                    # A code works once. The next one would take half a minute.
+                    world.sql(f"""UPDATE fedis.users SET totp_step=0
+                        WHERE email='{alex.email}'""")
+                    alex.step = 0
+                    fill(words.code, one_time_code(alex))
+                    page.keyboard.press("Enter")
+            if not last:
+                load(page.reload)
+                expect(dialog).to_have_count(0)
+                ask(start)
+        choice = page.get_by_role("heading", level=1, name=words.choose)
+        expect(choice).to_be_focused()
+        hidden.update(cookie["value"] for cookie in page.context.cookies())
+        if interrupted:
+            load(page.reload)
+            expect(choice).to_be_visible()
+        else:
+            look_over()
+        assert page.url == address
+        use(page.get_by_role("main").get_by_role("button", name="@team"))
+        expect(notice_of(page)).to_have_text(words.acting)
+        assert page.url == address and page.evaluate("history.length") == entries
 
-    # A visitor reads what everybody may read.
-    shared = f"/@sam/{scene.asked['id']}"
+    asked, answer = scene.asked["id"], scene.answer
+    sessions = "SELECT count(*) FROM fedis.browser_sessions"
+    before = world.sql(sessions)
+
+    # A visitor looks around, thinks about signing in and then does.
+    visit()
+    prove_answers(page)
+    use(in_list(page, asked).get_by_role("heading").get_by_role("link"))
+    profile = (page, "/@sam", "@sam", "sam")
+    at(*profile)
+    expect(page.locator(f"#detail [data-id='{asked}']")).to_be_visible()
+    theirs = page.locator(f"#detail [data-id='{answer}']")
+    expect(theirs).to_have_count(0)
+    dialog = ask(button(words.sign_in, "navigation"))
+    look_over()
+    # Playwright cannot press the browser's own keys for this.
+    page.go_back()
+    at(page, "/", "one.test")
+    expect(dialog).to_have_count(0)
+    page.go_forward()
+    at(*profile)
+    ask(button(words.sign_in, "navigation"))
+    if keyboard:
+        page.keyboard.press("Escape")
+        expect(button(words.sign_in, "navigation")).to_be_focused()
+    else:
+        dialog.get_by_role("button").first.click()
+    expect(dialog).to_have_count(0)
+    assert world.sql(sessions) == before and not page.context.cookies()
+    enter(button(words.sign_in, "navigation"))
+    at(*profile)
+    expect(theirs).to_be_visible()
+    page.go_back()
+    at(page, "/", words.home)
+    load(page.context.close)
+
+    # Somebody shared a post for followers. No address leads the sign-in elsewhere.
+    visit()
+    secluded = f"/@sam/{answer}?next=https://peer.test/"
+    load(lambda: page.goto(FEDIS + secluded))
+    at(page, secluded, words.conversation)
+    expect(page.get_by_role("main")).to_contain_text(words.hidden)
+    look_over()
+    enter(button(words.sign_in), interrupted=True)
+    at(page, secluded, words.conversation)
+    expect(page.locator("#detail").get_by_role("article")).to_have_count(2)
+    load(page.go_back)
+    at(page, "/", words.home)
+    load(page.context.close)
+
+    # Everybody may read this post, but not every answer.
+    visit()
+    shared = f"/@sam/{asked}"
     assert scene.asked["url"] == FEDIS + shared
-    page.goto(scene.asked["url"])
+    load(lambda: page.goto(scene.asked["url"]))
     at(page, shared, words.conversation)
     detail = page.locator("#detail")
     expect(detail.get_by_role("article")).to_have_count(2)
     look_over()
-    prove_answers(page)
-    use(link(words.home))
-    at(page, "/", "one.test")
-
-    # Only the keyboard run of Chromium has a passkey.
-    if keyboard and alex.passkey:
-        cdp, authenticator = admin.virtual_passkeys(page)
-        credential = {"credential": alex.passkey}
-        cdp.send("WebAuthn.addCredential", authenticator | credential)
-        use(button(words.passkey))
-    else:
-        if button(words.instead).is_visible():
-            use(button(words.instead))
-        fill(words.email, alex.email)
-        fill(words.password, alex.password)
-        page.keyboard.press("Enter")
-        expect(page.get_by_label(words.code)).to_be_visible()
-        fill(words.code, one_time_code(alex))
-        page.keyboard.press("Enter")
-    at(page, "/", words.choose)
-    hidden.update(cookie["value"] for cookie in context.cookies())
-    look_over()
-    use(page.get_by_role("main").get_by_role("button", name="@team"))
-    at(page, "/", words.home)
-    expect(notice_of(page)).to_have_text(words.acting)
-
-    # The team follows Sam and thus learns more than the visitor.
-    asked = in_list(page, scene.asked["id"])
-    expect(asked).to_be_visible()
-    look_over()
-    if keyboard:
-        step(page, "j", scene.asked["id"])
-        page.keyboard.press("o")
-    else:
-        asked.locator("a:has(time)").click()
+    enter(button(words.sign_in, "navigation"))
     at(page, shared, words.conversation)
     expect(detail.get_by_role("article")).to_have_count(3)
-    answer = detail.locator(f"[data-id='{scene.answer}'] > article")
-    expect(answer).to_contain_text("It lies under the mat.")
-    expect(answer).to_contain_text(words.limited)
+    limited = detail.locator(f"[data-id='{answer}'] > article")
+    expect(limited).to_contain_text("It lies under the mat.")
+    expect(limited).to_contain_text(words.limited)
     look_over()
-    # Playwright cannot press the browser's own key for this.
+    sockets = []
+    page.on("websocket", sockets.append)
+    load(page.go_back)
+    at(page, "/", words.home)
+
+    # The same conversation opens from home.
+    question = in_list(page, asked)
+    expect(question).to_be_visible()
+    look_over()
+    if keyboard:
+        step(page, "j", asked)
+        page.keyboard.press("o")
+    else:
+        question.locator("a:has(time)").click()
+    at(page, shared, words.conversation)
+    expect(detail.get_by_role("article")).to_have_count(3)
     page.go_back()
     at(page, "/", words.home)
     if keyboard:
-        expect(asked).to_be_focused()
+        expect(question).to_be_focused()
         step(page, "k", scene.afar)
     use(in_list(page, scene.afar).get_by_role("heading").get_by_role("link"))
     at(page, "/@carol@peer.test", "@carol@peer.test", "Carol")
@@ -3243,7 +3347,7 @@ def tell(world, browser, language):
         refusals.add(scene.stranger.get_by_role("main").aria_snapshot())
     assert len(refusals) == 1, "a hidden post differs from a missing one"
 
-    slowest = page.evaluate("slowest")
+    slowest = max(slowest, page.evaluate("slowest"))
     choice = act(page)
     bearer = act(page, membership(choice, "team"))["access_token"]
     address = FEDIS.replace("https", "wss") + "/api/v1/streaming?stream=user"
@@ -3267,7 +3371,7 @@ def tell(world, browser, language):
         f"socket cut after {cut:.2f} s with {code}, signed out after {ended:.2f} s"
     )
     assert slowest <= ANSWER, "the page answered late"
-    context.close()
+    page.context.close()
 
 
 def search_logs(world):

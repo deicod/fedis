@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { onMount, tick } from "svelte";
   import { Failure, isFailure } from "../api/failure.ts";
   import * as signIn from "../api/signing-in.ts";
   import Button from "../parts/Button.svelte";
@@ -9,6 +9,7 @@
   import { getApi, getPlace } from "../shell/places.svelte.ts";
   import { preferences } from "../shell/preferences.svelte.ts";
   import { explain } from "../words/failures.ts";
+  import { shell } from "../words/shell.ts";
   import { signingIn } from "../words/signing-in.ts";
 
   type Step = "passkey" | "password" | "second";
@@ -31,12 +32,18 @@
   const words = $derived(signingIn());
   const refused = $derived(problem?.refused ? problem.text : undefined);
 
+  const focus = () => form.querySelector<HTMLElement>("input, button")?.focus();
+  // A page begins with its title. In a dialog nothing else matters.
+  onMount(() => {
+    if (form.closest("dialog")) focus();
+  });
+
   async function show(next: Step) {
     problem = undefined;
     password = code = "";
     step = next;
     await tick();
-    form.querySelector<HTMLElement>("input, button")?.focus();
+    focus();
   }
 
   function change(next: Step) {
@@ -150,7 +157,7 @@
 
 <form
   bind:this={form}
-  aria-label={words.title}
+  aria-label={shell().signIn}
   onsubmit={(event) => {
     event.preventDefault();
     void submit[step]();
@@ -204,7 +211,7 @@
         ? words.usePasskey
         : step === "password"
           ? words.next
-          : words.title}
+          : shell().signIn}
     </Button>
     {#if step === "passkey"}
       <Button onclick={() => change("password")}>

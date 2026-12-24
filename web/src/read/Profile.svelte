@@ -14,7 +14,12 @@
   import Icon from "../parts/Icon.svelte";
   import { entries } from "../shell/entries.ts";
   import { scroller } from "../shell/moving.ts";
-  import { getApi, getLive, getPlace } from "../shell/places.svelte.ts";
+  import {
+    getApi,
+    getLive,
+    getPlace,
+    getSignIn,
+  } from "../shell/places.svelte.ts";
   import { preferences } from "../shell/preferences.svelte.ts";
   import Title from "../shell/Title.svelte";
   import { explain } from "../words/failures.ts";
@@ -29,6 +34,7 @@
   const { store } = api;
   const reader = api.session?.acting?.account.id;
   const place = getPlace();
+  const signIn = getSignIn();
   const { signal } = place;
   const name = place.params["name"]!;
 
@@ -253,9 +259,13 @@
       about: "profile",
     })}
   >
-    <a href="{entries.search}?{new URLSearchParams({ q: `@${name}` })}">
-      {words().search} <bdi>@{name}</bdi>
-    </a>
+    {#if signIn}
+      <Button main onclick={signIn}>{shell().signIn}</Button>
+    {:else}
+      <a href="{entries.search}?{new URLSearchParams({ q: `@${name}` })}">
+        {words().search} <bdi>@{name}</bdi>
+      </a>
+    {/if}
   </Empty>
 {/snippet}
 

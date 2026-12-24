@@ -2,7 +2,6 @@ import { catalog } from "./catalog.ts";
 
 export const signingIn = catalog({
   en: {
-    title: "Sign in",
     reason: "Sign in to see this page.",
     signUp: "Create an account",
     usePasskey: "Sign in with a passkey",
@@ -29,7 +28,6 @@ export const signingIn = catalog({
     none: "You have no profile on this server right now. Ask an owner to invite you.",
   },
   de: {
-    title: "Anmelden",
     reason: "Melde dich an, um diese Seite zu sehen.",
     signUp: "Konto erstellen",
     usePasskey: "Mit Passkey anmelden",

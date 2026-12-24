@@ -12,8 +12,10 @@
     /** The address on screen, or that of the list behind a detail */
     address: string;
     onshortcuts: () => void;
+    /** Only for visitors and only if the page is not the sign-in itself */
+    onsignin?: (() => void) | undefined;
   }
-  let { address, onshortcuts }: Props = $props();
+  let { address, onshortcuts, onsignin }: Props = $props();
   const api = getApi();
   const live = getLive();
 
@@ -43,6 +45,11 @@
       {/if}
     </a>
   {/each}
+  {#if onsignin}
+    <button type="button" onclick={onsignin}>
+      <Icon name="key" />{words.signIn}
+    </button>
+  {/if}
   <div class="you">
     <Menu label={words.you}>
       {#snippet trigger()}
@@ -86,7 +93,14 @@
 </nav>
 
 <style>
-  nav > a,
+  nav > button {
+    padding: 0;
+    background: none;
+    border: 0;
+    text-align: start;
+  }
+
+  nav > :is(a, button),
   .trigger {
     display: flex;
     color: inherit;
@@ -98,7 +112,7 @@
     outline-offset: -3px;
   }
 
-  nav > a:hover,
+  nav > :is(a, button):hover,
   .trigger:hover {
     color: var(--pine);
   }
@@ -149,7 +163,7 @@
       line-height: 1.2;
     }
 
-    nav > a,
+    nav > :is(a, button),
     .trigger {
       flex-direction: column;
       align-items: center;
@@ -162,7 +176,7 @@
       border-block-start: 0 solid var(--pine);
     }
 
-    nav > a {
+    nav > :is(a, button) {
       position: relative;
       flex: none;
     }
@@ -212,7 +226,7 @@
       overflow-y: auto;
     }
 
-    nav > a,
+    nav > :is(a, button),
     .trigger {
       align-items: center;
       gap: var(--space-3);

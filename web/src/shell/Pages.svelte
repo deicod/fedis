@@ -1,11 +1,18 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { Live } from "../api/live.svelte.ts";
+  import Dialog from "../parts/Dialog.svelte";
   import { shell } from "../words/shell.ts";
   import Navigation from "./Navigation.svelte";
   import { notices } from "./notices.svelte.ts";
   import Page from "./Page.svelte";
-  import { getApi, setLive } from "./places.svelte.ts";
+  import {
+    getApi,
+    openSignIn,
+    type Place,
+    setLive,
+    setSignIn,
+  } from "./places.svelte.ts";
   import { Router } from "./router.svelte.ts";
 
   interface Props {
@@ -18,8 +25,14 @@
   const { session } = api;
   const end = new AbortController();
   const live = setLive(session?.acting ? new Live(api, end.signal) : undefined);
+  /** The sign-in above the page. Whoever signs in finds that page below it. */
+  let door = $state.raw<Place>();
+  const signIn = setSignIn(session ? undefined : () => (door = openSignIn()));
   const router = new Router(
-    notices.close,
+    () => {
+      notices.close();
+      door = undefined;
+    },
     session ? (session.acting ? "member" : "undecided") : "visitor",
   );
   const title = $derived(router.current.title);
@@ -47,7 +60,11 @@
 </svelte:head>
 
 <a class="skip" href="#content">{shell().skip}</a>
-<Navigation address={(router.list ?? router.current).address} {onshortcuts} />
+<Navigation
+  address={(router.list ?? router.current).address}
+  {onshortcuts}
+  onsignin={router.current.door ? undefined : signIn}
+/>
 <main id="content" tabindex="-1">
   {#if router.list}
     {#key router.list}
@@ -72,6 +89,11 @@
     {/key}
   {/if}
 </main>
+{#if door}
+  <Dialog title={shell().signIn} onclose={() => (door = undefined)}>
+    <Page place={door} />
+  </Dialog>
+{/if}
 
 <style>
   main {

@@ -31,7 +31,7 @@
 </script>
 
 <div class={{ start }}>
-  <Title text={start ? (server?.title ?? location.host) : signingIn().title} />
+  <Title text={start ? (server?.title ?? location.host) : shell().signIn} />
   <p>
     {api.reason
       ? explain(api.reason, preferences.language)
