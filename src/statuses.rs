@@ -992,7 +992,7 @@ fn origin_filter(query: &str) -> Option<Option<&'static str>> {
 pub(crate) struct StatusFilter {
     pub(crate) exclude: bool,
     pub(crate) quotes: bool,
-    replies: bool,
+    pub(crate) replies: bool,
     pub(crate) media: bool,
     pinned: bool,
     seen: std::collections::HashSet<String>,
@@ -1089,12 +1089,13 @@ async fn feed(
     let exclude_quotes = filter.quotes;
     let media = filter.media;
     let replies = filter.replies;
+    let mut reached = None;
     if let (Some(id), Some(service), Some(token)) = (target, service, &digest)
         && !filter.pinned
         && origin != Some("local")
         && let Some(before) = request.history()
     {
-        crate::profiles::recent(
+        reached = crate::profiles::recent(
             &instance,
             service,
             id,
@@ -1154,6 +1155,9 @@ async fn feed(
     let mut page = tokio::time::timeout(Duration::from_secs(3), load)
         .await
         .map_err(|_| unavailable())??;
+    if let Some(oldest) = reached.and_then(Cursor::new) {
+        page.lead_on(oldest);
+    }
     if target.is_some() {
         decorate_authors(&instance, &mut page.items).await;
     }

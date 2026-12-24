@@ -9,6 +9,8 @@ const LIMIT = 400;
 const COUNTED = 3;
 /** Ask this often for a page that the server is still preparing. */
 const ATTEMPTS = 4;
+/** Go past this many empty pages, while Fedis searches another server. */
+const PASSED = 5;
 
 /** Loads the newest page of a list */
 export type First = (api: Connection, options: Options) => Promise<Page>;
@@ -90,7 +92,7 @@ export class Feed {
       const next = kept ?? (await this.#prepared(last?.older));
       if (last !== this.pages.at(-1)) return;
       if (!last && !kept) this.#from = this.#head = undefined;
-      if (!next.older) {
+      if (!next.older || (!next.ids.length && this.#passed() >= PASSED)) {
         this.below.reached = true;
         return;
       }
@@ -197,7 +199,7 @@ export class Feed {
   }
 
   /**
-   * An empty page has no links and ends the list. While Fedis is preparing it,
+   * A page without links ends the list. While Fedis is preparing it,
    * posts can still follow. Each request also prepares some more of them.
    */
   async #prepared(address?: string): Promise<Page> {
@@ -207,6 +209,12 @@ export class Feed {
       if (attempt === ATTEMPTS) throw new Failure("preparing");
       await new Promise((done) => setTimeout(done, 500 * 2 ** attempt));
     }
+  }
+
+  /** How many pages without any post follow the last post */
+  #passed(): number {
+    const last = this.pages.findLastIndex(({ ids }) => ids.length);
+    return this.pages.length - 1 - last;
   }
 
   /** Leave out posts above the newest one on offer. They have to wait. */
