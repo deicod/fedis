@@ -963,6 +963,27 @@ Mastodon's own small rendition. The check passes actor and post to Mastodon's
 services directly. The [pair](#two-server-scenario) covers signed fetches and
 delivery. No Mastodon page was opened in a browser.
 
+## M11-12a replies on profiles
+
+Run [`bash docs/experiments/mastodon-replies.sh`](experiments/mastodon-replies.sh)
+with Docker and OpenSSL. It asks the pinned Mastodon v5.0.4 which posts remain
+with `exclude_replies` and `only_media`, for a visitor and for another member.
+
+| Reply by Alex | Stays with `exclude_replies` |
+| --- | --- |
+| To their own post, and to that reply | Yes |
+| To their own post, deleted since | Yes |
+| To Sam, and to their own reply to Sam | No |
+| To Sam below Alex's own post | No |
+| To Sam's deleted post, or to their own deleted reply to Sam | No |
+| To an unknown post | No |
+| To their own boost of Sam | No |
+
+Boosts stay as well. The Rust tests `profile_parts` and `remote_profile_parts`
+give the same results on Fedis. One difference is intentional. If a thread
+arrives backwards, Mastodon's source settles only the direct reply once a parent
+is known. Fedis takes the whole rest of the thread along.
+
 ## M8-15 notification client fixtures
 
 Fedis 0.1.0 at `671c9d2` with these tests, PostgreSQL 19, `one.test`,

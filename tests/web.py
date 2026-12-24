@@ -2070,8 +2070,9 @@ def profiles(world, browser, context):
         page.evaluate("location.assign('/@team')")
         expect(at(page, "/@team", "@team", "team")).to_be_focused()
         expect(detail).to_contain_text("You follow this person.")
-        expect(detail.locator(f"[data-id='{part(100)}']")).to_be_visible()
-        expect(detail.locator(f"[data-id='{part(170)}']")).to_have_count(0)
+        # The team's own thread is there, its answer to Carol is not.
+        expect(detail.locator(f"[data-id='{part(170)}']")).to_be_visible()
+        expect(detail.locator(f"[data-id='{part(301)}']")).to_have_count(0)
 
         # Another part begins where the last one stood.
         page.evaluate(SCROLL, 60)
@@ -2084,7 +2085,7 @@ def profiles(world, browser, context):
             expect(current).to_have_text(name)
             expect(current).to_be_focused()
             rests(page, parts, top, f"{name} at {size[0]}", tries=100)
-            first = part(170) if path == "with_replies" else story(STORIES)
+            first = part(301) if path == "with_replies" else story(STORIES)
             expect(detail.locator(f"[data-id='{first}']")).to_be_visible()
 
         # Each part has its own place.

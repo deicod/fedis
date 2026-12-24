@@ -143,8 +143,9 @@ has to know what an icon or a badge means.
   reason, and a search for its handle.
 - Link a remote person to the profile on their own server. If that server did not
   send the counts, say so and never show a zero.
-- The three parts are "Posts", "With replies" and "Media". Below the last post of
-  a remote person stands that Fedis knows only some of them.
+- The three parts are "Posts", "With replies" and "Media". A thread that somebody
+  continues alone stays in "Posts". Below the last post of a remote person stands
+  that Fedis knows only some of them.
 - An image that does not load leaves a quiet area of the same size.
 
 ## Color and type

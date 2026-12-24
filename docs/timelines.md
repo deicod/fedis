@@ -231,6 +231,20 @@ Both feeds allow anonymous reads. A supplied token requires `read` or
 `read:statuses`. Migration 0051 filters before the SQL limit, then
 `status_batch` and `posts::can_read` check access as for individual reads.
 
+Profiles accept `exclude_replies`, `only_media`, `exclude_reblogs` and
+`exclude_quotes`, the public feeds only the last two. Migration 0136 applies
+all of them before the SQL limit, so any number of other posts can lie between
+two matches. Only boosts of posts the reader cannot see drop out later.
+
+`exclude_replies` follows Mastodon and differs from the one for
+[home](#reply-filters-in-m7-01). A reply stays among the posts if it continues
+a thread of the same author from its beginning. A reply to somebody else, to an
+unknown post or to one's own boost leaves with everything that continues it.
+`posts.answers_others` keeps this answer, so deleting a post does not move the
+rest of its thread. `join_thread` takes later posts along when a peer delivers
+the beginning last. `posts.has_media` says whether the current revision has
+files. Both columns are NULL or false for no and have a partial index each.
+
 ### Account lists in M6-06
 
 An account owns its lists. Use a user token with `write` and the

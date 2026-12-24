@@ -3901,6 +3901,216 @@ async fn public_and_profile_feeds() {
     feed("/api/v1/accounts/1/statuses", 0, 404);
 }
 
+// Follow the Link header from one end of a profile part to the other.
+fn walk(path: &str, key: u8, newer: bool) -> Vec<String> {
+    let mut seen = Vec::new();
+    let mut next = if newer {
+        format!("{path}&min_id=1")
+    } else {
+        path.to_owned()
+    };
+    loop {
+        let (headers, page) = feed(&next, key, 200);
+        let mut ids: Vec<_> = page
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap().to_owned())
+            .collect();
+        if newer {
+            ids.reverse();
+        }
+        seen.extend(ids);
+        let rel = if newer { "prev" } else { "next" };
+        let Some(link) = headers.lines().find(|l| l.starts_with("link: ")) else {
+            break;
+        };
+        let end = link.find(&format!(">; rel=\"{rel}\"")).unwrap();
+        let start = link[..end].rfind("https://one.test").unwrap();
+        next = link[start + "https://one.test".len()..end].to_owned();
+    }
+    if newer {
+        seen.reverse();
+    }
+    seen
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn profile_parts() -> Result<(), sqlx::Error> {
+    use status_http::{mutate, read, send};
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, server, mut admin, [alice, bob, carol]) = local_accounts().await;
+    drop(server);
+    let (_root, _server) = serve_with_store(&cluster);
+    defer_home(&mut admin).await;
+    for (account, key) in [(alice, 1), (bob, 2), (carol, 3)] {
+        grant(&mut admin, account, key, "write").await;
+    }
+    sqlx::raw_sql(
+        "UPDATE fedis.user_tokens SET scopes=ARRAY['read','write'];
+        INSERT INTO fedis.media(account_id,uploader,kind,state)
+            SELECT account_id,id,'image','ready' FROM fedis.account_memberships ORDER BY account_id;
+        INSERT INTO fedis.media_files(object_key,media_id,version,rendition,byte_count,content_type)
+            SELECT 'd'||lpad(id::text,64,'0'),id,version,'full',10,'image/png' FROM fedis.media",
+    )
+    .execute(&mut admin)
+    .await?;
+    let publish = |key: u8, text: &str, more: &str| {
+        send(
+            "/api/v1/statuses",
+            key,
+            &format!("status={text}&visibility=public{more}"),
+            text,
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let picture = |key: u8| {
+        let response = post_with_headers(
+            "/api/v1/statuses",
+            "application/json",
+            &format!(r#"{{"status":"picture","visibility":"public","media_ids":["{key}"]}}"#),
+            &format!("Authorization: Bearer {key:064x}\r\n"),
+        );
+        let post: serde_json::Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        post["id"].as_str().unwrap().to_owned()
+    };
+    // Bob starts a thread, shows a picture and answers Alice. The reference
+    // gave the same result for each of these.
+    let theirs = publish(1, "theirs", "");
+    let first = publish(2, "first", "");
+    let second = publish(2, "second", &format!("&in_reply_to_id={first}"));
+    let third = publish(2, "third", &format!("&in_reply_to_id={second}"));
+    let shown = picture(2);
+    let answer = publish(2, "answer", &format!("&in_reply_to_id={theirs}"));
+    let more = publish(2, "more", &format!("&in_reply_to_id={answer}"));
+    let back = publish(1, "back", &format!("&in_reply_to_id={first}"));
+    let inner = publish(2, "inner", &format!("&in_reply_to_id={back}"));
+    let boost = send(&format!("/api/v1/statuses/{theirs}/reblog"), 2, "", "boost")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let below = publish(2, "below", &format!("&in_reply_to_id={boost}"));
+    let quote = publish(2, "quote", "");
+    sqlx::query(
+        "INSERT INTO fedis.post_quotes(post_id,target_uri,target_id,state)
+        SELECT $1::text::bigint,object_uri,id,'pending' FROM fedis.posts WHERE id=$2::text::bigint",
+    )
+    .bind(&quote)
+    .bind(&theirs)
+    .execute(&mut admin)
+    .await?;
+    // Then 200 replies cover all of it, some of them to a deleted or an
+    // unknown post. Carol posts text only after her picture.
+    let gone = publish(1, "gone", "");
+    let lost = publish(2, "lost", &format!("&in_reply_to_id={gone}"));
+    mutate("DELETE", &gone, 1, "", &[200]);
+    mutate("DELETE", &second, 2, "", &[200]);
+    let only = picture(3);
+    let bulk = "INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,source_text,
+            content_html,audience,reply_to_uri)
+        SELECT i,$1,u,u,now(),now(),'x','<p>x</p>',CASE WHEN n%50=0 THEN 'followers' ELSE 'public' END,
+            CASE WHEN $2 THEN CASE n%3 WHEN 0 THEN 'https://peer.test/unknown'
+                ELSE (SELECT object_uri FROM fedis.posts WHERE id=$3::text::bigint) END END
+        FROM generate_series(1,200) n
+        CROSS JOIN LATERAL (SELECT (SELECT max(id) FROM fedis.posts)+n AS i) x
+        CROSS JOIN LATERAL (SELECT 'https://one.test/bulk/'||i AS u) y";
+    for (author, replies) in [(bob, true), (carol, false)] {
+        sqlx::query(bulk)
+            .bind(author)
+            .bind(replies)
+            .bind(&theirs)
+            .execute(&mut admin)
+            .await?;
+    }
+    let path = format!("/api/v1/accounts/{bob}/statuses");
+    let ids = |query: &str, key| -> Vec<String> {
+        feed(&format!("{path}?{query}"), key, 200)
+            .1
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let own = [&quote, &boost, &shown, &third, &first].map(String::clone);
+    for key in [0, 1, 2] {
+        assert_eq!(ids("exclude_replies=true", key), own);
+        assert_eq!(ids("only_media=true", key), [shown.as_str()]);
+        assert_eq!(
+            ids("only_media=1&exclude_replies=1&limit=1", key),
+            [shown.as_str()]
+        );
+    }
+    let media = format!("/api/v1/accounts/{carol}/statuses?only_media=true&limit=1");
+    assert_eq!(walk(&media, 0, false), [only.as_str()]);
+    assert_eq!(walk(&media, 0, true), [only]);
+    // Read every part in both directions and compare it with the whole.
+    for key in [0, 2] {
+        let all = walk(&format!("{path}?limit=40"), key, false);
+        assert_eq!(all.len(), if key == 0 { 206 } else { 210 });
+        assert_eq!(walk(&format!("{path}?limit=33"), key, true), all);
+        for hidden in [&answer, &more, &inner, &below, &lost] {
+            assert!(all.contains(hidden) && !own.contains(hidden));
+        }
+        let posts: Vec<_> = all.iter().map(|id| read(id, key, 200)).collect();
+        type Keep = fn(&serde_json::Value, &[String]) -> bool;
+        let parts: [(&str, Keep); 5] = [
+            ("exclude_replies=true", |p, own| {
+                own.iter().any(|id| p["id"] == **id)
+            }),
+            ("only_media=true", |p, _| {
+                p["media_attachments"] != serde_json::json!([])
+            }),
+            ("exclude_reblogs=true", |p, _| p["reblog"].is_null()),
+            ("exclude_quotes=true", |p, _| p["quote"].is_null()),
+            (
+                "exclude_replies=true&exclude_reblogs=true&exclude_quotes=true",
+                |p, own| {
+                    own.iter().any(|id| p["id"] == **id)
+                        && p["reblog"].is_null()
+                        && p["quote"].is_null()
+                },
+            ),
+        ];
+        for (query, keep) in parts {
+            let expected: Vec<_> = all
+                .iter()
+                .zip(&posts)
+                .filter(|(_, p)| keep(p, &own))
+                .map(|(id, _)| id.clone())
+                .collect();
+            assert!(
+                !expected.is_empty() && expected.len() < all.len(),
+                "{query}"
+            );
+            let limit = if expected.len() > 40 { 40 } else { 2 };
+            for newer in [false, true] {
+                assert_eq!(
+                    walk(&format!("{path}?{query}&limit={limit}"), key, newer),
+                    expected,
+                    "{query} newer={newer}"
+                );
+            }
+        }
+    }
+    // An edit moves a post into and out of the media.
+    mutate(
+        "PUT",
+        &shown,
+        2,
+        r#"{"status":"none","media_ids":[]}"#,
+        &[200],
+    );
+    assert!(ids("only_media=true", 0).is_empty());
+    mutate("PUT", &shown, 2, "status=still+none", &[200]);
+    assert!(ids("only_media=true", 0).is_empty());
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
 async fn cached_list_member() -> Result<(), sqlx::Error> {

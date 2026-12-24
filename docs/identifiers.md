@@ -125,6 +125,8 @@ scan ascending because `min_id` requests the nearest newer records.
 return unique candidates in scan order, including filtered keys with no
 payload. A short batch means the source is exhausted. Heavy filtering can
 leave a short or empty page even if more records exist beyond the budget.
+[Profile filters](timelines.md#public-and-profile-reads) apply in SQL and do
+not use it up.
 `Page::link` omits links on empty pages. Otherwise it starts a fresh older
 range below the oldest returned key and a newer range above the newest.
 Pass the trusted endpoint URL with only validated non-pagination filters.

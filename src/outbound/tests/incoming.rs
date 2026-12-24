@@ -861,10 +861,19 @@ async fn remote_edits() -> Result<(), sqlx::Error> {
         serde_json::from_str::<serde_json::Value>(&saved).unwrap(),
         json!([{"url":"https://peer.test/image","icon":"https://peer.test/small"}])
     );
+    const PICTURED: &str = "SELECT has_media IS TRUE FROM fedis.posts WHERE id=$1";
+    let mut pictured = async || {
+        sqlx::query_scalar::<_, bool>(PICTURED)
+            .bind(post)
+            .fetch_one(&mut observer)
+            .await
+    };
+    assert!(pictured().await?);
     doc["id"] = "https://peer.test/remove-media".into();
     doc["object"]["updated"] = "2026-01-04T00:00:00Z".into();
     doc["object"]["attachment"] = json!([]);
     assert_eq!(apply(store(&doc).await?).await.unwrap(), Applied);
+    assert!(!pictured().await?);
     delete["id"] = "https://peer.test/d2".into();
     assert!(!retire(store(&delete).await?).await?);
     delete["actor"] = ACTOR.into();
@@ -2117,6 +2126,248 @@ async fn remote_link_cards() -> Result<(), sqlx::Error> {
         posts[39]["card"]
     );
     assert_eq!(log.requests.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
+async fn remote_profile_parts() -> Result<(), sqlx::Error> {
+    use crate::statuses;
+    use axum::{
+        Extension,
+        extract::{Path, RawQuery, State},
+        http::HeaderMap,
+    };
+    use serde_json::Value;
+    let _guard = TEST_SIGNER.lock().await;
+    let (_cluster, mut admin, pool) = local_database().await;
+    owner(&mut admin).await?;
+    sqlx::query("UPDATE fedis.user_tokens SET token_digest=sha256(repeat('b',64)::bytea)")
+        .execute(&mut admin)
+        .await?;
+    let sam = "https://peer.test/users/sam";
+    let mut ids = vec![];
+    for (actor, name) in [(ACTOR, "bob"), (sam, "sam")] {
+        ids.push(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT fedis.cache_actor($1,$2,'peer.test',$1 || '#key','pem',$1 || '/inbox',NULL)",
+            )
+            .bind(actor)
+            .bind(name)
+            .fetch_one(&pool)
+            .await?,
+        );
+    }
+    let bob = ids[0];
+    let public = "https://www.w3.org/ns/activitystreams#Public";
+    let uri = |actor: &str, n: i64| format!("{actor}/statuses/{n}");
+    let note = |actor: &str, n: i64, parent: Option<String>| {
+        json!({"id":format!("{actor}/statuses/{n}/activity"),"type":"Create","actor":actor,
+            "to":[public],"cc":[],"object":{"type":"Note","attributedTo":actor,"id":uri(actor,n),
+            "to":[public],"cc":[],"published":format!("2026-01-{:02}T00:00:00Z",n%28+1),
+            "content":"<p>Hello</p>","sensitive":false,"inReplyTo":parent}})
+    };
+    let mut worker = pool.acquire().await?.detach();
+    let store = async |conn: &mut sqlx::PgConnection, doc: &Value| {
+        sqlx::query_scalar::<_, i64>(
+            "INSERT INTO fedis.inbox(sender,key_id,target,body)
+            VALUES($1,'key','https://local.test/inbox',$2) RETURNING id",
+        )
+        .bind(doc["actor"].as_str().unwrap())
+        .bind(doc.to_string().into_bytes())
+        .fetch_one(conn)
+        .await
+    };
+    const IMPORT: &str = "SELECT fedis.import_note($1)";
+    let posts = async |conn: &mut sqlx::PgConnection| {
+        sqlx::query_scalar::<_, String>(
+            "SELECT p.object_uri FROM fedis.posts p WHERE author_id=$1 AND deleted_at IS NULL
+            AND answers_others IS NOT TRUE ORDER BY object_uri",
+        )
+        .bind(bob)
+        .fetch_all(conn)
+        .await
+    };
+    // A thread arrives backwards, along with a branch below a reply of Sam, a
+    // loop, a post that answers itself and a reply below a boost.
+    for doc in [
+        note(ACTOR, 14, Some(uri(ACTOR, 13))),
+        note(ACTOR, 13, Some(uri(ACTOR, 12))),
+        note(ACTOR, 12, Some(uri(ACTOR, 11))),
+        note(ACTOR, 16, Some(uri(ACTOR, 15))),
+        note(ACTOR, 15, Some(uri(sam, 10))),
+        note(sam, 10, Some(uri(ACTOR, 11))),
+        note(ACTOR, 17, Some(uri(ACTOR, 18))),
+        note(ACTOR, 18, Some(uri(ACTOR, 17))),
+        note(ACTOR, 19, Some(uri(ACTOR, 19))),
+        note(sam, 20, Some(uri(ACTOR, 12))),
+    ] {
+        let work = store(&mut admin, &doc).await?;
+        sqlx::query(IMPORT).bind(work).execute(&mut worker).await?;
+    }
+    assert!(posts(&mut admin).await?.is_empty());
+    let work = store(&mut admin, &note(ACTOR, 11, None)).await?;
+    sqlx::query(IMPORT).bind(work).execute(&mut worker).await?;
+    assert_eq!(
+        posts(&mut admin).await?,
+        [11, 12, 13, 14].map(|n| uri(ACTOR, n))
+    );
+    // Deleting a post keeps the rest of the thread, even for a later reply.
+    sqlx::query(
+        "UPDATE fedis.posts SET deleted_at=now(),version=version+1,url=NULL,published_at=NULL,
+        received_at=NULL,content_html=NULL,spoiler_text=NULL,sensitive=NULL,audience=NULL
+        WHERE object_uri=ANY($1)",
+    )
+    .bind(vec![uri(ACTOR, 11), uri(ACTOR, 13), uri(ACTOR, 15)])
+    .execute(&mut admin)
+    .await?;
+    for doc in [
+        note(ACTOR, 21, Some(uri(ACTOR, 13))),
+        note(ACTOR, 22, Some(uri(ACTOR, 15))),
+    ] {
+        let work = store(&mut admin, &doc).await?;
+        sqlx::query(IMPORT).bind(work).execute(&mut worker).await?;
+    }
+    assert_eq!(
+        posts(&mut admin).await?,
+        [12, 14, 21].map(|n| uri(ACTOR, n))
+    );
+    // Two workers import both ends of a link at once, in either order.
+    for (first, second) in [
+        (note(ACTOR, 31, None), note(ACTOR, 32, Some(uri(ACTOR, 31)))),
+        (note(ACTOR, 34, Some(uri(ACTOR, 33))), note(ACTOR, 33, None)),
+    ] {
+        let first = store(&mut admin, &first).await?;
+        let second = store(&mut admin, &second).await?;
+        let mut open = pool.begin().await?;
+        sqlx::query(IMPORT).bind(first).execute(&mut *open).await?;
+        let (other, ()) = tokio::join!(
+            sqlx::query(IMPORT).bind(second).execute(&mut worker),
+            async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT FROM pg_stat_activity
+                        WHERE usename='fedis_runtime' AND wait_event_type='Lock')",
+                    )
+                    .fetch_one(&mut admin)
+                    .await
+                    .unwrap();
+                    if waiting {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                open.commit().await.unwrap();
+            }
+        );
+        other?;
+    }
+    assert_eq!(
+        posts(&mut admin).await?,
+        [12, 14, 21, 31, 32, 33, 34].map(|n| uri(ACTOR, n))
+    );
+
+    // Hide everything so far behind 200 replies. The outbox then adds an older
+    // post and a picture, and both parts show them on their first page.
+    sqlx::query(
+        "INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,content_html,
+            audience,reply_to_uri)
+        SELECT ((extract(epoch FROM timestamptz '2026-02-01')*1000)::bigint<<16)+n,$1,u,u,
+            '2026-02-01',now(),'<p>x</p>','public','https://next.test/' || n
+        FROM generate_series(1,200) n CROSS JOIN LATERAL (SELECT $2 || '/statuses/' || 1000+n AS u) x",
+    )
+    .bind(bob)
+    .bind(ACTOR)
+    .execute(&mut admin)
+    .await?;
+    let Fixture { transport, log } = Fixture::start().await;
+    let put = |target: &str, doc| {
+        log.documents
+            .lock()
+            .unwrap()
+            .insert(target.to_owned(), ("application/activity+json", doc));
+    };
+    let outbox = format!("{ACTOR}/outbox");
+    put(
+        "/users/bob",
+        json!({"id":ACTOR,"type":"Person","outbox":outbox}),
+    );
+    let page = |query: &str, items: Vec<Value>, next: Option<&str>| {
+        json!({"id":format!("{outbox}?{query}"),"type":"OrderedCollectionPage","partOf":outbox,
+            "orderedItems":items,"next":next.map(|n| format!("{outbox}?{n}"))})
+    };
+    let mut picture = note(ACTOR, 40, None);
+    picture["object"]["attachment"] =
+        json!([{"type":"Document","url":"https://peer.test/picture","name":"Photo"}]);
+    put(
+        "/users/bob/outbox?page=true",
+        page(
+            "page=true",
+            (1181..=1200)
+                .rev()
+                .map(|n| note(ACTOR, n, Some(format!("https://next.test/{}", n - 1000))))
+                .collect(),
+            Some("max_id=1181&page=true"),
+        ),
+    );
+    put(
+        "/users/bob/outbox?max_id=1181&page=true",
+        page(
+            "max_id=1181&page=true",
+            vec![note(ACTOR, 41, None), picture],
+            None,
+        ),
+    );
+    let domain = "local.test".to_owned();
+    let (_, service) = crate::incoming::build(
+        pool.clone(),
+        domain.clone(),
+        [1; 32].into(),
+        true,
+        transport,
+    );
+    let instance = preview_instance(pool.clone(), domain);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", "b".repeat(64)).parse().unwrap(),
+    );
+    let read = async |query: &str, headers: HeaderMap| -> Vec<String> {
+        let response = statuses::account(
+            Extension(service.clone()),
+            State(instance.clone()),
+            Path(bob.to_string()),
+            RawQuery(Some(query.to_owned())),
+            headers,
+        )
+        .await
+        .unwrap();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let items: Value = serde_json::from_slice(&bytes).unwrap();
+        items
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["uri"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // A visitor asks no peer and sees the earlier posts at once.
+    let mut known = read("exclude_replies=true", HeaderMap::new()).await;
+    known.sort();
+    assert_eq!(known, [12, 14, 21, 31, 32, 33, 34].map(|n| uri(ACTOR, n)));
+    assert!(read("only_media=true", HeaderMap::new()).await.is_empty());
+    assert_eq!(log.requests.lock().unwrap().len(), 0);
+    assert_eq!(
+        read("only_media=true", headers.clone()).await,
+        [uri(ACTOR, 40)]
+    );
+    let mut found = read("exclude_replies=true", headers.clone()).await;
+    found.sort();
+    assert_eq!(
+        found,
+        [12, 14, 21, 31, 32, 33, 34, 40, 41].map(|n| uri(ACTOR, n))
+    );
+    assert_eq!(read("", headers).await[0], uri(ACTOR, 1200));
     Ok(())
 }
 
