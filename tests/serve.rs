@@ -8325,6 +8325,9 @@ async fn account_restrictions() -> Result<(), sqlx::Error> {
         read(&format!("{photo}/history"), 4, 200)[0]["sensitive"],
         true
     );
+    // Readers can learn why somebody is hard to find.
+    let limited = || feed(&format!("/api/v1/accounts/{alice}"), 4, 200).1["limited"].clone();
+    assert_eq!(limited(), true);
     let search = |key| feed("/api/v1/accounts/search?q=alice", key, 200).1;
     assert_eq!(search(3)[0]["id"], alice.to_string());
     assert_eq!(search(4), serde_json::json!([]));
@@ -8359,6 +8362,7 @@ async fn account_restrictions() -> Result<(), sqlx::Error> {
     );
     assert_eq!(pending["requested"], true);
     lift(&limit);
+    assert!(limited().is_null());
     assert_eq!(timeline(4), 3);
     assert!(
         !sqlx::query_scalar::<_, bool>(

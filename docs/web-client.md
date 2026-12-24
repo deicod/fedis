@@ -134,6 +134,7 @@ keep working.
 | --- | --- |
 | `/` | Front door for visitors, home after sign-in |
 | `/@alex`, `/@carol@peer.test`, `/@alex/42` | Profile and conversation |
+| `/@alex/with_replies`, `/@alex/media` | The other parts of a profile |
 | `/home`, `/notifications`, `/search`, `/tags/{tag}`, `/public`, `/public/local` | Reading |
 | `/bookmarks`, `/favourites`, `/lists`, `/lists/{id}`, `/follow_requests`, `/blocks`, `/mutes` | Your own collections |
 | `/publish`, `/share?text=…` | Composer. Opening it never publishes. |
@@ -168,6 +169,9 @@ the code of its page. A test compares the list with
   chosen from. From 72rem both are visible, below that the detail covers the
   list. The history entry remembers the list, so a reload brings both back.
   Without the Navigation API a detail stands alone.
+- The parts of a profile are pages of their own, so each has an address and a
+  place. Another part begins where the last one stood, with the focus on the
+  same link. A second pane slides in only if there was none before.
 - A new page starts with the focus on its title and a conversation on the
   chosen post. On return from a detail the focus goes back to the link or post
   that opened it. If that post is gone, the next one has taken its place. On
@@ -189,6 +193,9 @@ WebKit reports the state of a history entry from before its last update as
 Firefox restores the scroll position of an entry although the router asked it not
 to. The router therefore sets `history.scrollRestoration` to `manual` before it
 leaves an entry whose list stays on screen.
+Firefox 162 can lose the later entries on the way back in a tab with more than 50.
+It then reports no current entry and no key for the destination. The router opens
+such an address like a new page, without its place.
 
 ## Signing in
 
@@ -330,7 +337,8 @@ for the newest posts and a text for an empty list.
   A list therefore loads two pages at once. Without a second page it looks for the
   post in up to ten pages from the top.
 - A list left at its top without the focus on a post remembers nothing and begins
-  with the newest posts. So does "Home" when home is already open.
+  with the newest posts. So does "Home" when home is already open, and the name
+  of a person whose profile is open.
 - Home counts newer posts once a minute and when its tab becomes visible, until
   [M11-14](tasks/m11.md#m11-14) connects the stream. After 60 it says "60+". Other
   lists look only after a return.
@@ -353,6 +361,19 @@ the same rules, in the second pane or in the window.
   continue and links to them. It cannot tell how many replies are hidden.
 - The page never mentions a parent out of reach. Fedis names none, whether it is
   deleted or hidden.
+
+[`Profile.svelte`](../web/src/read/Profile.svelte) shows its posts with
+`Posts.svelte` as well. That list scrolls with the second pane or the window.
+The history entry keeps its place as `detail`, next to the one of the list
+beside it.
+
+- Somebody known from a post appears at once. Fedis is still asked who has the
+  handle and whether the reader may see them. Posts wait for that answer.
+- The [lookup](federation.md#remote-profile-views) uses cached data and sends no
+  bio. The profile read by ID follows and may ask the person's own server, so
+  both run beside the posts.
+- Bio and fields come without links. A field that is nothing but an address
+  becomes one.
 
 [`moving.ts`](../web/src/shell/moving.ts) moves the focus with `j` and `k`. It
 finds the posts of any page as `[data-id] > article`, so a new list needs only
@@ -455,9 +476,9 @@ Start with these limits and adjust them with measurements from
 The start is `index.html` and home with their static imports. Any other area is
 a dynamic import with whatever it adds to the start. A build above a limit
 writes no files. In Chromium the [drill](#checks) measures all others but the
-response to a tap. On 2026-12-24 home took 47.2 KiB and showed its first post
+response to a tap. On 2026-12-24 home took 47.8 KiB and showed its first post
 after 1.4 s and two round trips. Nothing shifted while reading 400 posts, which
-held 15.9 MiB of script memory. After 5,000 posts it was 17.0 MiB and back at the
+held 16.0 MiB of script memory. After 5,000 posts it was 16.6 MiB and back at the
 top 16.7 MiB.
 
 ## Checks

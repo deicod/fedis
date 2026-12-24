@@ -5,17 +5,11 @@
   import { getPlace } from "./places.svelte.ts";
   import Title from "./Title.svelte";
 
-  const { address, params } = getPlace();
+  const { address } = getPlace();
   const entry = (Object.keys(entries) as Entry[]).find(
     (name) => entries[name] === address,
   );
-  const title = $derived(
-    entry
-      ? shell()[entry]
-      : params["name"]
-        ? `@${params["name"]}`
-        : shell().unfinished,
-  );
+  const title = $derived(entry ? shell()[entry] : shell().unfinished);
 </script>
 
 <Title text={title} />

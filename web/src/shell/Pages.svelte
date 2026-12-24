@@ -52,7 +52,7 @@
     {#key router.detail}
       <section
         id="detail"
-        class={{ beside: router.list }}
+        class={{ beside: router.list, slides: router.slides }}
         aria-label={router.detail.title || undefined}
       >
         <Page place={router.detail} />
@@ -123,7 +123,7 @@
   }
 
   @media (width >= 72rem) and (prefers-reduced-motion: no-preference) {
-    .beside {
+    .beside.slides {
       animation: arrive 160ms ease-out;
     }
 

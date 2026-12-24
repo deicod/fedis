@@ -18,6 +18,8 @@ export interface Account {
   fields: { name: string; value: string; verified_at: string | null }[];
   locked: boolean;
   bot: boolean;
+  /** Moderators here have limited who finds this person. */
+  limited?: boolean;
   created_at?: string;
   /** Fedis omits counts it has not learned from the remote server yet. */
   followers_count?: number;

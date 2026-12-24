@@ -5,6 +5,7 @@ import { open, type Reader, routes } from "./places.svelte.ts";
 vi.mock("../read/FrontDoor.svelte", () => ({ default: "door" }));
 vi.mock("../account/Choice.svelte", () => ({ default: "choice" }));
 vi.mock("../read/Home.svelte", () => ({ default: "home" }));
+vi.mock("../read/Profile.svelte", () => ({ default: "profile" }));
 vi.mock("./Unfinished.svelte", () => ({ default: "-" }));
 
 beforeEach(() => {
@@ -27,6 +28,7 @@ test.for<[string, Record<string, string>, boolean]>([
   ["/", {}, false],
   ["/@alex", { name: "alex" }, true],
   ["/@carol@peer.test/42", { name: "carol@peer.test", id: "42" }, true],
+  ["/@alex/media", { name: "alex" }, true],
   ["/tags/caf%C3%A9", { tag: "café" }, false],
   ["/lists/a%2Fb", { id: "a/b" }, false],
   ["/settings/a/b", { page: "a/b" }, false],
@@ -62,7 +64,7 @@ test("who asks decides what an address shows", async () => {
     expect(await shown(address, "visitor")).toEqual([address, false, "door"]);
   }
   for (const reader of ["visitor", "member"] as const) {
-    expect(await shown("/@alex", reader)).toEqual(["/@alex", true, "-"]);
+    expect(await shown("/@alex", reader)).toEqual(["/@alex", true, "profile"]);
     expect(await shown("/about", reader)).toEqual(["/about", false, "-"]);
   }
   for (const address of ["/", "/about", "/@alex/42"]) {
@@ -71,4 +73,15 @@ test("who asks decides what an address shows", async () => {
   }
   expect(await shown("/", "member")).toEqual(["/home", false, "home"]);
   expect(open("/signup", "undecided")).toBeUndefined();
+});
+
+test("only the parts of one profile share a page", () => {
+  const share = (one: string, other: string) =>
+    open(one, "member")!.shares(open(other, "member")!);
+  expect(share("/@alex", "/@alex/media")).toBe(true);
+  expect(share("/@alex/media", "/@alex/with_replies")).toBe(true);
+  expect(share("/@alex", "/@alex")).toBe(false);
+  expect(share("/@alex", "/@carol/media")).toBe(false);
+  expect(share("/@alex", "/@alex/42")).toBe(false);
+  expect(share("/@alex/41", "/@alex/42")).toBe(false);
 });

@@ -1,4 +1,4 @@
-import type { Post } from "../api/entities.ts";
+import type { Account, Post } from "../api/entities.ts";
 import type { Store } from "../api/store.ts";
 
 export interface Link {
@@ -14,6 +14,13 @@ export const postAddress = (acct: string, id: string) => `/@${acct}/${id}`;
 /** Whether a text has anything to see. Marks and invisible characters do not. */
 export const visible = (text: string) =>
   /[^\p{C}\p{Z}\p{M}\p{Default_Ignorable_Code_Point}]/u.test(text);
+
+/** What to call a person without a name that anybody can see */
+export const nameOf = ({
+  display_name,
+  username,
+}: Pick<Account, "display_name" | "username">) =>
+  visible(display_name) ? display_name : username;
 
 /** An address on the web. Every other scheme and relative ones are refused. */
 export function web(address: string | null): URL | undefined {

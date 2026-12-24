@@ -2,20 +2,28 @@
   import { untrack } from "svelte";
   import type { Post } from "../api/entities.ts";
   import { getApi } from "../shell/places.svelte.ts";
-  import { rebuild } from "./content.ts";
-  import { lead } from "./links.ts";
+  import { anchor, rebuild } from "./content.ts";
+  import { lead, web } from "./links.ts";
 
-  let { post }: { post: Post } = $props();
+  interface Props {
+    post: Pick<Post, "content" | "language" | "mentions" | "tags">;
+    /** Make a link of a text that is nothing but an address. */
+    bare?: boolean;
+  }
+  let { post, bare = false }: Props = $props();
   const { store } = getApi();
   // A like or a boost must not replace what somebody reads or selects.
   const html = $derived(post.content);
 
   const show = (html: string) => (node: HTMLElement) => {
-    node.replaceChildren(
-      untrack(() =>
-        rebuild(html, (address, text) => lead(address, text, post, store)),
-      ),
-    );
+    untrack(() => {
+      const follow = (address: string | null, text: string) =>
+        lead(address, text, post, store);
+      node.replaceChildren(rebuild(html, follow));
+      const text = node.textContent.trim();
+      if (!bare || /\s/.test(text) || !web(text)) return;
+      node.replaceChildren(anchor(follow(text, text)!));
+    });
   };
 </script>
 

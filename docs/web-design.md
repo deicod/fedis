@@ -130,6 +130,23 @@ Leave out a count of zero. A thicker rule ends the post.
 - Earlier versions open in a window of their own, the last one first. Whoever
   reads the post may read them.
 
+## A profile
+
+Begin with the images, the name and the full handle, then the relationship in
+words, whatever limits the profile, the bio, the fields and the counts. Nobody
+has to know what an icon or a badge means.
+
+- Say "You follow each other", "Follows you" or "You asked to follow". Say nothing
+  if there is no relationship.
+- Say that somebody approves each follower and that moderators limited a
+  profile. A blocked, suspended or unknown one gets a single text, whatever the
+  reason, and a search for its handle.
+- Link a remote person to the profile on their own server. If that server did not
+  send the counts, say so and never show a zero.
+- The three parts are "Posts", "With replies" and "Media". Below the last post of
+  a remote person stands that Fedis knows only some of them.
+- An image that does not load leaves a quiet area of the same size.
+
 ## Color and type
 
 | Token | Light | Dark | Use |

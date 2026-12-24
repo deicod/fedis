@@ -202,6 +202,21 @@ fn clean(actor: &Url, name: &str, doc: &Value) -> Option<Value> {
         return None;
     }
     let date = chrono::DateTime::parse_from_rfc3339(text("created_at", 64)?).ok()?;
+    // Mastodon keeps four of them. Other servers allow a few more.
+    let fields: Vec<_> = doc["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|field| {
+            let part = |key: &str, max: usize| {
+                field[key]
+                    .as_str()
+                    .filter(|s| s.len() <= max && !s.contains('\0') && !s.trim().is_empty())
+            };
+            Some(json!({"name": part("name", 1024)?, "value": part("value", 2048)?}))
+        })
+        .take(8)
+        .collect();
     let mut details = json!({
         "display_name": text("display_name", 1024).unwrap_or(name),
         "note": text("note", 16384).unwrap_or_default(),
@@ -211,7 +226,8 @@ fn clean(actor: &Url, name: &str, doc: &Value) -> Option<Value> {
         "locked": doc["locked"].as_bool().unwrap_or(false),
         "followers_count": count("followers_count"),
         "following_count": count("following_count"),
-        "statuses_count": count("statuses_count")
+        "statuses_count": count("statuses_count"),
+        "fields": fields
     });
     for key in ["avatar", "header"] {
         if let Some(url) = text(&format!("{key}_static"), 2048).or_else(|| text(key, 2048))

@@ -60,6 +60,14 @@ export class Store {
     return this.#accounts.get(id)?.value;
   }
 
+  /** Who had this handle last. It can belong to somebody else by now. */
+  person(acct: string): string | undefined {
+    const handle = acct.toLowerCase();
+    return [...this.#accounts].findLast(
+      ([, { value }]) => value.acct.toLowerCase() === handle,
+    )?.[0];
+  }
+
   relationship(id: string): Relationship | undefined {
     return this.#relationships.get(id)?.value;
   }
@@ -145,9 +153,8 @@ export class Store {
   }
 
   /**
-   * Fedis always sends local profiles in full. A post can lack the bio and
-   * fields of a remote one. Images count as sent, because Fedis withholds
-   * them for some people.
+   * A post has local people in full. It can lack the bio and fields of a remote
+   * one. Images count as sent, because Fedis withholds them for some people.
    */
   keepAccount(
     account: Account,
