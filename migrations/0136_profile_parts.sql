@@ -6,8 +6,13 @@
 -- Functions use the row type, so PostgreSQL accepts no default here. NULL is no.
 ALTER TABLE fedis.posts ADD COLUMN answers_others boolean, ADD COLUMN has_media boolean;
 
--- These facts change no text, no search entry and no live event.
-ALTER TABLE fedis.posts DISABLE TRIGGER USER;
+-- Neither fact can be searched. Before this, any update wrote the search entry
+-- again under a lock of its own, too many for a transaction with a long thread.
+DROP TRIGGER search_post ON fedis.posts;
+CREATE TRIGGER search_post AFTER INSERT OR UPDATE OF author_id,boost_of_id,version,deleted_at,
+    audience,source_text,content_html,spoiler_text ON fedis.posts
+    FOR EACH ROW EXECUTE FUNCTION fedis.search_post_change();
+
 -- A deleted post no longer says whether it was a reply. Do not guess, so that
 -- replies to it stay replies.
 UPDATE fedis.posts SET answers_others=true WHERE reply_to_uri IS NOT NULL OR deleted_at IS NOT NULL;
@@ -28,7 +33,6 @@ UPDATE fedis.posts p SET has_media=true WHERE deleted_at IS NULL AND (
     EXISTS (SELECT FROM fedis.post_media m WHERE m.post_id=p.id AND m.revision=p.version)
     OR EXISTS (SELECT FROM fedis.remote_documents d
         WHERE d.post_id=p.id AND d.revision=p.version AND d.documents<>'[]'));
-ALTER TABLE fedis.posts ENABLE TRIGGER USER;
 
 CREATE INDEX profile_posts ON fedis.posts(author_id,id DESC)
     WHERE deleted_at IS NULL AND answers_others IS NOT TRUE;
@@ -54,9 +58,9 @@ CREATE TRIGGER place_reply BEFORE INSERT OR UPDATE OF reply_to_uri ON fedis.post
 FOR EACH ROW WHEN (NEW.reply_to_uri IS NOT NULL) EXECUTE FUNCTION fedis.place_reply();
 
 -- A peer can deliver a thread in any order. Once its beginning is here, take
--- the later posts along, at most 1,000 for one delivery. home_publication
--- already holds a row lock on the author, so imports of both ends of a link
--- cannot miss each other.
+-- the later posts along. Each post moves at most once and costs far less than
+-- its own delivery did, so this needs no limit. home_publication already holds a
+-- row lock on the author, so imports of both ends of a link cannot miss each other.
 CREATE FUNCTION fedis.join_thread(target bigint) RETURNS void
 LANGUAGE sql SET search_path = pg_catalog, pg_temp
 BEGIN ATOMIC
@@ -69,8 +73,7 @@ BEGIN ATOMIC
               AND answers_others AND deleted_at IS NULL OFFSET 0
         ) c
     )
-    UPDATE fedis.posts p SET answers_others=false
-    FROM (SELECT id FROM thread LIMIT 1001) t WHERE p.id=t.id AND p.answers_others;
+    UPDATE fedis.posts p SET answers_others=false FROM thread t WHERE p.id=t.id AND p.answers_others;
 END;
 REVOKE ALL ON FUNCTION fedis.join_thread(bigint) FROM PUBLIC;
 

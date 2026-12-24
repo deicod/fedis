@@ -2267,6 +2267,28 @@ async fn remote_profile_parts() -> Result<(), sqlx::Error> {
         [12, 14, 21, 31, 32, 33, 34].map(|n| uri(ACTOR, n))
     );
 
+    // Nor does it matter how much of a thread came before its beginning.
+    sqlx::raw_sql(
+        "SET session_replication_role=replica;
+        INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,content_html,
+            audience,reply_to_uri,answers_others)
+        SELECT 90000+n,(SELECT id FROM fedis.account_ids WHERE actor_uri=base),base||'/statuses/'||5000+n,
+            'x',now(),now(),'<p>x</p>','public',base||'/statuses/'||4999+n,true
+        FROM generate_series(1,1500) n, (VALUES ('https://peer.test/users/sam')) v(base);
+        SET session_replication_role=DEFAULT",
+    )
+    .execute(&mut admin)
+    .await?;
+    let work = store(&mut admin, &note(sam, 5000, None)).await?;
+    sqlx::query(IMPORT).bind(work).execute(&mut worker).await?;
+    let moved: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM fedis.posts WHERE author_id=$1 AND NOT answers_others",
+    )
+    .bind(ids[1])
+    .fetch_one(&mut admin)
+    .await?;
+    assert_eq!(moved, 1500);
+
     // Hide everything so far behind 200 replies. The outbox then adds an older
     // post and a picture, and both parts show them on their first page.
     sqlx::query(

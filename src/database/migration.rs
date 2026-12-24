@@ -1280,8 +1280,7 @@ mod tests {
         }
         let changed: i64 = sqlx::query_scalar(
             "SELECT (SELECT count(*) FROM (TABLE old_search EXCEPT TABLE fedis.post_search) x)
-                  + (SELECT count(*) FROM (TABLE fedis.jobs EXCEPT TABLE old_jobs) x)
-                  + (SELECT count(*) FROM pg_trigger WHERE tgrelid='fedis.posts'::regclass AND tgenabled<>'O')",
+                  + (SELECT count(*) FROM (TABLE fedis.jobs EXCEPT TABLE old_jobs) x)",
         )
         .fetch_one(&mut conn)
         .await?;
