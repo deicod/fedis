@@ -14,8 +14,13 @@ interface Notice {
 class Notices {
   current = $state.raw<Notice>();
 
-  show(text: string, undo?: () => void): void {
-    this.current = { text, undo };
+  show(text: string, undo?: () => void): Notice {
+    return (this.current = { text, undo });
+  }
+
+  /** Close this notice, unless another one has taken its place. */
+  withdraw(notice: Notice): void {
+    if (this.current === notice) this.close();
   }
 
   /** Say why a step failed. One that was cancelled needs no words. */

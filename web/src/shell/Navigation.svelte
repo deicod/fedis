@@ -6,7 +6,7 @@
   import { shell } from "../words/shell.ts";
   import { act, signOut } from "./acting.ts";
   import { entries, orders } from "./entries.ts";
-  import { getApi } from "./places.svelte.ts";
+  import { getApi, getLive } from "./places.svelte.ts";
 
   interface Props {
     /** The address on screen, or that of the list behind a detail */
@@ -15,6 +15,7 @@
   }
   let { address, onshortcuts }: Props = $props();
   const api = getApi();
+  const live = getLive();
 
   // The order follows the eye on both, so the markup changes with the layout.
   const wide = new MediaQuery("width >= 48rem");
@@ -37,6 +38,9 @@
   {#each links as { name, href } (name)}
     <a {href} aria-current={href === address ? "page" : undefined}>
       <Icon {name} />{words[name]}
+      {#if name === "inbox" && live?.unread}
+        <span class="count">{live.unread > 99 ? "99+" : live.unread}</span>
+      {/if}
     </a>
   {/each}
   <div class="you">
@@ -99,6 +103,16 @@
     color: var(--pine);
   }
 
+  .count {
+    padding-inline: var(--space-2);
+    background: var(--pine);
+    border-radius: var(--round-control);
+    color: var(--page);
+    font-size: var(--text-hint);
+    font-weight: 600;
+    line-height: 1.4;
+  }
+
   .profiles {
     margin-block: var(--space-2);
     padding-block: var(--space-2);
@@ -149,7 +163,16 @@
     }
 
     nav > a {
+      position: relative;
       flex: none;
+    }
+
+    /* In the corner of the icon, so the entry keeps its width */
+    .count {
+      position: absolute;
+      inset-block-start: var(--space-1);
+      inset-inline-end: 0;
+      padding-inline: var(--space-1);
     }
 
     /* A long handle gives way to the other entries. The menu shows all of it. */
@@ -203,6 +226,10 @@
       border-inline-start-width: 3px;
       padding-inline-start: calc(var(--space-3) - 3px);
       font-weight: 700;
+    }
+
+    .count {
+      margin-inline-start: auto;
     }
 
     .you {

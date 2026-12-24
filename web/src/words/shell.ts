@@ -15,6 +15,8 @@ export const shell = catalog({
     acting: (handle: string) => `You now act for @${handle}.`,
     signOut: "Sign out",
     signedOut: "You signed out of this browser.",
+    offline:
+      "There is no live connection. New posts can take longer to appear.",
     settings: "Settings",
     shortcuts: "Keyboard shortcuts",
     loading: "Loading…",
@@ -57,6 +59,8 @@ export const shell = catalog({
     acting: (handle: string) => `Du handelst jetzt für @${handle}.`,
     signOut: "Abmelden",
     signedOut: "Du hast dich in diesem Browser abgemeldet.",
+    offline:
+      "Es besteht keine Live-Verbindung. Neue Beiträge erscheinen womöglich später.",
     settings: "Einstellungen",
     shortcuts: "Tastenkürzel",
     loading: "Lädt …",

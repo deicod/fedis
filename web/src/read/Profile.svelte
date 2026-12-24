@@ -13,7 +13,7 @@
   import Icon from "../parts/Icon.svelte";
   import { entries } from "../shell/entries.ts";
   import { scroller } from "../shell/moving.ts";
-  import { getApi, getPlace } from "../shell/places.svelte.ts";
+  import { getApi, getLive, getPlace } from "../shell/places.svelte.ts";
   import { preferences } from "../shell/preferences.svelte.ts";
   import Title from "../shell/Title.svelte";
   import { explain } from "../words/failures.ts";
@@ -97,8 +97,7 @@
     ));
 
   /** Read what the lookup leaves out. Fedis may ask the person's own server. */
-  async function learn() {
-    failure = undefined;
+  async function read() {
     const options = { signal };
     try {
       await Promise.all([
@@ -106,11 +105,29 @@
         reader && id !== reader && relationships(api, [id!], options),
       ]);
       complete = true;
+      gone = false;
     } catch (error) {
       gone = isFailure(error, "missing");
+      throw error;
+    }
+  }
+  async function learn() {
+    failure = undefined;
+    try {
+      await read();
+    } catch (error) {
       failure = error;
     }
   }
+  getLive()?.follow(
+    {
+      async refresh(gap) {
+        if (complete) await read();
+        else if (gap && failure) await learn();
+      },
+    },
+    signal,
+  );
 
   const first: First = async (api, options) =>
     profilePosts(api, await find(), part, options);

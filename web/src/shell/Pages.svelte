@@ -1,10 +1,11 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { Live } from "../api/live.svelte.ts";
   import { shell } from "../words/shell.ts";
   import Navigation from "./Navigation.svelte";
   import { notices } from "./notices.svelte.ts";
   import Page from "./Page.svelte";
-  import { getApi } from "./places.svelte.ts";
+  import { getApi, setLive } from "./places.svelte.ts";
   import { Router } from "./router.svelte.ts";
 
   interface Props {
@@ -13,7 +14,10 @@
     onshortcuts: () => void;
   }
   let { changed, onshortcuts }: Props = $props();
-  const { session } = getApi();
+  const api = getApi();
+  const { session } = api;
+  const end = new AbortController();
+  const live = setLive(session?.acting ? new Live(api, end.signal) : undefined);
   const router = new Router(
     notices.close,
     session ? (session.acting ? "member" : "undecided") : "visitor",
@@ -26,7 +30,15 @@
       scrollTo(0, 0);
       void router.focus();
     }
-    return () => router.stop();
+    return () => {
+      router.stop();
+      end.abort();
+    };
+  });
+  $effect(() => {
+    if (!live?.down) return;
+    const notice = notices.show(shell().offline);
+    return () => notices.withdraw(notice);
   });
 </script>
 

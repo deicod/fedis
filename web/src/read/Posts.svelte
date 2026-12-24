@@ -7,7 +7,7 @@
   import { type Position, recall, remember } from "../shell/memory.ts";
   import { focusMoved, onScreen, scroller } from "../shell/moving.ts";
   import { notices } from "../shell/notices.svelte.ts";
-  import { getApi, getPlace } from "../shell/places.svelte.ts";
+  import { getApi, getLive, getPlace } from "../shell/places.svelte.ts";
   import { preferences } from "../shell/preferences.svelte.ts";
   import { explain } from "../words/failures.ts";
   import { posts } from "../words/posts.ts";
@@ -17,7 +17,7 @@
 
   interface Props {
     first: First;
-    /** Look for newer posts while somebody is reading. */
+    /** Fedis announces new posts of this list. */
     live?: boolean;
     /** Above the posts */
     children?: Snippet;
@@ -203,13 +203,21 @@
 
   function check() {
     // Nobody asked for this, so nobody has to know if it fails.
-    if (!document.hidden) feed.check().catch(() => {});
+    feed.check().catch(() => {});
   }
-  $effect(() => {
-    if (!live) return;
-    const timer = setInterval(check, 60_000);
-    return () => clearInterval(timer);
-  });
+
+  /** The posts on screen, or those that were there before a post covered them */
+  function shown() {
+    const now = frame.checkVisibility() ? onScreen(rows()) : seen;
+    return now.map(([id]) => id);
+  }
+  getLive()?.follow(
+    {
+      refresh: (gap) => feed.refresh(shown, gap),
+      published: untrack(() => live) ? check : undefined,
+    },
+    place.signal,
+  );
 </script>
 
 <svelte:window
@@ -218,7 +226,6 @@
     fill();
   }}
 />
-<svelte:document onvisibilitychange={() => live && check()} />
 
 {#snippet wait(end: End)}
   {#if missing && isFailure(end.error, "missing")}

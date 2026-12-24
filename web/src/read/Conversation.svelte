@@ -8,7 +8,7 @@
   import Loading from "../parts/Loading.svelte";
   import { recall, remember, type Seen } from "../shell/memory.ts";
   import { focusMoved, onScreen, scroller } from "../shell/moving.ts";
-  import { getApi, getPlace } from "../shell/places.svelte.ts";
+  import { getApi, getLive, getPlace } from "../shell/places.svelte.ts";
   import { preferences } from "../shell/preferences.svelte.ts";
   import Title from "../shell/Title.svelte";
   import { explain } from "../words/failures.ts";
@@ -67,6 +67,23 @@
     }
   }
   void load();
+
+  /** Whatever is new appears below or above. The posts on screen stay. */
+  async function refresh(gap: boolean) {
+    if (gap && failure && !isFailure(failure, "missing")) return load();
+    if (failure || !around) return;
+    try {
+      const [rest] = await Promise.all([
+        context(api, root, { signal }),
+        post(api, id, { signal }),
+      ]);
+      around = rest;
+    } catch (error) {
+      if (isFailure(error, "missing")) failure = error;
+      throw error;
+    }
+  }
+  getLive()?.follow({ refresh }, signal);
 
   function retry() {
     void load();

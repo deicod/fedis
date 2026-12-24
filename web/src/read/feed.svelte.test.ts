@@ -301,8 +301,8 @@ test("the newest post on offer disappears while the page is away", async () => {
   expect(next.fresh).toEqual(["1002", "1001"]);
   for (let n = 0; n < 3; n++) await next.newer();
   expect(next.complete).toBe(true);
-  expect(next.ids[0]).toBe("1002");
-  expect(next.fresh).toEqual([]);
+  expect(next.ids[0]).toBe("999");
+  expect(next.fresh).toEqual(["1002", "1001"]);
   expect(new Set(next.ids).size).toBe(next.ids.length);
 });
 
@@ -393,4 +393,109 @@ test("an answer that is no longer needed changes nothing", async () => {
   expect(feed.ids).toEqual(ids(1010, 991));
   await feed.older();
   expect(feed.ids).toEqual(ids(1010, 971));
+});
+
+/** Look again while the first and the last of these are on screen. */
+const look = (feed: Feed, from: number, to: number, gap = false) =>
+  feed.refresh(() => ids(from, to), gap);
+
+test("a look replaces only the pages on screen", async () => {
+  const { api, feed } = open();
+  await down(feed, 5);
+  const { pages } = feed;
+  calls.length = 0;
+  await look(feed, 955, 945);
+  // One for newer posts and one for the page with these posts
+  expect(calls).toHaveLength(2);
+  expect(feed.pages).toBe(pages);
+
+  // Neither an event nor a link told of these.
+  posts = posts.filter((id) => ![950, 941].includes(id));
+  edits = { 948: "<p>Edited</p>" };
+  await look(feed, 955, 945);
+  expect(feed.ids).toEqual(ids(1000, 901).filter((id) => !/950|941/.test(id)));
+  expect(api.store.post("948")?.content).toBe("<p>Edited</p>");
+  await down(feed, 1);
+  expect(feed.ids.at(-1)).toBe("881");
+});
+
+test("after a gap the other pages return through their neighbors", async () => {
+  const { feed } = open();
+  await down(feed, 6);
+  posts = [...numbers(1005, 1001), ...posts].filter(
+    (id) => ![1000, 990, 950, 930].includes(id),
+  );
+  await look(feed, 955, 945, true);
+  expect(feed.ids).not.toContain("950");
+  expect(feed.ids[0]).toBe("960");
+  expect(feed.fresh).toEqual(ids(1005, 1001));
+  while (!feed.complete) await feed.newer();
+  await down(feed, 3);
+  const all = posts.filter((id) => id <= 1000).map(String);
+  expect(feed.ids).toEqual(all.slice(0, feed.ids.length));
+  expect(feed.ids.length).toBeGreaterThan(80);
+  expect(feed.fresh).toEqual(ids(1005, 1001));
+});
+
+test("newer posts keep waiting if the newest one is gone", async () => {
+  const { feed } = open();
+  await down(feed, 2);
+  posts = [1002, 1001, ...numbers(998, 1)];
+  await look(feed, 998, 990);
+  expect(feed.ids[0]).toBe("998");
+  expect(feed.complete).toBe(true);
+  expect(feed.fresh).toEqual(["1002", "1001"]);
+  posts = [1003, ...posts];
+  await feed.check();
+  expect(feed.fresh).toEqual(["1003", "1002", "1001"]);
+  await feed.restart();
+  expect(feed.ids.slice(0, 5)).toEqual(["1003", "1002", "1001", "998", "997"]);
+});
+
+test("a post that arrives late leaves no hole", async () => {
+  posts = posts.filter((id) => ![975, 974, 973].includes(id));
+  const { feed } = open();
+  await down(feed, 4);
+  posts = numbers(1000, 1);
+  await look(feed, 978, 965);
+  expect(feed.ids).toEqual(ids(1000, Number(feed.ids.at(-1))));
+});
+
+test("a look can empty a list and fill it again", async () => {
+  posts = [3, 2, 1];
+  const { feed } = open();
+  await down(feed, 2);
+  expect(feed.below.reached).toBe(true);
+  posts = [];
+  await look(feed, 3, 1);
+  expect(feed.ids).toEqual([]);
+  expect(feed.below.reached).toBe(true);
+  posts = [4];
+  await look(feed, 0, 1);
+  expect(feed.fresh).toEqual(["4"]);
+  await feed.restart();
+  expect(feed.ids).toEqual(["4"]);
+});
+
+test("a list that is out of reach goes at once", async () => {
+  const { feed } = open();
+  await down(feed, 2);
+  calls = serve(() => empty(404));
+  await expect(look(feed, 1000, 990)).rejects.toMatchObject({
+    kind: "missing",
+  });
+  expect(feed.ids).toEqual([]);
+  expect(feed.below.error).toMatchObject({ kind: "missing" });
+});
+
+test("a list that failed tries again after a gap", async () => {
+  vi.useFakeTimers();
+  calls = serve(() => empty(503, { "Retry-After": "60" }));
+  const { feed } = open();
+  await down(feed, 1);
+  expect(feed.below.error).toBeDefined();
+  calls = serve((call) => answer(call));
+  await look(feed, 0, 1, true);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(feed.ids[0]).toBe("1000");
 });
