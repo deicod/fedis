@@ -41,6 +41,8 @@ export class Feed {
   below = $state.raw(new End());
   #head = $state.raw<Position["head"]>();
   #waiting = $state.raw<Page[]>([]);
+  /** Pages of requests that need more than one answer */
+  #arriving: Page[][] = [];
   readonly #api: Connection;
   readonly #first: First;
   /** The first page to show, unless it is the newest */
@@ -72,7 +74,11 @@ export class Feed {
     this.#sought = position?.seen.map(([id]) => id) ?? [];
     api.store.hold(
       () => ({
-        posts: [...this.pages, ...this.#waiting].flatMap(({ ids }) => ids),
+        posts: [
+          ...this.pages,
+          ...this.#waiting,
+          ...this.#arriving.flat(),
+        ].flatMap(({ ids }) => ids),
       }),
       signal,
     );
@@ -117,14 +123,17 @@ export class Feed {
   async check(anew = false): Promise<void> {
     if (!this.pages.length && !this.below.reached) return;
     const [before, known] = [this.#head, this.#waiting];
-    let waiting = anew ? [] : known;
-    while (waiting.length < COUNTED) {
-      const next = await this.#ask(waiting[0]?.newer ?? before?.newer);
-      if (before !== this.#head || known !== this.#waiting) return;
-      if (!next.newer) break;
-      waiting = [next, ...waiting];
-    }
-    this.#waiting = waiting;
+    const counted = anew ? [] : known;
+    await this.#collect(async (found) => {
+      while (found.length + counted.length < COUNTED) {
+        const newest = found[0] ?? counted[0];
+        const next = await this.#ask(newest?.newer ?? before?.newer);
+        if (before !== this.#head || known !== this.#waiting) return;
+        if (!next.newer) break;
+        found.unshift(next);
+      }
+      if (anew || found.length) this.#waiting = [...found, ...counted];
+    });
   }
 
   /** Show the newer posts. Without `reload` those that were counted suffice. */
@@ -159,7 +168,9 @@ export class Feed {
     try {
       for (let done = false; !done;) {
         await this.check(gap);
-        done = !this.pages.length || (await this.#reread(shown(), gap));
+        done =
+          !this.pages.length ||
+          (await this.#collect((pages) => this.#reread(pages, shown(), gap)));
       }
     } catch (error) {
       if (isFailure(error, "missing")) {
@@ -173,7 +184,11 @@ export class Feed {
   }
 
   /** False if the list has changed in the meantime */
-  async #reread(shown: string[], gap: boolean): Promise<boolean> {
+  async #reread(
+    pages: Page[],
+    shown: string[],
+    gap: boolean,
+  ): Promise<boolean> {
     const before = this.pages;
     const seen = before.map(({ ids }) => ids.some((id) => shown.includes(id)));
     const first = Math.max(0, seen.indexOf(true));
@@ -191,7 +206,6 @@ export class Feed {
     ];
     const known = before.flatMap(({ ids }) => ids);
 
-    const pages: Page[] = [];
     let address = start;
     let joined = false;
     let ends = false;
@@ -262,6 +276,17 @@ export class Feed {
     const from =
       this.pages[at - 1]?.older ?? this.pages[at + 1]?.newer ?? this.#from;
     return { from, head: this.#head };
+  }
+
+  /** Keep the posts of these pages while others are still on their way. */
+  async #collect<T>(work: (pages: Page[]) => Promise<T>): Promise<T> {
+    const pages: Page[] = [];
+    this.#arriving = [...this.#arriving, pages];
+    try {
+      return await work(pages);
+    } finally {
+      this.#arriving = this.#arriving.filter((one) => one !== pages);
+    }
   }
 
   async #extend(end: End, work: () => Promise<void>): Promise<void> {

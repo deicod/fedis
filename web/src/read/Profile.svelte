@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Account } from "../api/entities.ts";
   import { Failure, isFailure } from "../api/failure.ts";
+  import { latest } from "../api/latest.ts";
   import {
     lookup,
     profile,
@@ -96,8 +97,10 @@
       },
     ));
 
+  const reading = latest();
   /** Read what the lookup leaves out. Fedis may ask the person's own server. */
   async function read() {
+    const current = reading();
     const options = { signal };
     try {
       await Promise.all([
@@ -105,9 +108,9 @@
         reader && id !== reader && relationships(api, [id!], options),
       ]);
       complete = true;
-      gone = false;
+      if (current()) gone = false;
     } catch (error) {
-      gone = isFailure(error, "missing");
+      if (isFailure(error, "missing") && current()) gone = true;
       throw error;
     }
   }

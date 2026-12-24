@@ -541,3 +541,30 @@ test.each([
   await (far === "bottom" ? feed.older() : feed.newer());
   expect(feed.ids).toContain(String(far === "bottom" ? last! - 1 : first! + 1));
 });
+
+test("posts stay while the request after them is slow", async () => {
+  // The clock comes first, because the store sets a timer after each answer.
+  vi.useFakeTimers();
+  const { feed } = open();
+  await down(feed, 2);
+  const slow = (last: number) =>
+    serve(async (call, index) => {
+      const reply = answer(call);
+      if (index === last) await new Promise((done) => setTimeout(done, 5000));
+      return reply;
+    });
+  posts = numbers(1001, 1);
+  slow(1);
+  const counted = feed.check();
+  await vi.advanceTimersByTimeAsync(6000);
+  await counted;
+  expect(feed.fresh).toEqual(["1001"]);
+
+  // Another post has taken the place of one that nobody has loaded before.
+  posts = [...numbers(1001, 991), 990.5, ...numbers(990, 1)];
+  slow(2);
+  const looked = look(feed, 1000, 961);
+  await vi.advanceTimersByTimeAsync(6000);
+  await looked;
+  expect(feed.ids).toContain("990.5");
+});

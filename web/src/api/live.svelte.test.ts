@@ -287,3 +287,25 @@ test("a slow count does not replace a later one", async () => {
   await settle();
   expect(live.unread).toBe(1);
 });
+
+test("only a connection that held for ten seconds starts over", async () => {
+  vi.spyOn(Math, "random").mockReturnValue(LAST);
+  await start();
+  newest().onopen!();
+  await pass(8000);
+  newest().onclose!();
+  await pass(1000);
+  newest().onopen!();
+  // The timer passes ten seconds, this connection does not.
+  await pass(1500);
+  newest().onclose!();
+  await pass(1500);
+  expect(sockets).toHaveLength(2);
+  await pass(500);
+  expect(sockets).toHaveLength(3);
+  newest().onopen!();
+  await pass(11_000);
+  newest().onclose!();
+  await pass(1000);
+  expect(sockets).toHaveLength(4);
+});

@@ -2,6 +2,7 @@
   import { tick, untrack } from "svelte";
   import type { Post as Loaded } from "../api/entities.ts";
   import { Failure, isFailure } from "../api/failure.ts";
+  import { latest } from "../api/latest.ts";
   import { type Context, context, post } from "../api/reading.ts";
   import Button from "../parts/Button.svelte";
   import Empty from "../parts/Empty.svelte";
@@ -68,18 +69,20 @@
   }
   void load();
 
+  const looking = latest();
   /** Whatever is new appears below or above. The posts on screen stay. */
   async function refresh(gap: boolean) {
     if (gap && failure && !isFailure(failure, "missing")) return load();
     if (failure || !around) return;
+    const current = looking();
     try {
       const [rest] = await Promise.all([
         context(api, root, { signal }),
         post(api, id, { signal }),
       ]);
-      around = rest;
+      if (current()) around = rest;
     } catch (error) {
-      if (isFailure(error, "missing")) failure = error;
+      if (isFailure(error, "missing") && current()) failure = error;
       throw error;
     }
   }

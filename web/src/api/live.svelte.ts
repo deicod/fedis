@@ -1,5 +1,6 @@
 import type { Connection } from "./connection.svelte.ts";
 import type { Status } from "./entities.ts";
+import { latest } from "./latest.ts";
 import { unread } from "./reading.ts";
 
 const SECOND = 1000;
@@ -12,6 +13,8 @@ const HIDDEN = 5 * MINUTE;
 const OUTAGE = 15 * SECOND;
 /** Give up on a handshake without an answer. */
 const HANDSHAKE = 20 * SECOND;
+/** After a connection that lasted this long the pauses start over. */
+const HELD = 10 * SECOND;
 const BEAT = 10 * SECOND;
 /** The computer slept if the last beat was this long ago. */
 const LATE = 3 * BEAT;
@@ -58,9 +61,9 @@ export class Live {
   /** Connections so far. Between two of them is a gap. */
   #gaps = 0;
   #open = false;
-  /** The last request for the unread count and the last that was answered */
-  #asked = 0;
-  #counted = 0;
+  /** When the connection was opened */
+  #since = 0;
+  readonly #counting = latest();
   #beat = 0;
   #looked = 0;
 
@@ -131,6 +134,8 @@ export class Live {
     const again = () => {
       if (signal.aborted) return;
       this.#attempt!.abort();
+      const held = this.#open && Date.now() - this.#since >= HELD;
+      if (held) this.#failures = 0;
       this.#open = false;
       const pause = Math.min(PAUSE, SECOND * 2 ** this.#failures++);
       this.#retry = setTimeout(this.#connect, Math.random() * pause);
@@ -162,6 +167,7 @@ export class Live {
   /** Fedis has subscribed this connection before it accepts it. */
   #opened(): void {
     this.#open = true;
+    this.#since = Date.now();
     clearTimeout(this.#outage);
     this.#outage = undefined;
     this.down = false;
@@ -199,12 +205,9 @@ export class Live {
   };
 
   async #count(signal?: AbortSignal): Promise<void> {
-    const asked = ++this.#asked;
+    const current = this.#counting();
     const count = await unread(this.#api, { signal });
-    // An answer can overtake the one before it.
-    if (asked < this.#counted) return;
-    this.#counted = asked;
-    this.unread = count;
+    if (current()) this.unread = count;
   }
 
   /**
@@ -230,8 +233,6 @@ export class Live {
       // The other side may have left long ago without a word.
       this.#failures = 0;
       void this.#connect();
-    } else if (this.#open) {
-      this.#failures = 0;
     }
     if (document.hidden || now - this.#looked < MINUTE) return;
     this.#look();
