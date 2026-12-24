@@ -15,7 +15,7 @@ including the [staff workspace](staff-workspace.md).
 
 | Audience | API value | In a list | Publish button |
 | --- | --- | --- | --- |
-| Public | `public` | Open row | Post publicly |
+| Public | `public` | Open row, audience named | Post publicly |
 | Quiet public | `unlisted` | Open row, audience named | Post quietly |
 | Followers | `private` | Closed frame, audience named | Post to followers |
 | Private mention | `direct` | Closed frame with the names of all recipients | Send to Carol |
@@ -100,6 +100,13 @@ and handle, time and audience, then text, media, quote and actions.
   conversation.
 - A warning replaces the text until it is opened. Its button reads
   "Show post". Cover sensitive media and keep the description available.
+  Whoever opens a warning sees the media as well.
+- An image opens in a window of its own, first fitted and then pixel by pixel.
+  Animations stand still until then. Sound loads when somebody plays it.
+- A line at the side marks a quoted post, because a frame would say that its
+  audience is limited. Say why a quote is missing.
+- Preview a link with its image, title and server, but only in posts without
+  media or a quote.
 - Offer Reply, Boost, Like, Save and one menu for everything else. Explain
   why an action is unavailable instead of letting it fail.
 - Counts appear only in the opened conversation. A list says only whether
@@ -166,6 +173,7 @@ first only before a deletion or a staff decision and name the effect.
 | Missing team permission | Your role on @project doesn't allow this. Ask an owner. |
 | Missing or hidden post | This post is gone or not visible to you. |
 | Missing or hidden profile | This profile is gone or not visible to you. |
+| File without an answer | This file is gone or can't be loaded. |
 | Rate limit | That was a lot in one minute. Try again in 40 seconds. |
 | Server unreachable | Fedis isn't answering. Your text is still here. |
 | Request refused | Fedis didn't accept this. Check it and try again. |

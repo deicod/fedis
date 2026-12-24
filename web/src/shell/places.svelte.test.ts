@@ -61,7 +61,7 @@ test("who asks decides what an address shows", async () => {
     expect(await shown(address, "visitor")).toEqual([address, false, "door"]);
   }
   for (const reader of ["visitor", "member"] as const) {
-    expect(await shown("/@alex/42", reader)).toEqual(["/@alex/42", true, "-"]);
+    expect(await shown("/@alex", reader)).toEqual(["/@alex", true, "-"]);
     expect(await shown("/about", reader)).toEqual(["/about", false, "-"]);
   }
   for (const address of ["/", "/about", "/@alex/42"]) {

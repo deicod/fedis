@@ -312,16 +312,37 @@ Treat names, posts, reports and links from anywhere as hostile input.
 
 - Parse HTML in an inert document. Copy only paragraphs, line breaks,
   links, lists, quotes, code and emphasis into new elements. Keep no
-  attribute except an `http` or `https` link target.
+  attribute except an `http` or `https` link target. Quotes and lists nest
+  at most four deep and text survives any depth.
 - Never use [`{@html}`](https://svelte.dev/docs/svelte/@html).
   [Trusted Types](https://developer.mozilla.org/en-US/docs/Web/API/Trusted_Types_API)
   leave two ways to create HTML, Svelte's own templates and this parser.
   The third policy only covers the service worker.
 - Show full handles and the host of each outside link. Isolate the text
   direction of names. Send no referrer to other sites.
+- Take the names of mentioned people from Fedis and never from the text of
+  a link. A link whose text is its own address needs no further host. We show
+  that address shortened and in ASCII, which exposes foreign letters.
+- Open people, hashtags and posts here if the post or the store knows their
+  address. The store trusts the `url` of an entity only on the server of its
+  `uri`. Otherwise an author could claim the address of a news article.
 - Public and unlisted files load as ordinary images. Files of restricted
   posts need the bearer. Fetch those, show them from memory and release
   them when they leave the page.
+
+[`content.ts`](../web/src/read/content.ts) rebuilds the HTML and
+[`links.ts`](../web/src/read/links.ts) decides where links lead. Chromium and
+WebKit report a policy violation for each `style` attribute they parse, even in
+an inert document. The `fedis-html` policy therefore writes its first letter
+as a character reference. Text and link targets read the same as before, but
+no attribute has that name any more.
+
+[`File.svelte`](../web/src/read/File.svelte) gives an element the address of a
+file and releases copies in memory. A sign-out rebuilds all pages and thus
+releases every copy. Fedis names no type for remote files. The client shows their
+preview as an image. If that or the full-size view fails, it fetches the file and
+reads the type that Fedis has verified. Sound gets a player, anything else a
+download. Browsers disagree on whether such a file fails in an `audio` element.
 
 ## Attachments
 

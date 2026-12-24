@@ -1,0 +1,90 @@
+<script lang="ts">
+  import type { Attachment } from "../api/entities.ts";
+  import Dialog from "../parts/Dialog.svelte";
+  import Loading from "../parts/Loading.svelte";
+  import { words } from "../words/post.ts";
+  import File from "./File.svelte";
+
+  interface Props {
+    attachment: Attachment;
+    restricted: boolean;
+    onclose: () => void;
+    /** The file is gone or no image. */
+    onfail: () => void;
+  }
+  let { attachment, restricted, onclose, onfail }: Props = $props();
+  let ready = $state(false);
+  /** Shown pixel by pixel instead of fitting the window */
+  let actual = $state(false);
+</script>
+
+<Dialog title={words().image} large {onclose}>
+  <div class={{ actual }}>
+    {#if !ready}<Loading />{/if}
+    <File url={attachment.url} {restricted} {onfail}>
+      {#snippet children(src)}
+        <button
+          type="button"
+          aria-pressed={actual}
+          onclick={() => (actual = !actual)}
+        >
+          <img
+            {src}
+            alt={attachment.description || words().image}
+            onload={() => (ready = true)}
+            onerror={onfail}
+          />
+        </button>
+      {/snippet}
+    </File>
+  </div>
+  {#if attachment.description}
+    <p class="description">{attachment.description}</p>
+  {/if}
+</Dialog>
+
+<style>
+  div {
+    min-block-size: 0;
+    overflow: auto;
+  }
+
+  button {
+    display: block;
+    inline-size: 100%;
+    block-size: 100%;
+    padding: 0;
+    background: none;
+    border: 0;
+    cursor: zoom-in;
+  }
+
+  img {
+    display: block;
+    inline-size: 100%;
+    block-size: 100%;
+    object-fit: scale-down;
+  }
+
+  .actual button {
+    inline-size: auto;
+    block-size: auto;
+    cursor: zoom-out;
+  }
+
+  .actual img {
+    inline-size: auto;
+    block-size: auto;
+  }
+
+  p {
+    overflow-wrap: anywhere;
+    unicode-bidi: plaintext;
+  }
+
+  .description {
+    max-block-size: 25dvh;
+    margin-block-start: var(--space-3);
+    overflow-y: auto;
+  }
+</style>
