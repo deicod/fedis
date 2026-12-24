@@ -4113,6 +4113,113 @@ async fn profile_parts() -> Result<(), sqlx::Error> {
 
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn hidden_boosts() -> Result<(), sqlx::Error> {
+    use status_http::send;
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
+    defer_home(&mut admin).await;
+    grant(&mut admin, alice, 1, "read").await;
+    grant(&mut admin, bob, 2, "write").await;
+    let publish = |text: &str| {
+        send(
+            "/api/v1/statuses",
+            2,
+            &format!("status={text}&visibility=public"),
+            text,
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = publish("first");
+    // Bob boosts 60 posts each by Carol, by Alice, who deletes them, by a
+    // suspended person and by somebody on a suspended domain.
+    sqlx::raw_sql(
+        "INSERT INTO fedis.account_ids VALUES (75000,'https://peer.test/sam'),(75001,'https://a.bad.test/pat');
+        INSERT INTO fedis.accounts(id,kind,username,suspended)
+            VALUES (75000,'remote','sam',true),(75001,'remote','pat',false);
+        INSERT INTO fedis.domain_rules(domain,severity,created_by,reject_media,reject_reports,
+            obfuscate,private_comment,public_comment) VALUES ('bad.test','suspend',1,false,false,false,'','')",
+    )
+    .execute(&mut admin)
+    .await?;
+    sqlx::query(
+        "INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,source_text,
+            content_html,audience)
+        SELECT $1::text::bigint+k*60+n,a,u,u,now(),now(),CASE WHEN a>75001 THEN 'x' END,'<p>x</p>','public'
+        FROM unnest(ARRAY[$2,$3,75000,75001]) WITH ORDINALITY v(a,k), generate_series(1,60) n
+        CROSS JOIN LATERAL (SELECT 'https://test/o/'||k||'/'||n AS u) x",
+    )
+    .bind(&first)
+    .bind(carol)
+    .bind(alice)
+    .execute(&mut admin)
+    .await?;
+    sqlx::query(
+        "INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,content_html,
+            audience,boost_of_id)
+        SELECT id+1000,$1,object_uri||'/boost','x',now(),now(),'','public',id
+        FROM fedis.posts WHERE object_uri LIKE 'https://test/o/%'",
+    )
+    .bind(bob)
+    .execute(&mut admin)
+    .await?;
+    sqlx::query(
+        "UPDATE fedis.posts SET deleted_at=now(),version=2,url=NULL,published_at=NULL,received_at=NULL,
+            source_text=NULL,content_html=NULL,spoiler_text=NULL,sensitive=NULL,audience=NULL
+        WHERE author_id=$1",
+    )
+    .bind(alice)
+    .execute(&mut admin)
+    .await?;
+    sqlx::query("INSERT INTO fedis.local_blocks(blocker,blocked) VALUES($1,$2)")
+        .bind(carol)
+        .bind(alice)
+        .execute(&mut admin)
+        .await?;
+    let last = publish("last");
+    let base: i64 = first.parse().unwrap();
+    let boosts = |k: i64| {
+        (1..=60)
+            .rev()
+            .map(move |n| (base + 1000 + k * 60 + n).to_string())
+    };
+    let path = format!("/api/v1/accounts/{bob}/statuses");
+    let both = |query: &str, key: u8| {
+        let seen = walk(&format!("{path}?{query}"), key, false);
+        assert_eq!(walk(&format!("{path}?{query}"), key, true), seen, "{query}");
+        seen
+    };
+    // Carol blocked Alice. A visitor still sees the boosts of Carol's posts.
+    let visible: Vec<_> = std::iter::once(last.clone())
+        .chain(boosts(1))
+        .chain(std::iter::once(first.clone()))
+        .collect();
+    for query in [
+        "limit=20",
+        "exclude_replies=true&limit=7",
+        "exclude_quotes=true&limit=40",
+    ] {
+        assert_eq!(both(query, 0), visible);
+        assert_eq!(both(query, 1), [last.as_str(), first.as_str()]);
+    }
+    assert_eq!(both("limit=1", 1), [last.as_str(), first.as_str()]);
+    let public = format!("/api/v1/timelines/public?local=true&limit=1&max_id={last}");
+    assert_eq!(feed(&public, 0, 200).1[0]["id"], visible[1]);
+    // Nothing is stored. Without the rule the posts are back at once.
+    sqlx::query("DELETE FROM fedis.domain_rules")
+        .execute(&mut admin)
+        .await?;
+    let back: Vec<_> = std::iter::once(last)
+        .chain(boosts(4))
+        .chain(std::iter::once(first))
+        .collect();
+    assert_eq!(both("limit=20", 1), back);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
 async fn cached_list_member() -> Result<(), sqlx::Error> {
     use status_http::send;
     let _port = HTTP_PORT.lock().await;

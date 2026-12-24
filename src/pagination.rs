@@ -128,16 +128,6 @@ impl Request {
         }
     }
 
-    // A profile backfill can cross three 20-item outbox pages full of boosts
-    // whose originals are hidden. SQL skips other filtered rows, but even a
-    // one-item client page must be able to scan past these.
-    pub(crate) fn filtered_profile(mut self, filtered: bool) -> Self {
-        if filtered {
-            self.scan.limit = self.scan.limit.max(60_usize.div_ceil(MAX_BATCHES));
-        }
-        self
-    }
-
     /// Fetch unique keys in scan order, including rejected rows as (key, None).
     /// A short batch signals exhaustion. Only supply authorized values as Some.
     pub async fn page<T, E>(

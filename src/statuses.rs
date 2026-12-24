@@ -1124,9 +1124,6 @@ async fn feed(
             }
         }
         request
-            .filtered_profile(
-                target.is_some() && (media || exclude_boosts || replies || exclude_quotes),
-            )
             .page(async move |scan| {
                 // No pins are stored. Never duplicate the regular page as pinned.
                 if target.is_some() && filter.pinned {
