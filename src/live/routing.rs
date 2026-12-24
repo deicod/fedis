@@ -14,8 +14,7 @@ type Grant = [u8; 32];
 type Channels = HashMap<Channel, u64>;
 const QUEUE: usize = 32;
 const MAX_CHANNELS: usize = 16;
-const MAX_RECEIPTS: usize = 4096;
-const WAIT: Duration = Duration::from_secs(3);
+pub(super) const WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Channel {
@@ -32,13 +31,16 @@ struct Ticket {
     generation: u64,
     target: i64,
     revision: i64,
-    original: Option<i64>,
     event: &'static str,
 }
 
 impl Ticket {
     fn alert(self) -> bool {
         matches!(self.event, "notification" | "notifications_merged")
+    }
+
+    fn removal(self) -> bool {
+        self.event == "delete"
     }
 }
 
@@ -55,10 +57,6 @@ struct Client {
     alerts: bool,
     channels: watch::Sender<Channels>,
     queue: mpsc::Sender<Ticket>,
-    // Include a write in progress so a concurrent delete queues behind
-    // it. The writer still requires successful delivery before disclosure.
-    writing: Option<Ticket>,
-    receipts: HashMap<(u64, i64), Ticket>,
 }
 
 #[derive(Default)]
@@ -127,7 +125,7 @@ impl Store {
                     .execute(&mut *tx)
                     .await?;
                 let row = sqlx::query(
-                    "SELECT payload, payload IS NOT NULL AS eligible, NULL::bigint AS original
+                    "SELECT payload, payload IS NOT NULL AS eligible
                      FROM fedis.live_alert($1,$2,$3,$4)",
                 )
                 .bind(grant.as_slice())
@@ -139,11 +137,12 @@ impl Store {
                 tx.commit().await?;
                 return Ok(row);
             }
-            sqlx::query(
-                "SELECT *, author IS NOT NULL AS eligible,
-                    (payload::jsonb->'reblog'->>'id')::bigint AS original
-                 FROM fedis.live_view($1,$2,$3,$4)",
-            )
+            // Both functions return no row once the access has ended.
+            sqlx::query(if ticket.is_some_and(Ticket::removal) {
+                "SELECT ids, ids<>'{}' AS eligible FROM fedis.live_removals($1,$2,$3,$4)"
+            } else {
+                "SELECT *, author IS NOT NULL AS eligible FROM fedis.live_view($1,$2,$3,$4)"
+            })
             .bind(grant.as_slice())
             .bind(match channel {
                 Channel::Home | Channel::Notifications => None,
@@ -208,8 +207,6 @@ impl Router {
                 alerts,
                 channels,
                 queue,
-                writing: None,
-                receipts: HashMap::new(),
             },
         );
         registry.members.entry(member).or_default().insert(id);
@@ -255,13 +252,9 @@ impl Router {
     }
 
     pub fn unsubscribe(&self, id: Connection, channel: Channel) {
-        if let Some(client) = self.registry.lock().unwrap().clients.get_mut(&id) {
+        if let Some(client) = self.registry.lock().unwrap().clients.get(&id) {
             client.channels.send_modify(|map| {
-                if let Some(old) = map.remove(&channel) {
-                    client
-                        .receipts
-                        .retain(|(generation, _), _| *generation != old);
-                }
+                map.remove(&channel);
             });
         }
     }
@@ -318,40 +311,14 @@ impl Router {
                     generation: 0,
                     target: change.target,
                     revision: change.version,
-                    original: None,
                     event,
                 };
-                let view = self
+                let eligible = self
                     .store
                     .view(grant, channel, Some(ticket))
                     .await
-                    .and_then(|row| {
-                        ticket.original = row.try_get("original")?;
-                        row.try_get::<bool, _>("eligible")
-                    });
-                if event == "delete" {
-                    // A wrapper can reach a subscription independently of the
-                    // original. Only queue IDs this subscription has seen.
-                    let mut registry = self.registry.lock().unwrap();
-                    for &(id, generation) in clients {
-                        let Some(client) = registry.clients.get(&id) else {
-                            continue;
-                        };
-                        if client
-                            .receipts
-                            .values()
-                            .chain(client.writing.iter())
-                            .any(|prior| {
-                                prior.generation == generation
-                                    && prior.original == Some(change.target)
-                                    && client.queue.try_send(Ticket { event, ..*prior }).is_err()
-                            })
-                        {
-                            registry.close(id);
-                        }
-                    }
-                }
-                if matches!(view, Ok(false)) {
+                    .and_then(|row| row.try_get::<bool, _>("eligible"));
+                if matches!(eligible, Ok(false)) {
                     continue;
                 }
                 let mut registry = self.registry.lock().unwrap();
@@ -360,15 +327,7 @@ impl Router {
                     let Some(client) = registry.clients.get(&id) else {
                         continue;
                     };
-                    let key = (generation, ticket.target);
-                    if view.is_ok()
-                        && event == "delete"
-                        && client.writing.map(|t| (t.generation, t.target)) != Some(key)
-                        && !client.receipts.contains_key(&key)
-                    {
-                        continue;
-                    }
-                    if view.is_err() || client.queue.try_send(ticket).is_err() {
+                    if eligible.is_err() || client.queue.try_send(ticket).is_err() {
                         registry.close(id);
                     }
                 }
@@ -382,51 +341,8 @@ impl Writer {
         self.channels.borrow().get(&t.channel) == Some(&t.generation)
     }
 
-    fn begin(&self, t: Ticket) -> bool {
-        let Some(registry) = self.registry.upgrade() else {
-            return false;
-        };
-        let mut registry = registry.lock().unwrap();
-        let Some(client) = registry.clients.get_mut(&self.id) else {
-            return false;
-        };
-        let key = (t.generation, t.target);
-        client.writing = None;
-        if !self.active(t) {
-            return false;
-        }
-        if t.event == "delete" {
-            return client.receipts.contains_key(&key);
-        }
-        if !t.alert() {
-            client.writing = Some(t);
-        }
-        true
-    }
-
-    fn finish(&self, t: Ticket) -> bool {
-        let Some(registry) = self.registry.upgrade() else {
-            return false;
-        };
-        let mut registry = registry.lock().unwrap();
-        let Some(client) = registry.clients.get_mut(&self.id) else {
-            return false;
-        };
-        if t.event == "delete" {
-            client.receipts.remove(&(t.generation, t.target));
-        }
-        if let Some(sent) = client.writing.take()
-            && self.active(t)
-        {
-            client.receipts.insert((sent.generation, sent.target), sent);
-        }
-        client.receipts.len() < MAX_RECEIPTS
-    }
-
     /// One task per transport. A canceled write must discard the transport.
     pub async fn run(mut self, mut send: impl AsyncFnMut(Delivery) -> Result<(), ()>) {
-        // Only a successful write on this exact subscription licenses a
-        // later ID-only event. Never silently evict proof and miss a delete.
         let mut poll = tokio::time::interval_at(tokio::time::Instant::now() + POLL, POLL);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -445,7 +361,7 @@ impl Writer {
                     None => return,
                 },
             };
-            if !self.begin(t) {
+            if !self.active(t) {
                 continue;
             }
             let Ok(row) = self.store.view(self.grant, t.channel, Some(t)).await else {
@@ -454,57 +370,53 @@ impl Writer {
             if !self.active(t) || !row.get::<bool, _>("eligible") {
                 continue;
             }
-            let payload = if t.alert() {
+            // A deleted post can take boosts with it, each with its own event.
+            let payloads = if t.removal() {
+                let ids: Vec<i64> = row.get("ids");
+                ids.iter().map(ToString::to_string).collect()
+            } else if t.alert() {
                 let Ok(alert) = crate::tracking::notification(row.get("payload")) else {
                     return;
                 };
-                alert
-            } else if row.get::<bool, _>("removed") {
-                if t.event != "delete" {
-                    continue;
-                }
-                t.target.to_string()
+                vec![alert]
             } else {
-                if t.event == "delete" {
-                    continue;
-                }
                 let Ok(Some(status)) = crate::statuses::render(&row, true, false) else {
                     return;
                 };
-                status.to_string()
+                vec![status.to_string()]
             };
-            if payload.len() > 256 * 1024 || self.channels.has_changed().is_err() {
+            if payloads.iter().any(|p| p.len() > 256 * 1024) || self.channels.has_changed().is_err()
+            {
                 return;
             }
-            let write = send(Delivery {
-                channel: t.channel,
-                event: t.event,
-                payload,
-            });
-            tokio::pin!(write);
-            // Keep the deadline running through permission checks. Never
-            // resume a blocked transport after a failed authorization.
-            let writing = async {
-                loop {
-                    tokio::select! {
-                        biased;
-                        result = self.channels.changed() => {
-                            if result.is_err() || !self.active(t) { return Err(()) }
+            for payload in payloads {
+                let write = send(Delivery {
+                    channel: t.channel,
+                    event: t.event,
+                    payload,
+                });
+                tokio::pin!(write);
+                // Keep the deadline running through permission checks. Never
+                // resume a blocked transport after a failed authorization.
+                let writing = async {
+                    loop {
+                        tokio::select! {
+                            biased;
+                            result = self.channels.changed() => {
+                                if result.is_err() || !self.active(t) { return Err(()) }
+                            }
+                            _ = poll.tick() => {
+                                let row = self.store.view(self.grant, t.channel, Some(t))
+                                    .await.map_err(|_| ())?;
+                                if !row.get::<bool, _>("eligible") { return Err(()) }
+                            }
+                            result = &mut write => return result,
                         }
-                        _ = poll.tick() => {
-                            let row = self.store.view(self.grant, t.channel, Some(t))
-                                .await.map_err(|_| ())?;
-                            if !row.get::<bool, _>("eligible") { return Err(()) }
-                        }
-                        result = &mut write => return result,
                     }
+                };
+                if !matches!(timeout(WAIT, writing).await, Ok(Ok(()))) {
+                    return;
                 }
-            };
-            if !matches!(timeout(WAIT, writing).await, Ok(Ok(()))) {
-                return;
-            }
-            if !self.finish(t) {
-                return;
             }
         }
     }

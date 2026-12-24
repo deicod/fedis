@@ -37,8 +37,10 @@ same queue entry would send an update to only one process.
 
 [Migration 0054](../migrations/0054_live_batches.sql) captures inserts and
 version changes on `fedis.posts`, including remote creates without a post
-event. A deletion keeps the former audience and explicit account IDs.
-The tombstone supplies the author. These are routing candidates only.
+event. A deletion keeps the former audience and explicit account IDs, since
+[migration 0142](../migrations/0142_live_deletions.sql) also the hashtags of
+a public post. The tombstone supplies the author. The record alone entitles
+nobody. The reader's current relationships [decide as well](#deletions-in-m11-14a).
 
 Pending rows in `fedis.live_changes` have a null `batch_position`. Since
 publication requires only local writes, `fedis.publish_live_batch()` claims
@@ -114,20 +116,47 @@ and requiring the event revision to match. Superseded revisions are skipped.
 A write already accepted by a transport cannot be recalled.
 
 Allow 16 subscriptions and 32 fixed-size queued references per connection.
-Encode at most one payload at a time and disconnect above 256 KiB or
-after three seconds writing. Disconnect on queue overflow, failed access
-checks or after recording 4,096 distinct delivered subscription/post pairs.
-An invisible post is skipped. A deletion requires a current tombstone,
-a successful write of that post on the same subscription and no current
-block. A boost receipt also records the original ID. Deleting the original
-queues removal of each delivered wrapper on that subscription, even if
-the subscription never received the original. The writer verifies the
-wrapper or original tombstone before sending the wrapper ID.
-A new subscription has no delivery history, even on the same socket.
-A client therefore never hears of the deletion of a post that it loaded over
-REST. [M11-14a](tasks/m11.md#m11-14a) is to close this gap.
-Refresh REST views on reconnect. These limits are initial bounds pending
-load tests.
+Encode at most one status at a time and disconnect above 256 KiB or
+after three seconds writing. Disconnect on queue overflow or failed access
+checks. An invisible post is skipped. Refresh REST views on reconnect. These
+limits are initial bounds pending load tests.
+
+### Deletions in M11-14a
+
+Clients load most posts over REST, so a deletion does not depend on what a
+connection has carried. `fedis.live_removals` decides from the logged change
+and from the reader's current relationships which IDs a subscription learns.
+The router asks it before queueing and the writer again before sending.
+
+| Stream | Announces |
+| --- | --- |
+| `user` | Own posts, posts that named the reader as recipient, posts by followed authors who are on no exclusive list and public posts with a followed hashtag |
+| `list` | Public, unlisted and followers-only posts by its members |
+
+The former audience must have included the reader. Followers-only and direct
+posts also need the member's [permission](accounts.md#individual-permissions).
+A block in either direction and a suspended author suppress the event. The end
+of a boost needs the same of both the person who shared the post and its author.
+When an original goes, its own ID comes first if the reader is due it, then one
+event for each boost by the reader or by an author this stream shows. The
+boosts stay in the table, so nothing about them needs to be logged. If the log
+no longer holds a change, the connection closes and the client reads again.
+
+The same steps through the services of Mastodon v5.0.4, observed on its Redis
+channels on 2026-12-24, went to the same readers with these differences.
+
+| Case | Mastodon v5.0.4 | Fedis |
+| --- | --- | --- |
+| A post that is in home only through a hashtag | Not announced | Announced |
+| The author of an original has also shared it | Original only | Both IDs |
+| A direct post to a follower | Twice | Once |
+| A post that is not in the stored feed, such as a reply that home leaves out | Not announced | Announced to followers |
+
+The last row follows from `remove_from_feed` in v5.0.4's `app/lib/feed_manager.rb`.
+
+With 7,500 followed accounts that had all shared one post, the check took 48 ms
+on PostgreSQL 19. It took 5 ms with 300 followed accounts and 10,000 boosts and
+less than 1 ms without boosts.
 
 ### WebSockets in M6-11
 
@@ -143,7 +172,9 @@ Connect without a stream or with `?stream=user` or `?stream=list&list=7`.
 Both require `read` or `read:statuses`. Only the list owner may subscribe.
 Send text such as `{"type":"subscribe","stream":"list","list":"7"}` or
 `{"type":"unsubscribe","stream":"user"}`. Commands have a 4 KiB limit.
-Invalid or unauthorized commands disconnect the socket. See also [notification streams](#notification-streams-in-m8-11).
+Invalid or unauthorized commands disconnect the socket. Every 30 seconds the
+server sends a ping, as v5.0.4 does, so that no proxy ends a quiet connection.
+A client that has sent nothing since the previous ping is disconnected. See also [notification streams](#notification-streams-in-m8-11).
 
 ### Server-sent events in M6-12
 
@@ -176,10 +207,9 @@ REST representation. Completing an acceptance records one
 `notifications_merged` with payload `1`, as in Mastodon's
 `UnfilterNotificationsWorker`. Require at least one still-visible merged
 row. Neither filtered inserts nor individual rows from a merge are replayed.
-Both checks run at routing and delivery. Notification IDs never count as
-receipts for post deletion. Decisions retain links to merged rows until
-the rows are deleted. Merges already underway during upgrade can only
-track rows unfiltered after migration.
+Both checks run at routing and delivery. Decisions retain links to merged
+rows until the rows are deleted. Merges already underway during upgrade can
+only track rows unfiltered after migration.
 
 ## Recovering from a gap
 

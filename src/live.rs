@@ -16,8 +16,6 @@ pub struct Change {
     pub recipient_id: Option<i64>,
     pub version: i64,
     pub event: String,
-    pub previous_audience: Option<String>,
-    pub previous_recipients: Option<Vec<i64>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -124,8 +122,6 @@ impl Reader {
                         target: row.try_get("target")?,
                         version: row.try_get("version")?,
                         event: row.try_get("event")?,
-                        previous_audience: row.try_get("previous_audience")?,
-                        previous_recipients: row.try_get("previous_recipients")?,
                     });
                 }
                 self.position += 1;
