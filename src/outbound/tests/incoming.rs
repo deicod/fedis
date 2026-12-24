@@ -3742,10 +3742,12 @@ async fn remote_reply_delivery() -> Result<(), sqlx::Error> {
     .bind(bob)
     .execute(&mut admin)
     .await?;
-    sqlx::query("SELECT fedis.edit_status($1,repeat('b',32)::bytea,'@bob@peer.test revised')")
-        .bind(reply)
-        .execute(&pool)
-        .await?;
+    sqlx::query(
+        "SELECT fedis.edit_status($1,repeat('b',32)::bytea,'@alice @bob@peer.test revised')",
+    )
+    .bind(reply)
+    .execute(&pool)
+    .await?;
     assert_eq!(expand().await?, Some(false));
     let updates: Vec<String> = sqlx::query_scalar(
         "SELECT d.inbox FROM fedis.deliveries d JOIN fedis.outbound_creates c ON c.event=d.event
@@ -3755,6 +3757,19 @@ async fn remote_reply_delivery() -> Result<(), sqlx::Error> {
     .fetch_all(&mut admin)
     .await?;
     assert_eq!(updates, [format!("{ACTOR}/inbox")]);
+    // Local people are named in our own API only.
+    let (names, tags): (Vec<String>, String) = sqlx::query_as(
+        "SELECT ARRAY(SELECT m->>'acct' FROM jsonb_array_elements(
+                fedis.status_mentions($1,NULL)) m ORDER BY 1),
+            (payload->'object'->'tag')::text
+         FROM fedis.outbound_creates WHERE payload->>'type'='Update'",
+    )
+    .bind(reply)
+    .fetch_one(&mut admin)
+    .await?;
+    assert_eq!(names, ["alice", "bob@peer.test"]);
+    let tags: serde_json::Value = serde_json::from_str(&tags).unwrap();
+    assert_eq!(tags, note["tag"]);
     Ok(())
 }
 

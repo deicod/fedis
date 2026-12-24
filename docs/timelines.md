@@ -337,7 +337,8 @@ at 40. Clients that only read the first page can miss entries.
 
 ### Reply filters in M7-01
 
-Home keeps the reader's own replies, replies addressed to the reader and
+Home keeps the reader's own replies, replies that address or
+[name](posts.md#names-in-m12-01) the reader and
 replies to readable posts by the reader or an active follow. Home accepts
 `exclude_replies=true` or `1` to hide all replies, including unresolved ones.
 List policy `none` hides every reply. Policies `list` and `followed` require

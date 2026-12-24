@@ -555,7 +555,8 @@ unknown handles through WebFinger and actor discovery before expansion.
 Each eligible mention gets a personal delivery, a Mention tag and a
 `cc` entry. Removing a mention on edit keeps a silent route for the
 existing copy. Text never grants access to a restricted post. The
-migration does not replay old posts.
+migration does not replay old posts. [Local names](posts.md#names-in-m12-01) add
+neither a tag nor a delivery.
 
 Migration 0044 freezes the Create and embedded Note at publication. Both
 use the same UTC publication time and addressing. A followers-only post
