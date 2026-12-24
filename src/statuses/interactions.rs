@@ -71,6 +71,11 @@ pub(crate) fn change(kind: &'static str, adding: bool) -> MethodRouter<Instance>
                         Some(true) => id,
                     }
                 };
+                // As in posts::publish, the answer includes a new boost.
+                sqlx::query("SET CONSTRAINTS fedis.count_status IMMEDIATE")
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|_| unavailable())?;
                 let row = sqlx::query("SELECT * FROM fedis.status_lookup($1,$2)")
                     .bind(id)
                     .bind(digest)

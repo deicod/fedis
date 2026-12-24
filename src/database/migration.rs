@@ -1022,6 +1022,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0138_outbox_replies.sql")),
             false,
         ),
+        Migration::new(
+            139,
+            "author counts".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0139_author_counts.sql")),
+            false,
+        ),
     ]
 }
 
@@ -1304,6 +1311,69 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires local Docker with postgres:19"]
+    async fn upgrade_author_counts() -> Result<(), sqlx::Error> {
+        let cluster = Cluster::start(19);
+        let mut admin = setup(&cluster).await;
+        sqlx::query("CREATE ROLE fedis_runtime LOGIN")
+            .execute(&mut admin)
+            .await?;
+        let mut conn = connect(&cluster.primary().username("fedis_migrator"))
+            .await
+            .unwrap();
+        let prior = super::migrations()
+            .into_iter()
+            .take(138)
+            .collect::<Vec<_>>();
+        let mut runner = sqlx::migrate::Migrator::with_migrations(prior);
+        runner.dangerous_set_table_name("fedis._sqlx_migrations");
+        runner.run(&mut conn).await.unwrap();
+        // Alice has two public posts and a boost, Bob is remote, Carol has nothing.
+        sqlx::raw_sql(
+            "INSERT INTO fedis.instance(domain) VALUES ('one.test');
+             INSERT INTO fedis.account_ids VALUES (65536,'https://one.test/a'),(65537,'https://peer.test/b'),
+                 (65538,'https://one.test/c'),(65539,'https://one.test/d');
+             INSERT INTO fedis.accounts VALUES (65536,'local','a'),(65537,'remote','b'),
+                 (65538,'local','c'),(65539,'local','d');
+             INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,source_text,
+                 content_html,audience,boost_of_id)
+             SELECT 70000+n,a,'https://one.test/'||n,'url',now(),now(),
+                 CASE WHEN boost IS NULL AND a<>65537 THEN 'x' END,CASE WHEN boost IS NULL THEN 'x' ELSE '' END,
+                 audience,70000+boost
+             FROM (VALUES (1,65536,NULL,'public'),(2,65536,NULL,'public'),(3,65536,NULL,'public'),
+                 (4,65536,NULL,'unlisted'),(5,65536,NULL,'followers'),(6,65537,NULL,'public'),
+                 (7,65536,6,'public'),(8,65539,NULL,'public')) v(n,a,boost,audience) ORDER BY n;
+             UPDATE fedis.posts SET deleted_at=now(),version=2,url=NULL,published_at=NULL,received_at=NULL,
+                 source_text=NULL,content_html=NULL,spoiler_text=NULL,sensitive=NULL,audience=NULL WHERE id=70003;
+             INSERT INTO fedis.local_follows(follower,followed,active) VALUES
+                 (65537,65536,true),(65539,65536,true),(65538,65536,false),(65536,65537,true);",
+        )
+        .execute(&mut conn)
+        .await?;
+        migrate(&mut conn, "one.test").await.unwrap();
+        let counts: Vec<(i64, i64, i64, i64)> =
+            sqlx::query_as("SELECT * FROM fedis.account_counts ORDER BY account_id")
+                .fetch_all(&mut conn)
+                .await?;
+        assert_eq!(
+            counts,
+            [(65536, 2, 1, 3), (65538, 0, 0, 0), (65539, 0, 1, 1)]
+        );
+        // Later changes continue from there, and a new account starts at zero.
+        sqlx::raw_sql(
+            "UPDATE fedis.local_follows SET active=true WHERE follower=65538;
+             DELETE FROM fedis.local_follows WHERE follower=65537;
+             INSERT INTO fedis.account_ids VALUES (65540,'https://one.test/e');
+             INSERT INTO fedis.accounts VALUES (65540,'local','e');
+             INSERT INTO fedis.local_follows(follower,followed,active) VALUES (65540,65539,true);",
+        )
+        .execute(&mut conn)
+        .await?;
+        crate::support::check_counts(&mut conn).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local Docker with postgres:19"]
     async fn upgrade_pending_inbox() -> Result<(), sqlx::Error> {
         let cluster = Cluster::start(19);
         let mut admin = setup(&cluster).await;
@@ -1382,6 +1452,7 @@ mod tests {
             [
                 ("_sqlx_migrations".into(), "fedis_migrator".into()),
                 ("abuse_counts".into(), "fedis_migrator".into()),
+                ("account_counts".into(), "fedis_migrator".into()),
                 ("account_decisions".into(), "fedis_migrator".into()),
                 ("account_ids".into(), "fedis_migrator".into()),
                 ("account_memberships".into(), "fedis_migrator".into()),
@@ -1644,7 +1715,8 @@ mod tests {
                 (135, true),
                 (136, true),
                 (137, true),
-                (138, true)
+                (138, true),
+                (139, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")

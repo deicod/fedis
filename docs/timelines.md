@@ -84,6 +84,9 @@ relationships and reports. The home and notification workers already lock
 their readers in this order. The same locks now cover the removal of a deleted
 post, which could otherwise cross a rebuild.
 
+[Author counts](#author-counts-in-m11-12c) change when the transaction commits,
+so they come after all of these locks.
+
 ### Reading the home page in M6-03
 
 `GET /api/v1/timelines/home` requires a user token with `read` or
@@ -248,6 +251,28 @@ unknown post or to one's own boost leaves with everything that continues it.
 rest of its thread. `join_thread` takes later posts along when a peer delivers
 the beginning last. `posts.has_media` says whether the current revision has
 files. Both columns are NULL or false for no and have a partial index each.
+
+### Author counts in M11-12c
+
+A local account shows its active followers, its active follows and its live public
+posts, boosts included. `fedis.account_counts` keeps these three totals, as Mastodon does
+in `account_stats`. An index that answers the count alone still took 14.5 ms for an
+account with 100,000 of each, right after a `VACUUM`. A remote account has no row,
+because only its own server knows the totals. A missing row means zero.
+
+`count_status` and `count_follow` are deferred constraint triggers. They add the change
+when the transaction commits and lock both ends of a follow in ID order. An immediate
+trigger would let a reply hold the author's row while it waits for its parent, and
+deleting that parent needs the row too. A transaction that answers with a status after
+publishing or boosting runs `SET CONSTRAINTS fedis.count_status IMMEDIATE` first, or the
+answer would miss its own post.
+
+Every change to one account updates the same row, so change many follows or posts of an
+account in several transactions. Deleting 99,000 follows at once took 39 seconds
+instead of 1.2. Fedis itself changes one at a time.
+
+`status_batch` builds the card of each author once for a page, however many posts,
+boosted originals and quotes show it.
 
 ### Account lists in M6-06
 
