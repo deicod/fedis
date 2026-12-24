@@ -48,6 +48,7 @@ fn id(post: &Value) -> String {
 async fn deletions_of_posts_from_rest() {
     let _port = HTTP_PORT.lock().await;
     let (_cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
+    defer_home(&mut admin).await;
     for (account, key) in [(alice, 1), (bob, 2), (carol, 3)] {
         grant(&mut admin, account, key, "write").await;
     }
@@ -237,4 +238,106 @@ async fn deletions_of_posts_from_rest() {
     delete(&letter, 2);
     delete(&barrier, 5);
     assert_eq!(on_socket(&mut reader, &barrier).await, [barrier]);
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn blocks_during_a_stalled_deletion() {
+    use fedis::live::{Change, Channel, Delivery, Router, Update};
+    use sha2::{Digest, Sha256};
+    use tokio::sync::mpsc;
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
+    defer_home(&mut admin).await;
+    for (account, key) in [(alice, 1), (bob, 2), (carol, 3)] {
+        grant(&mut admin, account, key, "write").await;
+    }
+    sqlx::query("UPDATE fedis.user_tokens SET scopes=ARRAY['read','write','follow']")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    for author in [bob, carol] {
+        let path = format!("/api/v1/accounts/{author}/follow");
+        send(&path, 1, "", &path);
+    }
+    let pool = sqlx::PgPool::connect_with(cluster.primary().username("fedis_runtime"))
+        .await
+        .unwrap();
+    let router = Router::new(pool, "one.test".into());
+    // The reader takes the post at once, but not the boost at this place.
+    for stalled in [1, 2] {
+        let original = id(&send(
+            "/api/v1/statuses",
+            3,
+            "status=original&visibility=public",
+            &format!("original {stalled}"),
+        ));
+        let boost = |key| {
+            id(&mutate(
+                "POST",
+                &format!("{original}/reblog"),
+                key,
+                "",
+                &[200],
+            ))
+        };
+        let (own, other) = (boost(3), boost(2));
+        mutate("DELETE", &original, 3, "", &[200]);
+        let (connection, writer) = router
+            .connect(Sha256::digest(format!("{:064x}", 1)).into())
+            .await
+            .unwrap();
+        router.subscribe(connection, Channel::Home).await.unwrap();
+        let (tx, mut rx) = mpsc::channel::<String>(8);
+        let (go, mut wait) = mpsc::channel::<()>(1);
+        let mut place = 0;
+        let run = tokio::spawn(writer.run(async move |d: Delivery| {
+            let now = place;
+            place += 1;
+            tx.send(d.payload).await.map_err(|_| ())?;
+            if now == stalled {
+                wait.recv().await.ok_or(())?;
+            }
+            Ok(())
+        }));
+        router
+            .route(Update::Batch(vec![Change {
+                target: original.parse().unwrap(),
+                recipient_id: None,
+                version: 2,
+                event: "delete".into(),
+            }]))
+            .await;
+        let mut next = async || tokio::time::timeout(LIMIT, rx.recv()).await.unwrap();
+        assert_eq!(next().await, Some(original));
+        assert_eq!(next().await, Some(own));
+        if stalled == 2 {
+            assert_eq!(next().await, Some(other));
+        }
+        sqlx::query("INSERT INTO fedis.local_blocks(blocker,blocked) VALUES ($1,$2)")
+            .bind(bob)
+            .bind(alice)
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        if stalled == 1 {
+            // The next check drops the ID that is still to come.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            go.send(()).await.unwrap();
+            let silence = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await;
+            assert!(silence.is_err(), "{silence:?}");
+            assert!(!run.is_finished());
+            run.abort();
+        } else {
+            // This ID is on its way, so only the end of the connection helps.
+            let start = Instant::now();
+            assert_eq!(next().await, None);
+            run.await.unwrap();
+            assert!(start.elapsed() < Duration::from_millis(2500));
+        }
+        sqlx::query("DELETE FROM fedis.local_blocks")
+            .execute(&mut admin)
+            .await
+            .unwrap();
+    }
 }

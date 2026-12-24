@@ -42,6 +42,17 @@ impl Ticket {
     fn removal(self) -> bool {
         self.event == "delete"
     }
+
+    /// The IDs that the reader may learn according to this answer
+    fn allowed(self, row: &sqlx::postgres::PgRow) -> Vec<i64> {
+        if self.removal() {
+            row.get("ids")
+        } else if row.get("eligible") {
+            vec![self.target]
+        } else {
+            vec![]
+        }
+    }
 }
 
 pub struct Delivery {
@@ -370,10 +381,11 @@ impl Writer {
             if !self.active(t) || !row.get::<bool, _>("eligible") {
                 continue;
             }
-            // A deleted post can take boosts with it, each with its own event.
+            // A deleted post can take boosts with it, each with its own event
+            // and its own right to be announced.
+            let mut allowed = t.allowed(&row);
             let payloads = if t.removal() {
-                let ids: Vec<i64> = row.get("ids");
-                ids.iter().map(ToString::to_string).collect()
+                allowed.iter().map(ToString::to_string).collect()
             } else if t.alert() {
                 let Ok(alert) = crate::tracking::notification(row.get("payload")) else {
                     return;
@@ -389,7 +401,10 @@ impl Writer {
             {
                 return;
             }
-            for payload in payloads {
+            for (id, payload) in allowed.clone().into_iter().zip(payloads) {
+                if !allowed.contains(&id) {
+                    continue;
+                }
                 let write = send(Delivery {
                     channel: t.channel,
                     event: t.event,
@@ -408,7 +423,8 @@ impl Writer {
                             _ = poll.tick() => {
                                 let row = self.store.view(self.grant, t.channel, Some(t))
                                     .await.map_err(|_| ())?;
-                                if !row.get::<bool, _>("eligible") { return Err(()) }
+                                allowed = t.allowed(&row);
+                                if !allowed.contains(&id) { return Err(()) }
                             }
                             result = &mut write => return result,
                         }

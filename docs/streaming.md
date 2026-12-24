@@ -126,7 +126,8 @@ limits are initial bounds pending load tests.
 Clients load most posts over REST, so a deletion does not depend on what a
 connection has carried. `fedis.live_removals` decides from the logged change
 and from the reader's current relationships which IDs a subscription learns.
-The router asks it before queueing and the writer again before sending.
+The router asks it before queueing and the writer again before sending. During a
+slow write it asks every second, and an ID that is no longer due is not sent.
 
 | Stream | Announces |
 | --- | --- |
