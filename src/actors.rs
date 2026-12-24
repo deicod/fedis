@@ -258,6 +258,7 @@ pub async fn document(
         let fields: serde_json::Map<String, Value> =
             serde_json::from_str(&profile).map_err(|_| FAILED)?;
         doc.as_object_mut().ok_or(FAILED)?.extend(fields);
+        doc["url"] = json!(format!("https://{domain}/@{handle}"));
     }
     Ok(Some(doc))
 }

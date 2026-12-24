@@ -50,6 +50,17 @@ pub(super) struct Page {
     pub(super) resolve: bool,
 }
 
+impl Page {
+    /// The address of a local profile finds the same as its full handle.
+    pub(super) fn recognize(&mut self, domain: &str) {
+        if self.resolve
+            && let Some(name) = crate::addresses::person(&self.term, domain)
+        {
+            self.term = format!("@{name}@{domain}");
+        }
+    }
+}
+
 pub(super) fn parse(raw: &str, lookup: bool) -> Option<Page> {
     if raw.len() > 4096 {
         return None;
@@ -122,8 +133,9 @@ pub(crate) fn route(
                 } else {
                     None
                 };
-                let page = parse(raw.as_deref().unwrap_or_default(), lookup)
+                let mut page = parse(raw.as_deref().unwrap_or_default(), lookup)
                     .ok_or_else(|| error(Status::BAD_REQUEST))?;
+                page.recognize(&instance.domain);
                 let unavailable = || error(Status::SERVICE_UNAVAILABLE);
                 let _slot = executor.slots.try_acquire().map_err(|_| unavailable())?;
                 let query = async {

@@ -183,7 +183,7 @@ async fn local_posts() {
         ("language", "en"),
         ("audience", "followers"),
         ("object_uri", uri),
-        ("url", uri),
+        ("url", "https://one.test/@alice/115816896921600001"),
     ] {
         assert_eq!(row.get::<String, _>(field), expected);
     }

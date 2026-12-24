@@ -1149,3 +1149,12 @@ disposable status response from the peer's three-minute cache before the
 signed read. Without expiry the peer served the previous poll after the edit
 and Fedis rejected the mismatched refresh. The pair verifies the messages
 and resulting views. Scheduling and delivery latency remain unmeasured.
+
+### M11-13 Web addresses
+
+With `bash docs/experiments/mastodon-pair.sh author`, Mastodon v5.0.4 stored
+`https://author.test/@alice/{id}` as the `url` of a Fedis post. Its
+`ResolveURLService` found the post and the profile from their pages and nothing
+at the page of a missing post. A post kept under its old address accepted an
+edit and disappeared after the deletion. Afterwards its page led nowhere.
+The proxy of the pair sends `/@…` to the federation listener for this.

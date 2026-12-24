@@ -45,7 +45,7 @@ for site in author reader; do
         -out "/tmp/$site.crt" 2>/dev/null
     extra=""
     if [ "$site" = "$FEDIS_SITE" ]; then
-        extra="location ~ ^/(users/|actor|inbox) { proxy_pass http://$ip:3001; }"
+        extra="location ~ ^/(users/|@|actor|inbox) { proxy_pass http://$ip:3001; }"
     fi
     if [ "$site" = reader ] && [ -n "$FEDIS_SITE" ]; then
         # The client drops one upstream acknowledgement on this path.

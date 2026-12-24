@@ -152,12 +152,16 @@ Lookup stays local. Use the instance signer, the shared federation transport
 and one search slot. The 12-second resolution deadline covers WebFinger,
 signed reads and result loading. Failed discovery supplies no remote row.
 Actor URLs must match the actor returned by WebFinger.
+The address of a page works as well, on this server and on others. A local one
+needs no request. A profile then finds the same as its full handle and a post
+only itself. Elsewhere the answer names its document by `id`. Fedis reads that
+once if it is on the same server and confirms its own `id`.
 
 `search::Resolver::search` provides the single optional account or status
 for M8-06. A signed GET can identify a Note or Question by exact object URI.
 Only return an existing local copy through `status_batch`, even outside the
 index. Fetching never imports content or confers recipient rights. Unknown
-posts, collections and HTML aliases are unsupported. Migration 0081 allows `read:search` for resolved status reads.
+posts, collections and pages without an ActivityPub answer are unsupported. Migration 0081 allows `read:search` for resolved status reads.
 Migration 0080 checks the active user and scopes again after network I/O.
 Administrators can insert reader and subject IDs into `fedis.search_mutes`
 to suppress directory and resolved hits, including accepted quotes.

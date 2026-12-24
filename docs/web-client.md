@@ -144,11 +144,32 @@ keep working.
 
 `/signup`, `/enroll` and `/oauth/consent` remain server pages.
 
-Redirect browsers that ask for HTML at `/users/{name}` or
-`/users/{name}/statuses/{id}` to the matching client address. Derive the
-target from the path alone. The answer then reveals nothing about whether
-an account or post exists. Requests for ActivityPub documents keep their
-[signature checks](federation.md#request-signatures-and-remote-fetches).
+Every local profile and post has a permanent identity and a page. Clients and
+peers receive both, the first as `uri` or `id` and the second as `url`.
+[`addresses.rs`](../src/addresses.rs) derives one from the other by the path
+alone. The answer then reveals nothing about whether an account or post exists.
+
+| Address | Browser | ActivityPub |
+| --- | --- | --- |
+| `/users/alex`, `/users/alex/statuses/42` | 302 to the page | Document |
+| `/@alex`, `/@alex/42` | Page | The same document |
+
+- Whoever gives HTML a higher weight in `Accept` than `application/activity+json`
+  and `application/ld+json` is a browser. If the weights are equal or only
+  ActivityPub is named, send the document. Anything else gets what the address
+  stands for. All these answers vary by `Accept`.
+- Documents keep their [signature checks](federation.md#request-signatures-and-remote-fetches)
+  at both addresses. The signature covers the address that was asked for.
+- A peer may name a local post by its page in a reply, like, boost, quote or
+  report and when it answers a quote request. Fedis replaces it with the identity as soon as the activity arrives.
+  Search accepts [both addresses](search.md#explicit-resolution-in-m8-05).
+- A profile keeps its identity after a change of its handle, but its page follows.
+  The document at `/@name` belongs to whoever has that handle now. The page of a
+  post always uses the handle in its identity.
+- Fedis has no way yet to change the handle of a local profile. The redirect must
+  not look it up, so it would lead to the page of the old handle. A task that adds
+  such a change also has to lead that page to the new one.
+- The page of a boost has the ID of the boost and shows the original.
 
 ## Moving between pages
 

@@ -188,7 +188,7 @@ fn accepts_brotli(request: &HeaderMap) -> bool {
     })
 }
 
-fn list(request: &HeaderMap, name: HeaderName) -> impl Iterator<Item = &str> {
+pub(crate) fn list(request: &HeaderMap, name: HeaderName) -> impl Iterator<Item = &str> {
     request
         .get_all(name)
         .iter()

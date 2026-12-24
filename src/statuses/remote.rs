@@ -457,7 +457,7 @@ async fn import(
         parent,
     }: Reply<'_>,
 ) -> Option<()> {
-    let fetched: Value = discovery::read(
+    let mut fetched: Value = discovery::read(
         &service.transport,
         &url,
         Request::SignedGet {
@@ -466,6 +466,7 @@ async fn import(
     )
     .await
     .ok()?;
+    crate::addresses::identify(&mut fetched, &instance.domain);
     let create = if src == url.as_str() {
         // Use an internal envelope for the existing Note importer. Copy
         // addressing only from the author's Note, never from context hints.

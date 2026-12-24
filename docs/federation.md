@@ -31,8 +31,10 @@ least one active member. When actor routes are enabled on a dotted domain,
 `acct:<stored-domain>@<stored-domain>` identifies the instance Application
 at `https://<stored-domain>/actor`. This lets a peer confirm the signing
 identity during the first profile lookup. WebFinger checks actor eligibility
-without generating a key. Serve only the subject and an
-`application/activity+json` self link from the reserved actor URI.
+without generating a key. Serve the subject and an
+`application/activity+json` self link from the reserved actor URI. A profile
+also has a link to its [page](web-client.md#addresses), and both addresses are
+its aliases.
 Unknown, inactive and nonlocal handles return an empty 404 without
 contacting a peer. Renaming a handle changes the subject but preserves
 the actor URI.
@@ -59,7 +61,8 @@ deliveries pending. An invalid key encoding prevents worker and HTTP
 startup. An unsupported fetch mode prevents HTTP startup.
 
 With the key configured, `FEDIS_AUTHORIZED_FETCH=actors` (the default)
-requires signatures on actor and Note GETs. Set it to `none` to permit
+requires signatures on actor and Note GETs. The same documents answer at the
+[pages](web-client.md#addresses) of local profiles and posts. Set it to `none` to permit
 unsigned actor and public or unlisted Note reads. In either mode, invalid proofs
 return 401. Require the exact stored Host and preserve the original path
 and query at the HTTPS proxy. Actor responses use `application/activity+json`

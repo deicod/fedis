@@ -145,7 +145,11 @@ impl History<'_> {
                 Err(discovery::Error::Transport(crate::outbound::Error::Busy)) => {
                     tokio::time::sleep(Duration::from_millis(75)).await;
                 }
-                result => return result.ok(),
+                result => {
+                    let mut document = result.ok()?;
+                    crate::addresses::identify(&mut document, &self.instance.domain);
+                    return Some(document);
+                }
             }
         }
     }

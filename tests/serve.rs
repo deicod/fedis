@@ -2902,7 +2902,8 @@ async fn webfinger() {
     .execute(&mut admin)
     .await
     .unwrap();
-    let check = |path, subject: &str| {
+    let check = |path, name: &str| {
+        let page = format!("https://one.test/@{name}");
         let response = probe_response(path, 200);
         let (headers, body) = response.split_once("\r\n\r\n").unwrap();
         assert!(
@@ -2913,12 +2914,14 @@ async fn webfinger() {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(body).unwrap(),
             serde_json::json!({
-                "subject": subject,
-                "links":[{"rel":"self","type":"application/activity+json","href":"https://one.test/users/alice"}]
+                "subject": format!("acct:{name}@one.test"),
+                "aliases":[page,"https://one.test/users/alice"],
+                "links":[{"rel":"self","type":"application/activity+json","href":"https://one.test/users/alice"},
+                    {"rel":"http://webfinger.net/rel/profile-page","type":"text/html","href":page}]
             })
         );
     };
-    check(alice, "acct:alice@one.test");
+    check(alice, "alice");
     probe(
         "/.well-known/webfinger?resource=acct:alice@hostile.test",
         404,
@@ -2931,7 +2934,7 @@ async fn webfinger() {
         .unwrap();
     probe(alice, 404);
     let jo = "/.well-known/webfinger?resource=acct:jo@one.test";
-    check(jo, "acct:jo@one.test");
+    check(jo, "jo");
     sqlx::query("UPDATE fedis.accounts SET suspended=true")
         .execute(&mut admin)
         .await
@@ -2957,8 +2960,13 @@ async fn actor_fetch_policy() {
         .unwrap();
     sqlx::raw_sql(
         "SELECT fedis.provision_owner('alice@one.test','alice',repeat('x',32)::bytea);
+        SELECT fedis.provision_owner('mallory@one.test','mallory',repeat('y',32)::bytea);
         UPDATE fedis.users SET state='active',handoff_digest=NULL,handoff_expires_at=NULL;
-        UPDATE fedis.accounts SET locked=true;",
+        UPDATE fedis.accounts SET locked=true,suspended=username='mallory';
+        INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,source_text,content_html,audience)
+        SELECT v.id,a.id,i.actor_uri||'/statuses/'||v.id,'https://one.test/@'||name||'/'||v.id,now(),now(),'x','x',audience
+        FROM (VALUES (70001,'alice','public'),(70002,'alice','direct'),(70003,'mallory','public')) v(id,name,audience)
+        JOIN fedis.accounts a ON a.username=name JOIN fedis.account_ids i ON i.id=a.id;",
     )
     .execute(&mut admin)
     .await
@@ -2981,6 +2989,7 @@ async fn actor_fetch_policy() {
         let _server = serving(&address, "one.test");
         probe(application, 404);
         assert!(fetch("/users/alice", "").starts_with("HTTP/1.1 404 "));
+        assert!(fetch("/users/alice", "Accept: text/html\r\n").starts_with("HTTP/1.1 302 "));
     }
     for mode in ["actors", "none"] {
         let _server = wait_for_server(configured(
@@ -3048,6 +3057,65 @@ async fn actor_fetch_policy() {
             assert_eq!(doc["publicKey"]["owner"], *actor);
             assert!(fetch("/actor", "").contains("Application"));
         }
+        // Browsers go to the page. Nothing but the path decides where that is.
+        let browser = "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n";
+        let peer = "Accept: application/activity+json, text/html;q=0.1\r\n";
+        let reply = |path: &str, accept: &str| {
+            let response = fetch(path, accept);
+            let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+            let varies = headers
+                .lines()
+                .filter_map(|line| line.strip_prefix("vary: "))
+                .any(|value| value == "Accept");
+            assert!(varies, "{path} {headers}");
+            let lines = headers.lines().filter(|line| !line.starts_with("date: "));
+            (lines.collect::<Vec<_>>().join("\n"), body.to_owned())
+        };
+        // Present, hidden, suspended and missing targets
+        let targets = [
+            "alice/statuses/70001",
+            "alice/statuses/70002",
+            "mallory/statuses/70003",
+            "nobody/statuses/70004",
+            "alice",
+            "mallory",
+            "nobody",
+        ];
+        for target in targets {
+            let page = format!("/@{}", target.replace("/statuses/", "/"));
+            let (headers, body) = reply(&format!("/users/{target}"), browser);
+            assert!(headers.starts_with("HTTP/1.1 302 "), "{headers}");
+            assert!(body.is_empty());
+            assert_eq!(
+                headers.replace(&format!("location: {page}\n"), ""),
+                reply("/users/nobody", browser)
+                    .0
+                    .replace("location: /@nobody\n", "")
+            );
+            // Peers get the same answer at both addresses, whatever it is.
+            let there = reply(&format!("/users/{target}"), peer);
+            assert_eq!(reply(&page, peer), there);
+            assert_eq!(reply(&format!("/users/{target}"), ""), there);
+            let readable = mode == "none" && matches!(target, "alice" | "alice/statuses/70001");
+            if readable {
+                let doc: serde_json::Value = serde_json::from_str(&there.1).unwrap();
+                assert_eq!(doc["url"], format!("https://one.test{page}"));
+            }
+            let status = match mode {
+                "actors" => 401,
+                _ if readable => 200,
+                _ => 404,
+            };
+            assert!(there.0.starts_with(&format!("HTTP/1.1 {status} ")));
+        }
+        assert!(fetch("/users/alice/inbox", browser).starts_with("HTTP/1.1 405 "));
+        assert!(
+            fetch("/users/Alice", browser).starts_with(if mode == "actors" {
+                "HTTP/1.1 401 "
+            } else {
+                "HTTP/1.1 404 "
+            })
+        );
     }
 }
 
@@ -7623,7 +7691,7 @@ async fn combined_search() -> Result<(), sqlx::Error> {
     use serde_json::json;
     use status_http::send;
     let _port = HTTP_PORT.lock().await;
-    let (_cluster, _server, mut admin, [alice, bob, _]) = local_accounts().await;
+    let (cluster, server, mut admin, [alice, bob, _]) = local_accounts().await;
     grant(&mut admin, bob, 1, "write").await;
     grant(&mut admin, alice, 2, "read:search").await;
     grant(&mut admin, alice, 3, "read:accounts").await;
@@ -7665,6 +7733,36 @@ async fn combined_search() -> Result<(), sqlx::Error> {
             .map(|s| s["id"].clone())
             .collect::<Vec<_>>()
     };
+    // Clients look up pasted addresses this way. Mastodon for Android asks for
+    // any type, Elk's search as well.
+    drop(server);
+    let _server = wait_for_server(configured(
+        &cluster.address(5432),
+        "one.test",
+        "serve",
+        &[("FEDIS_ACTOR_KEY", &"ab".repeat(32))],
+    ));
+    let id = ids[0].as_str().unwrap();
+    let page = format!("https://one.test/@bob/{id}");
+    for address in [&page, &format!("https://one.test/users/bob/statuses/{id}")] {
+        let found = search(&format!("{address}&resolve=true"), 2, 200);
+        assert_eq!(found["statuses"].as_array().unwrap().len(), 1);
+        assert_eq!(found["statuses"][0]["id"], ids[0]);
+        assert_eq!(found["statuses"][0]["url"], page);
+        assert_eq!(found["accounts"], json!([]));
+        let found = search(&format!("{address}&resolve=true&type=accounts"), 2, 200);
+        assert_eq!(found["statuses"], json!([]));
+    }
+    for address in ["https://one.test/@bob/1", "https://one.test/@bob/70001"] {
+        let found = search(&format!("{address}&resolve=true"), 2, 200);
+        assert_eq!(found["statuses"], json!([]), "{address}");
+    }
+    for address in ["https://one.test/@bob", "https://one.test/users/bob"] {
+        let found = search(&format!("{address}&resolve=true&type=accounts"), 2, 200);
+        assert_eq!(found["accounts"][0]["id"], bob.to_string());
+        let path = format!("/api/v1/accounts/search?q={address}&resolve=true");
+        assert_eq!(feed(&path, 3, 200).1[0]["id"], bob.to_string());
+    }
     for (query, expected) in [
         ("Häuser", vec![ids[1].clone(), ids[0].clone()]),
         ("Haus", vec![]),

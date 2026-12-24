@@ -52,7 +52,7 @@ Alice's active `posts` row after the [first allocation](identifiers.md#worked-al
 id            115816896921600001
 author_id     111677748019200001
 object_uri    https://one.test/users/alice/statuses/115816896921600001
-url           https://one.test/users/alice/statuses/115816896921600001
+url           https://one.test/@alice/115816896921600001
 published_at  2026-01-01T00:00:00Z
 received_at   2026-01-01T00:00:00Z
 edited_at     null
@@ -71,7 +71,9 @@ Use the acting local account's permanent `fedis.account_ids` entry for
 reserved as `https://{domain}/users/{handle}` at creation in
 [`0008_accounts.sql`](../migrations/0008_accounts.sql). Append
 `/statuses/{decimal_id}` to that stored URI once. Use the result for REST
-`uri` and `url` even after a username change. Assign both initial times
+`uri` even after a username change. The `url` is the [page of the
+post](web-client.md#addresses). It takes the handle from the same URI, so it
+never changes either. Assign both initial times
 from the same server instant. Preserve them and the identity fields throughout
 the active lifetime of the post.
 
