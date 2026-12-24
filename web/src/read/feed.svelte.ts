@@ -208,22 +208,42 @@ export class Feed {
       // Posts can have arrived since the last look. They have to wait.
       const [page] = pages;
       const at = page.ids.findIndex((id) => known.includes(id));
+      const { newer } = before[0]!;
       if (at > 0) {
-        const { newer } = before[0]!;
         pages[0] = { ...page, ids: page.ids.slice(at), newer };
+      } else if (at < 0) {
+        // All of them are new, or all others have left. Count the new ones.
+        const newest = await this.#ask(newer);
+        if (newest.newer || before !== this.pages) return false;
       }
     } else if (!first && pages[0]) {
       pages[0] = this.#cut(pages[0]);
     }
 
-    const all = [...(gap ? [] : above), ...pages];
-    if (joined && !gap) all.push(...below);
-    else this.below = new End();
+    const result = distinct([
+      ...(gap ? [] : above),
+      ...pages,
+      ...(joined && !gap ? below : []),
+    ]);
+    if (gap || !joined) this.below = new End();
     if (gap) this.above = new End();
     if (ends) this.below.reached = true;
     if (top) this.#head = pages[0] && head(pages[0]);
     if (gap || !first) this.#from = start;
-    const result = distinct(all);
+    // Posts that arrived late can make the list too long.
+    let over = gap ? 0 : first;
+    let under = result.length - over - pages.length;
+    while (over + under && size(result) > LIMIT) {
+      if (over > under) {
+        this.#from = result.shift()!.older;
+        this.above = new End();
+        over--;
+      } else {
+        result.pop();
+        this.below = new End();
+        under--;
+      }
+    }
     if (JSON.stringify(result) !== JSON.stringify(before)) this.pages = result;
     return true;
   }
@@ -355,7 +375,9 @@ const head = ({ ids: [id = ""], newer }: Page) =>
   newer === undefined ? undefined : { id, newer };
 
 function trim(pages: Page[], far: "shift" | "pop"): Page[] {
-  let count = pages.reduce((sum, { ids }) => sum + ids.length, 0);
-  while (count > LIMIT) count -= pages[far]()!.ids.length;
+  while (size(pages) > LIMIT) pages[far]();
   return pages;
 }
+
+const size = (pages: Page[]) =>
+  pages.reduce((sum, { ids }) => sum + ids.length, 0);

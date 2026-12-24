@@ -1,7 +1,15 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { Connection } from "./connection.svelte.ts";
 import { Live } from "./live.svelte.ts";
-import { type Call, empty, json, opened, serve, status } from "./testing.ts";
+import {
+  type Call,
+  empty,
+  held,
+  json,
+  opened,
+  serve,
+  status,
+} from "./testing.ts";
 
 const MINUTE = 60_000;
 /** The longest random pause */
@@ -263,4 +271,19 @@ test("the network and the back button bring the connection back at once", async 
   dispatchEvent(new Event("pageshow"));
   await settle();
   expect(sockets).toHaveLength(3);
+});
+
+test("a slow count does not replace a later one", async () => {
+  const { live } = await start();
+  const slow = held();
+  const answers = [slow.reply, json({ count: 1 })];
+  calls = serve(() => answers.shift()!);
+  newest().onopen!();
+  await settle();
+  newest().say("notification", {});
+  await pass(1250);
+  expect(live.unread).toBe(1);
+  slow.release(json({ count: 0 }));
+  await settle();
+  expect(live.unread).toBe(1);
 });

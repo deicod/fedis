@@ -499,3 +499,45 @@ test("a list that failed tries again after a gap", async () => {
   await vi.advanceTimersByTimeAsync(0);
   expect(feed.ids[0]).toBe("1000");
 });
+
+test("a page of posts that arrives during a look has to wait", async () => {
+  const { feed } = open();
+  await down(feed, 2);
+  calls = serve((call, index) => {
+    const reply = answer(call);
+    if (index === 0) posts = numbers(1020, 1);
+    return reply;
+  });
+  await look(feed, 1000, 990);
+  expect(feed.ids).toEqual(ids(1000, 961));
+  expect(feed.fresh).toEqual(ids(1020, 1001));
+});
+
+test("a look accepts a list that has changed completely", async () => {
+  const { feed } = open();
+  await down(feed, 1);
+  posts = numbers(900, 1);
+  await look(feed, 1000, 990);
+  expect(feed.ids).toEqual(ids(900, 861));
+  expect(feed.complete).toBe(true);
+  expect(feed.fresh).toEqual([]);
+});
+
+test.each([
+  ["bottom", 950, 930],
+  ["top", 660, 640],
+])("late posts push out the %s", async (far, from, to) => {
+  const late = numbers(from - 1, to + 1);
+  posts = posts.filter((id) => !late.includes(id));
+  const { feed } = open();
+  await down(feed, 20);
+  expect(feed.ids).toHaveLength(400);
+  posts = numbers(1000, 1);
+  await look(feed, from, to);
+  expect(feed.ids.length).toBeLessThanOrEqual(400);
+  const [first, last] = [feed.ids[0], feed.ids.at(-1)].map(Number);
+  expect(feed.ids).toEqual(ids(first!, last!));
+  expect(first === 1000).toBe(far === "bottom");
+  await (far === "bottom" ? feed.older() : feed.newer());
+  expect(feed.ids).toContain(String(far === "bottom" ? last! - 1 : first! + 1));
+});

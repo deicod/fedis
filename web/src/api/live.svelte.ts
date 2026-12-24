@@ -58,6 +58,9 @@ export class Live {
   /** Connections so far. Between two of them is a gap. */
   #gaps = 0;
   #open = false;
+  /** The last request for the unread count and the last that was answered */
+  #asked = 0;
+  #counted = 0;
   #beat = 0;
   #looked = 0;
 
@@ -196,7 +199,12 @@ export class Live {
   };
 
   async #count(signal?: AbortSignal): Promise<void> {
-    this.unread = await unread(this.#api, { signal });
+    const asked = ++this.#asked;
+    const count = await unread(this.#api, { signal });
+    // An answer can overtake the one before it.
+    if (asked < this.#counted) return;
+    this.#counted = asked;
+    this.unread = count;
   }
 
   /**
