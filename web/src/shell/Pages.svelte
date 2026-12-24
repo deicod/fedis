@@ -116,6 +116,7 @@
       inset-block-start: 0;
       block-size: 100dvh;
       overflow-y: auto;
+      scroll-padding-block-end: var(--space-2);
       overscroll-behavior: contain;
       border-inline-start: 1px solid var(--rule);
     }

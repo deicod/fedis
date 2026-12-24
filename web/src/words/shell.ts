@@ -29,6 +29,9 @@ export const shell = catalog({
     unfinishedText:
       "This web client is still being built. Until it is ready, use Elk or Mastodon for Android with this server.",
     keys: {
+      next: "Go to the next post",
+      previous: "Go to the previous post",
+      open: "Open the post",
       home: "Go home",
       search: "Search",
       inbox: "Open the inbox",
@@ -68,6 +71,9 @@ export const shell = catalog({
     unfinishedText:
       "Dieser Webclient entsteht gerade erst. Nutz bis dahin Elk oder Mastodon für Android mit diesem Server.",
     keys: {
+      next: "Zum nächsten Beitrag",
+      previous: "Zum vorigen Beitrag",
+      open: "Beitrag öffnen",
       home: "Zum Start",
       search: "Suchen",
       inbox: "Eingang öffnen",

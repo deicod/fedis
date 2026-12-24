@@ -7,6 +7,7 @@
   import Empty from "../parts/Empty.svelte";
   import Loading from "../parts/Loading.svelte";
   import { recall, remember, type Seen } from "../shell/memory.ts";
+  import { focusMoved, onScreen, scroller } from "../shell/moving.ts";
   import { getApi, getPlace } from "../shell/places.svelte.ts";
   import { preferences } from "../shell/preferences.svelte.ts";
   import Title from "../shell/Title.svelte";
@@ -101,36 +102,21 @@
   const row = (id: string) => rows().find((one) => one.dataset["id"] === id);
   const top = (node: HTMLElement) => node.getBoundingClientRect().top;
 
-  /** The second pane scrolls by itself. Everywhere else the window does. */
-  function scroller(): Element {
-    const pane = frame.closest("#detail");
-    return pane && getComputedStyle(pane).overflowY === "auto"
-      ? pane
-      : document.scrollingElement!;
-  }
-
   /** Note what is on screen, unless nobody has scrolled since. */
   function look() {
-    const { scrollTop } = scroller();
+    const { scrollTop } = scroller(frame);
     if (seen.length && scrollTop === y) return;
     // The page moved because something changed and nobody has seen it yet.
     if (frame.offsetWidth !== width || frame.offsetHeight !== height) {
       return hold();
     }
     y = scrollTop;
-    const all = rows();
-    const first = all.findIndex(
-      (one) => one.getBoundingClientRect().bottom > 0,
-    );
-    seen = all
-      .slice(Math.max(first, 0))
-      .filter((one, at) => !at || top(one) < innerHeight)
-      .map((one) => [one.dataset["id"]!, top(one)]);
+    seen = onScreen(rows());
   }
 
   /** Put the page back after a change, before anybody can see it. */
   function hold() {
-    const box = scroller();
+    const box = scroller(frame);
     const kept = seen.find(([id]) => row(id));
     if (kept) box.scrollTop += top(row(kept[0])!) - kept[1];
     y = box.scrollTop;
@@ -144,7 +130,6 @@
     if (!node) return;
     const { activeElement } = document;
     const idle = [document.body, frame.querySelector("h1"), place.start];
-    node.tabIndex = -1;
     place.start = node;
     if (idle.some((one) => one === activeElement)) {
       node.focus({ preventScroll: true });
@@ -159,7 +144,7 @@
   $effect(() => {
     // The browser leaves the window where the last page was. Do this before the
     // first look, or the change would pass for somebody who scrolls.
-    if (returning) scroller().scrollTop = 0;
+    if (returning) scroller(frame).scrollTop = 0;
   });
   $effect(() => {
     if (there) untrack(() => focus(id));
@@ -183,9 +168,14 @@
   function save() {
     if (!there) return;
     look();
+    if (!returning && focusMoved(seen, rows())) {
+      // Other posts can have moved as well since the last look.
+      hold();
+      seen = onScreen(rows());
+    }
     remember({ seen });
     // The browser must not move a window that this page moves.
-    if (scroller() === document.scrollingElement) {
+    if (scroller(frame) === document.scrollingElement) {
       history.scrollRestoration = "manual";
     }
   }
@@ -326,6 +316,11 @@
 
   .chosen {
     border-block-end: 2px solid var(--edge);
+  }
+
+  /* The outline of a post with the focus stays in sight. */
+  .row > :global(article) {
+    scroll-margin-block-start: var(--space-4);
   }
 
   .hint {

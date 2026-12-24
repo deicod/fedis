@@ -1,5 +1,6 @@
 import { tick } from "svelte";
 import { navigation, recall, remember } from "./memory.ts";
+import { bookmark } from "./moving.ts";
 import { open, Place, type Reader } from "./places.svelte.ts";
 
 /**
@@ -12,7 +13,8 @@ export class Router {
   readonly #wide = matchMedia("(width >= 72rem)");
   readonly #moved: () => void;
   readonly #reader: Reader;
-  #opener: Element | null = null;
+  /** Finds whatever opened the detail. */
+  #opener = bookmark(null);
 
   /** `moved` runs before another page begins. */
   constructor(moved: () => void, reader: Reader) {
@@ -58,10 +60,15 @@ export class Router {
     const beside = list !== undefined && list === this.list?.address;
     // Only the second pane changes. The list must not move.
     const still = beside && (next.detail || this.detail !== undefined);
-    if (still && !this.detail) this.#opener = document.activeElement;
-    const back = still && !next.detail ? this.#opener : null;
+    const { activeElement } = document;
+    if (still && (!this.detail || activeElement?.closest("#list"))) {
+      this.#opener = bookmark(activeElement);
+    }
+    const back = still && !next.detail ? this.#opener() : null;
     const wide = this.#wide.matches;
     const keeper = beside ? this.list?.keeper : undefined;
+    // Firefox moves the window on return to this entry, unless it knows better.
+    if (still && wide && keeper) history.scrollRestoration = "manual";
     // Somebody who asks for the list on screen wants to see its beginning.
     const again = !still && !past ? keeper : undefined;
     // Posts find their place by themselves, as soon as they are visible. The
