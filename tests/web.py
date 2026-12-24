@@ -1,4 +1,4 @@
-"""Web client rehearsal. Run with uv run --with playwright tests/web.py IMAGE [ENGINE | --dev]."""
+"""Web client rehearsal. Run with uv run --with playwright tests/web.py IMAGE [ENGINE] [--story | --dev]."""
 
 import argparse
 import base64
@@ -24,6 +24,7 @@ import traceback
 import wave
 import zlib
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlencode, urlsplit
@@ -177,9 +178,71 @@ if (PerformanceObserver.supportedEntryTypes.includes("layout-shift"))
     if (document.querySelector("article")) window.first = performance.now();
     else requestAnimationFrame(look);
 })();"""
+# The longest time until a tap or key has changed the screen, in milliseconds
+ANSWERS = """window.slowest = 0;
+new PerformanceObserver(list => {
+    for (const {interactionId, duration} of list.getEntries())
+        if (interactionId) window.slowest = Math.max(window.slowest, duration);
+}).observe({type: "event", durationThreshold: 16});"""
+# Answer the next key late
+DAWDLE = """() => addEventListener("keydown", () => {
+    for (const end = performance.now() + 300; performance.now() < end;);
+}, {once: true})"""
+# What has the focus must be marked, on screen and not covered.
+MARKED = """() => {
+    const node = document.activeElement;
+    if (node === document.body) return null;
+    const {left, right, top, bottom} = node.getBoundingClientRect();
+    const [x, y] = [(left + right) / 2, (top + bottom) / 2];
+    const seen = [[x, y], [left + 4, top + 4], [right - 4, bottom - 4]]
+        .some(([x, y]) => node.contains(document.elementFromPoint(x, y)));
+    const marked = getComputedStyle(node).outlineStyle !== "none";
+    return seen && marked ? null : `${node.localName} ${node.textContent.trim()}`;
+}"""
+# A connection of our own. The client can neither close it nor keep it open.
+WIRE = """([address, bearer]) => new Promise((done, failed) => {
+    const wire = new WebSocket(address, bearer);
+    window.cut = new Promise(ended => { wire.onclose = ({code}) => ended(code); });
+    wire.onopen = done;
+    wire.onerror = failed;
+})"""
+# The limit for that in docs/web-client.md#budgets
+ANSWER = 200
 STORIES = 500
 # The client drops what no page needs a second after an answer.
 TIDY = 1500
+
+# What the reading story looks for
+WORDS = {
+    "en": {
+        "conversation": "Conversation",
+        "home": "Home",
+        "passkey": "Sign in with a passkey",
+        "instead": "Use a password instead",
+        "email": "Email address",
+        "password": "Password",
+        "code": "Code from your authenticator app",
+        "choose": "Choose a profile",
+        "acting": "You now act for @team.",
+        "limited": "Limited",
+        "fresh": "Show 1 new post",
+        "signed_out": "You're signed out.",
+    },
+    "de": {
+        "conversation": "Unterhaltung",
+        "home": "Start",
+        "passkey": "Mit Passkey anmelden",
+        "instead": "Passwort verwenden",
+        "email": "E-Mail-Adresse",
+        "password": "Passwort",
+        "code": "Code aus deiner Authenticator-App",
+        "choose": "Wähl ein Profil",
+        "acting": "Du handelst jetzt für @team.",
+        "limited": "Begrenzt",
+        "fresh": "1 neuen Beitrag zeigen",
+        "signed_out": "Du bist abgemeldet.",
+    },
+}
 
 hidden = set()
 
@@ -404,8 +467,8 @@ def start(stack, report, develop):
     stack.callback(gateway.shutdown)
     if develop:
         proxy.vite = start_vite(stack)
-    people = {}
-    for name, profile in (("alex", "alex"), ("jo", "team"), ("sam", "sam")):
+
+    def invite(name, profile):
         email = f"{name}@one.test"
         admin.mailboxes.add(email)
         handoff = run("admin", "create", "--username", profile, "--email", email)
@@ -418,6 +481,10 @@ def start(stack, report, develop):
             key=None,
             step=0,
         )
+
+    people = {}
+    for name, profile in (("alex", "alex"), ("jo", "team"), ("sam", "sam")):
+        invite(name, profile)
     service("serve")
     service("worker")
     return SimpleNamespace(
@@ -425,14 +492,15 @@ def start(stack, report, develop):
         services=services,
         browsers=browsers,
         people=people,
+        invite=invite,
         gateway=gateway,
         proxy=f"http://{admin.HOST}:{port}",
     )
 
 
-def new_context(world, browser):
+def new_context(world, browser, **options):
     context = browser.new_context(
-        ignore_https_errors=True, proxy={"server": world.proxy}
+        ignore_https_errors=True, proxy={"server": world.proxy}, **options
     )
     watch(context, world.gateway.report)
     return context
@@ -972,9 +1040,9 @@ def show(page, number):
     return article
 
 
-def withheld(page, number):
+def withheld(page, number, author="alex"):
     """Expect the same words for a missing and for a hidden post."""
-    path = f"/@alex/{number}"
+    path = f"/@{author}/{number}"
     page.goto(FEDIS + path)
     at(page, path, "Conversation")
     main = page.get_by_role("main")
@@ -2223,6 +2291,7 @@ def measure(world, member):
     page = member.context.new_page()
     page.set_viewport_size({"width": 390, "height": 844})
     page.add_init_script(OBSERVE)
+    page.add_init_script(ANSWERS)
     cdp = page.context.new_cdp_session(page)
     for command, options in {
         "Network.enable": {},
@@ -2278,6 +2347,20 @@ def measure(world, member):
     back = held() - before
     say(f"After 5,000 posts {many:.1f} MiB, back at the top {back:.1f} MiB")
     assert max(many, back) < few + 2, "posts pile up in memory"
+
+    count = stories(page)
+    cdp.send("Emulation.setCPUThrottlingRate", {"rate": 4})
+    prove_answers(page)
+    begin(page)
+    for key in "jjjjjkkkkko":
+        page.keyboard.press(key)
+        page.wait_for_timeout(300)
+    expect(page.locator("#detail article").first).to_be_focused()
+    page.go_back()
+    page.get_by_role("navigation").get_by_role("button").click()
+    slowest = page.evaluate("slowest")
+    say(f"Slowest answer with {count} posts {slowest} ms")
+    assert slowest <= ANSWER, "the page answered late"
     page.close()
 
 
@@ -2476,13 +2559,13 @@ def lose_connection(page):
         at(page, "/settings", "Settings")
 
 
-def author(world, browser):
-    """Sign Alex in elsewhere and return the calls of both profiles."""
+def elsewhere(world, browser, name):
+    """Sign somebody in on another computer. Return a page and the calls of a profile."""
     secret = hide(secrets.token_hex(32))
     digest = hashlib.sha256(secret.encode()).hexdigest()
     world.sql(f"""INSERT INTO fedis.browser_grants(digest,user_id,idle_until,ends_at)
         SELECT decode('{digest}','hex'),id,now()+interval '1 day',now()+interval '1 day'
-        FROM fedis.users WHERE email='{world.people["alex"].email}'""")
+        FROM fedis.users WHERE email='{world.people[name].email}'""")
     context = new_context(world, browser)
     cookie = {"name": "__Host-fedis-web", "value": secret, "url": FEDIS + "/"}
     flags = {"secure": True, "httpOnly": True, "sameSite": "Strict"}
@@ -2491,14 +2574,14 @@ def author(world, browser):
     page.goto(FEDIS + "/settings")
     choice = act(page)
 
-    def caller(name):
+    def caller(profile):
         def write(method, path, body=None):
-            bearer = act(page, membership(choice, name))["access_token"]
+            bearer = act(page, membership(choice, profile))["access_token"]
             return call(page, method, "/api/v1" + path, body, bearer=bearer)
 
         return write
 
-    return context, caller("alex"), caller("team")
+    return page, caller
 
 
 def expire(world, person):
@@ -2565,7 +2648,8 @@ def outpace(world, context, team):
 
 def follow_live(world, browser, context):
     """Learn of changes at once and make up for everything that a gap has hidden."""
-    elsewhere, alex, team = author(world, browser)
+    desk, caller = elsewhere(world, browser, "alex")
+    alex, team = caller("alex"), caller("team")
     sam = world.people["sam"]
     page = context.new_page()
     sockets = []
@@ -2608,8 +2692,7 @@ def follow_live(world, browser, context):
 
     old = [publish(f"Number {n}") for n in range(6)]
     private = publish("For followers", alex, "private")
-    # The page stops counting after three requests, however few posts they bring.
-    expect(fresh).to_have_text(re.compile(r"Show 7\+? new posts"))
+    expect(fresh).to_have_text("Show 7 new posts")
     as_new(page, "seven posts")
 
     # Nobody can tell the page what happens during a restart.
@@ -2656,7 +2739,7 @@ def follow_live(world, browser, context):
     gone = "This post is gone or not visible to you."
     expect(detail).to_contain_text(gone, timeout=20_000)
     expect(in_list(page, private)).to_have_count(0)
-    elsewhere.close()
+    desk.context.close()
     page.close()
 
 
@@ -2963,18 +3046,242 @@ def lock_out(world, page, person):
     expect(alert).to_contain_text("This email address and password don't match.")
 
 
+def set_scene(world, browser):
+    """Let Sam ask everybody something and answer only the followers, like the team."""
+    seed_stories(world)
+    # Kim knows nobody and never signs in by hand, which would take too many sessions.
+    world.invite("kim", "kim")
+    world.sql("""UPDATE fedis.users SET state='active',handoff_digest=NULL,
+        handoff_expires_at=NULL WHERE email='kim@one.test'""")
+    # An editor may not read what an author wrote for followers.
+    world.sql("""UPDATE fedis.account_memberships SET role='manager' WHERE role='editor';
+        INSERT INTO fedis.local_follows(follower,followed,active)
+            SELECT f.id,t.id,true FROM fedis.accounts f, fedis.accounts t
+            WHERE f.username='team' AND t.username IN ('sam','carol')""")
+    sam = elsewhere(world, browser, "sam")[1]("sam")
+    stranger, caller = elsewhere(world, browser, "kim")
+
+    def publish(text, parent=None, audience="public", write=sam):
+        body = {"status": text, "visibility": audience, "in_reply_to_id": parent}
+        return write("POST", "/statuses", {k: v for k, v in body.items() if v})
+
+    asked = publish("Who has the key to the hall?")
+    publish("Not me", asked["id"], write=caller("kim"))
+    answer = publish("It lies under the mat.", asked["id"], "private")["id"]
+    afar = world.sql("""INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,
+            received_at,audience,content_html)
+        SELECT (SELECT max(id)+1 FROM fedis.posts),account_id,'https://peer.test/notes/2',
+            'https://peer.test/@carol/2',now(),now(),'public','<p>Greetings from afar</p>'
+        FROM fedis.remote_actors WHERE handle='carol@peer.test' RETURNING id""")
+    return SimpleNamespace(
+        publish=publish, stranger=stranger, asked=asked, answer=answer, afar=afar
+    )
+
+
+def reach(page, control, key="Tab"):
+    """Press this key until a control has the focus. Every stop on the way is marked."""
+    expect(control).to_be_visible()
+    for _ in range(100):
+        if control.evaluate("node => node === document.activeElement"):
+            return
+        page.keyboard.press(key)
+        lost = page.evaluate(MARKED)
+        assert not lost, f"nobody sees the focus on {lost}"
+    raise AssertionError(f"{key} does not lead to {control}")
+
+
+def step(page, key, number):
+    """Press a key until this post has the focus."""
+    for _ in range(10):
+        page.keyboard.press(key)
+        if focused(page)["id"] == number:
+            return
+    raise AssertionError(f"{key} does not lead to {number}")
+
+
+def prove_answers(page):
+    """Provoke a late answer. A blind measurement would pass any client."""
+    page.evaluate(DAWDLE)
+    page.keyboard.press("x")
+    for _ in range(50):
+        if page.evaluate("slowest") >= 300:
+            return page.evaluate("() => { window.slowest = 0; }")
+        page.wait_for_timeout(100)
+    raise AssertionError("nobody measures how long an answer takes")
+
+
+def tell(world, browser, language):
+    """Follow a shared link, sign in and read until somebody disables the login. In
+    English everything happens by keyboard, in German by pointer on a phone."""
+    words = SimpleNamespace(**WORDS[language])
+    keyboard = language == "en"
+    scene = set_scene(world, browser)
+    alex = world.people["alex"]
+    size = (1280, 720) if keyboard else (390, 844)
+    context = new_context(
+        world,
+        browser,
+        locale=language,
+        viewport=dict(zip(("width", "height"), size)),
+    )
+    context.add_init_script(ANSWERS)
+    page = context.new_page()
+    slow = None
+    if browser.browser_type.name == "chromium":
+        slow = context.new_cdp_session(page)
+
+    def throttle(rate):
+        if slow:
+            slow.send("Emulation.setCPUThrottlingRate", {"rate": rate})
+
+    def look_over():
+        throttle(1)
+        inspect(page)
+        throttle(4)
+
+    def use(control, key="Tab"):
+        if keyboard:
+            reach(page, control, key)
+            page.keyboard.press("Enter")
+        else:
+            control.click()
+
+    def fill(label, text):
+        field = page.get_by_label(label)
+        if keyboard:
+            reach(page, field)
+        else:
+            field.click()
+        page.keyboard.type(text)
+
+    def button(name):
+        return page.get_by_role("button", name=name, exact=True)
+
+    def link(name):
+        return page.get_by_role("navigation").get_by_role("link", name=name)
+
+    throttle(4)
+    sockets = []
+    page.on("websocket", sockets.append)
+
+    # A visitor reads what everybody may read.
+    shared = f"/@sam/{scene.asked['id']}"
+    assert scene.asked["url"] == FEDIS + shared
+    page.goto(scene.asked["url"])
+    at(page, shared, words.conversation)
+    detail = page.locator("#detail")
+    expect(detail.get_by_role("article")).to_have_count(2)
+    look_over()
+    prove_answers(page)
+    use(link(words.home))
+    at(page, "/", "one.test")
+
+    # Only the keyboard run of Chromium has a passkey.
+    if keyboard and alex.passkey:
+        cdp, authenticator = admin.virtual_passkeys(page)
+        credential = {"credential": alex.passkey}
+        cdp.send("WebAuthn.addCredential", authenticator | credential)
+        use(button(words.passkey))
+    else:
+        if button(words.instead).is_visible():
+            use(button(words.instead))
+        fill(words.email, alex.email)
+        fill(words.password, alex.password)
+        page.keyboard.press("Enter")
+        expect(page.get_by_label(words.code)).to_be_visible()
+        fill(words.code, one_time_code(alex))
+        page.keyboard.press("Enter")
+    at(page, "/", words.choose)
+    hidden.update(cookie["value"] for cookie in context.cookies())
+    look_over()
+    use(page.get_by_role("main").get_by_role("button", name="@team"))
+    at(page, "/", words.home)
+    expect(notice_of(page)).to_have_text(words.acting)
+
+    # The team follows Sam and thus learns more than the visitor.
+    asked = in_list(page, scene.asked["id"])
+    expect(asked).to_be_visible()
+    look_over()
+    if keyboard:
+        step(page, "j", scene.asked["id"])
+        page.keyboard.press("o")
+    else:
+        asked.locator("a:has(time)").click()
+    at(page, shared, words.conversation)
+    expect(detail.get_by_role("article")).to_have_count(3)
+    answer = detail.locator(f"[data-id='{scene.answer}'] > article")
+    expect(answer).to_contain_text("It lies under the mat.")
+    expect(answer).to_contain_text(words.limited)
+    look_over()
+    # Playwright cannot press the browser's own key for this.
+    page.go_back()
+    at(page, "/", words.home)
+    if keyboard:
+        expect(asked).to_be_focused()
+        step(page, "k", scene.afar)
+    use(in_list(page, scene.afar).get_by_role("heading").get_by_role("link"))
+    at(page, "/@carol@peer.test", "@carol@peer.test", "Carol")
+    expect(detail).to_contain_text("Reads from peer.test")
+    expect(detail).to_contain_text("Greetings from afar")
+    look_over()
+    page.go_back()
+    at(page, "/", words.home)
+
+    # A post arrives. For a stranger it does not exist.
+    since = time.monotonic()
+    secret = scene.publish("The lock is new", audience="private")["id"]
+    fresh = button(words.fresh)
+    expect(fresh).to_be_visible()
+    arrived = time.monotonic() - since
+    look_over()
+    # It is right above the post that opened the profile.
+    use(fresh, "Shift+Tab")
+    expect(in_list(page, secret)).to_contain_text("The lock is new")
+    refusals = set()
+    for number in (secret, "1"):
+        withheld(scene.stranger, number, "sam")
+        refusals.add(scene.stranger.get_by_role("main").aria_snapshot())
+    assert len(refusals) == 1, "a hidden post differs from a missing one"
+
+    slowest = page.evaluate("slowest")
+    choice = act(page)
+    bearer = act(page, membership(choice, "team"))["access_token"]
+    address = FEDIS.replace("https", "wss") + "/api/v1/streaming?stream=user"
+    page.evaluate(WIRE, [address, bearer])
+    assert sockets and not any(socket.is_closed() for socket in sockets)
+    since = time.monotonic()
+    world.sql(
+        f"SELECT fedis.disable_user(id) FROM fedis.users WHERE email='{alex.email}'"
+    )
+    code = page.evaluate("cut")
+    cut = time.monotonic() - since
+    at(page, "/", "one.test")
+    ended = time.monotonic() - since
+    expect(page.get_by_role("main")).to_contain_text(words.signed_out)
+    expect(page.locator("body")).not_to_contain_text("The lock is new")
+    assert all(socket.is_closed() for socket in sockets), "a socket is still open"
+    call(page, "GET", "/api/v1/timelines/home", status=401, bearer=bearer)
+    look_over()
+    say(
+        f"{language}: slowest answer {slowest} ms, live post after {arrived:.2f} s, "
+        f"socket cut after {cut:.2f} s with {code}, signed out after {ended:.2f} s"
+    )
+    assert slowest <= ANSWER, "the page answered late"
+    context.close()
+
+
 def search_logs(world):
     logs = "".join(admin.docker("logs", container) for container in world.services)
     assert not any(secret in logs for secret in hidden), "a log contains a secret"
 
 
-def run_engine(stack, engine):
+def run_engine(stack, engine, part, visit):
     findings = []
 
     def report(*finding):
         findings.append(": ".join(finding))
 
-    say(f"{engine}: starting an empty instance")
+    say(f"{engine}: starting an empty instance for the {part}")
     world = start(stack, report, develop=False)
     driver = stack.enter_context(sync_playwright())
     chromium = driver.chromium.launch()
@@ -2985,15 +3292,15 @@ def run_engine(stack, engine):
             browser = getattr(driver, engine).launch()
             for person in world.people.values():
                 person.passkey = person.key = None
-        say(f"{engine} {browser.version}: rehearsing")
+        say(f"{engine} {browser.version}: {part}")
         prove_watch(world, browser)
-        rehearse(world, browser)
+        visit(world, browser)
     finally:
         for finding in dict.fromkeys(findings):
             say(f"{engine}: {finding}")
     assert not findings, "the client caused findings"
     search_logs(world)
-    say(f"{engine}: passed")
+    say(f"{engine}: {part} passed")
 
 
 def develop(stack):
@@ -3025,6 +3332,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("image")
     parser.add_argument("engine", nargs="?", choices=ENGINES)
+    parser.add_argument("--story", action="store_true", help="skip the rehearsal")
     parser.add_argument("--dev", action="store_true", help="keep running with Vite")
     options = parser.parse_args()
     if not __debug__ or os.getenv("DEBUG") or os.getenv("PWDEBUG"):
@@ -3039,12 +3347,19 @@ def main():
             subprocess.run(["docker", "pull", image], check=True)
     for number in admin.STOPS:
         signal.signal(number, signal.default_int_handler)
+    # Each part starts with fresh data.
+    parts = {} if options.story else {"rehearsal": rehearse}
+    parts |= {
+        "story by keyboard": partial(tell, language="en"),
+        "story in German": partial(tell, language="de"),
+    }
     steps = (
         [develop]
         if options.dev
         else [
-            lambda stack, engine=engine: run_engine(stack, engine)
+            partial(run_engine, engine=engine, part=part, visit=visit)
             for engine in ([options.engine] if options.engine else ENGINES)
+            for part, visit in parts.items()
         ]
     )
     shared = tempfile.gettempdir()

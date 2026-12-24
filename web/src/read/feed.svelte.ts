@@ -5,8 +5,12 @@ import type { Position } from "../shell/memory.ts";
 
 /** Whole pages leave at the far end of the list beyond this many posts. */
 const LIMIT = 400;
-/** Count newer posts up to this many pages. */
-const COUNTED = 3;
+/** Count newer posts up to this many. */
+const COUNTED = 60;
+/** A look for newer posts takes at most this many requests. */
+const LOOKS = 4;
+/** Join pages of newer posts up to this many. */
+const FULL = 20;
 /** Ask this often for a page that the server is still preparing. */
 const ATTEMPTS = 4;
 /** Go past this many empty pages, while Fedis searches another server. */
@@ -58,7 +62,7 @@ export class Feed {
     this.#existing(this.#waiting).filter((id) => !this.ids.includes(id)),
   );
   /** There may be more newer posts than counted. */
-  readonly uncounted = $derived(this.#waiting.length >= COUNTED);
+  uncounted = $state(false);
 
   constructor(
     api: Connection,
@@ -125,14 +129,19 @@ export class Feed {
     const [before, known] = [this.#head, this.#waiting];
     const counted = anew ? [] : known;
     await this.#collect(async (found) => {
-      while (found.length + counted.length < COUNTED) {
+      let more = true;
+      while (found.length < LOOKS && size([...found, ...counted]) < COUNTED) {
         const newest = found[0] ?? counted[0];
         const next = await this.#ask(newest?.newer ?? before?.newer);
         if (before !== this.#head || known !== this.#waiting) return;
-        if (!next.newer) break;
+        if (!next.newer) {
+          more = false;
+          break;
+        }
         found.unshift(next);
       }
-      if (anew || found.length) this.#waiting = [...found, ...counted];
+      if (anew || found.length) this.#waiting = join([...found, ...counted]);
+      this.uncounted = more;
     });
   }
 
@@ -393,6 +402,24 @@ function distinct(pages: Page[]): Page[] {
     ...page,
     ids: page.ids.filter((id) => all.indexOf(id) === at++),
   }));
+}
+
+/**
+ * Posts often arrive one by one. Without this each would stay a page of its own
+ * and cost a request whenever the list is read again.
+ */
+function join(pages: Page[]): Page[] {
+  const joined: Page[] = [];
+  for (const page of pages) {
+    const above = joined.at(-1);
+    if (above && size([above, page]) <= FULL) {
+      const ids = [...above.ids, ...page.ids];
+      joined[joined.length - 1] = { ...page, ids, newer: above.newer };
+    } else {
+      joined.push(page);
+    }
+  }
+  return joined;
 }
 
 /** Every post of the page can be gone by now. Its address still counts. */

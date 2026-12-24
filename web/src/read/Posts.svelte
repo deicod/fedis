@@ -297,7 +297,8 @@
     margin-block-start: calc(-1 * var(--space-2));
     padding: 0 var(--space-4);
     background: var(--pine);
-    border: 0;
+    /* The only edge that forced colors leave */
+    border: 1px solid var(--pine);
     border-radius: var(--round-control);
     box-shadow: 0 0.25rem 1rem rgb(0 0 0 / 25%);
     color: var(--page);
