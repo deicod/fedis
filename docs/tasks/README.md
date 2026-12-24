@@ -25,7 +25,7 @@ on the `Requires` line are prerequisites.
 
 Start the web client with `python3 docs/tasks/brief.py M11-01`. The backend
 tasks [M11-03](m11.md#m11-03), [M11-04a](m11.md#m11-04a), [M11-08](m11.md#m11-08),
-[M11-08a](m11.md#m11-08a), [M11-12a](m11.md#m11-12a), [M11-12b](m11.md#m11-12b), [M12-01](m12.md#m12-01), [M12-08](m12.md#m12-08) and [M12-11](m12.md#m12-11) need no client code and
+[M11-08a](m11.md#m11-08a), [M11-12a](m11.md#m11-12a), [M11-12b](m11.md#m11-12b), [M11-12c](m11.md#m11-12c), [M12-01](m12.md#m12-01), [M12-08](m12.md#m12-08) and [M12-11](m12.md#m12-11) need no client code and
 can start at any time. All of them are independent of the
 [Android notification check](m9.md#m9-23).
 
