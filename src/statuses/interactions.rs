@@ -133,7 +133,7 @@ async fn saved_page(
                     .bind(&kind)
                     .fetch_all(&mut *conn)
                     .await?;
-                render_batch(&rows, true)
+                Ok::<_, sqlx::Error>(render_batch(&rows, true)?.into_iter().collect())
             })
             .await
             .map_err(|_| ())

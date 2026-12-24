@@ -995,7 +995,7 @@ pub(crate) struct StatusFilter {
     pub(crate) replies: bool,
     pub(crate) media: bool,
     pinned: bool,
-    seen: std::collections::HashSet<String>,
+    seen: std::collections::HashSet<i64>,
 }
 
 impl StatusFilter {
@@ -1053,12 +1053,37 @@ impl StatusFilter {
                 *item = None;
             }
             if let Some(id) = item.as_ref().and_then(|v| v["reblog"]["id"].as_str())
-                && (self.exclude || !self.seen.insert(id.to_owned()))
+                && (self.exclude || !id.parse().is_ok_and(|id| self.seen.insert(id)))
             {
                 *item = None;
             }
         }
         Ok(items)
+    }
+
+    /// Posts that a page function chose from its window. It left out boosts of
+    /// everything in `seen`.
+    fn window(
+        &mut self,
+        rows: &[sqlx::postgres::PgRow],
+        authenticated: bool,
+        originals: bool,
+    ) -> Result<crate::pagination::Batch<Value>, sqlx::Error> {
+        use sqlx::Row;
+        let mut items = self.batch(rows, authenticated)?;
+        if originals {
+            for (row, (cursor, _)) in rows.iter().zip(&mut items) {
+                *cursor =
+                    crate::pagination::Cursor::ordered(row.try_get("order_id")?, cursor.get())
+                        .ok_or(sqlx::Error::RowNotFound)?;
+            }
+        }
+        let more = rows.last().map(|row| row.try_get("more")).transpose()?;
+        Ok(crate::pagination::Batch { rows: items, more })
+    }
+
+    fn seen(&self) -> Vec<i64> {
+        self.seen.iter().copied().collect()
     }
 }
 
@@ -1070,7 +1095,7 @@ async fn feed(
     hashtag: Option<String>,
     service: Option<&crate::incoming::Service>,
 ) -> Result<Response, Response> {
-    use crate::pagination::{Cursor, Request};
+    use crate::pagination::{Batch, Cursor, Request};
     let digest = if headers.contains_key(header::AUTHORIZATION) {
         Some(
             verification::profile(&instance, headers, &["read", "read:statuses"])
@@ -1128,16 +1153,18 @@ async fn feed(
             .page(async move |scan| {
                 // No pins are stored. Never duplicate the regular page as pinned.
                 if target.is_some() && filter.pinned {
-                    return Ok::<_, sqlx::Error>(vec![]);
+                    return Ok::<_, sqlx::Error>(Batch::from_iter([]));
                 }
                 let rows = sqlx::query(
-                    "SELECT * FROM fedis.feed_page($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+                    "SELECT * FROM fedis.feed_page($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
                 )
                 .bind(digest.as_ref().map(|d| d.as_slice()))
                 .bind(scan.above.map_or(0, Cursor::get))
                 .bind(scan.below.map(Cursor::get))
                 .bind(scan.ascending)
                 .bind(scan.limit as i32)
+                .bind(scan.span as i32)
+                .bind(filter.seen())
                 .bind(target)
                 .bind(kind.as_deref())
                 .bind(tag.as_deref())
@@ -1147,7 +1174,7 @@ async fn feed(
                 .bind(filter.quotes)
                 .fetch_all(&mut *conn)
                 .await?;
-                filter.batch(&rows, digest.is_some())
+                filter.window(&rows, digest.is_some(), false)
             })
             .await
             .map_err(|_| unavailable())
@@ -1212,7 +1239,6 @@ pub(super) async fn personal(
     headers: HeaderMap,
 ) -> Result<Response, Response> {
     use crate::pagination::{Cursor, Request};
-    use sqlx::Row;
     let profile = verification::profile(&instance, headers, &["read", "read:statuses"]).await?;
     let list = path
         .map(|axum::extract::Path(raw)| status_id(&raw).ok_or_else(|| error(StatusCode::NOT_FOUND)))
@@ -1285,17 +1311,21 @@ pub(super) async fn personal(
         let page = request
             .page(async move |scan| {
                 let mut query = sqlx::query(if list.is_some() {
-                    "SELECT * FROM fedis.list_page($1,$2,$3,$4,$5,$6)"
+                    "SELECT * FROM fedis.list_page($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)"
                 } else if originals {
-                    "SELECT * FROM fedis.home_original_page($1,$2,$3,$4,$5,$6,$7,$8)"
+                    "SELECT * FROM fedis.home_original_page($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)"
                 } else {
-                    "SELECT * FROM fedis.home_page($1,$2,$3,$4,$5,$6)"
+                    "SELECT * FROM fedis.home_page($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)"
                 })
                 .bind(profile.digest.as_slice())
                 .bind(scan.above.map_or(0, Cursor::get))
                 .bind(scan.below.map(Cursor::get))
                 .bind(scan.ascending)
-                .bind(scan.limit as i32);
+                .bind(scan.limit as i32)
+                .bind(scan.span as i32)
+                .bind(filter.seen())
+                .bind(exclude_boosts)
+                .bind(exclude_quotes);
                 if let Some(id) = list {
                     query = query.bind(id);
                 } else {
@@ -1307,14 +1337,7 @@ pub(super) async fn personal(
                         .bind(scan.below.map(Cursor::order));
                 }
                 let rows = query.fetch_all(&mut *conn).await?;
-                let mut batch = filter.batch(&rows, true)?;
-                if originals {
-                    for (row, (cursor, _)) in rows.iter().zip(&mut batch) {
-                        *cursor = Cursor::ordered(row.try_get("order_id")?, cursor.get())
-                            .ok_or(sqlx::Error::RowNotFound)?;
-                    }
-                }
-                Ok::<_, sqlx::Error>(batch)
+                filter.window(&rows, true, originals)
             })
             .await
             .map_err(|_| unavailable())?;

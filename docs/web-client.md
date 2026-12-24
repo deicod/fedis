@@ -345,8 +345,9 @@ for the newest posts and a text for an empty list.
 - A page without links ends a list, a short one does not. An empty 206 is asked
   for again up to three times, then a button offers another attempt.
 - An empty page with links leads on. Fedis has then searched up to 60 activities on
-  another server. The list ends after five such pages in a row, so nobody makes
-  Fedis read the whole history of somebody who only replies.
+  another server or checked some [20,000 posts](timelines.md#windows-in-m11-12d) that
+  do not belong in the list. The list ends after five such pages in a row, so nobody
+  makes Fedis read the whole history of somebody who only replies.
 
 [`Conversation.svelte`](../web/src/read/Conversation.svelte) keeps its place by
 the same rules, in the second pane or in the window.

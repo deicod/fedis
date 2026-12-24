@@ -121,16 +121,20 @@ IDs through `i64::MAX` and limits from 1 to 40 (default 20). Reject duplicate
 pagination fields. If both lower bounds appear, use the larger ID and
 scan ascending because `min_id` requests the nearest newer records.
 
-`Request::page` reads up to eight batches of the requested size. Sources
-return unique candidates in scan order, including filtered keys with no
-payload. A short batch means the source is exhausted. Heavy filtering can
-leave a short or empty page even if more records exist beyond the budget.
-[Profile filters](timelines.md#public-and-profile-reads) apply in SQL and do
-not use it up.
+`Request::page` reads up to eight batches. Sources return unique rows in scan
+order, including filtered keys with no payload. Most sources return as many
+candidates as the page has posts, and a short batch is their end. Feeds check a
+[window](timelines.md#windows-in-m11-12d) of candidates themselves and say whether
+more can follow. No batch starts after one second.
+
 `Page::link` omits links on empty pages. Otherwise it starts a fresh older
 range below the oldest returned key and a newer range above the newest.
-`Page::lead_on` gives an empty page of a [remote profile](federation.md#remote-profile-views)
-links around the oldest status that was searched.
+If the budget runs out before the page is full, the link in reading direction
+starts behind the last candidate instead, and an empty page has links as well.
+Such a link can name a post that the reader may not open. It says nothing else
+about it. `Page::lead_on` gives an empty page of a
+[remote profile](federation.md#remote-profile-views) links around the oldest status
+that was searched.
 Pass the trusted endpoint URL with only validated non-pagination filters.
 
 ## Verification

@@ -1029,6 +1029,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0139_author_counts.sql")),
             false,
         ),
+        Migration::new(
+            140,
+            "feed windows".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0140_feed_windows.sql")),
+            false,
+        ),
     ]
 }
 
@@ -1358,6 +1365,11 @@ mod tests {
             counts,
             [(65536, 2, 1, 3), (65538, 0, 0, 0), (65539, 0, 1, 1)]
         );
+        let remote: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM fedis.posts WHERE local IS NOT TRUE")
+                .fetch_all(&mut conn)
+                .await?;
+        assert_eq!(remote, [70006]);
         // Later changes continue from there, and a new account starts at zero.
         sqlx::raw_sql(
             "UPDATE fedis.local_follows SET active=true WHERE follower=65538;
@@ -1716,7 +1728,8 @@ mod tests {
                 (136, true),
                 (137, true),
                 (138, true),
-                (139, true)
+                (139, true),
+                (140, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
