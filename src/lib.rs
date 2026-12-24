@@ -5,6 +5,7 @@ mod support;
 
 mod abuse;
 pub mod actors;
+mod addresses;
 mod authorize;
 mod browser;
 pub mod config;
@@ -667,7 +668,11 @@ async fn serve_configured(
             sessions: Default::default(),
         })
         .merge(federation)
-        .merge(web::routes());
+        .merge(web::routes())
+        .layer(axum::middleware::from_fn_with_state(
+            _verifier,
+            addresses::negotiate,
+        ));
     let app = cors::configured(app)?;
     axum::serve(
         listener,

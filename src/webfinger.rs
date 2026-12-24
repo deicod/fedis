@@ -61,13 +61,21 @@ pub(super) async fn lookup(
         Ok(Ok(None)) => return Err(StatusCode::NOT_FOUND),
         _ => return Err(StatusCode::SERVICE_UNAVAILABLE),
     };
+    let mut answer = json!({"subject": subject, "links": [
+        {"rel":"self","type":"application/activity+json","href":actor}
+    ]});
+    if !application {
+        let page = format!("https://{domain}/@{handle}");
+        answer["aliases"] = json!([page, actor]);
+        answer["links"].as_array_mut().unwrap().push(json!(
+            {"rel":"http://webfinger.net/rel/profile-page","type":"text/html","href":page}
+        ));
+    }
     Ok((
         [
             (header::CONTENT_TYPE, "application/jrd+json"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        Json(json!({"subject": subject, "links": [
-            {"rel":"self","type":"application/activity+json","href":actor}
-        ]})),
+        Json(answer),
     ))
 }

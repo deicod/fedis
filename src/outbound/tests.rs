@@ -866,7 +866,26 @@ async fn remote_identity() {
         }
         assert!(account.get("source").is_none());
     }
+    // The page of a profile or post leads to its document on the same server.
+    let page = "https://peer.test/@jo";
+    put("/@jo", ap, actor(first));
+    assert_eq!(
+        search(page).await.unwrap().unwrap()["account"]["id"],
+        old.to_string()
+    );
     let post = "https://peer.test/post";
+    for (named, there) in [
+        ("https://other.test/post", post),
+        ("https://peer.test/@jo/1", post),
+        (post, "https://peer.test/another"),
+    ] {
+        put("/@jo/1", ap, json!({"type":"Note","id":named}));
+        put("/post", ap, json!({"type":"Note","id":there}));
+        let before = count();
+        assert!(search("https://peer.test/@jo/1").await.unwrap().is_none());
+        assert!(count() - before <= 2, "{named}");
+    }
+    put("/@jo/1", ap, json!({"type":"Note","id":post}));
     put(
         "/post",
         ap,
@@ -877,10 +896,12 @@ async fn remote_identity() {
         .execute(&mut admin)
         .await
         .unwrap();
-    assert_eq!(
-        search(post).await.unwrap().unwrap()["status"]["content"],
-        "private"
-    );
+    for address in [post, "https://peer.test/@jo/1"] {
+        assert_eq!(
+            search(address).await.unwrap().unwrap()["status"]["content"],
+            "private"
+        );
+    }
     sqlx::raw_sql(
         "INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
                       source_text,content_html,audience)

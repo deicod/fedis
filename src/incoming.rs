@@ -4,7 +4,7 @@ mod inbox;
 mod proof;
 
 use crate::{
-    actors, database,
+    actors, addresses, database,
     outbound::{Transport, discovery},
 };
 use axum::{
@@ -92,7 +92,11 @@ pub(crate) fn router(
     require_signature: bool,
     transport: Transport,
 ) -> Router {
-    build(pool, domain, wrapping_key, require_signature, transport).0
+    let (router, service) = build(pool, domain, wrapping_key, require_signature, transport);
+    router.layer(axum::middleware::from_fn_with_state(
+        service,
+        addresses::negotiate,
+    ))
 }
 
 pub(crate) fn build(
@@ -127,7 +131,10 @@ pub(crate) fn build(
     (router, Some(service))
 }
 
-async fn handle(State(service): State<Arc<Service>>, request: Request<Body>) -> Response {
+pub(crate) async fn handle(
+    State(service): State<Arc<Service>>,
+    request: Request<Body>,
+) -> Response {
     let result = tokio::time::timeout(Duration::from_secs(15), service.process(request)).await;
     let mut response = result.unwrap_or(Err(BUSY)).into_response();
     response.headers_mut().insert(
@@ -171,19 +178,21 @@ impl Service {
             };
             return self.accept(&request, proof).await;
         }
-        let uri = format!("https://{}{}", self.domain, request.uri().path());
-        if request.uri().path().contains("/statuses/") {
-            let note: Option<String> =
-                sqlx::query_scalar(if request.uri().path().contains("/quotes/") {
-                    "SELECT fedis.read_quote_authorization($1,$2)"
-                } else {
-                    "SELECT fedis.read_note($1,$2)"
-                })
-                .bind(uri)
-                .bind(proof.as_ref().map(|p| p.actor.as_str()))
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|_| BUSY)?;
+        // The signature covers the address that the peer asked for.
+        let path = request.uri().path();
+        let path = addresses::document(path).unwrap_or_else(|| path.to_owned());
+        let uri = format!("https://{}{path}", self.domain);
+        if path.contains("/statuses/") {
+            let note: Option<String> = sqlx::query_scalar(if path.contains("/quotes/") {
+                "SELECT fedis.read_quote_authorization($1,$2)"
+            } else {
+                "SELECT fedis.read_note($1,$2)"
+            })
+            .bind(uri)
+            .bind(proof.as_ref().map(|p| p.actor.as_str()))
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|_| BUSY)?;
             return Ok((
                 [(header::CONTENT_TYPE, "application/activity+json")],
                 note.ok_or(StatusCode::NOT_FOUND)?,

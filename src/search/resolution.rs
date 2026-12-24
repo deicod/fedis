@@ -1,6 +1,7 @@
 use super::{Error, Executor};
 use crate::{
     actors::Signer,
+    addresses,
     domain_policy::Severity,
     outbound::{Request, Transport, discovery},
 };
@@ -17,6 +18,7 @@ pub(super) fn candidate(term: &str, local: &str) -> bool {
     let handle = term.strip_prefix('@').unwrap_or(term).to_ascii_lowercase();
     discovery::account(&handle, local).is_ok_and(|(_, h)| h.contains('.'))
         || discovery::endpoint(term).is_ok_and(|url| url.domain() != Some(local))
+        || addresses::post(term, local).is_some()
 }
 
 impl Resolver<'_> {
@@ -105,22 +107,31 @@ impl Resolver<'_> {
         if term.len() > 1024 || !candidate(term, &local) {
             return Ok(None);
         }
-        let url = discovery::endpoint(term).ok();
+        if let Some(uri) = addresses::post(term, &local) {
+            return self
+                .result(digest, None, Some(&uri), accounts_only, following)
+                .await;
+        }
+        let mut url = discovery::endpoint(term).ok();
         let mut handle = Some(term.strip_prefix('@').unwrap_or(term).to_ascii_lowercase());
-        if let Some(url) = &url {
-            let Ok(doc) = discovery::read::<Value>(
-                &self.transport.for_instance(pool),
-                url,
-                Request::SignedGet {
-                    signer: self.signer.clone(),
-                },
-            )
-            .await
-            else {
+        if let Some(url) = &mut url {
+            let Some(mut doc) = self.document(url).await else {
                 return Ok(None);
             };
-            if doc["id"].as_str() != Some(term) {
-                return Ok(None);
+            // The page of a profile or post names its document. Only the same
+            // server may do so, and what it names must confirm the name.
+            if doc["id"].as_str() != Some(url.as_str()) {
+                let named = doc["id"]
+                    .as_str()
+                    .and_then(|id| discovery::endpoint(id).ok());
+                let Some(named) = named.filter(|id| id.origin() == url.origin()) else {
+                    return Ok(None);
+                };
+                *url = named;
+                match self.document(url).await {
+                    Some(named) if named["id"].as_str() == Some(url.as_str()) => doc = named,
+                    _ => return Ok(None),
+                }
             }
             handle = match doc["type"].as_str() {
                 Some("Note" | "Question") if !accounts_only => None,
@@ -149,6 +160,18 @@ impl Resolver<'_> {
             following,
         )
         .await
+    }
+
+    async fn document(&self, url: &url::Url) -> Option<Value> {
+        discovery::read(
+            &self.transport.for_instance(&self.executor.pool),
+            url,
+            Request::SignedGet {
+                signer: self.signer.clone(),
+            },
+        )
+        .await
+        .ok()
     }
 
     async fn result(

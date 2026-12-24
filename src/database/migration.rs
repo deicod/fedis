@@ -1036,6 +1036,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0140_feed_windows.sql")),
             false,
         ),
+        Migration::new(
+            141,
+            "web addresses".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0141_web_addresses.sql")),
+            false,
+        ),
     ]
 }
 
@@ -1386,6 +1393,64 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires local Docker with postgres:19"]
+    async fn upgrade_web_addresses() -> Result<(), sqlx::Error> {
+        let cluster = Cluster::start(19);
+        let mut admin = setup(&cluster).await;
+        sqlx::query("CREATE ROLE fedis_runtime LOGIN")
+            .execute(&mut admin)
+            .await?;
+        let mut conn = connect(&cluster.primary().username("fedis_migrator"))
+            .await
+            .unwrap();
+        let prior = super::migrations()
+            .into_iter()
+            .take(140)
+            .collect::<Vec<_>>();
+        let mut runner = sqlx::migrate::Migrator::with_migrations(prior);
+        runner.dangerous_set_table_name("fedis._sqlx_migrations");
+        runner.run(&mut conn).await.unwrap();
+        // Alice changed the name since. Her post, her boost, a deleted post
+        // and a post by somebody on another server
+        sqlx::raw_sql(
+            "INSERT INTO fedis.instance(domain) VALUES ('one.test');
+             INSERT INTO fedis.account_ids VALUES (65536,'https://one.test/users/alice'),(65537,'https://peer.test/users/bob');
+             INSERT INTO fedis.accounts VALUES (65536,'local','al'),(65537,'remote','bob');
+             INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,source_text,
+                 content_html,audience,boost_of_id)
+             SELECT 70000+n,a,uri,uri,now(),now(),CASE WHEN boost IS NULL AND a=65536 THEN 'x' END,
+                 CASE WHEN boost IS NULL THEN 'x' ELSE '' END,'public',70000+boost
+             FROM (VALUES (1,65536,'https://one.test/users/alice/statuses/70001',NULL),
+                 (2,65536,'https://one.test/users/alice/statuses/70002',NULL),
+                 (3,65537,'https://peer.test/users/bob/statuses/7',NULL),
+                 (4,65536,'https://one.test/users/alice/statuses/70004/activity',3)) v(n,a,uri,boost) ORDER BY n;
+             UPDATE fedis.posts SET deleted_at=now(),version=2,url=NULL,published_at=NULL,received_at=NULL,
+                 source_text=NULL,content_html=NULL,spoiler_text=NULL,sensitive=NULL,audience=NULL WHERE id=70002;",
+        )
+        .execute(&mut conn)
+        .await?;
+        let identities = "SELECT array_agg(object_uri ORDER BY id) FROM fedis.posts";
+        let before: Vec<String> = sqlx::query_scalar(identities).fetch_one(&mut conn).await?;
+        migrate(&mut conn, "one.test").await.unwrap();
+        let after: Vec<String> = sqlx::query_scalar(identities).fetch_one(&mut conn).await?;
+        assert_eq!(before, after);
+        let pages: Vec<Option<String>> =
+            sqlx::query_scalar("SELECT url FROM fedis.posts ORDER BY id")
+                .fetch_all(&mut conn)
+                .await?;
+        assert_eq!(
+            pages.iter().map(Option::as_deref).collect::<Vec<_>>(),
+            [
+                Some("https://one.test/@alice/70001"),
+                None,
+                Some("https://peer.test/users/bob/statuses/7"),
+                Some("https://one.test/@alice/70004"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local Docker with postgres:19"]
     async fn upgrade_pending_inbox() -> Result<(), sqlx::Error> {
         let cluster = Cluster::start(19);
         let mut admin = setup(&cluster).await;
@@ -1729,7 +1794,8 @@ mod tests {
                 (137, true),
                 (138, true),
                 (139, true),
-                (140, true)
+                (140, true),
+                (141, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")

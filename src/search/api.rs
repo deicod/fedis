@@ -221,8 +221,9 @@ pub(crate) fn route(
                 } else {
                     None
                 };
-                let req = Request::parse(raw.as_deref().unwrap_or_default())
+                let mut req = Request::parse(raw.as_deref().unwrap_or_default())
                     .ok_or_else(|| error(Status::BAD_REQUEST))?;
+                req.page.recognize(&instance.domain);
                 let _slot = executor.slots.try_acquire().map_err(|_| error(BUSY))?;
                 let denied = if let Some(service) = &federation {
                     service

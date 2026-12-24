@@ -35,8 +35,13 @@ impl Service {
             return Ok(response);
         }
         let body = request.body();
-        let Some(doc) = activity(body) else {
+        let Some(mut doc) = activity(body) else {
             return Err(StatusCode::BAD_REQUEST);
+        };
+        let content = if crate::addresses::identify(&mut doc, &self.domain) {
+            doc.to_string().into()
+        } else {
+            body.clone()
         };
         if doc["type"] == "Flag" {
             let id = doc["id"].as_str().ok_or(StatusCode::BAD_REQUEST)?;
@@ -112,16 +117,17 @@ impl Service {
             return Err(super::DENIED);
         }
         let accepted: Result<Option<bool>, _> = sqlx::query_scalar(if doc["type"] == "Flag" {
-            "SELECT fedis.accept_flag($1,$2,$3,$4)
+            "SELECT fedis.accept_flag($1,$2,$3,$5)
              WHERE convert_from($4,'UTF8') IS JSON OBJECT WITH UNIQUE KEYS"
         } else {
-            "SELECT fedis.accept_inbox($1,$2,$3,$4)
+            "SELECT fedis.accept_inbox($1,$2,$3,$5)
              WHERE convert_from($4,'UTF8') IS JSON OBJECT WITH UNIQUE KEYS"
         })
         .bind(proof.actor.as_str())
         .bind(&proof.key_id)
         .bind(target)
         .bind(body.as_ref())
+        .bind(content.as_ref())
         .fetch_optional(&mut *tx)
         .await;
         let accepted = match accepted {

@@ -26,7 +26,7 @@ impl Federation {
             return Ok(None);
         };
         let actor = author.as_str();
-        let create: serde_json::Value = discovery::read(
+        let mut create: serde_json::Value = discovery::read(
             &self.transport,
             &url,
             Request::SignedGet {
@@ -34,6 +34,7 @@ impl Federation {
             },
         )
         .await?;
+        crate::addresses::identify(&mut create, domain);
         let note = &create["object"];
         if create["id"] != url.as_str()
             || create["type"] != "Create"
@@ -96,9 +97,10 @@ impl Federation {
                 if action == "discover" {
                     discovery::boost_author(pool, &self.transport, domain, &url, &signer).await?;
                 } else {
-                    let note: serde_json::Value =
+                    let mut note: serde_json::Value =
                         discovery::read(&self.transport, &url, Request::SignedGet { signer })
                             .await?;
+                    crate::addresses::identify(&mut note, domain);
                     expected = revision;
                     fetched = Some(note.to_string());
                 }

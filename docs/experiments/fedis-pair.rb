@@ -330,6 +330,24 @@ unless FEDIS_READER
   api(ALICE, "statuses/#{item}/quote/revoke", :Post)
   measure('Fedis quote withdrawal', limit: 60) { -> { api(BOB, path).dig('quote', 'state') == 'revoked' } }
 
+  # The addresses of the pages lead Mastodon to the profile and the post. The
+  # post keeps its identity, even if Mastodon received it under its old address.
+  page = "https://author.test/@alice/#{post.fetch('id')}"
+  raise unless post.fetch('url') == page && Status.find(remote).url == page
+  raise unless ResolveURLService.new.call(page)&.id.to_s == remote
+  raise unless ResolveURLService.new.call('https://author.test/@alice')&.id.to_s == alice.to_s
+  raise unless ResolveURLService.new.call("https://author.test/@alice/#{parent_id}").nil?
+  Status.find(remote).update_columns(url: post.fetch('uri'))
+  text = SecureRandom.hex
+  EVENTS.clear # The withdrawn approval
+  api(ALICE, "statuses/#{post.fetch('id')}", :Put, { status: text })
+  raise unless observe('Update', post.fetch('uri')).last == remote
+  raise unless api(BOB, "statuses/#{remote}").fetch('content').include?(text)
+  api(ALICE, "statuses/#{post.fetch('id')}", :Delete)
+  observe('Delete', post.fetch('uri'))
+  raise unless ResolveURLService.new.call(page).nil?
+  puts 'Pages of the profile and the post resolved, edit and deletion verified'
+
   name = "Alice #{SecureRandom.hex(3)}"
   api(ALICE, 'accounts/update_credentials', :Patch, { display_name: name, note: 'New bio' })
   measure('Profile Update') do

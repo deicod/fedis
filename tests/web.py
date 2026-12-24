@@ -1897,7 +1897,9 @@ def converse(world, browser, page):
         assert page.evaluate(focused) != part(10), "the focus is out of sight"
 
     page.set_viewport_size({"width": 1280, "height": 720})
-    page.goto(f"{FEDIS}/@team/{part(1)}")
+    # The identity of a post leads a browser to its page.
+    page.goto(f"{FEDIS}/users/team/statuses/{part(1)}")
+    at(page, f"/@team/{part(1)}", "Conversation")
     opened(page, part(1), 17)
     expect(page.get_by_text("Reply to @team")).to_have_count(13)
     sides = [parts(page).nth(n).bounding_box()["x"] for n in range(17)]
