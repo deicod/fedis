@@ -39,8 +39,9 @@ same queue entry would send an update to only one process.
 version changes on `fedis.posts`, including remote creates without a post
 event. A deletion keeps the former audience and explicit account IDs, since
 [migration 0142](../migrations/0142_live_deletions.sql) also the hashtags of
-a public post. The tombstone supplies the author. The record alone entitles
-nobody. The reader's current relationships [decide as well](#deletions-in-m11-14a).
+a public post. People who were only [named](posts.md#names-in-m12-01) in a followers-only
+post are among those IDs while they follow the author. The tombstone supplies the
+author. The record alone entitles nobody. The reader's current relationships [decide as well](#deletions-in-m11-14a).
 
 Pending rows in `fedis.live_changes` have a null `batch_position`. Since
 publication requires only local writes, `fedis.publish_live_batch()` claims

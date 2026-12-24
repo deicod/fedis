@@ -27,11 +27,11 @@ and administration.
 HTTP probes ran against Fedis 0.6.2 (`d749bf9`) with a fresh PostgreSQL 19
 database, two synthetic local accounts and the configured Host. The rows
 on credentials and single posts come from the source. [M11](tasks/m11.md) has
-closed the gaps in addresses, images and sign-in, so their rows are gone.
+closed the gaps in addresses, images and sign-in and [M12-01](tasks/m12.md#m12-01) the one
+in local conversations, so their rows are gone.
 
 | Area | Observation | Task |
 | --- | --- | --- |
-| Local conversations | A reply with `@alex` and a direct post to Alex created no notification and left `mentions` empty. | [M12-01](tasks/m12.md#m12-01) |
 | Private mentions | A direct post without the Fedis field `recipient_ids` returned 422. Other clients cannot know that field. A direct post to a remote account returned 422 as well. | [M12-02](tasks/m12.md#m12-02) |
 | Links | A web address in a local post is plain text in `content`. | [M12-03](tasks/m12.md#m12-03) |
 | Editing | There is no `source`. Edits accept text, media and polls and return part of the status. | [M12-08](tasks/m12.md#m12-08) |

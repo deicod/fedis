@@ -1087,6 +1087,7 @@ workflow is incompatible.
 | [Public OAuth client without S256](authentication.md#pkce-requirement) | Reject the request before issuing a code. | An older client may fail to sign in. |
 | [Restricted attachment](media.md#who-can-fetch-a-file) | Require proof of access for previews and full files. | A peer fetching anonymously may show the post without its file. |
 | [Web Push](notifications.md#push-privacy-and-client-compatibility) | Omit OAuth credentials and private content. | See [M8-15](#m8-15-notification-client-fixtures) for web fallback and mobile limitations. |
+| [Name in a restricted post](posts.md#names-in-m12-01) | Never let a name in the text open a private or direct post. | Clients that address people only by text reach followers alone. [M12-02](tasks/m12.md#m12-02) settles direct posts. |
 | [Forwarded report](moderation.md#federated-reports) | Limit the evidence sent to each additional destination. | A remote moderator receives less context. |
 | [Overlapping domain rules](moderation.md#domain-rules) | Keep the strongest matching restrictions. | A narrower rule cannot relax a parent restriction. |
 
@@ -1158,3 +1159,36 @@ With `bash docs/experiments/mastodon-pair.sh author`, Mastodon v5.0.4 stored
 at the page of a missing post. A post kept under its old address accepted an
 edit and disappeared after the deletion. Afterwards its page led nowhere.
 The proxy of the pair sends `/@…` to the federation listener for this.
+
+### M12-01 Local mentions
+
+On 2026-12-24 four synthetic people wrote to each other through the services of an
+isolated Mastodon v5.0.4 with jobs run inline. `tests/serve.rs::local_mentions`
+repeats the steps on Fedis.
+
+| Case | Mastodon v5.0.4 | Fedis |
+| --- | --- | --- |
+| Reply without a name | No mention, no alert | Same |
+| `@Alice`, `@alice@{own domain}`, a name twice | One mention with ID, username, `acct` and page, one alert | Same |
+| Own name | Mention, no alert | Same |
+| Name added by an edit | Mention and alert | Same |
+| Name removed, then added again | The alert stays, no second one | Same |
+| Suspended person, or one the author blocks | No mention | Same |
+| Somebody who blocks the author | Mention, no alert | No mention |
+| Mentioned person who has a block with the reader | Listed | Left out, as for remote people |
+| Stranger named in a private post | Mention, alert and lasting access | Nothing |
+| Follower named in a private post who unfollows | Keeps access | Loses access |
+| Direct post | The text selects the recipients, a stranger's alert is filtered | `recipient_ids` select them, the alert is filtered as well |
+| Name removed from a direct post | Leaves `mentions`, keeps access | Stays in `mentions`, keeps access |
+| `@alice/`, `„@alice“` | Mention | Plain text, as for remote handles |
+
+**Elk v1.0.1** (`ace6a4c`, Chromium, `https://elk.test`). A mention by Bob arrived live
+and in the list of mentions with both names. The answer went out as `@bob @carol yes
+please` and alerted both once. The private mention opened for Alex, and Carol got 404.
+
+**Mastodon for Android v2.13.8** (`12a3700`, githubDebug, Android 10 emulator without
+network, set up as in [M10-18](#m10-18-android-profile-round-trip)). At first the
+Notifications tab reported that `createdAt` was missing in an account and showed
+nothing. With complete accounts it listed the mention and, for a followed sender, the
+private mention under that name. Reply started with `@bob @carol`, and both were
+alerted once. Lock screen and push remain with [M9-23](tasks/m9.md#m9-23).

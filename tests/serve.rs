@@ -2481,7 +2481,7 @@ async fn android_status_response() {
         json!({"status":"#Hello","visibility":"direct","recipient_ids":[bob.to_string()]}),
     );
     assert_eq!(dm["visibility"], "direct");
-    assert_eq!(dm["mentions"], json!([]));
+    assert_eq!(dm["mentions"][0]["acct"], "bob");
     assert_eq!(
         dm["tags"],
         json!([{"name":"hello","url":"https://one.test/tags/hello"}])
@@ -2806,8 +2806,15 @@ async fn status_visibility() {
     );
     let dm = read(&direct, 4, 200);
     assert_eq!(dm["visibility"], "direct");
-    assert!(!dm.to_string().contains(&carol.to_string()));
+    // The recipients of a private mention know each other.
+    let named = |post: &serde_json::Value| post["mentions"].as_array().unwrap().len();
+    assert_eq!(named(&dm), 2);
     assert!(dm.get("recipient_ids").is_none());
+    let silent = publish(
+        &format!("private&recipient_ids[]={bob}&recipient_ids[]={carol}"),
+        "silent",
+    );
+    assert_eq!(named(&read(&silent, 4, 200)), 0);
     read(&direct, 0, 404);
     let raced = publish(&format!("direct&recipient_ids[]={bob}"), "race");
     std::thread::scope(|scope| {
@@ -7846,25 +7853,258 @@ async fn combined_search() -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+// Wait until every alert has been written or dropped.
+async fn drain(db: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    let start = std::time::Instant::now();
+    while sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT FROM fedis.jobs WHERE kind IN
+        ('notifications','remote_alert','mention','quote','follow','follow_request','favourite'))",
+    )
+    .fetch_one(&mut *db)
+    .await?
+    {
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn local_mentions() -> Result<(), sqlx::Error> {
+    use serde_json::{Value, json};
+    use status_http::{mutate, read, send};
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, [alice, bob, carol]) = local_accounts().await;
+    for (account, key) in [(alice, 1), (bob, 2), (carol, 3)] {
+        grant(&mut db, account, key, "write").await;
+    }
+    sqlx::query("UPDATE fedis.user_tokens SET scopes=ARRAY['read','write']")
+        .execute(&mut db)
+        .await?;
+    // Key 4 lets Bob act for Alice without her private mentions.
+    grant_editor(&mut db, alice, bob).await?;
+    let publish = |key, text: &str, options: &str| {
+        send(
+            "/api/v1/statuses",
+            key,
+            &format!("status={text}&visibility={options}"),
+            text,
+        )
+    };
+    let edit = |post: &Value, key, text: &str| {
+        let id = post["id"].as_str().unwrap();
+        mutate("PUT", id, key, &format!("status={text}"), &[200]);
+        read(id, key, 200)
+    };
+    let names = |post: &Value| -> Vec<String> {
+        let mut names: Vec<_> = post["mentions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|one| one["acct"].as_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let alerts = |key| -> Vec<Value> {
+        feed("/api/v1/notifications?types[]=mention", key, 200)
+            .1
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|alert| alert["status"]["id"].clone())
+            .collect()
+    };
+
+    // A reply reaches the person it names, and only that one.
+    let root = publish(1, "root", "public");
+    let root = root["id"].as_str().unwrap();
+    let hello = publish(2, "@Alice hello", &format!("public&in_reply_to_id={root}"));
+    assert_eq!(
+        hello["mentions"],
+        json!([{"id":alice.to_string(),"username":"alice","acct":"alice","url":"https://one.test/@alice"}])
+    );
+    assert_eq!(
+        publish(2, "@Alice hello", &format!("public&in_reply_to_id={root}")),
+        hello
+    );
+    let silent = publish(2, "silent", &format!("public&in_reply_to_id={root}"));
+    assert_eq!(silent["mentions"], json!([]));
+    let own = publish(2, "@bob @nobody @alice@peer.test", "unlisted");
+    assert_eq!(names(&own), ["bob"]);
+    drain(&mut db).await?;
+    for key in [1, 4] {
+        assert_eq!(alerts(key), [hello["id"].clone()]);
+    }
+    // Mastodon for Android rejects a page whose accounts lack a field.
+    let alert = feed("/api/v1/notifications", 1, 200).1[0].clone();
+    assert_eq!(alert["account"], alert["status"]["account"]);
+    let groups = feed("/api/v2/notifications", 1, 200).1;
+    assert_eq!(groups["accounts"], json!([alert["account"]]));
+    let key = groups["notification_groups"][0]["group_key"]
+        .as_str()
+        .unwrap();
+    let senders = feed(&format!("/api/v2/notifications/{key}/accounts"), 1, 200).1;
+    assert_eq!(senders, groups["accounts"]);
+    assert!(alerts(2).is_empty());
+
+    // Everybody addressed by a private mention is visible, nobody else.
+    let secret = publish(2, "to @carol", &format!("direct&recipient_ids[]={alice}"));
+    let id = secret["id"].as_str().unwrap();
+    assert_eq!(names(&secret), ["alice"]);
+    assert_eq!(names(&edit(&secret, 2, "still to @carol")), ["alice"]);
+    for key in [3, 4] {
+        read(id, key, 404);
+    }
+    drain(&mut db).await?;
+    assert_eq!(alerts(1), [hello["id"].clone()]);
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT recipient_id,sender_id FROM fedis.notifications WHERE filtered"
+        )
+        .fetch_all(&mut db)
+        .await?,
+        [(alice, bob)]
+    );
+    // Whoever Alice has written to may answer.
+    let opening = publish(1, "opening", &format!("direct&recipient_ids[]={carol}"));
+    let opening = opening["id"].as_str().unwrap();
+    let answer = publish(
+        3,
+        "answer",
+        &format!("direct&recipient_ids[]={alice}&in_reply_to_id={opening}"),
+    );
+    drain(&mut db).await?;
+    assert_eq!(alerts(1), [answer["id"].clone(), hello["id"].clone()]);
+    assert_eq!(alerts(4), [hello["id"].clone()]);
+    // Recipients from before this version were promised silence.
+    sqlx::query("UPDATE fedis.post_recipients SET mentioned=false WHERE post_id=$1::text::bigint")
+        .bind(opening)
+        .execute(&mut db)
+        .await?;
+    let opening = edit(&json!({"id":opening}), 1, "older");
+    assert_eq!(opening["mentions"], json!([]));
+
+    // A name never opens a followers-only post, not even for later.
+    send(&format!("/api/v1/accounts/{bob}/follow"), 3, "", "follow");
+    let named = publish(2, "@carol @alice", "private");
+    drain(&mut db).await?;
+    let granted = publish(
+        2,
+        "@carol again",
+        &format!("private&recipient_ids[]={carol}&recipient_ids[]={alice}"),
+    );
+    for post in [&named, &granted] {
+        assert_eq!(names(post), ["carol"]);
+        read(post["id"].as_str().unwrap(), 3, 200);
+    }
+    read(named["id"].as_str().unwrap(), 1, 404);
+    drain(&mut db).await?;
+    assert_eq!(alerts(3), [granted["id"].clone(), named["id"].clone()]);
+    assert_eq!(alerts(1).len(), 2);
+    send(&format!("/api/v1/accounts/{bob}/unfollow"), 3, "", "leave");
+    read(named["id"].as_str().unwrap(), 3, 404);
+    read(granted["id"].as_str().unwrap(), 3, 200);
+    assert_eq!(alerts(3), [granted["id"].clone()]);
+    let unread = feed("/api/v1/notifications/unread_count", 3, 200).1;
+    assert_eq!(unread["count"], 1);
+    assert_eq!(names(&edit(&granted, 2, "nobody")), Vec::<String>::new());
+    read(granted["id"].as_str().unwrap(), 3, 200);
+    for post in [&named, &granted] {
+        mutate("DELETE", post["id"].as_str().unwrap(), 2, "", &[200]);
+    }
+    send(&format!("/api/v1/accounts/{bob}/follow"), 3, "", "return");
+    let last = publish(2, "@carol bye", "private");
+    drain(&mut db).await?;
+    mutate("DELETE", last["id"].as_str().unwrap(), 2, "", &[200]);
+    let told: Vec<Vec<i64>> = sqlx::query_scalar(
+        "SELECT previous_recipients FROM fedis.live_changes WHERE event='delete' ORDER BY id",
+    )
+    .fetch_all(&mut db)
+    .await?;
+    assert_eq!(told, [vec![], vec![alice, carol], vec![carol]]);
+
+    // An edit alerts whoever it adds once. Followers hear about new posts only.
+    let post = publish(2, "first", "public");
+    drain(&mut db).await?;
+    sqlx::query("UPDATE fedis.local_follows SET notify=true")
+        .execute(&mut db)
+        .await?;
+    for (text, expected) in [
+        ("hi @alice", vec!["alice"]),
+        ("nobody", vec![]),
+        ("@ALICE@one.test @alice and @carol", vec!["alice", "carol"]),
+    ] {
+        assert_eq!(names(&edit(&post, 2, text)), expected);
+        drain(&mut db).await?;
+        assert_eq!(alerts(1)[0], post["id"]);
+    }
+    assert_eq!(alerts(3), [post["id"].clone()]);
+    let kinds: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT recipient_id,kind FROM fedis.notifications WHERE post_id=$1::text::bigint ORDER BY 1",
+    )
+    .bind(post["id"].as_str().unwrap())
+    .fetch_all(&mut db)
+    .await?;
+    assert_eq!(
+        kinds,
+        [(alice, "mention".into()), (carol, "mention".into())]
+    );
+
+    // Blocks count in both directions, also for readers of an older post.
+    send(&format!("/api/v1/accounts/{carol}/block"), 1, "", "block");
+    let post = post["id"].as_str().unwrap();
+    assert_eq!(names(&read(post, 1, 200)), ["alice"]);
+    assert_eq!(names(&read(post, 0, 200)), ["alice", "carol"]);
+    assert_eq!(names(&publish(1, "@carol @bob", "public")), ["bob"]);
+    assert_eq!(names(&publish(3, "@alice @bob", "public")), ["bob"]);
+    sqlx::query("UPDATE fedis.accounts SET suspended=true WHERE id=$1")
+        .bind(carol)
+        .execute(&mut db)
+        .await?;
+    assert_eq!(names(&read(post, 0, 200)), ["alice"]);
+    assert_eq!(
+        names(&publish(2, "gone @carol", "public")),
+        Vec::<String>::new()
+    );
+    // Nothing waits in the table for an unblock or the end of a suspension.
+    let kept: Vec<i64> = sqlx::query_scalar(
+        "SELECT r.account_id FROM fedis.post_recipients r JOIN fedis.posts p ON p.id=r.post_id
+         WHERE p.source_text IN ('@carol @bob','@alice @bob','gone @carol')",
+    )
+    .fetch_all(&mut db)
+    .await?;
+    assert_eq!(kept, [bob, bob]);
+    let before = alerts(1).len();
+
+    // One version names at most 16 people.
+    sqlx::raw_sql(
+        "INSERT INTO fedis.account_ids SELECT i,'https://one.test/users/f'||i FROM generate_series(70000,70016) i;
+        INSERT INTO fedis.accounts(id,kind,username) SELECT i,'local','f'||i FROM generate_series(70000,70016) i;",
+    )
+    .execute(&mut db)
+    .await?;
+    let crowd: Vec<_> = (70000..=70016).map(|i| format!("@f{i}")).collect();
+    assert_eq!(names(&publish(2, &crowd.join(" "), "public")).len(), 16);
+    drain(&mut db).await?;
+    assert_eq!(alerts(1).len(), before);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM fedis.notifications WHERE recipient_id>=70000 AND recipient_id<=70016"
+        )
+        .fetch_one(&mut db)
+        .await?,
+        16
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
 async fn account_inbox() -> Result<(), sqlx::Error> {
     let _port = HTTP_PORT.lock().await;
     let (cluster, _server, mut db, [alice, bob, carol]) = local_accounts().await;
-    async fn drain(db: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
-        let start = std::time::Instant::now();
-        while sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT FROM fedis.jobs WHERE kind IN
-            ('notifications','remote_alert','mention','quote','follow','follow_request','favourite'))",
-        )
-        .fetch_one(&mut *db)
-        .await?
-        {
-            assert!(start.elapsed() < std::time::Duration::from_secs(20));
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        Ok(())
-    }
     sqlx::raw_sql("
         INSERT INTO fedis.account_ids SELECT i,'https://one.test/users/f'||i FROM generate_series(70000,70066) i;
         INSERT INTO fedis.accounts(id,kind,username) SELECT i,'local','f'||i FROM generate_series(70000,70066) i;

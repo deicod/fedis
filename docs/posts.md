@@ -99,7 +99,8 @@ decimal string `id`, even when it supplies an existing idempotency key.
 
 For private and direct posts the Fedis extension `recipient_ids` accepts up
 to 64 distinct local account IDs as decimal strings (repeat `recipient_ids[]`
-in forms). They are silent recipients. Direct requires at least one.
+in forms). They are silent recipients of a private post and
+[visible](#names-in-m12-01) to each other in a direct one. Direct requires at least one.
 Self, blocked and suspended recipients are rejected. Public and unlisted
 use the corresponding publish permissions. Until a separate private
 publish permission exists, private requires manager or owner and
@@ -135,7 +136,8 @@ Mastodon for Android to the shared status response, including embedded
 statuses. Account creation time comes from the Fedis account ID. The
 profile note and image URLs are empty. `emojis` is empty. Migration 0121
 includes a remote parent author in `mentions` when the parent is readable
-and the reply explicitly mentions that author. `tags` includes up to 40 [normalized hashtags](timelines.md#hashtag-feeds-in-m6-07)
+and the reply explicitly mentions that author. [Local people](#names-in-m12-01)
+follow since migration 0143. `tags` includes up to 40 [normalized hashtags](timelines.md#hashtag-feeds-in-m6-07)
 in name order to bound the number of repeated URLs.
 
 ### Editing local text and reading history
@@ -233,12 +235,44 @@ For example, following the author alone never grants access to a `limited` post.
 For team accounts, check the stored audience before mapping it to the API.
 Require direct message access for both `limited` and `direct` content.
 
-Keep explicit recipients in `post_recipients(post_id, account_id, mentioned)`.
-The flag distinguishes a visible mention from a silent recipient. Resolve
+Keep explicit recipients in `post_recipients(post_id, account_id, mentioned, granted)`.
+`mentioned` distinguishes a visible mention from a silent recipient. Only `granted`
+rows give access, a [name in the text](#names-in-m12-01) does not. Resolve
 the audience from verified addressing, never from a handle in the body.
 Check follows at read time. A timeline entry or a delivery receipt grants
 no lasting access. Use the same rule for context, history, embedded posts,
 streaming, notifications and [search results](search.md#what-a-reader-can-find).
+
+### Names in M12-01
+
+`@alex` and `@alex@one.test` name a local profile in a new post or an edit. Upper and
+lower case count the same, and so do both spellings. The characters around a name and
+the bound of 16 per version are those of [remote handles](federation.md#sending-a-post),
+counted separately. An address like `https://one.test/@alex` names nobody.
+
+[Migration 0143](../migrations/0143_local_mentions.sql) records a name as a mention if
+that profile may read the post at that moment. Everybody else stays plain text without a
+mention or [alert](notifications.md#names-in-m12-01).
+
+| Audience | Who becomes a mention |
+| --- | --- |
+| `public`, `unlisted` | Everybody named |
+| `private` | Named followers and named `recipient_ids` |
+| `direct` | All `recipient_ids`, whether named or not |
+
+Authors can name themselves. Blocks in either direction and suspended profiles never
+count. For example, Alex follows Jo and Carol does not. Jo's private post `@alex @carol`
+mentions Alex only, and Carol gets 404. Alex unfollows and gets 404 as well, because the
+name granted nothing. Had Jo added Alex to `recipient_ids`, Alex could still read it.
+
+An edit repeats this. A name that is gone leaves `mentions`, and a recipient keeps
+access. The recipients of a direct post always stay visible. Those of direct posts from
+before 0143 were promised silence and remain hidden, also after an edit, until the text
+names them. Older posts are not read again.
+
+`mentions` lists local people with `id`, `username`, `acct` and the address of their
+page. Reading drops suspended people and everybody who has a block with the author or
+the reader. The text itself stays plain until [M12-03](tasks/m12.md#m12-03).
 
 ## Replies, quotes and boosts
 

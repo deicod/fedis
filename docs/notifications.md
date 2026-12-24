@@ -63,6 +63,19 @@ required. Membership checks at read time, grouping,
 streaming and delivery are subsequent tasks. There is no historical
 backfill for events without pending work.
 
+### Names in M12-01
+
+A [local mention](posts.md#names-in-m12-01) uses the same job and the same rules as a
+remote one. The post is the source event, so everybody hears once per post, however
+often its author edits, removes or repeats the name. An edit now runs the job for
+mentions, and followers who asked for new posts still hear only about the first version.
+An alert stays when its name goes, as in Mastodon. A member who cannot read the post
+does not see it. A reply that names nobody alerts nobody.
+
+Both notification APIs now return the same `account` as posts do. Until 0143 it lacked
+`created_at`, `note`, `header` and other required fields, and Mastodon for Android showed
+an error in place of every notification.
+
 ## Filtering and requests
 
 Apply blocks, notification mutes, muted conversations, [moderation rules](moderation.md#restrictions-and-appeals)
