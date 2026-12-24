@@ -354,7 +354,7 @@ async fn publish_during_home_work() -> Result<(), sqlx::Error> {
             // Like the server, skip candidates without a readable post.
             let next: Vec<(i64, bool)> = sqlx::query_as(
                 "SELECT candidate,coalesce(NOT blocked AND (audience_name<>'direct' OR addressed OR author=viewer),false)
-                 FROM fedis.home_page(sha256($1::text::bytea),80179,$2,false,40)",
+                 FROM fedis.home_page(sha256($1::text::bytea),80179,$2,false,40,40,'{}',false,false,false)",
             )
             .bind(reader)
             .bind(below)

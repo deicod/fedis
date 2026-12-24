@@ -92,20 +92,49 @@ so they come after all of these locks.
 `GET /api/v1/timelines/home` requires a user token with `read` or
 `read:statuses`. Until M6-04 tracks coverage, every active follow uses
 the on-demand path alongside prepared IDs. This includes posts from
-before the follow if still readable. Each scan reads up to the requested
-limit per author (including self) through the live post index. Database
-work therefore scales with the number of follows. A union removes overlap
+before the follow if still readable. Each scan reads up to one
+[window](#windows-in-m11-12d) per author (including self) through the live post
+index. Database work therefore scales with the number of follows. A union removes overlap
 before the batch limit. Only current follows and self qualify, even
 when a stale entry points to a public or explicitly addressed post.
 
 Counting SQL statements issued by the application, authentication costs
 three queries and checking the page connection costs two. Each scan adds
 one `fedis.home_page` query, including authorization and hydration in
-the same snapshot. A single batch costs six queries total. The
-`mixed_home` test's two-item page skips two candidates before filling
-in the second batch (seven queries). Eight batches cost thirteen queries.
-An empty cursor range skips scanning. Heavy filtering can exhaust the
-budget and leave a short or empty page.
+the same snapshot. A single batch costs six queries total and eight batches
+thirteen. An empty cursor range skips scanning. Since M11-12d a scan checks a
+[window](#windows-in-m11-12d) of candidates instead of one per wanted post.
+
+### Windows in M11-12d
+
+Home, lists, public and profile feeds pick their posts from a window of
+candidates. `home_page`, `home_original_page`, `list_page` and `feed_page` collect
+the next candidates in reading order from their indexes. `fill_page` then keeps
+what belongs in the feed and stops at the page limit.
+
+- `readable_posts` applies the [access rules](posts.md#who-can-read-a-post) to the
+  whole window at once. It asks for each author and domain only once and builds no
+  JSON. `visible_posts` uses it too, so there is one set of rules.
+- `wanted_replies` applies the [reply filters](#reply-filters-in-m7-01) of home and
+  lists. It looks up the author of a parent before its access. Live events use it
+  for a single post.
+- Of several boosts of one post the first one stays. Later windows of the same page
+  leave out boosts of originals that it already shows.
+
+The first window holds twice as many candidates as the page has posts, but at least
+40. Each further one is four times as large, up to 4,096. A page ends after eight
+windows, some 20,000 candidates, and starts none after one second. If it has room left
+then, its link leads on [behind the last candidate](identifiers.md#timeline-pagination).
+
+Such pages have to be rare, because an empty one stops most clients. Our web client
+follows up to five in a row. Elk v1.0.1 and in Mastodon for Android 2.13.8 home and
+hashtags take the first one for the end. Lists and the local feed on Android ask for the
+same empty page again. The link of a short page takes them past a gap. Only hashtags on
+Android ignore it and continue below the last post.
+
+Candidates come from an index, because no window can bridge the gap between two local
+posts on a large instance. `posts.local` says where a post comes from. Public posts have
+one partial index for each origin.
 
 ## Choosing and changing the path
 
@@ -231,17 +260,15 @@ enabled flags return 400. Pagination links retain the active filter.
 followers-only posts the reader can access. Direct and limited posts
 stay off profiles. Missing, suspended and blocked profiles return 404.
 Both feeds allow anonymous reads. A supplied token requires `read` or
-`read:statuses`. Migration 0051 filters before the SQL limit, then
+`read:statuses`. A [window](#windows-in-m11-12d) collects the candidates, then
 `status_batch` and `posts::can_read` check access as for individual reads.
 
 Profiles accept `exclude_replies`, `only_media`, `exclude_reblogs` and
-`exclude_quotes`, the public feeds only the last two. Migration 0136 applies
-all of them before the SQL limit, so any number of other posts can lie between
-two matches. Migration 0137 does the same for boosts of posts the reader cannot
-see, with or without a filter. It asks for the domain of each remote original on
-its own, because `effective_accounts` can make PostgreSQL check every account.
-An empty page has links only while the [search in a remote
-outbox](federation.md#remote-profile-views) can go on.
+`exclude_quotes`, the public feeds only the last two. All of them apply before the
+window, so any number of other posts can lie between two matches. Posts from
+suspended domains and boosts of posts the reader cannot see drop out of the window.
+An empty page has links only while more than a page can check lies ahead, or while the
+[search in a remote outbox](federation.md#remote-profile-views) can go on.
 
 `exclude_replies` follows Mastodon and differs from the one for
 [home](#reply-filters-in-m7-01). A reply stays among the posts if it continues

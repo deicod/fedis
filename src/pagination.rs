@@ -1,8 +1,14 @@
 //! Exclusive keyset pagination for timeline candidates.
 
+use std::time::{Duration, Instant};
+
 use url::Url;
 
 const MAX_BATCHES: usize = 8;
+/// A window of candidates grows up to this size.
+const MAX_SPAN: usize = 4096;
+/// Start no further batch after this time. The page then leads on from there.
+const BUDGET: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Cursor {
@@ -35,6 +41,28 @@ pub struct Scan {
     pub below: Option<Cursor>,
     pub ascending: bool,
     pub limit: usize,
+    /// How many candidates a source may check that rejects some of them itself.
+    /// Most pages need one small window. A long run of rejected ones is passed
+    /// in ever larger steps.
+    pub span: usize,
+}
+
+/// What a source found in one step
+pub struct Batch<T> {
+    /// Unique keys in scan order, including rejected rows as (key, None). Only
+    /// supply authorized values as Some.
+    pub rows: Vec<(Cursor, Option<T>)>,
+    /// Whether candidates can follow. Without an answer a short batch is the end.
+    pub more: Option<bool>,
+}
+
+impl<T> FromIterator<(Cursor, Option<T>)> for Batch<T> {
+    fn from_iter<I: IntoIterator<Item = (Cursor, Option<T>)>>(rows: I) -> Self {
+        Self {
+            rows: rows.into_iter().collect(),
+            more: None,
+        }
+    }
 }
 
 impl Scan {
@@ -97,6 +125,7 @@ impl Request {
                 below: max,
                 ascending: min.is_some(),
                 limit: limit as usize,
+                span: (2 * limit as usize).max(40),
             },
             since,
             limit: limit as usize,
@@ -128,12 +157,14 @@ impl Request {
         }
     }
 
-    /// Fetch unique keys in scan order, including rejected rows as (key, None).
-    /// A short batch signals exhaustion. Only supply authorized values as Some.
+    /// Read up to `limit` rows at a time until the page is full. A source that
+    /// checks a window of `span` candidates itself returns only what fits, and
+    /// at the end the last candidate to say how far it came.
     pub async fn page<T, E>(
         self,
-        mut fetch: impl AsyncFnMut(Scan) -> Result<Vec<(Cursor, Option<T>)>, E>,
+        mut fetch: impl AsyncFnMut(Scan) -> Result<Batch<T>, E>,
     ) -> Result<Page<T>, PageError<E>> {
+        let started = Instant::now();
         let mut scan = self.scan;
         scan.above = scan.above.max(self.since);
         let mut page = Page {
@@ -142,15 +173,18 @@ impl Request {
             oldest: None,
             limit: self.limit,
         };
+        let mut reached = None;
         for _ in 0..MAX_BATCHES {
             if matches!((scan.above,scan.below),(Some(lo),Some(hi)) if lo >= hi) {
+                reached = None;
                 break;
             }
-            let rows = fetch(scan).await.map_err(PageError::Source)?;
+            let Batch { rows, more } = fetch(scan).await.map_err(PageError::Source)?;
             if rows.len() > scan.limit {
                 return Err(PageError::InvalidBatch);
             }
-            let exhausted = rows.len() < scan.limit;
+            let more = more.unwrap_or(rows.len() == scan.limit);
+            reached = None;
             for (id, item) in rows {
                 if !scan.contains(id) {
                     return Err(PageError::InvalidBatch);
@@ -160,6 +194,7 @@ impl Request {
                 } else {
                     scan.below = Some(id);
                 }
+                reached = Some(id);
                 if let Some(item) = item {
                     page.newest = page.newest.max(Some(id));
                     page.oldest = Some(page.oldest.map_or(id, |old| old.min(id)));
@@ -169,9 +204,24 @@ impl Request {
                     }
                 }
             }
-            if exhausted || page.items.len() == page.limit {
+            if !more {
+                reached = None;
+            }
+            if reached.is_none() || page.items.len() == page.limit || started.elapsed() > BUDGET {
                 break;
             }
+            scan.span = (4 * scan.span).min(MAX_SPAN);
+        }
+        if let Some(reached) = reached {
+            // Go on behind the rejected rows, or a client that sees a short
+            // page would have them checked again.
+            page.lead_on(reached);
+            let end = if scan.ascending {
+                &mut page.newest
+            } else {
+                &mut page.oldest
+            };
+            *end = Some(reached);
         }
         if scan.ascending {
             page.items.reverse();
@@ -181,10 +231,11 @@ impl Request {
 }
 
 impl<T> Page<T> {
-    /// An empty page ends a list. Link past what was searched if more can follow.
-    pub(crate) fn lead_on(&mut self, oldest: Cursor) {
-        if self.items.is_empty() {
-            (self.newest, self.oldest) = (Some(oldest), Some(oldest));
+    /// A page without links ends a list. Link past what was searched if more
+    /// can follow.
+    pub(crate) fn lead_on(&mut self, reached: Cursor) {
+        if self.oldest.is_none() {
+            (self.newest, self.oldest) = (Some(reached), Some(reached));
         }
     }
 

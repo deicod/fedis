@@ -3907,6 +3907,13 @@ async fn public_and_profile_feeds() {
 
 // Follow the Link header from one end of a profile part to the other.
 fn walk(path: &str, key: u8, newer: bool) -> Vec<String> {
+    follow_pages(path, key, newer)
+        .iter()
+        .map(|p| p["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn follow_pages(path: &str, key: u8, newer: bool) -> Vec<serde_json::Value> {
     let mut seen = Vec::new();
     let mut next = if newer {
         format!("{path}&min_id=1")
@@ -3915,16 +3922,13 @@ fn walk(path: &str, key: u8, newer: bool) -> Vec<String> {
     };
     loop {
         let (headers, page) = feed(&next, key, 200);
-        let mut ids: Vec<_> = page
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|p| p["id"].as_str().unwrap().to_owned())
-            .collect();
+        let serde_json::Value::Array(mut page) = page else {
+            unreachable!()
+        };
         if newer {
-            ids.reverse();
+            page.reverse();
         }
-        seen.extend(ids);
+        seen.extend(page);
         let rel = if newer { "prev" } else { "next" };
         let Some(link) = headers.lines().find(|l| l.starts_with("link: ")) else {
             break;
@@ -4219,6 +4223,237 @@ async fn hidden_boosts() -> Result<(), sqlx::Error> {
         .chain(std::iter::once(first))
         .collect();
     assert_eq!(both("limit=20", 1), back);
+    Ok(())
+}
+
+/// Read a feed. Name a boost after its original, and count boosts of one
+/// original in a row once, because each page shows one of them.
+fn sequence(path: &str, key: u8, limit: u8, newer: bool) -> Vec<i64> {
+    let mut seen: Vec<i64> = follow_pages(&format!("{path}limit={limit}"), key, newer)
+        .iter()
+        .map(|post| match post["reblog"]["id"].as_str() {
+            Some(original) => -original.parse::<i64>().unwrap(),
+            None => post["id"].as_str().unwrap().parse().unwrap(),
+        })
+        .collect();
+    seen.dedup_by(|a, b| a == b && *a < 0);
+    seen
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn feeds_read_on() -> Result<(), sqlx::Error> {
+    use status_http::send;
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
+    defer_home(&mut admin).await;
+    grant(&mut admin, alice, 1, "read").await;
+    grant(&mut admin, bob, 2, "write").await;
+    let publish = |text: &str| {
+        let body = format!("status=%23news+{text}&visibility=public");
+        let post = send("/api/v1/statuses", 2, &body, text);
+        post["id"].as_str().unwrap().parse::<i64>().unwrap()
+    };
+    let first = publish("first");
+    // Sam writes on a domain that gets suspended. A hundred and more follow a
+    // stranger's post, and Alice follows all of them but not the stranger.
+    sqlx::raw_sql(
+        "INSERT INTO fedis.account_ids VALUES (75000,'https://a.bad.test/sam'),(75001,'https://peer.test/stranger');
+        INSERT INTO fedis.accounts(id,kind,username) VALUES (75000,'remote','sam'),(75001,'remote','stranger');
+        INSERT INTO fedis.account_ids SELECT 80000+n,'https://peer.test/p'||n FROM generate_series(1,200) n;
+        INSERT INTO fedis.accounts(id,kind,username) SELECT 80000+n,'remote','p'||n FROM generate_series(1,200) n;
+        INSERT INTO fedis.domain_rules(domain,severity,created_by,reject_media,reject_reports,
+            obfuscate,private_comment,public_comment) VALUES ('bad.test','suspend',1,false,false,false,'','')",
+    )
+    .execute(&mut admin)
+    .await?;
+    sqlx::query(
+        "INSERT INTO fedis.local_follows(follower,followed,active)
+        SELECT $1,id,true FROM fedis.accounts WHERE id IN (75000,$2,$3) OR id>80000 AND id<80201",
+    )
+    .bind(alice)
+    .bind(bob)
+    .bind(carol)
+    .execute(&mut admin)
+    .await?;
+    for policy in ["none", "list", "followed"] {
+        // Carol is followed and in no list.
+        sqlx::query(
+            "WITH l AS (INSERT INTO fedis.lists(owner_id,title,exclusive,replies_policy)
+                VALUES ($1,$3,false,$3) RETURNING id)
+            INSERT INTO fedis.list_members(owner_id,list_id,author_id)
+            SELECT $1,l.id,followed FROM l,fedis.local_follows WHERE follower=$1 AND followed<>$2",
+        )
+        .bind(alice)
+        .bind(carol)
+        .bind(policy)
+        .execute(&mut admin)
+        .await?;
+    }
+    let lists: Vec<i64> = sqlx::query_scalar("SELECT id FROM fedis.lists ORDER BY id")
+        .fetch_all(&mut admin)
+        .await?;
+    // From the oldest to the newest: posts by two followed people and Bob's
+    // replies to them, the stranger's post, then 200 each of Sam's posts,
+    // replies to the stranger, boosts of Sam and boosts of the stranger's post.
+    let insert = "INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,source_text,
+            content_html,audience,reply_to_uri,boost_of_id)
+        SELECT $1+n,author,'https://test/o/'||n,'https://test/o/'||n,now(),now(),
+            CASE WHEN author IN ($2,$3) AND boost IS NULL THEN 'x' END,
+            CASE WHEN boost IS NULL THEN '<p>'||CASE WHEN author=75000 THEN '#news' ELSE 'x' END||'</p>' ELSE '' END,
+            audience,'https://test/o/'||parent,$1+boost";
+    for rows in [
+        "(VALUES (1,80001,'unlisted',NULL::int,NULL::int),(2,$3,'unlisted',NULL,NULL),(3,$2,'unlisted',1,NULL),
+            (4,$2,'unlisted',2,NULL),(10,75001,'public',NULL,NULL)) v(n,author,audience,parent,boost)",
+        "(SELECT 1000+n,75000,'public',NULL::int,NULL::int FROM generate_series(1,200) n
+            UNION ALL SELECT 2000+n,$2,'unlisted',10,NULL FROM generate_series(1,200) n)
+            v(n,author,audience,parent,boost)",
+        "(SELECT 3000+n,$2,'public',NULL::int,1000+n FROM generate_series(1,200) n
+            UNION ALL SELECT 4000+n,80000+n,'public',NULL,10 FROM generate_series(1,200) n)
+            v(n,author,audience,parent,boost)",
+    ] {
+        // Both parts are constants.
+        sqlx::query(sqlx::AssertSqlSafe(format!("{insert} FROM {rows}")))
+            .bind(first)
+            .bind(bob)
+            .bind(carol)
+            .execute(&mut admin)
+            .await?;
+    }
+    let last = publish("last");
+    // Home prepares one author at a time.
+    let rebuild = "SELECT fedis.rebuild_home(token_digest) FROM fedis.user_tokens
+        JOIN fedis.account_memberships m ON m.id=membership_id WHERE account_id=$1";
+    let mut left = 300;
+    while sqlx::query_scalar(rebuild)
+        .bind(alice)
+        .fetch_one(&mut admin)
+        .await?
+    {
+        left -= 1;
+        assert!(left > 0);
+    }
+    let at = |offsets: &[i64]| -> Vec<i64> {
+        let known = |n: &i64| match *n {
+            0 => first,
+            n if n < 0 => n - first,
+            n => first + n,
+        };
+        std::iter::once(last)
+            .chain(offsets.iter().map(known))
+            .collect()
+    };
+    let home = "/api/v1/timelines/home?";
+    let original = "/api/v1/timelines/home?home_order=original&";
+    let public = "/api/v1/timelines/public?";
+    let tag = "/api/v1/timelines/tag/news?";
+    let list = |n: usize| format!("/api/v1/timelines/list/{}?", lists[n]);
+    let mut feeds = vec![
+        (home.to_owned(), at(&[-10, 4, 3, 2, 1, 0])),
+        (original.to_owned(), at(&[-10, 4, 3, 2, 1, 0])),
+        (format!("{home}exclude_replies=true&"), at(&[-10, 2, 1, 0])),
+        (list(0), at(&[-10, 1, 0])),
+        (list(1), at(&[-10, 3, 1, 0])),
+        (list(2), at(&[-10, 4, 3, 1, 0])),
+        (public.to_owned(), at(&[-10, 10, 0])),
+        (format!("{public}local=true&"), at(&[0])),
+        (
+            format!("{public}remote=true&"),
+            at(&[-10, 10])[1..].to_vec(),
+        ),
+        (tag.to_owned(), at(&[0])),
+        (format!("{tag}local=true&"), at(&[0])),
+        (format!("{tag}remote=true&"), vec![]),
+    ];
+    let same_for_all = |feeds: &[(String, Vec<i64>)], limits: &[u8]| {
+        let check = |(path, expected): &(String, Vec<i64>)| {
+            let visitor = path.contains("public") || path.contains("tag");
+            for newer in [false, true] {
+                for &limit in limits {
+                    assert_eq!(
+                        sequence(path, 1, limit, newer),
+                        *expected,
+                        "{path} {limit} {newer}"
+                    );
+                }
+                if visitor {
+                    assert_eq!(
+                        sequence(path, 0, 20, newer),
+                        *expected,
+                        "{path} as a visitor"
+                    );
+                }
+            }
+        };
+        // These are many requests. Nothing is written meanwhile.
+        std::thread::scope(|scope| {
+            for part in feeds.chunks(feeds.len().div_ceil(4)) {
+                scope.spawn(move || part.iter().for_each(check));
+            }
+        });
+    };
+    same_for_all(&feeds, &[20, 40]);
+    // With one post to a page each boost has a page of its own, so start below.
+    for (path, expected) in &feeds {
+        let below: Vec<_> = walk(&format!("{path}limit=1&max_id={}", first + 4001), 1, false);
+        let expected = expected.iter().filter(|n| **n > 0 && **n != last);
+        let expected: Vec<_> = expected.map(i64::to_string).collect();
+        assert_eq!(below, expected, "{path}");
+    }
+    let quote = "INSERT INTO fedis.post_quotes(post_id,target_uri,target_id,state) VALUES($1+10,'x',$1,'denied')";
+    sqlx::query(quote).bind(first).execute(&mut admin).await?;
+    for filter in ["exclude_reblogs", "exclude_quotes"] {
+        let without: Vec<_> = feeds
+            .iter()
+            .map(|(path, posts)| {
+                let keep = |n: &&i64| **n > 0 && (filter == "exclude_reblogs" || **n != first + 10);
+                (
+                    format!("{path}{filter}=true&"),
+                    posts.iter().filter(keep).copied().collect(),
+                )
+            })
+            .collect();
+        same_for_all(&without, &[1, 20, 40]);
+    }
+    // Nothing is stored. Without the rule Sam's posts are back at once.
+    sqlx::query("DELETE FROM fedis.domain_rules")
+        .execute(&mut admin)
+        .await?;
+    let boosts = (1..=200).rev().map(|n| -1000 - n);
+    let posts = (1..=200).rev().map(|n| 1000 + n);
+    let mut by_time = vec![-10];
+    by_time.extend(boosts.clone().chain(posts.clone()));
+    let mut by_original: Vec<_> = boosts
+        .clone()
+        .zip(posts.clone())
+        .flat_map(|(a, b)| [a, b])
+        .collect();
+    by_original.push(-10);
+    let sam: Vec<_> = posts.collect();
+    for (n, (_, expected)) in feeds.iter_mut().enumerate() {
+        let rest = expected
+            .iter()
+            .filter(|n| **n > 0 && **n != last)
+            .map(|n| n - first);
+        let gap = match n {
+            1 => by_original.clone(),
+            7 => boosts.clone().collect(),
+            8 => std::iter::once(-10).chain(sam.iter().copied()).collect(),
+            9 | 11 => sam.clone(),
+            10 => vec![],
+            _ => by_time.clone(),
+        };
+        let all: Vec<_> = gap.into_iter().chain(rest).collect();
+        *expected = at(&all);
+        if n == 8 || n == 11 {
+            expected.remove(0);
+        }
+    }
+    // Home without replies has the same source as home.
+    feeds.remove(2);
+    for (path, expected) in &feeds {
+        assert_eq!(sequence(path, 1, 40, false), *expected, "{path}");
+    }
     Ok(())
 }
 

@@ -19,7 +19,7 @@ async fn read(query: &str, data: &[i64]) -> Page<i64> {
                 rows.reverse();
             }
             rows.truncate(scan.limit);
-            Ok::<_, ()>(rows)
+            Ok::<_, ()>(rows.into_iter().collect())
         })
         .await
         .unwrap()
@@ -106,12 +106,99 @@ async fn all_filtered_stops_at_budget() {
         .page(async |scan| {
             calls += 1;
             assert_eq!(scan.limit, 1);
-            Ok::<_, ()>(vec![(id(1000 - calls), None::<i64>)])
+            Ok::<_, ()>([(id(1000 - calls), None::<i64>)].into_iter().collect())
         })
         .await
         .unwrap();
     assert_eq!(calls, MAX_BATCHES as i64);
     assert!(page.items.is_empty());
+    // An empty page without links would end the list.
+    assert_eq!(page.newest.zip(page.oldest), Some((id(992), id(992))));
+}
+
+// Negative entries stand for candidates that the source leaves out.
+async fn window(query: &str, data: &[i64], calls: &mut Vec<usize>) -> Page<i64> {
+    Request::parse(query)
+        .unwrap()
+        .page(async |scan| {
+            calls.push(scan.span);
+            let mut keys: Vec<_> = data
+                .iter()
+                .copied()
+                .filter(|n| scan.contains(id(n.abs())))
+                .collect();
+            keys.sort_by_key(|n| if scan.ascending { n.abs() } else { -n.abs() });
+            keys.truncate(scan.span);
+            let more = keys.len() == scan.span;
+            let mut rows: Vec<_> = keys
+                .iter()
+                .filter(|n| **n > 0)
+                .take(scan.limit)
+                .map(|&n| (id(n), Some(n)))
+                .collect();
+            if let Some(&last) = keys.last()
+                && (last < 0 && more && rows.len() < scan.limit)
+            {
+                rows.push((id(-last), None));
+            }
+            Ok::<_, ()>(Batch {
+                rows,
+                more: Some(more),
+            })
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn windows_grow_and_lead_past_rejected_candidates() {
+    let mut calls = vec![];
+    let gap = |visible: &[i64], hidden: i64| -> Vec<i64> {
+        let ends = visible.iter().copied();
+        ends.chain((100..100 + hidden).map(|n| -n)).collect()
+    };
+    // A gap of 5,000 candidates between two posts takes a few windows.
+    let data = gap(&[50, 9_000], 5_000);
+    let page = window("limit=2", &data, &mut calls).await;
+    assert_eq!(page.items, [9_000, 50]);
+    assert_eq!(calls, [40, 160, 640, 2560, 4096]);
+    assert_eq!(page.newest.zip(page.oldest), Some((id(9_000), id(50))));
+    assert_eq!(
+        window("limit=2&min_id=1", &data, &mut calls).await.items,
+        page.items
+    );
+    // A longer one exceeds the budget. The page then goes on behind it.
+    let data = gap(&[50, 40_000], 30_000);
+    calls.clear();
+    let page = window("limit=2", &data, &mut calls).await;
+    assert_eq!(calls.len(), MAX_BATCHES);
+    assert_eq!(
+        (page.items.as_slice(), page.newest),
+        (&[40_000][..], Some(id(40_000)))
+    );
+    let reached = page.oldest.unwrap();
+    assert!((100..30_100 - 4096 * 4).contains(&reached.get()));
+    let rest = window(
+        &format!("limit=2&max_id={}", reached.get()),
+        &data,
+        &mut calls,
+    )
+    .await;
+    assert_eq!(rest.items, [50]);
+    let page = window("limit=2&min_id=50", &data, &mut calls).await;
+    assert!(page.items.is_empty());
+    let reached = page.newest.unwrap();
+    assert_eq!(page.oldest, Some(reached));
+    let rest = window(
+        &format!("limit=2&min_id={}", reached.get()),
+        &data,
+        &mut calls,
+    )
+    .await;
+    assert_eq!(rest.items, [40_000]);
+    // Nothing visible follows, so the list ends.
+    let end = window("limit=2", &gap(&[], 30), &mut calls).await;
+    assert!(end.items.is_empty() && end.oldest.is_none());
 }
 
 #[tokio::test]
@@ -129,7 +216,7 @@ async fn invalid_or_failed_refills_never_return_partial_results() {
             if scan.below.is_some() {
                 Err("unavailable")
             } else {
-                Ok(vec![(id(3), Some(3)), (id(2), None)])
+                Ok([(id(3), Some(3)), (id(2), None)].into_iter().collect())
             }
         })
         .await;
