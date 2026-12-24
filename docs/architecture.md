@@ -48,7 +48,7 @@ The following split is illustrative. Role names and CLI syntax remain open.
 
 | Role | Work |
 | --- | --- |
-| API | Handle client requests without tying a session to a particular process and serve the planned [web client](web-client.md#delivery) |
+| API | Handle client requests without tying a session to a particular process and serve the [web client](web-client.md#delivery) |
 | Streaming | Maintain live client connections and send events |
 | Federation | Exchange activities with other servers and retry failed deliveries |
 | Worker | Run other background jobs such as media processing |

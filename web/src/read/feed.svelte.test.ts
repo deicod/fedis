@@ -225,6 +225,49 @@ test("many newer posts are not counted and start a new list", async () => {
   expect(feed.ids).toEqual(ids(1100, 1061));
 });
 
+test("posts that arrive one by one are counted", async () => {
+  const { feed } = open();
+  await down(feed, 2);
+  for (let newest = 1001; newest <= 1007; newest++) {
+    posts = numbers(newest, 1);
+    await feed.check();
+    expect(feed.fresh).toHaveLength(newest - 1000);
+    expect(feed.uncounted).toBe(false);
+  }
+  await feed.restart();
+  expect(feed.ids).toEqual(ids(1007, 961));
+  expect(feed.complete).toBe(true);
+  // One request looks for newer posts and another reads all seven again.
+  const before = calls.length;
+  await feed.refresh(() => ids(1007, 1001), false);
+  expect(calls.length - before).toBe(2);
+  await feed.restart(true);
+  expect(feed.ids).toEqual(ids(1007, 988));
+});
+
+test("newer posts between empty pages are counted later", async () => {
+  /** Fedis passes ten hidden posts at a time. */
+  const { feed } = open();
+  await feed.older();
+  posts = numbers(1100, 1);
+  calls = serve(({ path }) => {
+    const above = Number(
+      new URL(path, "https://fedis.test").searchParams.get("min_id"),
+    );
+    const link = `<https://fedis.test${HOME}?`;
+    const next = above + 10;
+    return json(next % 40 ? [] : [status(String(next))], 200, {
+      Link: `${link}max_id=${next}>; rel="next", ${link}min_id=${next}>; rel="prev"`,
+    });
+  });
+  await feed.check();
+  expect(calls).toHaveLength(4);
+  expect(feed.fresh).toEqual(["1040"]);
+  expect(feed.uncounted).toBe(true);
+  await feed.check();
+  expect(feed.fresh).toEqual(["1080", "1040"]);
+});
+
 test("a list without its beginning starts again", async () => {
   const { feed } = open();
   await down(feed, 21);

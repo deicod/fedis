@@ -110,9 +110,21 @@ test("the bearer goes into the subprotocol and never into the address", async ()
   expect(refresh).not.toHaveBeenCalled();
 });
 
+test("posts from before the first connection are not missed", async () => {
+  const { published, refresh } = await start();
+  await pass(5000);
+  expect(published).not.toHaveBeenCalled();
+  newest().onopen!();
+  await pass(1250);
+  expect(published).toHaveBeenCalledTimes(1);
+  expect(refresh).not.toHaveBeenCalled();
+});
+
 test("events apply at once or cause one request", async () => {
   const { api, live, published } = await start();
   newest().onopen!();
+  await pass(1250);
+  published.mockClear();
   api.store.keepPost(status("5"), api.store.begin());
   api.store.hold(() => ({ posts: ["5"] }), end.signal);
   newest().say("status.update", status("5", { content: "<p>Edited</p>" }));

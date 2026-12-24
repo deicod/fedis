@@ -174,9 +174,13 @@ export class Live {
     this.#outage = undefined;
     this.down = false;
     const first = !this.#gaps++ && !this.#failures;
-    // Pages that have just been loaded need no second look.
-    if (first) this.#followed.forEach((page) => (page.gap = this.#gaps));
-    else this.#look();
+    if (first) {
+      // Pages have just been loaded, but posts can have arrived since then.
+      this.#followed.forEach((page) => (page.gap = this.#gaps));
+      this.#soon(this.#publish);
+    } else {
+      this.#look();
+    }
     this.#recount();
   }
 

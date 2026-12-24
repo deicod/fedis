@@ -241,7 +241,8 @@ Meet [WCAG 2.2](https://www.w3.org/TR/WCAG22/) level AA.
 - Controls measure at least 44 by 44 px. Content fits at 320 px width and
   at 200% zoom without scrolling sideways.
 - Show focus with a 3 px pine outline. Support forced colors and text
-  that runs right to left.
+  that runs right to left. Forced colors remove backgrounds and shadows,
+  so a button that stands on its own also needs a border.
 - Use the reference's [keys](https://github.com/mastodon/mastodon/blob/v5.0.4/app/javascript/mastodon/features/keyboard_shortcuts/index.jsx#L41-L128),
   such as `j` and `k` to move, `r` to reply and `/` to search. `?` lists
   them. One switch turns single-key shortcuts off. `u` undoes the last step

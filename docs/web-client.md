@@ -26,13 +26,11 @@ and administration.
 
 HTTP probes ran against Fedis 0.6.2 (`d749bf9`) with a fresh PostgreSQL 19
 database, two synthetic local accounts and the configured Host. The rows
-on remote avatars, credentials and single posts come from the source.
+on credentials and single posts come from the source. [M11](tasks/m11.md) has
+closed the gaps in addresses, images and sign-in, so their rows are gone.
 
 | Area | Observation | Task |
 | --- | --- | --- |
-| Addresses | `/`, `/@alex` and `/tags/tag` returned 404. `/users/alex` returned 401 to a browser. The `url` of a post names its ActivityPub document. | [M11-02](tasks/m11.md#m11-02), [M11-13](tasks/m11.md#m11-13) |
-| Images | Of 12 parallel reads of one public image, 5 returned 503. Of 24 reads, 19 did. Every response forbids caching. Remote avatars are [fetched and decoded](../src/profiles.rs) on each request. | [M11-08](tasks/m11.md#m11-08) |
-| Sign-in | A page can only obtain a bearer by registering an app and asking for consent. The eleventh anonymous session within a minute returned 429. | [M11-03](tasks/m11.md#m11-03) |
 | Local conversations | A reply with `@alex` and a direct post to Alex created no notification and left `mentions` empty. | [M12-01](tasks/m12.md#m12-01) |
 | Private mentions | A direct post without the Fedis field `recipient_ids` returned 422. Other clients cannot know that field. A direct post to a remote account returned 422 as well. | [M12-02](tasks/m12.md#m12-02) |
 | Links | A web address in a local post is plain text in `content`. | [M12-03](tasks/m12.md#m12-03) |
@@ -430,7 +428,8 @@ the connection before it accepts it. Lists follow in
 - **New posts and notifications** only cause a request. The server's links keep
   deciding the order of a list and the server counts what is unread. One request
   covers everything that arrives within a short time. It waits 0.25 to 1.25 seconds
-  at random, so the followers of a popular person do not all ask at once.
+  at random, so the followers of a popular person do not all ask at once. The first
+  connection causes one as well, because posts can arrive between the list and it.
 - **Every minute** each page reads what it has on screen again, with or without a
   connection. Fedis [announces](streaming.md#deletions-in-m11-14a) edits and
   deletions of posts that belong in home, and deletions also to the people a
@@ -509,27 +508,27 @@ three engines.
 
 ## Budgets
 
-Start with these limits and adjust them with measurements from
-[M11-15](tasks/m11.md#m11-15).
+[M11-15](tasks/m11.md#m11-15) measured reading on 2026-12-24. The limits stay,
+because writing still has to fit in. [M12-18](tasks/m12.md#m12-18) measures again.
 
-| Measure | Limit |
-| --- | --- |
-| Script and styles before the first post of a signed-in member | 80 KiB with Brotli |
-| Each further area, loaded on demand | 60 KiB with Brotli |
-| Cold start to the first post in Chromium with fourfold CPU slowdown, 1.6 Mbit/s and 150 ms round trips | 2.5 s |
-| API round trips in sequence before the first post | 2 |
-| [Response](https://web.dev/articles/inp) to a tap or key | 200 ms |
-| Layout shift from images with known dimensions | None |
-| Script memory after reading 5,000 posts instead of 400 | 2 MiB more |
+| Measure | Limit | Reading |
+| --- | --- | --- |
+| Script and styles before the first post of a signed-in member | 80 KiB with Brotli | 49.8 KiB |
+| Each further area, loaded on demand | 60 KiB with Brotli | 4.7 KiB at most |
+| Cold start to the first post in Chromium with fourfold CPU slowdown, 1.6 Mbit/s and 150 ms round trips | 2.5 s | 1.3 to 1.6 s |
+| API round trips in sequence before the first post | 2 | 2 |
+| [Response](https://web.dev/articles/inp) to a tap or key, in Chromium with fourfold CPU slowdown | 200 ms | 112 ms at most |
+| Layout shift from images with known dimensions | None | None |
+| Script memory after reading 5,000 posts instead of 400 | 2 MiB more | 1.1 MiB more |
 
 [`web/budget.ts`](../web/budget.ts) checks the first two rows in every build.
 The start is `index.html` and home with their static imports. Any other area is
 a dynamic import with whatever it adds to the start. A build above a limit
-writes no files. In Chromium the [drill](#checks) measures all others but the
-response to a tap. On 2026-12-24 home took 49.5 KiB and showed its first post
-after 1.4 s and two round trips. The live connection opens beside them. Nothing
-shifted while reading 400 posts, which held 15.9 MiB of script memory. After 5,000
-posts it was 11.9 MiB and back at the top 16.7 MiB.
+writes no files. In Chromium the [drill](#checks) measures all others. The live
+connection opens beside the two round trips. A list of 400 posts holds 15.9 MiB of
+script memory. The response is the longest of a whole story, from the first page to
+the last, and of a list with 400 posts. Firefox needed up to 120 ms and WebKit up to
+56 ms without a slowdown.
 
 ## Checks
 
@@ -551,8 +550,12 @@ instance, loopback HTTPS and synthetic people. It fails on a policy
 violation, an uncaught error, a request to another origin or a finding of
 [axe](https://github.com/dequelabs/axe-core), which comes with the packages.
 
-The drill visits Chromium, Firefox and WebKit in turn, each with an empty
-database. Name one engine after the image to run only that. Virtual
+The drill visits Chromium, Firefox and WebKit in turn. In each it rehearses
+every part of the client and then tells one story twice, by keyboard alone and
+in German at the width of a phone. A visitor follows a shared link, signs in, reads for the
+team and loses access while reading. Each part begins with an empty database.
+Name one engine after the image to run only that. `--story` skips the rehearsal
+and takes about a minute and a half per engine instead of six to eight. Virtual
 passkeys exist only in Chromium. The others sign in with a password and an
 authenticator app. All engines run in Playwright's container image, which
 the first run downloads (2.5 GB). The container has no network. A gateway
