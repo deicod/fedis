@@ -68,6 +68,12 @@ export class Feed {
     this.#head = position?.head;
     this.#from = position?.from;
     this.#sought = position?.seen.map(([id]) => id) ?? [];
+    api.store.hold(
+      () => ({
+        posts: [...this.pages, ...this.#waiting].flatMap(({ ids }) => ids),
+      }),
+      signal,
+    );
   }
 
   /** Whether the list begins with the newest post on offer */

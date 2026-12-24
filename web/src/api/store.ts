@@ -1,6 +1,9 @@
 import { SvelteMap } from "svelte/reactivity";
 import type { Account, Post, Relationship, Status } from "./entities.ts";
 
+/** Wait this many milliseconds, so the next page can take over from the last. */
+const REST = 1000;
+
 let ticks = 0;
 /** Orders requests and events. Take one before sending or on arrival. */
 export const tick = () => ++ticks;
@@ -17,6 +20,8 @@ interface Dated<T> {
 interface Kept<T> extends Dated<T> {
   whole?: Dated<T> | undefined;
   copy?: Dated<T> | undefined;
+  /** The last tick on arrival. Requests up to it can still bring older news. */
+  arrived: number;
 }
 
 /** The ID of a person or of a post with its author */
@@ -25,16 +30,27 @@ interface Known {
   post?: string;
 }
 
+/** What a page shows. Whatever that refers to stays as well. */
+export interface Needs {
+  posts?: string[];
+  people?: string[];
+}
+
 /**
  * Holds each entity of one acting profile once by ID. Lists hold IDs and read
  * the entity here. `asOf` keeps a slow answer from undoing a later change.
+ * What no page needs any more leaves.
  */
 export class Store {
   #posts = new SvelteMap<string, Kept<Post>>();
   #accounts = new SvelteMap<string, Kept<Account>>();
-  #relationships = new SvelteMap<string, Dated<Relationship>>();
+  #relationships = new SvelteMap<string, Kept<Relationship>>();
   #removed = new Map<string, number>();
   #addresses = new Map<string, Known>();
+  readonly #pages = new Set<() => Needs>();
+  /** Requests without an answer, oldest first */
+  readonly #open = new Set<number>();
+  #sweeping: ReturnType<typeof setTimeout> | undefined;
 
   post(id: string): Post | undefined {
     return this.#posts.get(id)?.value;
@@ -51,6 +67,32 @@ export class Store {
   /** Whom or what an address elsewhere names, if this store has seen it */
   find(address: string): Known | undefined {
     return this.#addresses.get(address);
+  }
+
+  /**
+   * Keep what a page needs until it is left. A page has to need the IDs of an
+   * answer at once. Otherwise they can be gone after its next request.
+   */
+  hold(needs: () => Needs, signal?: AbortSignal): void {
+    if (signal?.aborted) return;
+    this.#pages.add(needs);
+    const release = () => {
+      this.#pages.delete(needs);
+      this.#tidy();
+    };
+    signal?.addEventListener("abort", release, { once: true });
+  }
+
+  /** Number a request before it is sent. `end` must follow in any case. */
+  begin(): number {
+    const asOf = tick();
+    this.#open.add(asOf);
+    return asOf;
+  }
+
+  end(asOf: number): void {
+    this.#open.delete(asOf);
+    this.#tidy();
   }
 
   /** Keep a post with its people. False if it was removed in the meantime. */
@@ -130,7 +172,11 @@ export class Store {
   keepRelationship(relationship: Relationship, asOf: number): void {
     const kept = this.#relationships.get(relationship.id);
     if (kept && asOf < kept.asOf) return;
-    this.#relationships.set(relationship.id, { asOf, value: relationship });
+    this.#relationships.set(relationship.id, {
+      asOf,
+      arrived: ticks,
+      value: relationship,
+    });
   }
 
   clear(): void {
@@ -139,6 +185,73 @@ export class Store {
     this.#relationships.clear();
     this.#removed.clear();
     this.#addresses.clear();
+  }
+
+  #tidy(): void {
+    this.#sweeping ??= setTimeout(() => {
+      this.#sweeping = undefined;
+      this.#sweep();
+    }, REST);
+  }
+
+  /**
+   * Drop whatever no page needs. Something newer than the oldest open request
+   * has to wait, because that answer could bring back what it replaced.
+   */
+  #sweep(): void {
+    const [oldest = Infinity] = this.#open;
+    const drop = (
+      kept: Map<string, { arrived: number }>,
+      needed: Set<string>,
+    ) => {
+      for (const [id, { arrived }] of kept) {
+        if (arrived < oldest && !needed.has(id)) kept.delete(id);
+      }
+    };
+
+    const shown = new Set<string>();
+    const quoted = new Set<string>();
+    const people = new Set<string>();
+    const show = (id: string) => {
+      const post = this.post(id);
+      if (!post || shown.has(id)) return;
+      shown.add(id);
+      if (post.reblog) show(post.reblog);
+      if (post.quote?.quoted_status) quoted.add(post.quote.quoted_status);
+    };
+    for (const needs of this.#pages) {
+      const page = needs();
+      page.posts?.forEach(show);
+      page.people?.forEach((id) => people.add(id));
+    }
+    drop(this.#posts, new Set([...shown, ...quoted]));
+    // A quote inside a quoted post is not on screen. Without its target the
+    // post becomes what Fedis sends there, one that does not mention a quote.
+    for (const id of quoted) {
+      const kept = this.#posts.get(id);
+      const target = kept?.value.quote?.quoted_status;
+      if (!kept || !target || shown.has(id) || this.#posts.has(target)) {
+        continue;
+      }
+      const { value, whole } = kept;
+      this.#posts.set(id, {
+        ...kept,
+        value: withoutQuote(value),
+        whole: whole && { ...whole, value: withoutQuote(whole.value) },
+      });
+    }
+
+    for (const { value } of this.#posts.values()) people.add(value.account);
+    drop(this.#accounts, people);
+    drop(this.#relationships, people);
+    for (const [address, { account, post }] of this.#addresses) {
+      if (post ? !this.#posts.has(post) : !this.#accounts.has(account)) {
+        this.#addresses.delete(address);
+      }
+    }
+    for (const [id, asOf] of this.#removed) {
+      if (asOf < oldest) this.#removed.delete(id);
+    }
   }
 
   /**
@@ -183,7 +296,14 @@ function combine<T>(
         ? both.whole.value
         : fill(both.whole.value, both.copy.value)
       : (both.whole ?? both.copy ?? next).value;
-  return { ...both, value, asOf: Math.max(kept?.asOf ?? 0, next.asOf) };
+  const asOf = Math.max(kept?.asOf ?? 0, next.asOf);
+  return { ...both, value, asOf, arrived: ticks };
+}
+
+function withoutQuote(post: Post): Post {
+  const rest = { ...post };
+  delete rest.quote;
+  return rest;
 }
 
 const edited = ({ edited_at }: { edited_at: string | null }) =>
