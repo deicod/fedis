@@ -4,12 +4,14 @@ import type { Plugin, Rolldown } from "vite";
 const KIB = 1024;
 /** Brotli limits from docs/web-client.md#budgets. */
 const START = 80 * KIB;
+/** The area that members see first */
+const FIRST = "Home";
 const AREA = 60 * KIB;
 
 /**
  * Fail the build before it writes any file if scripts and styles outgrow
- * their budget. The start covers index.html with everything it imports
- * statically. An area is a dynamic import with whatever it adds to the start.
+ * their budget. The start covers index.html and home with everything they
+ * import statically. Any other area is a dynamic import with whatever it adds.
  */
 export function budget(): Plugin {
   return {
@@ -23,13 +25,14 @@ export function budget(): Plugin {
         );
         const start = new Set(
           chunks
-            .filter((chunk) => chunk.isEntry)
+            .filter((chunk) => chunk.isEntry || chunk.name === FIRST)
             .flatMap((chunk) => [...load(bundle, chunk.fileName)]),
         );
         const sizes = [
           { name: "Start", size: weigh(bundle, start), max: START },
         ];
-        for (const chunk of chunks.filter((chunk) => chunk.isDynamicEntry)) {
+        for (const chunk of chunks) {
+          if (!chunk.isDynamicEntry || chunk.name === FIRST) continue;
           const added = new Set(
             [...load(bundle, chunk.fileName)].filter(
               (name) => !start.has(name),

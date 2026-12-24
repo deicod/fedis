@@ -17,6 +17,7 @@ interface Route {
 const unknown: Area = () => import("./Unknown.svelte");
 const unfinished: Area = () => import("./Unfinished.svelte");
 const frontDoor: Area = () => import("../read/FrontDoor.svelte");
+const home: Area = () => import("../read/Home.svelte");
 const conversation: Area = () => import("../read/Conversation.svelte");
 const choice: Area = () => import("../account/Choice.svelte");
 
@@ -25,7 +26,7 @@ export const routes: Record<string, Route> = {
   "/": { area: frontDoor },
   "/@{name}": { area: unfinished, detail: true },
   "/@{name}/{id}": { area: conversation, detail: true },
-  "/home": { area: unfinished, members: true },
+  "/home": { area: home, members: true },
   "/notifications": { area: unfinished, members: true },
   "/search": { area: unfinished, members: true },
   "/tags/{tag}": { area: unfinished },
@@ -57,6 +58,16 @@ const patterns = Object.entries(routes).map(([address, route]) => ({
   ),
 }));
 
+/** A list that returns to the same post by itself */
+export interface Keeper {
+  /** Put the position into the current history entry. */
+  save(): void;
+  /** Return to the position after a detail has covered the list. */
+  restore(): void;
+  /** Begin again with the newest posts. */
+  restart(): void;
+}
+
 /** An opened address with everything that ends when it is left */
 export class Place {
   /** Path and query */
@@ -69,6 +80,7 @@ export class Place {
   failed = $state(false);
   /** Set by the page itself */
   title = $state("");
+  keeper: Keeper | undefined;
   readonly #leave = new AbortController();
 
   constructor(

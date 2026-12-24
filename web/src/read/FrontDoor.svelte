@@ -2,7 +2,8 @@
   import { onMount } from "svelte";
   import SignIn from "../account/SignIn.svelte";
   import type { Instance } from "../api/entities.ts";
-  import { instance } from "../api/reading.ts";
+  import { instance, localPosts } from "../api/reading.ts";
+  import Empty from "../parts/Empty.svelte";
   import license from "../parts/typeface/OFL.txt?url";
   import { getApi, getPlace } from "../shell/places.svelte.ts";
   import { preferences } from "../shell/preferences.svelte.ts";
@@ -11,6 +12,7 @@
   import { frontDoor } from "../words/front-door.ts";
   import { shell } from "../words/shell.ts";
   import { signingIn } from "../words/signing-in.ts";
+  import Posts from "./Posts.svelte";
 
   const api = getApi();
   const { address, signal } = getPlace();
@@ -54,12 +56,18 @@
 
     <p class="hint">{shell().unfinishedText}</p>
     <p class="hint"><a href={license}>{words.license}</a></p>
+
+    <h2>{words.recent}</h2>
+    <Posts first={localPosts}>
+      {#snippet empty()}<Empty text={words.quiet} />{/snippet}
+    </Posts>
   {/if}
 </div>
 
 <style>
   div {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: var(--space-4);
   }
 

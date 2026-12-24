@@ -1,0 +1,316 @@
+<script lang="ts">
+  import { type Snippet, tick, untrack } from "svelte";
+  import Button from "../parts/Button.svelte";
+  import Empty from "../parts/Empty.svelte";
+  import Loading from "../parts/Loading.svelte";
+  import { Failure } from "../api/failure.ts";
+  import { type Position, recall, remember } from "../shell/memory.ts";
+  import { notices } from "../shell/notices.svelte.ts";
+  import { getApi, getPlace } from "../shell/places.svelte.ts";
+  import { preferences } from "../shell/preferences.svelte.ts";
+  import { explain } from "../words/failures.ts";
+  import { posts } from "../words/posts.ts";
+  import { shell } from "../words/shell.ts";
+  import { type End, Feed, type First } from "./feed.svelte.ts";
+  import Post from "./Post.svelte";
+
+  interface Props {
+    first: First;
+    /** Look for newer posts while somebody is reading. */
+    live?: boolean;
+    /** Above the posts */
+    children?: Snippet;
+    /** What to say without any post */
+    empty: Snippet;
+  }
+  let { first, live = false, children, empty }: Props = $props();
+  const api = getApi();
+  const place = getPlace();
+  const reader = api.session?.acting?.account.id;
+
+  const { position } = recall();
+  const mine = position?.reader === reader ? position : undefined;
+  if (position && !mine) remember({ position: undefined });
+  const feed = new Feed(
+    api,
+    untrack(() => first),
+    place.signal,
+    mine,
+  );
+
+  let frame: HTMLElement;
+  let list: HTMLElement;
+  /**
+   * The posts on screen with their distance from the upper edge. The first one
+   * that still exists stays there, whatever changes around it.
+   */
+  let seen: Position["seen"] = mine?.seen ?? [];
+  let returning = mine !== undefined;
+  /** The page as it was when `seen` was true */
+  let y = 0;
+  let width = 0;
+  let height = 0;
+
+  const row = (id: string) =>
+    list.querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"]`);
+
+  /** Note what is on screen after somebody has scrolled. */
+  function look() {
+    if (scrollY === y || !list.firstElementChild || !frame.checkVisibility())
+      return;
+    // The page moved because something changed and nobody has seen it yet.
+    if (frame.offsetWidth !== width || frame.offsetHeight !== height) {
+      return hold();
+    }
+    y = scrollY;
+    // The beginning of the list is no place to return to.
+    seen = y > 0 || !feed.complete ? onScreen() : [];
+  }
+
+  function onScreen(): Position["seen"] {
+    const rows = list.children;
+    let at = 0;
+    for (let end = rows.length; at < end;) {
+      const middle = (at + end) >> 1;
+      if (rows[middle]!.getBoundingClientRect().bottom > 0) end = middle;
+      else at = middle + 1;
+    }
+    const found: Position["seen"] = [];
+    for (const node of [...rows].slice(at)) {
+      const { top } = node.getBoundingClientRect();
+      if (found.length && top >= innerHeight) break;
+      found.push([(node as HTMLElement).dataset["id"]!, top]);
+    }
+    return found;
+  }
+
+  /** Put the page back after a change, before anybody can see it. */
+  function hold() {
+    if (!frame.checkVisibility()) {
+      height = 0;
+      return;
+    }
+    // A post that covered the list has left its own position behind.
+    if (!height && !seen.length) scrollTo(0, 0);
+    const kept = seen.find(([id]) => row(id));
+    if (kept) {
+      const shift = row(kept[0])!.getBoundingClientRect().top - kept[1];
+      if (Math.abs(shift) >= 0.5) scrollBy(0, shift);
+    }
+    y = scrollY;
+    width = frame.offsetWidth;
+    height = frame.offsetHeight;
+  }
+
+  /**
+   * Stay two screens ahead in both directions. The second page also knows how
+   * to find the first one again after newer posts have arrived.
+   */
+  function fill() {
+    if (!frame.checkVisibility()) return;
+    const { top, bottom } = list.getBoundingClientRect();
+    if (bottom < 3 * innerHeight || feed.pages.length < 2) void feed.older();
+    if (top > -2 * innerHeight) void feed.newer();
+  }
+
+  /** The first page after a return is there. */
+  function arrive(newest: string) {
+    returning = false;
+    if (!feed.complete && !seen.some(([id]) => row(id))) {
+      seen = [[newest, 64]];
+    }
+    hold();
+    // The keyboard continues here as well, unless somebody was faster.
+    const node = seen[0] && row(seen[0][0]);
+    const idle = [document.body, frame.querySelector("h1")];
+    if (node && idle.some((one) => one === document.activeElement)) {
+      node.tabIndex = -1;
+      node.focus({ preventScroll: true });
+    }
+    check();
+  }
+
+  $effect.pre(() => {
+    void feed.ids;
+    // Before the first page there is nothing to look at.
+    if (list) untrack(look);
+  });
+  $effect(() => {
+    void feed.pages;
+    // An end that was busy can have more to load.
+    void [feed.above.waits, feed.below.waits];
+    const [newest] = feed.ids;
+    untrack(() => {
+      if (returning && newest !== undefined) arrive(newest);
+      hold();
+      fill();
+    });
+  });
+  $effect(() => {
+    // Fonts, edits and another width change posts without a new page.
+    const sizes = new ResizeObserver(() => {
+      hold();
+      fill();
+    });
+    sizes.observe(frame);
+    return () => sizes.disconnect();
+  });
+
+  function save() {
+    // Until then the entry knows more than this page.
+    if (!feed.pages.length) return;
+    look();
+    const found = seen[0] && feed.find(seen[0][0]);
+    remember({ position: found && { reader, seen, ...found } });
+  }
+
+  async function restart(reload: boolean) {
+    try {
+      await feed.restart(reload);
+    } catch (error) {
+      return notices.fail(error);
+    }
+    await tick();
+    // The control is gone. Continue from the title.
+    frame.querySelector("h1")?.focus({ preventScroll: true });
+    // Forget the old place at once. Another change could come before the event.
+    seen = [];
+    scrollTo(0, 0);
+    y = scrollY;
+  }
+
+  function restore() {
+    height = 0;
+    hold();
+  }
+
+  place.keeper = { save, restore, restart: () => void restart(true) };
+
+  function check() {
+    // Nobody asked for this, so nobody has to know if it fails.
+    if (!document.hidden) feed.check().catch(() => {});
+  }
+  $effect(() => {
+    if (!live) return;
+    const timer = setInterval(check, 60_000);
+    return () => clearInterval(timer);
+  });
+</script>
+
+<svelte:window
+  onscroll={() => {
+    look();
+    fill();
+  }}
+  onscrollend={save}
+  onpagehide={save}
+/>
+<svelte:document onvisibilitychange={() => live && check()} />
+
+{#snippet wait(end: End)}
+  {#if end.error}
+    <Empty
+      text={explain(
+        end.error instanceof Failure ? end.error : new Failure("unreachable"),
+        preferences.language,
+      )}
+    >
+      <Button onclick={() => feed.retry(end)}>{shell().retry}</Button>
+    </Empty>
+  {:else}
+    <Loading />
+  {/if}
+{/snippet}
+
+<div class="frame" bind:this={frame}>
+  <div class="fresh" role="status">
+    {#if feed.fresh.length}
+      <button type="button" onclick={() => restart(false)}>
+        {posts().fresh(feed.fresh.length, feed.uncounted)}
+      </button>
+    {/if}
+  </div>
+  {@render children?.()}
+  {#if !feed.complete}
+    {#key feed.pages[0]}
+      <div class="room above">{@render wait(feed.above)}</div>
+    {/key}
+  {/if}
+  <ol bind:this={list}>
+    {#each feed.ids as id (id)}
+      <li data-id={id}><Post {id} /></li>
+    {/each}
+  </ol>
+  {#if !feed.below.reached}
+    <!-- A new page takes this space. It does not push it out of sight. -->
+    {#key feed.pages.at(-1)}
+      <div class="room">{@render wait(feed.below)}</div>
+    {/key}
+  {:else if feed.ids.length}
+    <p>{posts().end}</p>
+  {:else}
+    {@render empty()}
+  {/if}
+</div>
+
+<style>
+  .frame {
+    /* This page keeps its place itself, the same way in every browser. */
+    overflow-anchor: none;
+  }
+
+  /* Floats above the list, so it takes no space. */
+  .fresh {
+    position: sticky;
+    inset-block-start: var(--space-4);
+    z-index: 1;
+    display: flex;
+    justify-content: end;
+    block-size: 0;
+  }
+
+  .fresh button {
+    flex: none;
+    block-size: 2.75rem;
+    margin-block-start: calc(-1 * var(--space-2));
+    padding: 0 var(--space-4);
+    background: var(--pine);
+    border: 0;
+    border-radius: var(--round-control);
+    box-shadow: 0 0.25rem 1rem rgb(0 0 0 / 25%);
+    color: var(--page);
+    font-weight: 600;
+  }
+
+  /* With this much space the page never ends before a post has its place. */
+  .room {
+    min-block-size: 100lvh;
+  }
+
+  .above {
+    display: grid;
+    align-items: end;
+  }
+
+  ol {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  li {
+    padding-block: var(--space-4);
+    border-block-end: 1px solid var(--rule);
+  }
+
+  /* Whatever gets the focus stays clear of the control above. */
+  li :global(:is(a, button)) {
+    scroll-margin-block-start: 4rem;
+  }
+
+  p {
+    padding-block: var(--space-4);
+    color: var(--quiet);
+    font-size: var(--text-hint);
+  }
+</style>
