@@ -137,6 +137,26 @@ fn docker(args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+/// Compare the totals kept with every account with a full count.
+#[allow(dead_code)]
+pub async fn check_counts(admin: &mut sqlx::PgConnection) {
+    let wrong: Vec<String> = sqlx::query_scalar(
+        "SELECT a.kind||' '||a.username||' '||coalesce(to_jsonb(c)::text,'has no row')
+        FROM fedis.accounts a LEFT JOIN fedis.account_counts c ON c.account_id=a.id
+        WHERE CASE WHEN a.kind='local' THEN
+            (coalesce(c.followers,0),coalesce(c.following,0),coalesce(c.statuses,0)) <> (
+                (SELECT count(*) FROM fedis.local_follows WHERE followed=a.id AND active),
+                (SELECT count(*) FROM fedis.local_follows WHERE follower=a.id AND active),
+                (SELECT count(*) FROM fedis.posts WHERE author_id=a.id AND deleted_at IS NULL
+                    AND audience='public'))
+            ELSE c.account_id IS NOT NULL END",
+    )
+    .fetch_all(admin)
+    .await
+    .unwrap();
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
 impl Drop for Cluster {
     fn drop(&mut self) {
         let _ = Command::new("docker").args(["rm", "-f", &self.id]).output();

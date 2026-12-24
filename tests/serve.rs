@@ -2154,6 +2154,7 @@ async fn follow_requests() {
     feed(path, 1, 401);
     grant(&mut db, alice, 6, "read").await;
     feed(path, 6, 403);
+    support::check_counts(&mut db).await;
 }
 
 #[tokio::test]
@@ -2284,6 +2285,7 @@ async fn local_follows() {
     sqlx::query("INSERT INTO fedis.membership_permissions SELECT id,'manage_blocks',false FROM fedis.account_memberships WHERE account_id=$1").bind(alice).execute(&mut admin).await.unwrap();
     grant(&mut admin, alice, 7, "write:blocks").await;
     send(&block, 7, 403);
+    support::check_counts(&mut admin).await;
 }
 
 #[tokio::test]
@@ -3199,6 +3201,7 @@ async fn remote_follows() {
     assert_eq!(change("unfollow")["following"], false);
     assert_eq!(active().fetch_optional(&mut db).await.unwrap(), None);
     assert!(deliver(&mut db).await.is_null());
+    support::check_counts(&mut db).await;
 }
 
 #[tokio::test]
@@ -3302,6 +3305,7 @@ async fn incoming_follows() {
     assert!(receive(&mut db, &undo(&follow(6), 7), LOCAL).await);
     assert!(!receive(&mut db, &follow(6), LOCAL).await);
     assert_eq!(active().fetch_optional(&mut db).await.unwrap(), None);
+    support::check_counts(&mut db).await;
 }
 
 #[tokio::test]
@@ -5310,6 +5314,210 @@ async fn boost_statuses() {
         read(&format!("{wrapper}/history"), 2, 404);
     }
     assert_eq!(feed(public, 0, 200).1, serde_json::json!([]));
+    support::check_counts(&mut admin).await;
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn author_counts() -> Result<(), sqlx::Error> {
+    use sha2::{Digest, Sha256};
+    use sqlx::Connection;
+    use status_http::{mutate, send};
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
+    defer_home(&mut admin).await;
+    // Alerts about a follow lock it before the account and can cross an unfollow.
+    // M12-11a covers that.
+    sqlx::query(
+        "CREATE TRIGGER defer_follows BEFORE INSERT ON fedis.jobs FOR EACH ROW
+        WHEN (NEW.kind IN ('follow','follow_request')) EXECUTE FUNCTION public.defer_home()",
+    )
+    .execute(&mut admin)
+    .await?;
+    for (account, key) in [(alice, 1), (bob, 2), (carol, 3)] {
+        grant(&mut admin, account, key, "write").await;
+    }
+    sqlx::query("UPDATE fedis.user_tokens SET scopes=ARRAY['read','write']")
+        .execute(&mut admin)
+        .await?;
+    // Followers, follows and posts, as an account shows them.
+    let shown = |account: &serde_json::Value| {
+        ["followers_count", "following_count", "statuses_count"]
+            .map(|name| account[name].as_i64().unwrap())
+    };
+    let counts = |id: i64, key: u8| shown(&feed(&format!("/api/v1/accounts/{id}"), key, 200).1);
+    let publish = |key: u8, text: &str, more: &str| {
+        send(
+            "/api/v1/statuses",
+            key,
+            &format!("status={text}&visibility=public{more}"),
+            text,
+        )
+    };
+    let id = |status: &serde_json::Value| status["id"].as_str().unwrap().to_owned();
+    let act = |path: String, key: u8| send(&path, key, "", "");
+
+    // The answer to a publication or a boost already includes it.
+    assert_eq!(counts(bob, 0), [0, 0, 0]);
+    let first = publish(2, "first", "");
+    assert_eq!(shown(&first["account"]), [0, 0, 1]);
+    for hidden in ["unlisted", "private"] {
+        let post = send(
+            "/api/v1/statuses",
+            2,
+            &format!("status=x&visibility={hidden}"),
+            hidden,
+        );
+        assert_eq!(shown(&post["account"]), [0, 0, 1]);
+    }
+    let original = publish(1, "original", "");
+    let boost = act(format!("/api/v1/statuses/{}/reblog", id(&original)), 2);
+    assert_eq!(shown(&boost["account"]), [0, 0, 2]);
+    assert_eq!(shown(&boost["reblog"]["account"]), [0, 0, 1]);
+    mutate("PUT", &id(&first), 2, "status=edited", &[200]);
+    assert_eq!(counts(bob, 1), [0, 0, 2]);
+    act(format!("/api/v1/statuses/{}/unreblog", id(&original)), 2);
+    assert_eq!(counts(bob, 1), [0, 0, 1]);
+    act(format!("/api/v1/statuses/{}/reblog", id(&original)), 2);
+    mutate("DELETE", &id(&first), 2, "", &[200]);
+    assert_eq!(counts(bob, 0), [0, 0, 1]);
+
+    // Alice approves her followers.
+    let relate =
+        |peer: i64, action: &str, key| act(format!("/api/v1/accounts/{peer}/{action}"), key);
+    let decide =
+        |peer: i64, action: &str| act(format!("/api/v1/follow_requests/{peer}/{action}"), 1);
+    let both = || (counts(alice, 0), counts(bob, 0));
+    relate(alice, "follow", 2);
+    assert_eq!(both(), ([0, 0, 1], [0, 0, 1]));
+    decide(bob, "authorize");
+    assert_eq!(both(), ([1, 0, 1], [0, 1, 1]));
+    relate(bob, "follow", 1);
+    relate(bob, "follow", 1);
+    relate(bob, "follow", 3);
+    assert_eq!(both(), ([1, 1, 1], [2, 1, 1]));
+    relate(alice, "unfollow", 2);
+    assert_eq!(both(), ([0, 1, 1], [2, 0, 1]));
+    relate(alice, "follow", 2);
+    decide(bob, "reject?request_id=2");
+    assert_eq!(both(), ([0, 1, 1], [2, 0, 1]));
+    relate(alice, "follow", 2);
+    decide(bob, "authorize?request_id=3");
+    assert_eq!(both(), ([1, 1, 1], [2, 1, 1]));
+    relate(bob, "block", 1);
+    assert_eq!(both(), ([0, 0, 1], [1, 0, 1]));
+    support::check_counts(&mut admin).await;
+
+    // A suspended follower still counts and returns with the same totals.
+    let suspend = "UPDATE fedis.accounts SET suspended=$2 WHERE id=$1";
+    for hidden in [true, false] {
+        sqlx::query(suspend)
+            .bind(carol)
+            .bind(hidden)
+            .execute(&mut admin)
+            .await?;
+        assert_eq!(counts(bob, 0), [1, 0, 1]);
+        let path = format!("/api/v1/accounts/{carol}");
+        feed(&path, 0, if hidden { 404 } else { 200 });
+    }
+    assert_eq!(counts(carol, 0), [0, 1, 0]);
+
+    // Two people publish for one profile while others follow and leave it.
+    std::thread::scope(|s| {
+        for writer in 0..2 {
+            s.spawn(move || {
+                for n in 0..5 {
+                    publish(2, &format!("both{writer}{n}"), "");
+                }
+            });
+        }
+        s.spawn(|| {
+            for _ in 0..5 {
+                relate(bob, "unfollow", 3);
+                relate(bob, "follow", 3);
+            }
+        });
+        s.spawn(|| {
+            for _ in 0..5 {
+                relate(carol, "follow", 2);
+                relate(carol, "unfollow", 2);
+            }
+        });
+    });
+    assert_eq!(counts(bob, 0), [1, 0, 11]);
+    support::check_counts(&mut admin).await;
+
+    // Bob answers a post while he deletes it. The answer waits for the post
+    // and must not hold his totals meanwhile.
+    let parent = id(&publish(2, "parent", ""));
+    let mut other = connect(&cluster.primary()).await.unwrap();
+    let mut deletion = other.begin().await?;
+    sqlx::query("SELECT FROM fedis.posts WHERE id=$1::text::bigint FOR UPDATE")
+        .bind(&parent)
+        .execute(&mut *deletion)
+        .await?;
+    let body = format!("status=answer&visibility=public&in_reply_to_id={parent}");
+    let answer = tokio::task::spawn_blocking(move || {
+        post_with_headers(
+            "/api/v1/statuses",
+            "application/x-www-form-urlencoded",
+            &body,
+            &format!("Authorization: Bearer {:064x}\r\n", 2),
+        )
+    });
+    let deadline = Instant::now() + LIMIT;
+    while !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT FROM pg_stat_activity
+            WHERE usename='fedis_runtime' AND wait_event_type='Lock')",
+    )
+    .fetch_one(&mut admin)
+    .await?
+    {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    sqlx::query("SELECT fedis.delete_text_status($1::text::bigint,$2)")
+        .bind(&parent)
+        .bind(Sha256::digest(format!("{:064x}", 2)).as_slice())
+        .execute(&mut *deletion)
+        .await?;
+    deletion.commit().await?;
+    let answer = answer.await.unwrap();
+    assert!(!answer.starts_with("HTTP/1.1 5"), "{answer}");
+    support::check_counts(&mut admin).await;
+
+    // One card for each author, however many posts, boosts and quotes show it.
+    let quoting = publish(1, "quoting", "");
+    sqlx::query(
+        "INSERT INTO fedis.post_quotes(post_id,target_uri,target_id,authorization_uri,state)
+        SELECT $1::text::bigint,object_uri,id,object_uri||'/quotes/1','accepted'
+        FROM fedis.posts WHERE id=$2::text::bigint",
+    )
+    .bind(id(&quoting))
+    .bind(id(&original))
+    .execute(&mut admin)
+    .await?;
+    let mut tx = admin.begin().await?;
+    sqlx::query("SET LOCAL track_functions='all'")
+        .execute(&mut *tx)
+        .await?;
+    let page: Vec<String> = sqlx::query_scalar(
+        "SELECT payload FROM fedis.status_batch(ARRAY(SELECT id FROM fedis.posts),NULL)",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let accounts: usize = page
+        .iter()
+        .map(|p| p.matches("\"statuses_count\"").count())
+        .sum();
+    assert!(accounts > 14, "{accounts}");
+    let built: i64 = sqlx::query_scalar(
+        "SELECT calls FROM pg_stat_xact_user_functions WHERE funcname='status_profile'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(built, 2);
+    Ok(())
 }
 
 #[tokio::test]
@@ -8990,6 +9198,7 @@ async fn suspend_profile() -> Result<(), sqlx::Error> {
         .fetch_one(&mut db)
         .await?
     );
+    support::check_counts(&mut db).await;
     Ok(())
 }
 

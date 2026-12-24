@@ -97,6 +97,10 @@ pub(crate) async fn publish(
         .iter()
         .any(|scope| matches!(scope.as_str(), "read" | "read:statuses"))
     {
+        // The totals of an author change on commit. This answer includes the post.
+        sqlx::query("SET CONSTRAINTS fedis.count_status IMMEDIATE")
+            .execute(&mut *tx)
+            .await?;
         let row = sqlx::query("SELECT * FROM fedis.status_lookup($1,$2)")
             .bind(id)
             .bind(digest)
