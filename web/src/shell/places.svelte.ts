@@ -18,13 +18,16 @@ const unknown: Area = () => import("./Unknown.svelte");
 const unfinished: Area = () => import("./Unfinished.svelte");
 const frontDoor: Area = () => import("../read/FrontDoor.svelte");
 const home: Area = () => import("../read/Home.svelte");
+const profile: Area = () => import("../read/Profile.svelte");
 const conversation: Area = () => import("../read/Conversation.svelte");
 const choice: Area = () => import("../account/Choice.svelte");
 
 /** Every address in PAGES of src/web.rs, in the same notation */
 export const routes: Record<string, Route> = {
   "/": { area: frontDoor },
-  "/@{name}": { area: unfinished, detail: true },
+  "/@{name}": { area: profile, detail: true },
+  "/@{name}/with_replies": { area: profile, detail: true },
+  "/@{name}/media": { area: profile, detail: true },
   "/@{name}/{id}": { area: conversation, detail: true },
   "/home": { area: home, members: true },
   "/notifications": { area: unfinished, members: true },
@@ -74,6 +77,7 @@ export class Place {
   readonly address: string;
   readonly params: Readonly<Record<string, string>>;
   readonly detail: boolean;
+  readonly #route: Route;
   /** Settled once the area has arrived or failed */
   readonly loaded: Promise<void>;
   area = $state.raw<Component>();
@@ -83,17 +87,22 @@ export class Place {
   keeper: Keeper | undefined;
   /** Takes the focus instead of the title */
   start: HTMLElement | undefined;
+  /** Links to the other parts of this page. They stay in place between parts. */
+  parts: HTMLElement | undefined;
+  /** How far they were from the upper edge when somebody chose this part */
+  turned: number | undefined;
   readonly #leave = new AbortController();
 
   constructor(
     address: string,
-    { area, detail = false }: Route = { area: unknown },
+    route: Route = { area: unknown },
     params: Record<string, string> = {},
   ) {
     this.address = address;
     this.params = params;
-    this.detail = detail;
-    this.loaded = area().then(
+    this.detail = route.detail ?? false;
+    this.#route = route;
+    this.loaded = route.area().then(
       (module) => {
         this.area = module.default;
       },
@@ -106,6 +115,15 @@ export class Place {
   /** Pass it to every request of the page. */
   get signal(): AbortSignal {
     return this.#leave.signal;
+  }
+
+  /** Whether both show parts of one page, such as the media of a profile */
+  shares(other: Place): boolean {
+    return (
+      this.#route !== other.#route &&
+      this.#route.area === other.#route.area &&
+      this.params["name"] === other.params["name"]
+    );
   }
 
   leave(): void {

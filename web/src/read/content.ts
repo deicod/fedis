@@ -115,7 +115,7 @@ const list = (node: Node) =>
 const room = (to: Node) =>
   (list(to) ? to.appendChild(document.createElement("li")) : to) as ParentNode;
 
-function anchor({ href, text, host }: Link): HTMLAnchorElement {
+export function anchor({ href, text, host }: Link): HTMLAnchorElement {
   const link = document.createElement("a");
   link.href = href;
   // Controls for the direction in the text must not move the host.

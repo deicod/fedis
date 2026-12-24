@@ -13,6 +13,8 @@ const PAUSE = 100;
 export class Router {
   list = $state.raw<Place>();
   detail = $state.raw<Place>();
+  /** The second pane was empty before. */
+  slides = false;
   readonly #wide = matchMedia("(width >= 72rem)");
   readonly #moved: () => void;
   readonly #reader: Reader;
@@ -72,12 +74,11 @@ export class Router {
     this.#moved();
     this.#save();
     const { position } = recall();
-    const past =
-      type === "traverse"
-        ? recall(
-            navigation!.entries().find(({ key }) => key === destination.key),
-          )
-        : undefined;
+    // An entry that Firefox has lost opens like a new page.
+    const entry =
+      type === "traverse" &&
+      navigation!.entries().find(({ key }) => key === destination.key);
+    const past = entry ? recall(entry) : undefined;
 
     const list = !next.detail
       ? next.address
@@ -97,12 +98,20 @@ export class Router {
     // Firefox moves the window on return to this entry, unless it knows better.
     if (still && wide && keeper) history.scrollRestoration = "manual";
     // Somebody who asks for the list on screen wants to see its beginning.
-    const again = !still && !past ? keeper : undefined;
+    const same = next.detail && next.address === this.detail?.address;
+    const again = past
+      ? undefined
+      : same
+        ? this.detail?.keeper
+        : still
+          ? undefined
+          : keeper;
+    const part = !past && next.detail && this.detail?.shares(next);
     // Posts find their place by themselves, as soon as they are visible. The
     // window belongs to the list, unless a detail covers it or stands alone.
     const finds =
       next.detail && !(wide && list)
-        ? past?.seen
+        ? part || past?.seen || past?.detail
         : still
           ? wide || keeper
           : (again ?? past?.position);
@@ -114,6 +123,9 @@ export class Router {
         if (!past) {
           const kept = { list, position: beside ? position : undefined };
           remember(next.detail ? kept : {});
+        }
+        if (part) {
+          next.turned = this.detail?.parts?.getBoundingClientRect().top;
         }
         // Two entries can lead to one list. Each has its own position.
         this.#show(next, list, past && !still);
@@ -148,7 +160,10 @@ export class Router {
     if (next.detail) {
       if (list !== this.list?.address)
         this.list = list ? open(list, this.#reader) : undefined;
-      if (next.address !== this.detail?.address) this.detail = next;
+      if (next.address !== this.detail?.address) {
+        this.slides = !this.detail;
+        this.detail = next;
+      }
     } else {
       if (anew || next.address !== this.list?.address) this.list = next;
       this.detail = undefined;

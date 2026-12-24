@@ -197,3 +197,30 @@ test("each route has its address", async () => {
     "/media/4/1/full",
   ]);
 });
+
+test("a lookup leaves the rest of a known profile alone", async () => {
+  const local = person("2", { acct: "Kim", note: "Bio", followers_count: 3 });
+  const row = person("2", { acct: "Kim", display_name: "Kim K." });
+  const answers: Record<string, unknown> = {
+    "/api/v1/accounts/2": { ...local, limited: true },
+    "/api/v1/accounts/lookup?acct=kim": row,
+  };
+  serve(({ path }) => json(answers[path]));
+  const api = new Connection();
+  const { store } = api;
+  store.hold(() => ({ people: ["2"] }));
+  expect(store.person("kim")).toBeUndefined();
+  await reading.lookup(api, "kim");
+  expect(store.person("kim")).toBe("2");
+  await reading.profile(api, "2");
+  await reading.lookup(api, "kim");
+  expect(store.account("2")).toMatchObject({
+    display_name: "Kim K.",
+    note: "Bio",
+    followers_count: 3,
+    limited: true,
+  });
+  answers["/api/v1/accounts/2"] = local;
+  await reading.profile(api, "2");
+  expect(store.account("2")!.limited).toBeUndefined();
+});

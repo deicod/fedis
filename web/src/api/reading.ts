@@ -115,7 +115,7 @@ export const history = (api: Connection, id: string, options: Options = {}) =>
 export const profile = (api: Connection, id: string, options: Options = {}) =>
   api.read<Account, string>(profilePath(id), options, keepProfile);
 
-/** Find a profile by the handle in its address. */
+/** Find a profile by the handle in its address. The answer has no bio. */
 export const lookup = (
   api: Connection,
   handle: string,
@@ -124,7 +124,10 @@ export const lookup = (
   api.read<Account, string>(
     `/api/v1/accounts/lookup?${new URLSearchParams({ acct: handle })}`,
     options,
-    keepProfile,
+    ({ body, store, asOf }) => {
+      store.keepAccount(body, asOf, false);
+      return body.id;
+    },
   );
 
 /** Load the relationships to at most 80 people into the store. */

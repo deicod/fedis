@@ -24,8 +24,8 @@
   span {
     display: grid;
     place-items: center;
-    inline-size: 2.75rem;
-    block-size: 2.75rem;
+    inline-size: var(--avatar, 2.75rem);
+    block-size: var(--avatar, 2.75rem);
     overflow: hidden;
     background: var(--rule);
     border-radius: var(--round-control);

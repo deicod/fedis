@@ -3,9 +3,9 @@
   import Button from "../parts/Button.svelte";
   import Empty from "../parts/Empty.svelte";
   import Loading from "../parts/Loading.svelte";
-  import { Failure } from "../api/failure.ts";
+  import { Failure, isFailure } from "../api/failure.ts";
   import { type Position, recall, remember } from "../shell/memory.ts";
-  import { focusMoved, onScreen } from "../shell/moving.ts";
+  import { focusMoved, onScreen, scroller } from "../shell/moving.ts";
   import { notices } from "../shell/notices.svelte.ts";
   import { getApi, getPlace } from "../shell/places.svelte.ts";
   import { preferences } from "../shell/preferences.svelte.ts";
@@ -23,15 +23,28 @@
     children?: Snippet;
     /** What to say without any post */
     empty: Snippet;
+    /** Below the oldest post */
+    end?: Snippet;
+    /** What to say if the server hides the whole list */
+    missing?: Snippet;
   }
-  let { first, live = false, children, empty }: Props = $props();
+  let {
+    first,
+    live = false,
+    children,
+    empty,
+    end: last,
+    missing,
+  }: Props = $props();
   const api = getApi();
   const place = getPlace();
   const reader = api.session?.acting?.account.id;
 
-  const { position } = recall();
+  /** A profile can stand next to a list. One entry remembers both. */
+  const key = place.detail ? "detail" : "position";
+  const { [key]: position } = recall();
   const mine = position?.reader === reader ? position : undefined;
-  if (position && !mine) remember({ position: undefined });
+  if (position && !mine) remember({ [key]: undefined });
   const feed = new Feed(
     api,
     untrack(() => first),
@@ -58,13 +71,21 @@
 
   /** Note what is on screen after somebody has scrolled. */
   function look() {
-    if (scrollY === y || !list.firstElementChild || !frame.checkVisibility())
+    const { scrollTop } = scroller(frame);
+    // Somebody can scroll before the first posts are there.
+    const known = seen.length > 0 || y === 0;
+    if (
+      (known && scrollTop === y) ||
+      !list.firstElementChild ||
+      !frame.checkVisibility()
+    ) {
       return;
+    }
     // The page moved because something changed and nobody has seen it yet.
     if (frame.offsetWidth !== width || frame.offsetHeight !== height) {
       return hold();
     }
-    y = scrollY;
+    y = scrollTop;
     // The beginning of the list alone is no place to return to.
     seen = y > 0 || !feed.complete ? onScreen(rows()) : [];
   }
@@ -75,14 +96,15 @@
       height = 0;
       return;
     }
+    const box = scroller(frame);
     // A post that covered the list has left its own position behind.
-    if (!height && !seen.length) scrollTo(0, 0);
+    if (!height && !seen.length) box.scrollTop = 0;
     const kept = seen.find(([id]) => row(id));
     if (kept) {
       const shift = row(kept[0])!.getBoundingClientRect().top - kept[1];
-      if (Math.abs(shift) >= 0.5) scrollBy(0, shift);
+      if (Math.abs(shift) >= 0.5) box.scrollTop += shift;
     }
-    y = scrollY;
+    y = box.scrollTop;
     width = frame.offsetWidth;
     height = frame.offsetHeight;
   }
@@ -151,7 +173,11 @@
       seen = onScreen(rows());
     }
     const found = seen[0] && feed.find(seen[0][0]);
-    remember({ position: found && { reader, seen, ...found } });
+    remember({ [key]: found && { reader, seen, ...found } });
+    // The browser must not move a window that this page moves.
+    if (found && scroller(frame) === document.scrollingElement) {
+      history.scrollRestoration = "manual";
+    }
   }
 
   async function restart(reload: boolean) {
@@ -165,8 +191,7 @@
     frame.querySelector("h1")?.focus({ preventScroll: true });
     // Forget the old place at once. Another change could come before the event.
     seen = [];
-    scrollTo(0, 0);
-    y = scrollY;
+    y = scroller(frame).scrollTop = 0;
   }
 
   function restore() {
@@ -188,7 +213,7 @@
 </script>
 
 <svelte:window
-  onscroll={() => {
+  onscrollcapture={() => {
     look();
     fill();
   }}
@@ -196,7 +221,9 @@
 <svelte:document onvisibilitychange={() => live && check()} />
 
 {#snippet wait(end: End)}
-  {#if end.error}
+  {#if missing && isFailure(end.error, "missing")}
+    {@render missing()}
+  {:else if end.error}
     <Empty
       text={explain(
         end.error instanceof Failure ? end.error : new Failure("unreachable"),
@@ -235,7 +262,7 @@
       <div class="room">{@render wait(feed.below)}</div>
     {/key}
   {:else if feed.ids.length}
-    <p>{posts().end}</p>
+    {#if last}{@render last()}{:else}<p>{posts().end}</p>{/if}
   {:else}
     {@render empty()}
   {/if}

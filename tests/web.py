@@ -26,7 +26,7 @@ import zlib
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import admin
 import playwright
@@ -136,10 +136,16 @@ ALIVE = """src => new Promise(done => {
     image.src = src;
 })"""
 # The first post on screen and its distance from the upper edge
-PLACE = """() => {
-    const node = [...document.querySelectorAll("#list [data-id]")]
+PLACE = """pane => {
+    const node = [...document.querySelectorAll(`${pane ?? "#list"} [data-id]`)]
         .find(node => node.getBoundingClientRect().bottom > 0);
     return node && [node.dataset.id, node.getBoundingClientRect().top];
+}"""
+# Scroll the pane with the detail or the window that shows it.
+SCROLL = """top => {
+    const pane = document.querySelector("#detail");
+    const own = getComputedStyle(pane).overflowY === "auto";
+    (own ? pane : document.scrollingElement).scrollTop = top;
 }"""
 # The post with the focus, its neighbors and whether something covers its beginning
 # or its end. A post that is higher than the space for it needs no visible end.
@@ -917,13 +923,14 @@ def home(page, bearer):
     return {status["id"] for status in answer}
 
 
-def at(page, path, title):
-    """Expect one page with its address, its window title and its heading."""
+def at(page, path, title, name=None):
+    """Expect one page with its address, its window title and its heading. A
+    profile has a name for a heading."""
     expect(page).to_have_url(FEDIS + path)
     expect(page).to_have_title(title if title == "Fedis" else f"{title} · Fedis")
     column = page.locator("#detail" if path.startswith("/@") else "#list")
     heading = column.get_by_role("heading", level=1)
-    expect(heading).to_have_text(title)
+    expect(heading).to_have_text(name or title)
     expect(heading).to_be_visible()
     return heading
 
@@ -1285,11 +1292,11 @@ def wheel(page, distance):
         before = now
 
 
-def stays(page, place, why):
+def stays(page, place, why, pane="#list"):
     """Expect the same post at the same offset, also a moment later."""
     calm = 0
     for _ in range(100):
-        found = page.evaluate(PLACE)
+        found = page.evaluate(PLACE, pane)
         same = found and found[0] == place[0] and abs(found[1] - place[1]) <= 1
         calm = calm + 1 if same else 0
         if calm == 5:
@@ -1666,7 +1673,7 @@ def use_keys(world, browser, page):
         page.keyboard.press("Tab")
         expect(article.get_by_role("link").first).to_be_focused()
         page.keyboard.press("Enter")
-        at(page, "/@team", "@team")
+        at(page, "/@team", "@team", "team")
         page.go_back()
         expect(article.get_by_role("link").first).to_be_focused()
         page.keyboard.press("o")
@@ -1950,6 +1957,241 @@ def converse(world, browser, page):
     visitor.context.close()
 
 
+def seed_profiles(world):
+    """Add people from a server that does not answer. One is known well, one was
+    forgotten and nobody may see the others."""
+    vera = {
+        "display_name": "\u0644\u064a\u0644\u0649 " + "Vera" * 40,
+        "note": "<p>\u0645\u0631\u062d\u0628\u0627 https://peer.test/"
+        + "a" * 200
+        + "</p>",
+        "url": "https://peer.test/@vera",
+        "locked": True,
+        "avatar": "https://peer.test/avatar.png",
+        "header": "https://peer.test/header.png",
+        "followers_count": 1234,
+        "following_count": 0,
+        "statuses_count": 1,
+        "fields": [
+            {"name": "R&amp;D", "value": "https://peer.test/vera"},
+            {"name": "Long" * 60, "value": "&lt;b&gt;" + "word" * 200},
+            {"name": "Script", "value": "javascript:alert(1)"},
+        ],
+    }
+    people = ("vera", "zoe", "mia", "noa", "pia")
+    for name in people:
+        actor = f"https://peer.test/users/{name}"
+        fresh = (
+            "now(),'infinity','infinity'"
+            if name == "vera"
+            else "now()-interval '2 days',NULL,'infinity'"
+        )
+        world.sql(f"""
+            SELECT fedis.cache_actor('{actor}','{name}','peer.test','{actor}#key','unused',
+                '{actor}/inbox',NULL);
+            INSERT INTO fedis.remote_profiles(subject,handle,details,refreshed,next_lookup,next_outbox)
+                SELECT account_id,handle,$body${json.dumps(vera)}$body$,{fresh}
+                FROM fedis.remote_actors WHERE handle='{name}@peer.test';""")
+    one = "(SELECT account_id FROM fedis.remote_actors WHERE handle='{}@peer.test')".format
+    sam = "(SELECT id FROM fedis.accounts WHERE username='sam')"
+    afar = "'https://peer.test/users/vera/statuses/'||n"
+    world.sql(f"""
+        INSERT INTO fedis.local_follows(follower,followed,active)
+            VALUES ({sam},{one("vera")},false),({one("vera")},{sam},true);
+        INSERT INTO fedis.local_blocks VALUES ({one("noa")},{sam}),({sam},{one("pia")});
+        UPDATE fedis.accounts SET suspended=true WHERE id={one("mia")};
+        INSERT INTO fedis.account_decisions(account_id,actor_id,action,reason)
+            VALUES ({one("zoe")},{sam},'silence','Drill');
+        INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,audience,content_html)
+            SELECT 300000+n,{one("vera")},{afar},{afar},now(),now(),'public','<p>Far '||n||'</p>'
+            FROM generate_series(1,45) n;""")
+
+
+def nobody(page, name):
+    """Expect the same words whoever is missing and return them."""
+    page.goto(f"{FEDIS}/@{name}")
+    at(page, f"/@{name}", f"@{name}")
+    main = page.get_by_role("main")
+    expect(main).to_contain_text("This profile is gone or not visible to you.")
+    search = main.get_by_role("link", name=f"Search for @{name}")
+    query = urlencode({"q": "@" + name})
+    expect(search).to_have_attribute("href", "/search?" + query)
+    expect(page.get_by_role("article")).to_have_count(0)
+    return main.aria_snapshot().replace(query, "").replace(name, "")
+
+
+def outlast(context):
+    """Visit more than 50 pages in one tab. Firefox forgets the later ones on the way
+    back, so their places are gone. They have to open anyway."""
+    page = context.new_page()
+    for number in range(49):
+        page.goto(f"{FEDIS}/about?{number}")
+    paths = {
+        "/@team": "Posts",
+        "/@team/with_replies": "With replies",
+        "/@team/media": "Media",
+    }
+
+    def arrives(path):
+        at(page, path, "@team", "team")
+        current = page.locator("#detail nav [aria-current]")
+        expect(current).to_have_text(paths[path])
+        expect(page.locator("#detail article").first).to_be_visible()
+        # The router saves the place after a pause.
+        page.wait_for_timeout(200)
+
+    first, *later = paths
+    for path in paths:
+        page.evaluate("path => location.assign(path)", path)
+        arrives(path)
+    for path in (later[0], first):
+        page.go_back()
+        arrives(path)
+    for path in later:
+        page.go_forward()
+        arrives(path)
+    page.go_back()
+    arrives(later[0])
+    page.close()
+
+
+def profiles(world, browser, context):
+    """Open people from here and elsewhere and return to each part of a profile."""
+    seed_profiles(world)
+    # A tab of its own has the short history that `outlast` does without.
+    page = context.new_page()
+    detail = page.locator("#detail")
+    parts = page.get_by_role("navigation", name="Parts of this profile")
+    for size in ((1280, 720), (390, 844)):
+        page.set_viewport_size({"width": size[0], "height": size[1]})
+        visit_home(page)
+        wheel(page, 900)
+        beside = page.evaluate(PLACE)
+        page.evaluate("location.assign('/@team')")
+        expect(at(page, "/@team", "@team", "team")).to_be_focused()
+        expect(detail).to_contain_text("You follow this person.")
+        expect(detail.locator(f"[data-id='{part(100)}']")).to_be_visible()
+        expect(detail.locator(f"[data-id='{part(170)}']")).to_have_count(0)
+
+        # Another part begins where the last one stood.
+        page.evaluate(SCROLL, 60)
+        page.wait_for_timeout(200)
+        top = parts.bounding_box()["y"]
+        for name, path in (("With replies", "with_replies"), ("Media", "media")):
+            parts.get_by_role("link", name=name).click()
+            at(page, f"/@team/{path}", "@team", "team")
+            current = parts.locator("[aria-current]")
+            expect(current).to_have_text(name)
+            expect(current).to_be_focused()
+            rests(page, parts, top, f"{name} at {size[0]}", tries=100)
+            first = part(170) if path == "with_replies" else story(STORIES)
+            expect(detail.locator(f"[data-id='{first}']")).to_be_visible()
+
+        # Each part has its own place.
+        page.evaluate(SCROLL, 3000)
+        page.wait_for_timeout(300)
+        page.keyboard.press("j")
+        page.wait_for_timeout(200)
+        chosen = focused(page)
+        place = [chosen["id"], detail.locator(":focus").bounding_box()["y"]]
+        page.keyboard.press("o")
+        at(page, f"/@team/{chosen['id']}", "Conversation")
+        page.go_back()
+        at(page, "/@team/media", "@team", "team")
+        article = detail.locator(f"[data-id='{place[0]}'] > article")
+        expect(article).to_be_focused()
+        rests(page, article, place[1], f"back to media at {size[0]}", tries=100)
+        for name in ("with_replies", None):
+            page.go_back()
+            at(page, "/@team" + (f"/{name}" if name else ""), "@team", "team")
+            expect(detail.locator("article").first).to_be_visible()
+            rests(page, parts, top, f"back to {name} at {size[0]}", tries=100)
+        page.go_forward()
+        page.go_forward()
+        at(page, "/@team/media", "@team", "team")
+        rests(page, article, place[1], f"forward at {size[0]}", tries=100)
+        page.reload()
+        at(page, "/@team/media", "@team", "team")
+        rests(page, article, place[1], f"reload at {size[0]}", tries=100)
+        # Whoever asks for the profile on screen wants to see its beginning.
+        page.go_back()
+        page.go_back()
+        page.evaluate(SCROLL, 700)
+        page.wait_for_timeout(200)
+        detail.locator("article h2 a").first.evaluate("node => node.click()")
+        heading = at(page, "/@team", "@team", "team")
+        expect(heading).to_be_focused()
+        expect(heading).to_be_in_viewport()
+        if size[0] > 1000:
+            stays(page, beside, "the list beside a profile")
+
+    page.set_viewport_size({"width": 1280, "height": 720})
+    page.goto(f"{FEDIS}/@vera@peer.test")
+    expect(detail).to_contain_text("You asked to follow. There is no answer yet.")
+    for text in (
+        "@vera@peer.test",
+        "Follows you.",
+        "Approves each new follower.",
+        "1 post",
+        "0 following",
+        "1,234 followers",
+        "R&D",
+        "<b>word",
+        "javascript:alert(1)",
+    ):
+        expect(detail.locator("header").first).to_contain_text(text)
+    field = detail.locator("dd a")
+    expect(field).to_have_count(1)
+    expect(field).to_have_text("peer.test/vera")
+    expect(field).to_have_attribute("href", "https://peer.test/vera")
+    original = detail.get_by_role("link", name="Open this profile on peer.test")
+    expect(original).to_have_attribute("href", "https://peer.test/@vera")
+    # Her server sends no images. Nothing on the page looks broken.
+    expect(detail.locator(".avatar svg").first).to_be_visible()
+    expect(detail.locator("header").first.locator("img")).to_have_count(0)
+    inspect(page)
+    leap(page, "End", page.get_by_text("Fedis knows only some posts"))
+    expect(detail.locator("[data-id]")).to_have_count(45)
+    expect(original).to_have_count(2)
+
+    # What was known of her is too old and her server does not answer.
+    page.goto(f"{FEDIS}/@zoe@peer.test")
+    at(page, "/@zoe@peer.test", "@zoe@peer.test", "zoe")
+    expect(detail).to_contain_text("peer.test didn't send all details.")
+    expect(detail).to_contain_text("Moderators limited the reach of this profile.")
+    expect(detail).to_contain_text("There are no posts you can see.")
+    # Nobody knows her numbers. A zero would be made up.
+    expect(detail).not_to_contain_text(re.compile(r"\d"))
+
+    # Nothing tells a block or a suspension from a profile that never existed.
+    words = [nobody(page, name + "@peer.test") for name in ("mia", "noa", "pia", "nil")]
+    assert words == [words[0]] * 4 and nobody(page, "nil") == words[0]
+    inspect(page)
+
+    # A follower sees more than a visitor.
+    visitor = new_context(world, browser).new_page()
+    number = {audience: world.posts["alex", audience] for audience in AUDIENCES}
+    for reader, audiences in ((page, AUDIENCES[:3]), (visitor, AUDIENCES[:2])):
+        reader.goto(f"{FEDIS}/@alex/with_replies")
+        at(reader, "/@alex/with_replies", "@alex", "alex")
+        expect(reader.get_by_text("No older posts")).to_have_count(1)
+        found = {
+            audience
+            for audience, post in number.items()
+            if reader.locator(f"#detail [data-id='{post}']").count()
+        }
+        assert found == set(audiences), f"the profile shows {found}"
+        follows = reader.locator("#detail").get_by_text("You follow this person.")
+        expect(follows).to_have_count(1 if reader is page else 0)
+    inspect(visitor)
+    nobody(visitor, "mia@peer.test")
+    for name in ("noa@peer.test", "pia@peer.test"):
+        visitor.goto(f"{FEDIS}/@{name}")
+        at(visitor, f"/@{name}", "@" + name, name.split("@")[0])
+    visitor.context.close()
+    page.close()
+
+
 def versions(world, page):
     """Read the earlier words of a restricted post and return what they show."""
     article = show(page, world.samples["revised"])
@@ -2079,7 +2321,7 @@ def open_beside(page):
     you.press("Enter")
     page.get_by_role("link", name="Profile").press("Enter")
     place = "[scrollY, document.querySelector('#list').checkVisibility()]"
-    expect(at(page, "/@sam", "@sam")).to_be_focused()
+    expect(at(page, "/@sam", "@sam", "sam")).to_be_focused()
     assert page.evaluate(place) == [100, True]
     page.go_back()
     at(page, "/settings", "Settings")
@@ -2087,7 +2329,7 @@ def open_beside(page):
     expect(you).to_be_focused()
     assert page.evaluate(place) == [100, True]
     page.go_forward()
-    expect(at(page, "/@sam", "@sam")).to_be_focused()
+    expect(at(page, "/@sam", "@sam", "sam")).to_be_focused()
     assert page.evaluate(place) == [100, True]
     moving = "getComputedStyle(document.querySelector('#detail')).animationName"
     assert page.evaluate(moving) != "none"
@@ -2095,7 +2337,7 @@ def open_beside(page):
     assert page.evaluate(moving) == "none"
     page.emulate_media(reduced_motion="null")
     page.reload()
-    at(page, "/@sam", "@sam")
+    at(page, "/@sam", "@sam", "sam")
     expect(page.locator("#list h1")).to_have_text("Settings")
     # With space for one column the detail covers the list.
     page.set_viewport_size({"width": 390, "height": 300})
@@ -2108,7 +2350,7 @@ def open_beside(page):
     page.wait_for_timeout(400)
     you.press("Enter")
     page.get_by_role("link", name="Profile").press("Enter")
-    expect(at(page, "/@sam", "@sam")).to_be_focused()
+    expect(at(page, "/@sam", "@sam", "sam")).to_be_focused()
     assert page.evaluate("scrollY") == 0
     page.go_back()
     at(page, "/settings", "Settings")
@@ -2497,6 +2739,8 @@ def rehearse(world, browser):
     read_parts(world, follower)
     assert versions(world, follower) == world.versions
     converse(world, browser, follower)
+    profiles(world, browser, reader)
+    outlast(reader)
     use_keys_beside(follower)
     # From here on this browser lacks the Navigation API.
     explore(follower)

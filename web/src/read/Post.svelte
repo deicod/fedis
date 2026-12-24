@@ -10,7 +10,7 @@
   import { words } from "../words/post.ts";
   import { exact, when } from "../words/time.ts";
   import Content from "./Content.svelte";
-  import { personAddress, postAddress, visible } from "./links.ts";
+  import { nameOf, personAddress, postAddress } from "./links.ts";
   import Media from "./Media.svelte";
   import Poll from "./Poll.svelte";
   import Self from "./Post.svelte";
@@ -62,9 +62,9 @@
   let open = $state(false);
 </script>
 
-{#snippet person({ display_name, username, acct }: Account)}
-  <bdi class="name">{visible(display_name) ? display_name : username}</bdi>
-  <span class="handle">@{acct}</span>
+{#snippet person(account: Account)}
+  <bdi class="name">{nameOf(account)}</bdi>
+  <span class="handle">@{account.acct}</span>
 {/snippet}
 
 {#if post && author}

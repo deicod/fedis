@@ -16,6 +16,8 @@ use std::{collections::HashMap, sync::Arc};
 const PAGES: &[&str] = &[
     "/",
     "/@{name}",
+    "/@{name}/with_replies",
+    "/@{name}/media",
     "/@{name}/{id}",
     "/home",
     "/notifications",
