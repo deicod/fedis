@@ -16,6 +16,7 @@
   const { store } = api;
   const { params, signal } = getPlace();
   const id = params["id"]!;
+  store.hold(() => ({ posts: [id] }), signal);
 
   const load = () => {
     const request = post(api, id, { signal });

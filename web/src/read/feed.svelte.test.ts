@@ -8,10 +8,12 @@ import { Feed } from "./feed.svelte.ts";
 const HOME = "/api/v1/timelines/home";
 /** The server's posts, newest first */
 let posts: number[] = [];
+let edits: Record<number, string> = {};
 let calls: Call[] = [];
 
 beforeEach(() => {
   posts = numbers(1000, 1);
+  edits = {};
   calls = serve((call) => answer(call));
   return () => vi.useRealTimers();
 });
@@ -32,7 +34,10 @@ function answer({ path }: { path: string }, code = 200): Response {
   const link = (key: string, id: number, rel: string) =>
     `<https://fedis.test${HOME}?limit=20&${key}=${id}>; rel="${rel}"`;
   return json(
-    page.map((id) => status(String(id))),
+    page.map((id) => {
+      const content = edits[id];
+      return status(String(id), content ? { content } : {});
+    }),
     code,
     page.length
       ? {
@@ -88,6 +93,62 @@ test("the far end leaves the list and comes back", async () => {
   expect(feed.complete).toBe(true);
   await feed.older();
   expect(feed.ids).toEqual(ids(980, 581));
+});
+
+test("5,000 posts pass through without piling up", async () => {
+  vi.useFakeTimers();
+  posts = numbers(5000, 1);
+  const { api, feed, leave } = open();
+  const all = ids(5000, 1);
+  const held = () => all.filter((id) => api.store.post(id));
+  let most = 0;
+  const pass = async (load: () => Promise<void>) => {
+    await load();
+    vi.runAllTimers();
+    most = Math.max(most, held().length);
+  };
+  while (!feed.below.reached) await pass(feed.older);
+  expect(held()).toEqual(ids(400, 1));
+  // Both are gone from the store by now.
+  posts = posts.filter((id) => id !== 4990);
+  edits[4991] = "Edited";
+  while (!feed.complete) await pass(feed.newer);
+  expect(most).toBe(400);
+  expect(calls).toHaveLength(251 + 230);
+
+  const { api: other, feed: anew } = open();
+  await down(anew, 15);
+  expect(feed.ids.slice(0, 300)).toEqual(anew.ids);
+  for (const id of anew.ids) {
+    expect(api.store.post(id)).toEqual(other.store.post(id));
+  }
+  expect(api.store.post("4991")?.content).toBe("Edited");
+
+  const position = left(feed, "4991");
+  leave.abort();
+  vi.runAllTimers();
+  expect(held()).toEqual([]);
+  expect(api.store.account("1")).toBeUndefined();
+  const { signal } = new AbortController();
+  const next = new Feed(api, home, signal, position);
+  await pass(next.older);
+  // The deleted post was on this page.
+  expect(next.ids).toEqual(anew.ids.slice(0, 19));
+  expect(api.store.post("4991")?.content).toBe("Edited");
+});
+
+test("newer posts stay while they wait", async () => {
+  vi.useFakeTimers();
+  const { feed } = open();
+  await feed.older();
+  posts = numbers(1003, 1);
+  await feed.check();
+  vi.runAllTimers();
+  expect(feed.fresh).toEqual(["1003", "1002", "1001"]);
+  await feed.older();
+  vi.runAllTimers();
+  await feed.restart();
+  expect(feed.ids).toEqual(ids(1003, 961));
 });
 
 test("newer posts wait until somebody asks", async () => {

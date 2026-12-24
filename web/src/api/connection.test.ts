@@ -256,14 +256,14 @@ test("a read waits for a short limit and reports a long one", async () => {
   expect(await count).toBe(2);
   expect(others(calls)).toHaveLength(2);
 
-  const in40 = new Date(Date.now() + 40_000);
+  const in40 = () => new Date(Date.now() + 40_000).toUTCString();
   for (const [value, seconds] of [
-    ["40", 40],
-    [in40.toUTCString(), 40],
-    ["", undefined],
-    ["soon", undefined],
+    [() => "40", 40],
+    [in40, 40],
+    [() => "", undefined],
+    [() => "soon", undefined],
   ] as const) {
-    wait = value;
+    wait = value();
     const before = calls.length;
     expect(await settle(unread(api))).toEqual(failure("limited", seconds));
     expect(calls).toHaveLength(before + 1);

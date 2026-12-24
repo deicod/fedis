@@ -3,11 +3,37 @@ import { afterEach, expect, test, vi } from "vitest";
 import { Connection } from "./connection.svelte.ts";
 import { Store, tick } from "./store.ts";
 import { home } from "./reading.ts";
+import type { Status } from "./entities.ts";
 import { json, opened, person, serve, status } from "./testing.ts";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
 const at = (hour: number) => `2026-12-23T${hour}:00:00.000Z`;
+
+/** A store with a page whose needs the test can change */
+function reading(...posts: string[]) {
+  vi.useFakeTimers();
+  const store = new Store();
+  const page = { posts, people: [] as string[] };
+  store.hold(() => page);
+  /** Answer a request and give the store time to tidy up. */
+  const load = (...statuses: Status[]) => {
+    const asOf = store.begin();
+    const kept = statuses.map((one) => store.keepPost(one, asOf));
+    store.end(asOf);
+    vi.runAllTimers();
+    return kept;
+  };
+  const held = (...ids: string[]) => ids.filter((id) => store.post(id));
+  return { store, page, load, held };
+}
+
+const quoting = (id: string, quoted_status: Status) =>
+  status(id, { quote: { state: "accepted", quoted_status } });
+const by = (id: string) => ({ account: person(id) });
 
 test("an edit, a deletion and a profile change appear everywhere", async () => {
   serve(() => opened("t1"));
@@ -149,6 +175,191 @@ test("a post never erases what the profile page knows", () => {
   store.keepAccount(person("1", { note: "Hello" }), tick());
   store.keepPost(status("8"), tick());
   expect(store.account("1")?.note).toBe("");
+});
+
+test("a post stays as long as a page needs it", () => {
+  const { store, page, load, held } = reading("1", "2");
+  const leave = new AbortController();
+  store.hold(() => ({ posts: ["1"] }), leave.signal);
+  load(status("1", by("4")), status("2", by("5")), status("3", by("6")));
+  expect(held("1", "2", "3")).toEqual(["1", "2"]);
+  expect(store.account("6")).toBeUndefined();
+
+  page.posts = [];
+  load();
+  expect(held("1", "2")).toEqual(["1"]);
+  expect(store.account("4")).toBeDefined();
+  leave.abort();
+  // Whatever opens next can still take it over.
+  vi.advanceTimersByTime(500);
+  expect(held("1")).toEqual(["1"]);
+  vi.runAllTimers();
+  expect(held("1")).toEqual([]);
+  expect(store.account("4")).toBeUndefined();
+  store.hold(() => ({ posts: ["7"] }), leave.signal);
+  load(status("7"));
+  expect(held("7")).toEqual([]);
+});
+
+test("a boost and its original leave independently", () => {
+  const { store, page, load, held } = reading("7", "9");
+  const original = status("7", by("4"));
+  const boost = status("9", { ...by("5"), reblog: original });
+  load(original, boost);
+  page.posts = ["9"];
+  load();
+  expect(held("7", "9")).toEqual(["7", "9"]);
+  page.posts = ["7"];
+  load();
+  expect(held("7", "9")).toEqual(["7"]);
+  expect(store.account("5")).toBeUndefined();
+  load(boost);
+  page.posts = ["9"];
+  load(boost);
+  expect(store.post("9")?.reblog).toBe("7");
+  expect(store.account("4")).toBeDefined();
+});
+
+test("a quoted post stays without what it quotes itself", () => {
+  const { store, page, load, held } = reading("5", "6", "7");
+  const card = { url: "https://peer.test/" } as never;
+  const inner = { ...quoting("6", status("5", by("4"))), card };
+  load(quoting("7", status("6")), inner);
+  expect(held("5", "6", "7")).toEqual(["5", "6", "7"]);
+  page.posts = ["6", "7"];
+  load();
+  expect(store.post("6")?.quote?.quoted_status).toBe("5");
+  expect(held("5")).toEqual(["5"]);
+
+  page.posts = ["7"];
+  load();
+  expect(held("5", "6", "7")).toEqual(["6", "7"]);
+  // To name it would claim that it is unavailable.
+  expect(store.post("6")).not.toHaveProperty("quote");
+  expect(store.post("6")?.card).toEqual(card);
+  load(quoting("7", status("6")));
+  expect(store.post("6")).not.toHaveProperty("quote");
+  page.posts = ["6"];
+  load(inner);
+  expect(store.post("6")?.quote?.quoted_status).toBe("5");
+  expect(held("5", "7")).toEqual(["5"]);
+});
+
+test("people leave with their addresses but not the one who reads", async () => {
+  vi.useFakeTimers();
+  serve(({ path }) => (path === "/browser" ? opened("t1") : json([])));
+  const api = new Connection();
+  await api.open("1");
+  const { store } = api;
+  const carol = person("5", {
+    uri: "https://peer.test/users/carol",
+    url: "https://peer.test/@carol",
+  });
+  const post = status("8", {
+    account: carol,
+    uri: "https://peer.test/posts/8",
+    url: "https://peer.test/@carol/8",
+  });
+  let people = ["5"];
+  let posts = ["8"];
+  store.hold(() => ({ posts, people }));
+  const load = async () => {
+    await home(api);
+    vi.runAllTimers();
+  };
+  for (const one of [person("1"), carol]) {
+    store.keepAccount(one, tick());
+    store.keepRelationship({ id: one.id } as never, tick());
+  }
+  store.keepPost(post, tick());
+  await load();
+  expect(store.find(post.url!)).toEqual({ account: "5", post: "8" });
+
+  posts = [];
+  await load();
+  expect(store.find(post.uri)).toBeUndefined();
+  expect(store.find(post.url!)).toBeUndefined();
+  expect(store.find(carol.url)).toEqual({ account: "5" });
+  expect(store.relationship("5")).toBeDefined();
+  people = [];
+  await load();
+  expect(store.find(carol.uri)).toBeUndefined();
+  expect(store.find(carol.url)).toBeUndefined();
+  expect(store.account("5")).toBeUndefined();
+  expect(store.relationship("5")).toBeUndefined();
+  expect(store.account("1")).toBeDefined();
+  expect(store.relationship("1")).toBeDefined();
+});
+
+test("a slow answer meets the post it was overtaken by", () => {
+  const { store, load, held } = reading();
+  const slow = store.begin();
+  const edited = { ...by("4"), edited_at: at(12), content: "New" };
+  load(status("7", edited));
+  store.keepRelationship({ id: "4", following: true } as never, tick());
+  load();
+  // Requests that began later do not matter.
+  const next = store.begin();
+  expect(held("7")).toEqual(["7"]);
+  store.keepPost(status("7", by("4")), slow);
+  store.keepRelationship({ id: "4", following: false } as never, slow);
+  expect(store.post("7")?.content).toBe("New");
+  expect(store.relationship("4")?.following).toBe(true);
+  store.end(slow);
+  vi.runAllTimers();
+  // The slow answer has just arrived, so the next one can still be older.
+  expect(held("7")).toEqual(["7"]);
+  store.end(next);
+  vi.runAllTimers();
+  expect(held("7")).toEqual([]);
+  expect(store.relationship("4")).toBeUndefined();
+  expect(load(status("7", edited))).toEqual([true]);
+});
+
+test("a steady stream of requests does not keep everything", () => {
+  const { store, held } = reading();
+  let open = store.begin();
+  for (let id = 1; id <= 50; id++) {
+    store.keepPost(status(String(id)), open);
+    store.end(open);
+    open = store.begin();
+    vi.runAllTimers();
+    expect(held(String(id))).toEqual([]);
+  }
+});
+
+test("a post deleted after it was dropped does not return", () => {
+  const { store, page, load, held } = reading("7");
+  load(status("7"));
+  page.posts = [];
+  load();
+  const slow = store.begin();
+  store.removePost("7");
+  load();
+  page.posts = ["7", "9"];
+  expect(store.keepPost(status("7"), slow)).toBe(false);
+  expect(store.keepPost(status("9", { reblog: status("7") }), slow)).toBe(
+    false,
+  );
+  store.end(slow);
+  vi.runAllTimers();
+  expect(held("7", "9")).toEqual([]);
+  // The record is gone. No request that comes now can be older.
+  expect(store.keepPost(status("7"), slow)).toBe(true);
+});
+
+test("a late 404 does not remove what was dropped and loaded again", () => {
+  const { store, page, load, held } = reading("7");
+  load(status("7"));
+  page.posts = [];
+  load();
+  const slow = store.begin();
+  load(status("7"));
+  page.posts = ["7"];
+  store.end(slow);
+  store.removePost("7", slow);
+  vi.runAllTimers();
+  expect(held("7")).toEqual(["7"]);
 });
 
 test("the latest relationship stays", () => {

@@ -1,7 +1,7 @@
 import type { Account, Profile } from "./entities.ts";
 import { Failure, isFailure } from "./failure.ts";
 import { type Answer, type Attempt, send } from "./send.ts";
-import { Store, tick } from "./store.ts";
+import { Store } from "./store.ts";
 
 const ATTEMPTS = 3;
 /** Wait at most this many seconds before a read reports the server's limit. */
@@ -46,6 +46,10 @@ class Scope {
   constructor(opened?: Opened, reason?: Failure) {
     this.reason = reason;
     if (opened) this.accept(opened);
+    this.store.hold(() => {
+      const acting = this.session?.acting;
+      return acting ? { people: [acting.account.id] } : {};
+    });
   }
 
   accept(opened: Opened): void {
@@ -181,10 +185,11 @@ export class Connection {
     const bearer = scope.membership
       ? await until(this.#bearer(scope), attempt.signal)
       : undefined;
-    const asOf = tick();
+    const { store } = scope;
+    const asOf = store.begin();
     try {
       return await send<T, R>(path, { ...attempt, bearer }, (answer) =>
-        keep({ ...answer, store: scope.store, asOf }),
+        keep({ ...answer, store, asOf }),
       );
     } catch (error) {
       if (error instanceof Failure) error.asOf = asOf;
@@ -193,6 +198,8 @@ export class Connection {
         scope.bearer = undefined;
       }
       throw error;
+    } finally {
+      store.end(asOf);
     }
   }
 

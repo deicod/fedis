@@ -152,6 +152,8 @@ if (PerformanceObserver.supportedEntryTypes.includes("layout-shift"))
     else requestAnimationFrame(look);
 })();"""
 STORIES = 500
+# The client drops what no page needs a second after an answer.
+TIDY = 1500
 
 hidden = set()
 
@@ -1191,20 +1193,20 @@ def read_parts(world, page):
     page.unroute_all()
 
 
-def seed_stories(world):
+def seed_stories(world, first=1, last=STORIES):
     """Let the team publish long ago what fills many pages."""
     pictures = ",".join(world.pictures)
     world.sql(f"""INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,
                 received_at,audience,source_text,content_html)
             SELECT 100000+n,a.id,uri,uri,since,since,'public','-',
-                '<p>Story '||n||repeat(' goes on',n*7%60)||'</p>'
-            FROM fedis.accounts a, generate_series(1,{STORIES}) n,
+                '<p>Story '||n||repeat(' goes on',abs(n)*7%60)||'</p>'
+            FROM fedis.accounts a, generate_series({first},{last}) n,
                 LATERAL (SELECT 'https://one.test/users/team/statuses/'||100000+n uri,
                     now()-interval '2 days'+n*interval '1 minute' AS since)
             WHERE a.username='team';
         INSERT INTO fedis.post_media(post_id,revision,position,media_id,file_version,description)
-            SELECT 100000+n,1,1,(ARRAY[{pictures}])[1+n%3],1,'Picture '||n
-            FROM generate_series(1,{STORIES}) n;
+            SELECT 100000+n,1,1,(ARRAY[{pictures}])[1+abs(n)%3],1,'Picture '||n
+            FROM generate_series({first},{last}) n;
         -- Fedis shows a picture to whoever can read its own post.
         UPDATE fedis.media m SET post_id=(SELECT min(post_id) FROM fedis.post_media
             WHERE media_id=m.id) WHERE id IN ({pictures});""")
@@ -1212,6 +1214,19 @@ def seed_stories(world):
 
 def story(number):
     return str(100000 + number)
+
+
+def rewrite(world, number):
+    world.sql(f"""UPDATE fedis.posts SET edited_at=now(),
+            content_html='<p>Rewritten'||repeat(' at length',300)||'</p>'
+        WHERE id={number}""")
+
+
+def delete(world, *numbers):
+    world.sql(f"""UPDATE fedis.posts SET deleted_at=now(),(url,published_at,received_at,
+                source_text,content_html,spoiler_text,sensitive,audience)
+                =(SELECT NULL,NULL::timestamptz,NULL::timestamptz,NULL,NULL,NULL,NULL::boolean,NULL)
+            WHERE id IN ({",".join(map(str, numbers))})""")
 
 
 def wheel(page, distance):
@@ -1250,7 +1265,7 @@ def stories(page):
 def leap(page, key, end):
     """Hold a key until this end of the list is there."""
     # Firefox scrolls smoothly and needs a few for each page.
-    for _ in range(600):
+    for _ in range(2000):
         page.keyboard.press(key)
         page.wait_for_timeout(50)
         stories(page)
@@ -1273,8 +1288,10 @@ def read_home(world, page):
         near = place and place[0] <= story(325)
         wheel(page, 120 if near else 1500)
     assert stories(page) >= 200
-    wheel(page, -30)
+    # Near its upper edge the post stays on screen in every layout.
+    wheel(page, round(place[1]) + 30)
     place = page.evaluate(PLACE)
+    assert place[0] == story(320) and -32 < place[1] < -28, f"stopped at {place}"
     expect(fresh).to_have_count(0)
 
     article = page.locator(f"[data-id='{place[0]}'] article")
@@ -1341,13 +1358,8 @@ def read_home(world, page):
     stays(page, place, "new posts")
     inspect(page)
     number = int(place[0])
-    world.sql(f"""UPDATE fedis.posts SET edited_at=now(),
-            content_html='<p>Rewritten'||repeat(' at length',300)||'</p>'
-        WHERE id={number + 2};
-        UPDATE fedis.posts SET deleted_at=now(),(url,published_at,received_at,source_text,
-                content_html,spoiler_text,sensitive,audience)
-                =(SELECT NULL,NULL::timestamptz,NULL::timestamptz,NULL,NULL,NULL,NULL::boolean,NULL)
-            WHERE id IN ({number},{number + 1});""")
+    rewrite(world, number + 2)
+    delete(world, number, number + 1)
     row = "[data-id='{}']".format
     follows = page.evaluate(
         "row => document.querySelector(row).getBoundingClientRect().top",
@@ -1398,11 +1410,29 @@ def read_home(world, page):
     assert page.evaluate("scrollY") == 0
     page.set_viewport_size(wide)
     page.mouse.move(300, 200)
+    # A post stays open beside the list while its own page leaves the list.
+    newest = page.locator(row(mine[2]))
+    newest.get_by_role("link").filter(has=page.locator("time")).evaluate(
+        "node => node.click()"
+    )
+    beside = page.locator("#detail article")
+    expect(beside).to_contain_text("Hot off the press")
+    expect(page.locator("#detail h1")).to_be_focused()
+    page.locator("#list h1").focus()
     last = page.get_by_text("No older posts")
     leap(page, "End", last)
     assert stories(page) > 380
-    expect(page.locator(row(mine[2]))).to_have_count(0)
-    leap(page, "Home", page.locator(row(mine[2])))
+    expect(newest).to_have_count(0)
+    page.wait_for_timeout(TIDY)
+    expect(beside).to_contain_text("Hot off the press")
+    page.go_back()
+    at(page, "/home", "Home")
+    # What changes while the list is elsewhere shows on the way back.
+    rewrite(world, mine[1])
+    delete(world, mine[0])
+    leap(page, "Home", newest)
+    expect(page.locator(row(mine[1]))).to_contain_text("Rewritten")
+    expect(page.locator(row(mine[0]))).to_have_count(0)
     call(
         page, "DELETE", f"/api/v1/statuses/{mine[2]}", bearer=act(page)["access_token"]
     )
@@ -1498,12 +1528,25 @@ def measure(world, member):
         wheel(page, 1500)
     wheel(page, -5000)
     shifted = page.evaluate("window.shifted")
+    count, few = stories(page), held() - before
     say(
         f"First post after {first / 1000:.2f} s, layout shift {shifted:.4f}, "
-        f"{stories(page)} posts hold {held() - before:.1f} MiB"
+        f"{count} posts hold {few:.1f} MiB"
     )
     assert first < 2500, "the first post was late"
     assert shifted == 0, "the page moved by itself"
+
+    # Ten times as many posts pass through the list and back.
+    seed_stories(world, STORIES + 1 - 5000, 0)
+    top = page.locator("#list [data-id]").first.get_attribute("data-id")
+    leap(page, "End", page.get_by_text("No older posts"))
+    page.wait_for_timeout(TIDY)
+    many = held() - before
+    leap(page, "Home", page.locator(f"[data-id='{top}']"))
+    page.wait_for_timeout(TIDY)
+    back = held() - before
+    say(f"After 5,000 posts {many:.1f} MiB, back at the top {back:.1f} MiB")
+    assert max(many, back) < few + 2, "posts pile up in memory"
     page.close()
 
 

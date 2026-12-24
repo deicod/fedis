@@ -279,6 +279,15 @@ A slow answer cannot undo a later edit or bring back a post removed after
 it was requested. A late 404 cannot remove what a later request has loaded.
 Access may return, so a later request brings a post back.
 
+A page names the posts and people it needs with `hold` until it is left. Their
+authors, the originals of boosts and quoted posts stay with them, and so does the
+acting profile. The store drops everything else within a second of an answer or
+of leaving a page. The next page can take over a post in that time. Whatever
+arrived while a request was open waits for its end, at most 20 seconds. That
+answer could otherwise undo an edit or bring back a deleted post. The same rule
+ends the record of a removal. If the quote inside a quoted post is dropped,
+that post no longer mentions one until it is loaded by itself.
+
 Some copies lack parts. A quoted post comes without its own quote and card
 and a post without the bio and fields of a remote author. The store keeps the
 last complete answer next to the last copy and fills the gaps, whichever
@@ -399,14 +408,16 @@ Start with these limits and adjust them with measurements from
 | API round trips in sequence before the first post | 2 |
 | [Response](https://web.dev/articles/inp) to a tap or key | 200 ms |
 | Layout shift from images with known dimensions | None |
+| Script memory after reading 5,000 posts instead of 400 | 2 MiB more |
 
 [`web/budget.ts`](../web/budget.ts) checks the first two rows in every build.
 The start is `index.html` and home with their static imports. Any other area is
 a dynamic import with whatever it adds to the start. A build above a limit
 writes no files. In Chromium the [drill](#checks) measures all others but the
-response to a tap. On 2026-12-24 home took 45.3 KiB and showed its first post
-after 1.3 s and two round trips. Nothing shifted while reading 400 posts, which
-held 15 MiB of script memory.
+response to a tap. On 2026-12-24 home took 45.6 KiB and showed its first post
+after 1.4 s and two round trips. Nothing shifted while reading 400 posts, which
+held 15.4 MiB of script memory. After 5,000 posts it was 15.9 MiB and back at the
+top 16.5 MiB.
 
 ## Checks
 
