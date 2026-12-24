@@ -124,6 +124,8 @@ queues removal of each delivered wrapper on that subscription, even if
 the subscription never received the original. The writer verifies the
 wrapper or original tombstone before sending the wrapper ID.
 A new subscription has no delivery history, even on the same socket.
+A client therefore never hears of the deletion of a post that it loaded over
+REST. [M11-14a](tasks/m11.md#m11-14a) is to close this gap.
 Refresh REST views on reconnect. These limits are initial bounds pending
 load tests.
 

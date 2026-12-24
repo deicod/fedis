@@ -1,0 +1,325 @@
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { Connection } from "./connection.svelte.ts";
+import { Live } from "./live.svelte.ts";
+import {
+  type Call,
+  empty,
+  held,
+  json,
+  opened,
+  serve,
+  status,
+} from "./testing.ts";
+
+const MINUTE = 60_000;
+/** The longest random pause */
+const LAST = 0.999_999;
+
+class Socket {
+  onopen?: () => void;
+  onclose?: () => void;
+  onmessage?: (event: { data: string }) => void;
+  close = vi.fn();
+  readonly url: string;
+  readonly bearer: string;
+  constructor(url: string, bearer: string) {
+    this.url = url;
+    this.bearer = bearer;
+    sockets.push(this);
+  }
+  say(event: string, payload: unknown): void {
+    const text =
+      typeof payload === "string" ? payload : JSON.stringify(payload);
+    this.onmessage!({
+      data: JSON.stringify({ stream: ["user"], event, payload: text }),
+    });
+  }
+}
+
+let sockets: Socket[] = [];
+let calls: Call[] = [];
+let unread = 0;
+let signedIn = true;
+let refused: string[] = [];
+let page: EventTarget & { hidden: boolean };
+let end: AbortController;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  sockets = [];
+  unread = 0;
+  signedIn = true;
+  refused = [];
+  end = new AbortController();
+  page = Object.assign(new EventTarget(), { hidden: false });
+  const frame = new EventTarget();
+  vi.stubGlobal("document", page);
+  vi.stubGlobal("addEventListener", frame.addEventListener.bind(frame));
+  vi.stubGlobal("dispatchEvent", frame.dispatchEvent.bind(frame));
+  vi.stubGlobal("location", { origin: "https://fedis.test" });
+  vi.stubGlobal("WebSocket", Socket);
+  let bearers = 0;
+  calls = serve(({ path, bearer }) => {
+    if (path === "/browser") {
+      return signedIn ? opened(`bearer${++bearers}`) : empty(403);
+    }
+    return refused.includes(bearer!) ? empty(401) : json({ count: unread });
+  });
+});
+afterEach(() => {
+  end.abort();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+const settle = () => vi.advanceTimersByTimeAsync(0);
+const pass = (time: number) => vi.advanceTimersByTimeAsync(time);
+const newest = () => sockets.at(-1)!;
+
+async function start() {
+  const api = new Connection();
+  await api.open("1");
+  const live = new Live(api, end.signal);
+  const refresh = vi.fn<(gap: boolean) => Promise<void>>(() =>
+    Promise.resolve(),
+  );
+  const published = vi.fn();
+  live.follow({ refresh, published }, end.signal);
+  await settle();
+  return { api, live, refresh, published };
+}
+
+async function show(hidden: boolean) {
+  page.hidden = hidden;
+  page.dispatchEvent(new Event("visibilitychange"));
+  await settle();
+}
+
+test("the bearer goes into the subprotocol and never into the address", async () => {
+  unread = 3;
+  const { live, refresh } = await start();
+  expect(newest()).toMatchObject({
+    url: "wss://fedis.test/api/v1/streaming?stream=user",
+    bearer: "bearer1",
+  });
+  newest().onopen!();
+  await settle();
+  expect(live.unread).toBe(3);
+  // The page has just been loaded.
+  expect(refresh).not.toHaveBeenCalled();
+});
+
+test("events apply at once or cause one request", async () => {
+  const { api, live, published } = await start();
+  newest().onopen!();
+  api.store.keepPost(status("5"), api.store.begin());
+  api.store.hold(() => ({ posts: ["5"] }), end.signal);
+  newest().say("status.update", status("5", { content: "<p>Edited</p>" }));
+  expect(api.store.post("5")?.content).toBe("<p>Edited</p>");
+  newest().say("delete", "5");
+  expect(api.store.post("5")).toBeUndefined();
+
+  await settle();
+  const before = calls.length;
+  unread = 2;
+  for (const id of ["6", "7", "8"]) {
+    newest().say("update", status(id));
+    newest().say("notification", {});
+  }
+  await pass(1250);
+  expect(published).toHaveBeenCalledTimes(1);
+  expect(calls).toHaveLength(before + 1);
+  expect(live.unread).toBe(2);
+});
+
+test("each failure doubles the pause up to a minute", async () => {
+  vi.spyOn(Math, "random").mockReturnValue(LAST);
+  const { live, refresh } = await start();
+  newest().onopen!();
+  for (const pause of [1, 2, 4, 8, 16, 32, 60, 60]) {
+    const count = sockets.length;
+    newest().onclose!();
+    await pass(pause * 1000 - 10);
+    expect(sockets).toHaveLength(count);
+    await pass(10);
+    expect(sockets).toHaveLength(count + 1);
+  }
+  expect(live.down).toBe(true);
+  refresh.mockClear();
+  newest().onopen!();
+  expect(live.down).toBe(false);
+  expect(refresh).toHaveBeenLastCalledWith(true);
+  // A connection that holds starts over.
+  await pass(10_000);
+  const count = sockets.length;
+  newest().onclose!();
+  await pass(1000);
+  expect(sockets).toHaveLength(count + 1);
+});
+
+test("a short interruption stays unmentioned", async () => {
+  const { live } = await start();
+  newest().onopen!();
+  newest().onclose!();
+  await pass(5000);
+  newest().onopen!();
+  await pass(MINUTE);
+  expect(live.down).toBe(false);
+});
+
+test("a handshake without an answer is given up", async () => {
+  await start();
+  const [first] = sockets;
+  await pass(21_000);
+  expect(first!.close).toHaveBeenCalled();
+  expect(sockets).toHaveLength(2);
+});
+
+test("a bearer that ended early is renewed before the next attempt", async () => {
+  await start();
+  newest().onopen!();
+  refused = ["bearer1"];
+  newest().onclose!();
+  await pass(1000);
+  expect(newest().bearer).toBe("bearer2");
+});
+
+test("a revoked grant signs out instead of trying again", async () => {
+  const { api } = await start();
+  newest().onopen!();
+  refused = ["bearer1"];
+  signedIn = false;
+  newest().onclose!();
+  await pass(1000);
+  expect(api.session).toBeUndefined();
+  expect(api.reason?.kind).toBe("signed-out");
+  // The interface now rebuilds its pages.
+  end.abort();
+  const count = calls.length;
+  await pass(10 * MINUTE);
+  expect(sockets).toHaveLength(1);
+  expect(calls).toHaveLength(count);
+});
+
+test("a hidden tab closes its connection after five minutes", async () => {
+  const { refresh } = await start();
+  newest().onopen!();
+  await show(true);
+  await pass(4 * MINUTE);
+  expect(newest().close).not.toHaveBeenCalled();
+  await show(false);
+  await show(true);
+  await pass(4 * MINUTE);
+  expect(newest().close).not.toHaveBeenCalled();
+  await pass(MINUTE);
+  expect(newest().close).toHaveBeenCalled();
+  const count = calls.length;
+  refresh.mockClear();
+  await pass(30 * MINUTE);
+  expect(calls).toHaveLength(count);
+  expect(sockets).toHaveLength(1);
+  await show(false);
+  expect(sockets).toHaveLength(2);
+  newest().onopen!();
+  expect(refresh).toHaveBeenCalledWith(true);
+});
+
+test("a tab that opens in the background waits", async () => {
+  page.hidden = true;
+  await start();
+  expect(sockets).toHaveLength(0);
+  await show(false);
+  expect(sockets).toHaveLength(1);
+});
+
+test("a computer that slept does not trust the old connection", async () => {
+  const { refresh } = await start();
+  newest().onopen!();
+  vi.setSystemTime(Date.now() + 10 * MINUTE);
+  await pass(10_000);
+  expect(sockets).toHaveLength(2);
+  expect(sockets[0]!.close).toHaveBeenCalled();
+  newest().onopen!();
+  expect(refresh).toHaveBeenCalledWith(true);
+});
+
+test("pages look for themselves every minute, also without a connection", async () => {
+  const { refresh } = await start();
+  newest().onopen!();
+  await pass(MINUTE);
+  expect(refresh.mock.calls).toEqual([[false]]);
+  // Until it succeeds, a page still has to make up for the gap.
+  refresh.mockRejectedValueOnce(new Error());
+  newest().onclose!();
+  await pass(1000);
+  newest().onopen!();
+  await pass(2 * MINUTE + 20_000);
+  expect(refresh.mock.calls).toEqual([[false], [true], [true], [false]]);
+});
+
+test("the network and the back button bring the connection back at once", async () => {
+  vi.spyOn(Math, "random").mockReturnValue(LAST);
+  await start();
+  newest().onclose!();
+  dispatchEvent(new Event("online"));
+  await settle();
+  expect(sockets).toHaveLength(2);
+  newest().onopen!();
+  dispatchEvent(new Event("pagehide"));
+  expect(newest().close).toHaveBeenCalled();
+  dispatchEvent(new Event("pageshow"));
+  await settle();
+  expect(sockets).toHaveLength(3);
+});
+
+test("a slow count does not replace a later one", async () => {
+  const { live } = await start();
+  const slow = held();
+  const answers = [slow.reply, json({ count: 1 })];
+  calls = serve(() => answers.shift()!);
+  newest().onopen!();
+  await settle();
+  newest().say("notification", {});
+  await pass(1250);
+  expect(live.unread).toBe(1);
+  slow.release(json({ count: 0 }));
+  await settle();
+  expect(live.unread).toBe(1);
+});
+
+test("only a connection that held for ten seconds starts over", async () => {
+  vi.spyOn(Math, "random").mockReturnValue(LAST);
+  await start();
+  newest().onopen!();
+  await pass(8000);
+  newest().onclose!();
+  await pass(1000);
+  newest().onopen!();
+  // The timer passes ten seconds, this connection does not.
+  await pass(1500);
+  newest().onclose!();
+  await pass(1500);
+  expect(sockets).toHaveLength(2);
+  await pass(500);
+  expect(sockets).toHaveLength(3);
+  newest().onopen!();
+  await pass(11_000);
+  newest().onclose!();
+  await pass(1000);
+  expect(sockets).toHaveLength(4);
+});
+
+test("a long pause after a short connection is mentioned in time", async () => {
+  vi.spyOn(Math, "random").mockReturnValue(LAST);
+  const { live } = await start();
+  for (const pause of [1, 2, 4, 8, 16, 32]) {
+    newest().onclose!();
+    await pass(pause * 1000);
+  }
+  newest().onopen!();
+  expect(live.down).toBe(false);
+  newest().onclose!();
+  await pass(15_000);
+  expect(live.down).toBe(true);
+});

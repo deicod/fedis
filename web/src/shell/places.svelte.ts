@@ -1,5 +1,6 @@
 import { type Component, createContext } from "svelte";
 import type { Connection } from "../api/connection.svelte.ts";
+import type { Live } from "../api/live.svelte.ts";
 
 type Area = () => Promise<{ default: Component }>;
 
@@ -159,6 +160,8 @@ export function open(address: string, reader: Reader): Place | undefined {
 
 /** The one way to the API for everything in the shell */
 export const [getApi, setApi] = createContext<Connection>();
+/** Undefined until somebody acts for a profile */
+export const [getLive, setLive] = createContext<Live | undefined>();
 
 /** The place a component belongs to */
 export const [getPlace, setPlace] = createContext<Place>();

@@ -360,9 +360,9 @@ for the newest posts and a text for an empty list.
 - A list left at its top without the focus on a post remembers nothing and begins
   with the newest posts. So does "Home" when home is already open, and the name
   of a person whose profile is open.
-- Home counts newer posts once a minute and when its tab becomes visible, until
-  [M11-14](tasks/m11.md#m11-14) connects the stream. After 60 it says "60+". Other
-  lists look only after a return.
+- Home counts newer posts as soon as Fedis [announces](#live-updates) one. Every
+  list of a member looks for them once a minute. After 60 it says "60+". If the
+  newest post on offer is deleted, the ones above it keep waiting.
 - A page without links ends a list, a short one does not. An empty 206 is asked
   for again up to three times, then a button offers another attempt.
 - An empty page with links leads on. Fedis has then searched up to 60 activities on
@@ -420,15 +420,40 @@ would move the page, and 400 posts do not need it.
 
 ## Live updates
 
-Open one [WebSocket](streaming.md#websockets-in-m6-11) per visible tab and
-pass the bearer as its subprotocol. Subscribe to `user` and to the list on
-screen. Apply edits and deletions at once. Public and hashtag pages have
-no stream and refresh on request.
+[`Live`](../web/src/api/live.svelte.ts) opens one
+[WebSocket](streaming.md#websockets-in-m6-11) per visible tab and passes the
+bearer as its subprotocol. The address asks for `user`, so Fedis has subscribed
+the connection before it accepts it. Lists follow in
+[M12-17](tasks/m12.md#m12-17). Visitors have no stream.
 
-Fedis [replays nothing](streaming.md#recovering-from-a-gap) after a gap.
-Fetch the first page, the visible window and the unread count again and
-reconcile them. Reconnect after one second and double the delay up to one
-minute with full jitter. Close the socket after five minutes in a hidden tab.
+- **Edits and deletions** go into the store at once and thus apply on every page.
+- **New posts and notifications** only cause a request. The server's links keep
+  deciding the order of a list and the server counts what is unread. One request
+  covers everything that arrives within a short time. It waits 0.25 to 1.25 seconds
+  at random, so the followers of a popular person do not all ask at once.
+- **Every minute** each page reads what it has on screen again, with or without a
+  connection. Fedis announces the deletion of a post only to a connection that
+  has carried this post before. It never announces that access has ended or that
+  the author of a post in a conversation or profile, whom the reader does not
+  follow, has edited it.
+- **After a gap** Fedis [replays nothing](streaming.md#recovering-from-a-gap). A list
+  then keeps only the pages on screen and reads them again. The others return
+  through the links of their neighbors. Conversations, profiles and the unread
+  count are read again as well. A page whose request fails tries again a minute
+  later.
+
+A page registers with `getLive()?.follow(…)`. Its `refresh` learns whether there
+was a gap.
+
+| Situation | Behavior |
+| --- | --- |
+| Connection lost or refused | Next attempt after a random part of one second. That limit doubles with each failure up to one minute. A connection that has held for ten seconds starts over. |
+| Attempt after a failure | Begins with the unread count. A socket never says why it was refused, but this request renews a bearer that has ended and notices if the whole sign-in has. |
+| No answer to the handshake | Given up after 20 seconds |
+| Tab hidden | Closed after five minutes and opened when the tab returns. A tab that opens in the background waits. |
+| Computer asleep | A timer that is 20 seconds late gives it away. The old connection is then replaced without waiting for its end. |
+| Network back or tab shown during a pause | Next attempt at once |
+| No connection for 15 seconds | One notice, which goes as soon as the connection is back |
 
 ## Untrusted content
 
@@ -501,10 +526,10 @@ Start with these limits and adjust them with measurements from
 The start is `index.html` and home with their static imports. Any other area is
 a dynamic import with whatever it adds to the start. A build above a limit
 writes no files. In Chromium the [drill](#checks) measures all others but the
-response to a tap. On 2026-12-24 home took 47.8 KiB and showed its first post
-after 1.4 s and two round trips. Nothing shifted while reading 400 posts, which
-held 16.0 MiB of script memory. After 5,000 posts it was 16.6 MiB and back at the
-top 16.7 MiB.
+response to a tap. On 2026-12-24 home took 49.5 KiB and showed its first post
+after 1.4 s and two round trips. The live connection opens beside them. Nothing
+shifted while reading 400 posts, which held 15.9 MiB of script memory. After 5,000
+posts it was 11.9 MiB and back at the top 16.7 MiB.
 
 ## Checks
 

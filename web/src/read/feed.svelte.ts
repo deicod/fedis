@@ -1,5 +1,5 @@
 import type { Connection, Options } from "../api/connection.svelte.ts";
-import { Failure } from "../api/failure.ts";
+import { Failure, isFailure } from "../api/failure.ts";
 import { type Page, page } from "../api/reading.ts";
 import type { Position } from "../shell/memory.ts";
 
@@ -41,6 +41,8 @@ export class Feed {
   below = $state.raw(new End());
   #head = $state.raw<Position["head"]>();
   #waiting = $state.raw<Page[]>([]);
+  /** Pages of requests that need more than one answer */
+  #arriving: Page[][] = [];
   readonly #api: Connection;
   readonly #first: First;
   /** The first page to show, unless it is the newest */
@@ -72,7 +74,11 @@ export class Feed {
     this.#sought = position?.seen.map(([id]) => id) ?? [];
     api.store.hold(
       () => ({
-        posts: [...this.pages, ...this.#waiting].flatMap(({ ids }) => ids),
+        posts: [
+          ...this.pages,
+          ...this.#waiting,
+          ...this.#arriving.flat(),
+        ].flatMap(({ ids }) => ids),
       }),
       signal,
     );
@@ -113,17 +119,21 @@ export class Feed {
     });
   };
 
-  /** Look for newer posts without showing them. */
-  async check(): Promise<void> {
+  /** Look for newer posts without showing them. `anew` counts from the start. */
+  async check(anew = false): Promise<void> {
     if (!this.pages.length && !this.below.reached) return;
-    while (!this.uncounted) {
-      const newest = this.#waiting[0];
-      const before = this.#head;
-      const next = await this.#ask(newest?.newer ?? before?.newer);
-      if (!next.newer) return;
-      if (newest !== this.#waiting[0] || before !== this.#head) return;
-      this.#waiting = [next, ...this.#waiting];
-    }
+    const [before, known] = [this.#head, this.#waiting];
+    const counted = anew ? [] : known;
+    await this.#collect(async (found) => {
+      while (found.length + counted.length < COUNTED) {
+        const newest = found[0] ?? counted[0];
+        const next = await this.#ask(newest?.newer ?? before?.newer);
+        if (before !== this.#head || known !== this.#waiting) return;
+        if (!next.newer) break;
+        found.unshift(next);
+      }
+      if (anew || found.length) this.#waiting = [...found, ...counted];
+    });
   }
 
   /** Show the newer posts. Without `reload` those that were counted suffice. */
@@ -144,6 +154,114 @@ export class Feed {
     this.#offer(page);
   }
 
+  /**
+   * Read the pages on screen again, with an ID of each post there. A post that
+   * is missing then has left the list, whether it is deleted or hidden. After a
+   * gap all other pages go. They return through their neighbors.
+   */
+  async refresh(shown: () => string[], gap: boolean): Promise<void> {
+    if (gap) {
+      for (const end of [this.above, this.below]) {
+        if (end.error) this.retry(end);
+      }
+    }
+    try {
+      for (let done = false; !done;) {
+        await this.check(gap);
+        done =
+          !this.pages.length ||
+          (await this.#collect((pages) => this.#reread(pages, shown(), gap)));
+      }
+    } catch (error) {
+      if (isFailure(error, "missing")) {
+        this.pages = this.#waiting = [];
+        this.above = new End();
+        this.below = new End();
+        this.below.error = error;
+      }
+      throw error;
+    }
+  }
+
+  /** False if the list has changed in the meantime */
+  async #reread(
+    pages: Page[],
+    shown: string[],
+    gap: boolean,
+  ): Promise<boolean> {
+    const before = this.pages;
+    const seen = before.map(({ ids }) => ids.some((id) => shown.includes(id)));
+    const first = Math.max(0, seen.indexOf(true));
+    const last = Math.max(first, seen.lastIndexOf(true));
+    const above = before.slice(0, first);
+    const below = before.slice(last + 1);
+    const top = !first && this.complete;
+    const start = top
+      ? this.#waiting.at(-1)?.older
+      : (above.at(-1)?.older ?? before[first + 1]?.newer ?? this.#from);
+    // From one of these posts on nothing is missing up to the pages below.
+    const next = [
+      ...before[last]!.ids.slice(-1),
+      ...below.flatMap(({ ids }) => ids),
+    ];
+    const known = before.flatMap(({ ids }) => ids);
+
+    let address = start;
+    let joined = false;
+    let ends = false;
+    while (!joined && !ends && pages.length < last - first + 2) {
+      const page = await this.#prepared(address);
+      if (before !== this.pages) return false;
+      ends = !page.older;
+      if (!ends) pages.push(page);
+      joined =
+        pages.length > last - first && page.ids.some((id) => next.includes(id));
+      address = page.older;
+    }
+    if (top && !start && pages[0]) {
+      // Posts can have arrived since the last look. They have to wait.
+      const [page] = pages;
+      const at = page.ids.findIndex((id) => known.includes(id));
+      const { newer } = before[0]!;
+      if (at > 0) {
+        pages[0] = { ...page, ids: page.ids.slice(at), newer };
+      } else if (at < 0) {
+        // All of them are new, or all others have left. Count the new ones.
+        const newest = await this.#ask(newer);
+        if (newest.newer || before !== this.pages) return false;
+      }
+    } else if (!first && pages[0]) {
+      pages[0] = this.#cut(pages[0]);
+    }
+
+    const result = distinct([
+      ...(gap ? [] : above),
+      ...pages,
+      ...(joined && !gap ? below : []),
+    ]);
+    if (gap || !joined) this.below = new End();
+    if (gap) this.above = new End();
+    if (ends) this.below.reached = true;
+    if (top) this.#head = pages[0] && head(pages[0]);
+    if (gap || !first) this.#from = start;
+    // Posts that arrived late can make the list too long.
+    let over = gap ? 0 : first;
+    let under = result.length - over - pages.length;
+    while (over + under && size(result) > LIMIT) {
+      if (over > under) {
+        this.#from = result.shift()!.older;
+        this.above = new End();
+        over--;
+      } else {
+        result.pop();
+        this.below = new End();
+        under--;
+      }
+    }
+    if (JSON.stringify(result) !== JSON.stringify(before)) this.pages = result;
+    return true;
+  }
+
   /** Repeat a request that failed. */
   retry(end: End): void {
     end.error = undefined;
@@ -158,6 +276,17 @@ export class Feed {
     const from =
       this.pages[at - 1]?.older ?? this.pages[at + 1]?.newer ?? this.#from;
     return { from, head: this.#head };
+  }
+
+  /** Keep the posts of these pages while others are still on their way. */
+  async #collect<T>(work: (pages: Page[]) => Promise<T>): Promise<T> {
+    const pages: Page[] = [];
+    this.#arriving = [...this.#arriving, pages];
+    try {
+      return await work(pages);
+    } finally {
+      this.#arriving = this.#arriving.filter((one) => one !== pages);
+    }
   }
 
   async #extend(end: End, work: () => Promise<void>): Promise<void> {
@@ -184,6 +313,7 @@ export class Feed {
           return this.#cut(page);
         }
         if (n === SEARCHED) break;
+        this.#from = page.older;
         page = await this.#prepared(page.older);
       }
     }
@@ -220,10 +350,15 @@ export class Feed {
   /** Leave out posts above the newest one on offer. They have to wait. */
   #cut(page: Page): Page {
     const head = this.#head;
-    const at = head ? page.ids.indexOf(head.id) : -1;
-    return at < 0
-      ? page
-      : { ...page, ids: page.ids.slice(at), newer: head!.newer };
+    if (!head) return page;
+    let at = page.ids.indexOf(head.id);
+    if (at < 0) {
+      // It is gone. The others above it are still known.
+      const waiting = this.#waiting.flatMap(({ ids }) => ids);
+      at = page.ids.findLastIndex((id) => waiting.includes(id)) + 1;
+      if (!at) return page;
+    }
+    return { ...page, ids: page.ids.slice(at), newer: head.newer };
   }
 
   #prepend(pages: Page[]): void {
@@ -250,12 +385,24 @@ export class Feed {
   }
 }
 
+/** Leave out posts that a page above already has. */
+function distinct(pages: Page[]): Page[] {
+  const all = pages.flatMap(({ ids }) => ids);
+  let at = 0;
+  return pages.map((page) => ({
+    ...page,
+    ids: page.ids.filter((id) => all.indexOf(id) === at++),
+  }));
+}
+
 /** Every post of the page can be gone by now. Its address still counts. */
 const head = ({ ids: [id = ""], newer }: Page) =>
   newer === undefined ? undefined : { id, newer };
 
 function trim(pages: Page[], far: "shift" | "pop"): Page[] {
-  let count = pages.reduce((sum, { ids }) => sum + ids.length, 0);
-  while (count > LIMIT) count -= pages[far]()!.ids.length;
+  while (size(pages) > LIMIT) pages[far]();
   return pages;
 }
+
+const size = (pages: Page[]) =>
+  pages.reduce((sum, { ids }) => sum + ids.length, 0);

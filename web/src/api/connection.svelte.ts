@@ -176,6 +176,15 @@ export class Connection {
     return this.#attempt(scope, path, { ...attempt, signal }, keep);
   }
 
+  /** Open the stream of the acting profile. No address contains the bearer. */
+  async stream(signal: AbortSignal): Promise<WebSocket> {
+    const scope = this.#scope;
+    const stop = AbortSignal.any([scope.leave.signal, signal]);
+    const bearer = await until(this.#bearer(scope), stop);
+    const origin = location.origin.replace("http", "ws");
+    return new WebSocket(`${origin}/api/v1/streaming?stream=user`, bearer);
+  }
+
   async #attempt<T, R>(
     scope: Scope,
     path: string,

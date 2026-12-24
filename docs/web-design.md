@@ -218,6 +218,7 @@ first only before a deletion or a staff decision and name the effect.
 | Code refused | This code doesn't work. Each one works only once, so wait for the next. |
 | Another profile chosen | You now act for @project. |
 | Access to the profile lost | You can no longer use this profile. Choose another one. |
+| No live connection for 15 seconds | There is no live connection. New posts can take longer to appear. |
 | Empty home | Follow someone to fill this page. Search by name or handle. |
 | Home still in preparation | Fedis is still preparing this page. Try again in a moment. |
 | Case changed by a colleague | Someone else changed this case. This is its current state. |

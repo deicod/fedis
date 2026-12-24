@@ -347,6 +347,7 @@ exec setsid docker exec -i {container} {driver}/node "$@"
 """)
     node.chmod(0o700)
     os.environ["PLAYWRIGHT_NODEJS_PATH"] = str(node)
+    return container
 
 
 def start_vite(stack):
@@ -378,6 +379,7 @@ def start(stack, report, develop):
         lifetime="infinity" if develop else "600",
     )
     config["FEDIS_TOTP_KEY"] = secrets.token_hex(32)
+    browsers = None
     hidden.update(
         config[key]
         for key in ("FEDIS_MAIL_KEY", "FEDIS_SMTP_PASSWORD", "FEDIS_TOTP_KEY")
@@ -391,7 +393,7 @@ def start(stack, report, develop):
         gateway, port = LocalServer(str(path), Gateway), PORT
         # Only the way through this run's private folder leads here.
         path.chmod(0o666)
-        start_browsers(stack, path)
+        browsers = start_browsers(stack, path)
     gateway.instance = proxy.server_port
     gateway.report = report
     for server in (proxy, gateway):
@@ -421,6 +423,7 @@ def start(stack, report, develop):
     return SimpleNamespace(
         sql=sql,
         services=services,
+        browsers=browsers,
         people=people,
         gateway=gateway,
         proxy=f"http://{admin.HOST}:{port}",
@@ -1402,8 +1405,6 @@ def read_home(world, page):
         call(page, "POST", "/api/v1/statuses", words, bearer=bearer)["id"]
         for _ in range(3)
     ]
-    # `act` took the page's own bearer, so it has to renew it here as well.
-    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
     expect(fresh).to_have_text("Show 3 new posts")
     stays(page, place, "new posts")
     inspect(page)
@@ -1490,6 +1491,11 @@ def read_home(world, page):
     wheel(page, 2000)
     page.get_by_role("link", name="Home").click()
     expect(page.locator(row(mine[2]))).to_have_count(0)
+    # The post can leave before the list begins again.
+    for _ in range(100):
+        if page.evaluate("scrollY") == 0:
+            break
+        page.wait_for_timeout(50)
     assert page.evaluate("scrollY") == 0
 
     # The start page shows the same list, but each entry has its own place.
@@ -1596,11 +1602,10 @@ def begin(page):
 
 
 def write_more(page, expected):
-    """Others publish a post and the page learns of it."""
+    """Publish a post and wait until the page learns of it."""
     words = {"status": "Just in", "visibility": "public"}
     bearer = act(page)["access_token"]
     call(page, "POST", "/api/v1/statuses", words, bearer=bearer)
-    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
     expect(page.get_by_role("button", name="new post")).to_have_text(expected)
 
 
@@ -2238,7 +2243,10 @@ def measure(world, member):
             .filter(({startTime}) => startTime < window.first)
             .map(({name}) => new URL(name).pathname)
             .filter(path => /^.(api|browser)/.test(path))]""")
-    assert asked == ["/browser", "/api/v1/timelines/home"], f"asked for {asked}"
+    # The unread count follows the live connection. No post waits for either.
+    beside = "/api/v1/notifications/unread_count"
+    needed = [path for path in asked if path != beside]
+    assert needed == ["/browser", "/api/v1/timelines/home"], f"asked for {asked}"
     cdp.send("Network.disable")
     cdp.send("Emulation.setCPUThrottlingRate", {"rate": 1})
 
@@ -2288,7 +2296,7 @@ def walk(context, kept):
         expect(heading).to_be_focused()
     page.get_by_role("link", name="Inbox").click()
     at(page, "/notifications", "Inbox")
-    expect(page.locator("nav [aria-current]")).to_have_text("Inbox")
+    expect(page.locator("nav [aria-current]")).to_contain_text("Inbox")
     page.go_back()
     at(page, "/search", "Search")
     page.go_back()
@@ -2378,7 +2386,7 @@ def use_parts(page):
         - navigation "Main":
           - link "Home"
           - link "Search"
-          - link "Inbox"
+          - link /^Inbox/
           - link "Lists"
           - link "Write"
           - button "@sam"
@@ -2466,6 +2474,185 @@ def lose_connection(page):
         page.unroute(FEDIS + path)
         page.get_by_role("button", name="Try again").press("Enter")
         at(page, "/settings", "Settings")
+
+
+def author(world, browser):
+    """Sign Alex in elsewhere and return the calls of both profiles."""
+    secret = hide(secrets.token_hex(32))
+    digest = hashlib.sha256(secret.encode()).hexdigest()
+    world.sql(f"""INSERT INTO fedis.browser_grants(digest,user_id,idle_until,ends_at)
+        SELECT decode('{digest}','hex'),id,now()+interval '1 day',now()+interval '1 day'
+        FROM fedis.users WHERE email='{world.people["alex"].email}'""")
+    context = new_context(world, browser)
+    cookie = {"name": "__Host-fedis-web", "value": secret, "url": FEDIS + "/"}
+    flags = {"secure": True, "httpOnly": True, "sameSite": "Strict"}
+    context.add_cookies([cookie | flags])
+    page = context.new_page()
+    page.goto(FEDIS + "/settings")
+    choice = act(page)
+
+    def caller(name):
+        def write(method, path, body=None):
+            bearer = act(page, membership(choice, name))["access_token"]
+            return call(page, method, "/api/v1" + path, body, bearer=bearer)
+
+        return write
+
+    return context, caller("alex"), caller("team")
+
+
+def expire(world, person):
+    """End the bearers of a browser that stays signed in."""
+    world.sql(f"""UPDATE fedis.issued_tokens SET expires_at=now() WHERE grant_id IN
+        (SELECT g.id FROM fedis.browser_grants g JOIN fedis.users u ON u.id=g.user_id
+            WHERE u.email='{person.email}')""")
+
+
+def as_new(page, changes):
+    """Show what waits and compare the list with one that was just opened."""
+    first = """() => [...document.querySelectorAll("#list [data-id]")].slice(0, 10)
+        .map(row => [row.dataset.id, row.querySelector("article").innerText
+            .replace(/\\d+ (second|minute)s? ago/, "")])"""
+    other = page.context.new_page()
+    visit_home(other)
+    fresh = page.get_by_role("button", name="new post")
+    for _ in range(200):
+        if fresh.count():
+            fresh.click()
+        found, wanted = page.evaluate(first), other.evaluate(first)
+        if found == wanted:
+            return other.close()
+        page.wait_for_timeout(100)
+    raise AssertionError(f"after {changes}: {found} instead of {wanted}")
+
+
+def outpace(world, context, team):
+    """Get the replies long before the post they answer. They must stay."""
+
+    def publish(text, parent=None):
+        body = {"status": text, "visibility": "public", "in_reply_to_id": parent}
+        return team("POST", "/statuses", {k: v for k, v in body.items() if v})["id"]
+
+    def delay(post):
+        """Refuse this post once. The store tidies up before the next attempt."""
+        refused = []
+
+        def answer(route):
+            if refused:
+                return route.continue_()
+            refused.append(True)
+            route.fulfill(status=503, headers={"Retry-After": "2"})
+
+        page.route(f"**/api/v1/statuses/{post}", answer)
+        return refused
+
+    question = publish("A question")
+    answers = [publish("An answer", question)]
+    page = context.new_page()
+    refused = delay(question)
+    page.goto(f"{FEDIS}/@team/{question}")
+    reply = "[data-id='{}']".format
+    expect(page.locator(reply(answers[0]))).to_be_visible(timeout=10_000)
+    assert refused, "the post was not asked for"
+    page.unroute_all()
+    refused = delay(question)
+    answers.append(publish("Another answer", question))
+    expire(world, world.people["sam"])
+    expect(page.locator(reply(answers[1]))).to_be_visible(timeout=10_000)
+    assert refused, "the post was not asked for again"
+    page.close()
+
+
+def follow_live(world, browser, context):
+    """Learn of changes at once and make up for everything that a gap has hidden."""
+    elsewhere, alex, team = author(world, browser)
+    sam = world.people["sam"]
+    page = context.new_page()
+    sockets = []
+    page.on("websocket", lambda socket: sockets.append(socket.url))
+    page.goto(FEDIS + "/settings")
+    words = {"status": "Like this", "visibility": "public"}
+    bearer = act(page)["access_token"]
+    liked = call(page, "POST", "/api/v1/statuses", words, bearer=bearer)["id"]
+    visit_home(page)
+    fresh = page.get_by_role("button", name="new post")
+    inbox = page.get_by_role("navigation").get_by_role("link", name="Inbox")
+    unread = inbox.inner_text()
+
+    (reader,) = alex("GET", "/accounts/search?q=sam")
+
+    def publish(text, write=team, audience="public"):
+        body = {"status": text, "visibility": audience}
+        return write("POST", "/statuses", body)["id"]
+
+    def lose(edited, deleted):
+        """Change posts without an event, as if it was lost."""
+        world.sql(f"""UPDATE fedis.posts SET content_html='<p>Edited unseen</p>',
+            edited_at=now() WHERE id={edited}""")
+        delete(world, deleted)
+
+    first = publish("Live at last")
+    expect(fresh).to_have_text("Show 1 new post")
+    alex("POST", f"/statuses/{liked}/favourite")
+    expect(inbox).not_to_have_text(unread)
+    inspect(page)
+    expect(in_list(page, first)).to_have_count(0)
+    fresh.click()
+    expect(in_list(page, first)).to_contain_text("Live at last")
+    team("PUT", f"/statuses/{first}", {"status": "Live and edited"})
+    expect(in_list(page, first)).to_contain_text("Live and edited")
+    team("DELETE", f"/statuses/{first}")
+    expect(in_list(page, first)).to_have_count(0)
+    address = FEDIS.replace("https", "wss") + "/api/v1/streaming?stream=user"
+    assert set(sockets) == {address}, f"the page opened {sockets}"
+
+    old = [publish(f"Number {n}") for n in range(6)]
+    private = publish("For followers", alex, "private")
+    expect(fresh).to_have_text("Show 7 new posts")
+    as_new(page, "seven posts")
+
+    # Nobody can tell the page what happens during a restart.
+    serve = world.services[0]
+    admin.docker("stop", serve)
+    lose(old[0], old[1])
+    admin.docker("start", serve)
+    expect(in_list(page, old[1])).to_have_count(0, timeout=60_000)
+    publish("After the restart")
+    as_new(page, "a restart")
+
+    count = len(sockets)
+    lose(old[2], old[3])
+    expire(world, sam)
+    expect(in_list(page, old[3])).to_have_count(0, timeout=20_000)
+    as_new(page, "the end of a bearer")
+    assert len(sockets) > count, "the connection outlived its bearer"
+
+    outpace(world, context, team)
+
+    # A sleeping computer reads nothing, so Fedis has to give up on it.
+    count = len(sockets)
+    admin.docker("pause", world.browsers)
+    world.sql("""UPDATE fedis.posts SET version=version+1 WHERE id IN (SELECT p.id
+        FROM fedis.posts p JOIN fedis.accounts a ON a.id=p.author_id
+        WHERE a.username='team' AND p.deleted_at IS NULL ORDER BY p.id LIMIT 400)""")
+    lose(old[4], old[5])
+    time.sleep(31)
+    admin.docker("unpause", world.browsers)
+    expect(in_list(page, old[5])).to_have_count(0, timeout=30_000)
+    as_new(page, "a long sleep")
+    assert len(sockets) > count, "the page trusted a connection from before its sleep"
+
+    # No event says that access has ended. The page finds out when it looks.
+    in_list(page, private).locator("a:has(time)").click()
+    detail = page.locator("#detail")
+    expect(detail).to_contain_text("For followers")
+    alex("POST", f"/accounts/{reader['id']}/block")
+    expire(world, sam)
+    gone = "This post is gone or not visible to you."
+    expect(detail).to_contain_text(gone, timeout=20_000)
+    expect(in_list(page, private)).to_have_count(0)
+    elsewhere.close()
+    page.close()
 
 
 def explore(page):
@@ -2745,6 +2932,7 @@ def rehearse(world, browser):
     profiles(world, browser, reader)
     outlast(reader)
     use_keys_beside(follower)
+    follow_live(world, browser, reader)
     # From here on this browser lacks the Navigation API.
     explore(follower)
     lock_out(world, follower, sam)
@@ -2758,7 +2946,7 @@ def lock_out(world, page, person):
     world.sql(
         f"SELECT fedis.disable_user(id) FROM fedis.users WHERE email='{person.email}'"
     )
-    page.reload()
+    # Fedis closes the connection, so the page finds out by itself.
     at(page, "/home", "Sign in")
     expect(page.get_by_role("main")).to_contain_text("You're signed out.")
     if person.passkey:
