@@ -2181,7 +2181,10 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
     let mut doc = json!({"uri":"https://peer.test/users/imposter","id":"123","username":"Bob","acct":"bob",
         "url":"https://peer.test/@bob","display_name":"Bob Smith","note":"<p>About <img src='x'>Bob</p>",
         "avatar":"https://next.test/picture","header":"https://next.test/icon","source":{"note":"private"},
-        "created_at":"2020-05-01T00:00:00.000Z","followers_count":123,"following_count":45,"statuses_count":6});
+        "created_at":"2020-05-01T00:00:00.000Z","followers_count":123,"following_count":45,"statuses_count":6,
+        "fields":[{"name":"R&D <b>","value":"<a href='https://peer.test/r' rel='me'><span>https://</span>peer.test/r</a>",
+                   "verified_at":"2020-05-01T00:00:00.000Z"},
+                  {"name":"Long","value":"x".repeat(2049)},{"name":" ","value":"y"},{"name":"Plain","value":"a &lt; b"}]});
     // Neither another thread host, a different handle, nor a partial
     // account can take the cache slot for this verified author.
     let seed = async |origin: &str, data: &Value| {
@@ -2206,7 +2209,11 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
         0
     );
     put(lookup, "application/json", doc.clone());
-    assert_eq!(body(show().await.unwrap()).await["avatar"], "");
+    // What this instance knows about a remote person is no total.
+    let unknown = body(show().await.unwrap()).await;
+    assert_eq!(unknown["avatar"], "");
+    assert_eq!(unknown["fields"], json!([]));
+    assert!(unknown.get("followers_count").is_none() && unknown.get("statuses_count").is_none());
     doc["uri"] = json!(ACTOR);
     put(lookup, "application/json", doc);
     sqlx::query("UPDATE fedis.remote_profiles SET next_lookup=NULL")
@@ -2233,6 +2240,12 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
     assert_eq!(profile["id"], id.to_string());
     assert_eq!(profile["created_at"], "2020-05-01T00:00:00.000Z");
     assert_eq!(profile["followers_count"], 123);
+    assert_eq!(
+        profile["fields"],
+        json!([{"name":"R&amp;D &lt;b&gt;","value":"https://peer.test/r","verified_at":null},
+               {"name":"Plain","value":"a &lt; b","verified_at":null}])
+    );
+    assert!(profile.get("limited").is_none());
     assert!(profile.get("source").is_none());
     assert_eq!(
         profile["avatar"],

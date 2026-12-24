@@ -218,7 +218,8 @@ Report resolution is independent of [appeal review](#appeal-inbox-and-review).
 Silence filters account, tag and post searches, public and tag feeds,
 tag subscriptions and alerts unless the viewer is the author or an active
 follower. Exact account lookup, profile posts and direct status access
-retain their usual audience checks. New local and incoming follows from
+retain their usual audience checks. A profile read by ID says `limited: true`,
+as in Mastodon, also for people on a silenced server. New local and incoming follows from
 a silenced account stay pending until approved. Media sensitivity applies
 per revision with attachments, including newly serialized local Notes.
 Already queued federation payloads retain their original snapshot.

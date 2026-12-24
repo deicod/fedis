@@ -114,7 +114,10 @@ status or previously imported reply can fill a missing or expired card
 from its origin's status or context response. Require the exact status
 and actor URIs and the verified handle. Ignore accounts repeated by
 another server and preserve fresh profiles. After one day, omit expired
-text and counts. A verified author without cached details can still have
+text and counts. Local follows and posts are no substitute for the counts of
+a remote person, so an account without a cached card has none.
+A card keeps up to eight profile fields as text. Fedis has not
+checked their links, so `verified_at` stays null. A verified author without cached details can still have
 a local avatar URL. The image route checks the current profile and media
 policy before fetching a picture. Sensitive accounts omit both images.
 
