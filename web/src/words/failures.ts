@@ -21,6 +21,7 @@ const texts = {
     limited: (when: string) =>
       `That was a lot in one minute. Try again ${when}.`,
     unreachable: "Fedis isn't answering.",
+    preparing: "Fedis is still preparing this page. Try again in a moment.",
     draft: "Your text is still here.",
     refused: "Fedis didn't accept this. Check it and try again.",
     expired: "That didn't go through. Try again.",
@@ -36,6 +37,8 @@ const texts = {
     limited: (when: string) =>
       `Das war viel in einer Minute. Versuch es ${when} noch einmal.`,
     unreachable: "Fedis antwortet nicht.",
+    preparing:
+      "Fedis bereitet diese Seite noch vor. Versuch es gleich noch einmal.",
     draft: "Dein Text ist noch da.",
     refused: "Fedis hat das nicht angenommen. Prüf es und versuch es noch mal.",
     expired: "Das ist nicht angekommen. Versuch es noch einmal.",

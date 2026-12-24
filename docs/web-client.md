@@ -169,7 +169,10 @@ the code of its page. A test compares the list with
   list. The history entry remembers the list, so a reload brings both back.
   Without the Navigation API a detail stands alone.
 - A new page starts with the focus on its title. On return from a detail
-  the focus goes back to the link that opened it.
+  the focus goes back to the link that opened it. On return to a list of posts
+  it goes to the first post on screen.
+- A list of posts [returns to its place](#keeping-the-place) by itself. The
+  browser scrolls all other pages.
 - A component finds the connection with `getApi()` and its page with
   `getPlace()`. Pass the page's `signal` to every request. It ends with
   the page.
@@ -288,11 +291,33 @@ Reading must not jump. New posts wait behind a control that says how many
 there are. Reserve space for images from their reported dimensions. Keep
 at most 400 posts per list and drop those farthest away.
 
-On return to a list, restore the first visible post and its offset. The
-browser remembers a pixel position, but off-screen heights are [estimates](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/content-visibility).
-In a prototype with 160 posts its own restoration landed 770 to 3,300
-pixels away. Restoring the anchor post was exact in Chromium, Firefox and
-WebKit. Chromium needed a second correction in the next frame.
+[`Posts.svelte`](../web/src/read/Posts.svelte) shows any list of posts and
+[`Feed`](../web/src/read/feed.svelte.ts) loads it. A page needs only a function
+for the newest posts and a text for an empty list.
+
+- A list is a run of adjacent pages without a gap. Only the server's links
+  decide the order, so the saved home order applies. Whole pages leave at the
+  far end and return through the links of their neighbors.
+- The list remembers which posts are on screen and how far each is from the
+  upper edge. After any change the first one that still exists returns there
+  before the browser paints. This covers new pages, edits, deletions, fonts,
+  another width and a post that covered the list on a phone.
+- The browser's own scroll anchoring is off, so all engines behave alike. An
+  empty area as high as the screen follows each open end. Without it a page
+  could be too short for a post to reach its place.
+- The [history entry](../web/src/shell/memory.ts) keeps these posts, the address
+  of their page, the newest post on offer and the reader's account ID. Back,
+  forward and reload start there. Another profile starts at the top.
+- A list left at its top remembers nothing and begins with the newest posts.
+  So does "Home" when home is already open.
+- Home counts newer posts once a minute and when its tab becomes visible, until
+  [M11-14](tasks/m11.md#m11-14) connects the stream. After 60 it says "60+". Other
+  lists look only after a return.
+- An empty page ends a list, a short one does not. An empty 206 is asked for
+  again up to three times, then a button offers another attempt.
+
+We do not use `content-visibility`. Its [estimated heights](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/content-visibility)
+would move the page, and 400 posts do not need it.
 
 ## Live updates
 
@@ -373,10 +398,12 @@ Start with these limits and adjust them with measurements from
 | Layout shift from images with known dimensions | None |
 
 [`web/budget.ts`](../web/budget.ts) checks the first two rows in every build.
-The start is `index.html` with its static imports. An area is a dynamic
-import with whatever it adds to the start. A build above a limit
-writes no files. Once home loads on demand, count its area as part of the
-start ([M11-10](tasks/m11.md#m11-10)).
+The start is `index.html` and home with their static imports. Any other area is
+a dynamic import with whatever it adds to the start. A build above a limit
+writes no files. In Chromium the [drill](#checks) measures all others but the
+response to a tap. On 2026-12-24 home took 45.2 KiB and showed its first post
+after 1.3 s and two round trips. Nothing shifted while reading 400 posts, which
+held 15 MiB of script memory.
 
 ## Checks
 

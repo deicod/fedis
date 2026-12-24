@@ -1,6 +1,8 @@
 export type Kind =
   /** No usable answer: no connection, a timeout, an outage or broken JSON */
   | "unreachable"
+  /** The server needs more time to put a list together. */
+  | "preparing"
   | "limited"
   | "missing"
   | "denied"

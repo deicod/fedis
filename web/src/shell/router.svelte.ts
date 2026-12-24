@@ -1,18 +1,6 @@
 import { tick } from "svelte";
+import { navigation, recall, remember } from "./memory.ts";
 import { open, Place, type Reader } from "./places.svelte.ts";
-
-/** Missing in older browsers. There each link loads a page as usual. */
-const navigation = (globalThis as { navigation?: Navigation }).navigation;
-
-/**
- * The list a detail was chosen from, as its history entry remembers it. The
- * destination of a navigation does not know later updates in WebKit.
- */
-function remembered(
-  entry: NavigationHistoryEntry | null | undefined,
-): string | undefined {
-  return (entry?.getState() as { list?: string } | undefined)?.list;
-}
 
 /**
  * The pages on screen. A detail keeps the list it was chosen from. The
@@ -33,7 +21,7 @@ export class Router {
     const here = location.pathname + location.search;
     this.#show(
       open(here, reader) ?? new Place(here),
-      remembered(navigation?.currentEntry),
+      navigation && recall().list,
     );
     navigation?.addEventListener("navigate", this.#navigate);
   }
@@ -52,29 +40,47 @@ export class Router {
     const next = open(destination.url, this.#reader);
     if (!next) return;
     this.#moved();
+    this.list?.keeper?.save();
+    const { position } = recall();
+    const past =
+      type === "traverse"
+        ? recall(
+            navigation!.entries().find(({ key }) => key === destination.key),
+          )
+        : undefined;
 
     const list = !next.detail
       ? next.address
-      : type === "traverse"
-        ? remembered(
-            navigation!.entries().find(({ key }) => key === destination.key),
-          )
+      : past
+        ? past.list
         : this.list?.address;
     const beside = list !== undefined && list === this.list?.address;
     // Only the second pane changes. The list must not move.
     const still = beside && (next.detail || this.detail !== undefined);
     if (still && !this.detail) this.#opener = document.activeElement;
     const back = still && !next.detail ? this.#opener : null;
+    const wide = this.#wide.matches;
+    const keeper = beside ? this.list?.keeper : undefined;
+    // Somebody who asks for the list on screen wants to see its beginning.
+    const again = !still && !past ? keeper : undefined;
+    // A list of posts finds its place by itself, as soon as it is visible.
+    const finds =
+      (wide || !next.detail) &&
+      (still ? wide || keeper : (again ?? past?.position));
 
     event.intercept({
       focusReset: "manual",
-      scroll: still && this.#wide.matches ? "manual" : "after-transition",
+      scroll: finds ? "manual" : "after-transition",
       handler: async () => {
-        if (next.detail && type !== "traverse") {
-          navigation!.updateCurrentEntry({ state: { list } });
+        if (!past) {
+          const kept = { list, position: beside ? position : undefined };
+          remember(next.detail ? kept : {});
         }
         this.#show(next, list);
         await this.focus(back, event.signal);
+        if (event.signal.aborted) return;
+        if (again) again.restart();
+        else if (still && !next.detail && !wide) keeper?.restore();
       },
     });
   };

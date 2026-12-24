@@ -63,6 +63,10 @@ CREATE = """async options => (await navigator.credentials.create({
 GET = """async options => (await navigator.credentials.get({
     publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options)})).toJSON()"""
 INSPECT = """async () => {
+    // A list first returns to its post. axe would undo that afterwards.
+    for (let n = 0; n < 2; n++) await new Promise(requestAnimationFrame);
+    // A menu that is still fading in has too little contrast.
+    await Promise.allSettled(document.getAnimations().map(({finished}) => finished));
     const controls = [...document.querySelectorAll("a, button, input, select")]
         .filter(node => node.checkVisibility());
     const name = node => `${node.localName} ${node.textContent.trim()}`;
@@ -131,6 +135,23 @@ ALIVE = """src => new Promise(done => {
     image.onerror = () => done(false);
     image.src = src;
 })"""
+# The first post on screen and its distance from the upper edge
+PLACE = """() => {
+    const node = [...document.querySelectorAll("#list [data-id]")]
+        .find(node => node.getBoundingClientRect().bottom > 0);
+    return node && [node.dataset.id, node.getBoundingClientRect().top];
+}"""
+# How far the page moved by itself, and when the first post arrived
+OBSERVE = """window.shifted = 0;
+if (PerformanceObserver.supportedEntryTypes.includes("layout-shift"))
+    new PerformanceObserver(list => {
+        for (const entry of list.getEntries()) window.shifted += entry.value;
+    }).observe({type: "layout-shift", buffered: true});
+(function look() {
+    if (document.querySelector("article")) window.first = performance.now();
+    else requestAnimationFrame(look);
+})();"""
+STORIES = 500
 
 hidden = set()
 
@@ -779,6 +800,10 @@ def seed(world, browser):
             now(),now(),'public','<p>carol writes from afar</p>' FROM fedis.remote_actors;""")
     world.posts["carol", "public"] = "65536"
     seed_samples(world, page, bearers["alex"])
+    world.pictures = [
+        upload(page, bearers["team"], png(*size, (90, 120, 160)), "image/png")
+        for size in ((640, 360), (300, 400), (900, 300))
+    ]
     seed_strangers(world)
     admin.wait_for(
         lambda: world.sql("SELECT count(*) FROM fedis.jobs WHERE kind='home'") == "0"
@@ -857,6 +882,11 @@ def at(page, path, title):
     expect(heading).to_have_text(title)
     expect(heading).to_be_visible()
     return heading
+
+
+def notice_of(page):
+    """Find the result of the last step. Lists have announcements of their own."""
+    return page.locator("main ~ div").get_by_role("status")
 
 
 def inspect(page):
@@ -1079,7 +1109,7 @@ def look_afar(world, page):
     with page.expect_download():
         downloads.last.press("Enter")
     downloads.first.press("Enter")
-    notice = page.get_by_role("status")
+    notice = notice_of(page)
     expect(notice).to_contain_text("This file is gone or can't be loaded.")
     page.unroute("**/media/r*/**")
 
@@ -1159,6 +1189,310 @@ def read_parts(world, page):
     loaded(link.locator("img"))
     inspect(page)
     page.unroute_all()
+
+
+def seed_stories(world):
+    """Let the team publish long ago what fills many pages."""
+    pictures = ",".join(world.pictures)
+    world.sql(f"""INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,
+                received_at,audience,source_text,content_html)
+            SELECT 100000+n,a.id,uri,uri,since,since,'public','-',
+                '<p>Story '||n||repeat(' goes on',n*7%60)||'</p>'
+            FROM fedis.accounts a, generate_series(1,{STORIES}) n,
+                LATERAL (SELECT 'https://one.test/users/team/statuses/'||100000+n uri,
+                    now()-interval '2 days'+n*interval '1 minute' AS since)
+            WHERE a.username='team';
+        INSERT INTO fedis.post_media(post_id,revision,position,media_id,file_version,description)
+            SELECT 100000+n,1,1,(ARRAY[{pictures}])[1+n%3],1,'Picture '||n
+            FROM generate_series(1,{STORIES}) n;
+        -- Fedis shows a picture to whoever can read its own post.
+        UPDATE fedis.media m SET post_id=(SELECT min(post_id) FROM fedis.post_media
+            WHERE media_id=m.id) WHERE id IN ({pictures});""")
+
+
+def story(number):
+    return str(100000 + number)
+
+
+def wheel(page, distance):
+    """Scroll like a person and wait until the page stands still."""
+    page.mouse.move(300, 200)
+    page.mouse.wheel(0, distance)
+    before = None
+    for _ in range(100):
+        page.wait_for_timeout(50)
+        now = page.evaluate("scrollY")
+        if now == before:
+            return
+        before = now
+
+
+def stays(page, place, why):
+    """Expect the same post at the same offset, also a moment later."""
+    calm = 0
+    for _ in range(100):
+        found = page.evaluate(PLACE)
+        same = found and found[0] == place[0] and abs(found[1] - place[1]) <= 1
+        calm = calm + 1 if same else 0
+        if calm == 5:
+            return
+        page.wait_for_timeout(50)
+    raise AssertionError(f"{why}: {place} became {found}")
+
+
+def stories(page):
+    """How many posts the page holds"""
+    count = page.locator("#list [data-id]").count()
+    assert count <= 400, f"the list holds {count} posts"
+    return count
+
+
+def leap(page, key, end):
+    """Hold a key until this end of the list is there."""
+    # Firefox scrolls smoothly and needs a few for each page.
+    for _ in range(600):
+        page.keyboard.press(key)
+        page.wait_for_timeout(50)
+        stories(page)
+        if end.count():
+            return
+    raise AssertionError(f"{key} never led to the end of the list")
+
+
+def read_home(world, page):
+    """Read many pages of home and return to the same post every time."""
+    seed_stories(world)
+    wide, phone = {"width": 1280, "height": 720}, {"width": 390, "height": 844}
+    page.set_viewport_size(wide)
+    page.goto(FEDIS + "/home")
+    at(page, "/home", "Home")
+    fresh = page.get_by_role("button", name="new post")
+    # The end of ten pages. The first one also has the posts of others.
+    while (place := page.evaluate(PLACE)) is None or place[0] != story(320):
+        assert place is None or place[0] > story(320), f"skipped to {place}"
+        near = place and place[0] <= story(325)
+        wheel(page, 120 if near else 1500)
+    assert stories(page) >= 200
+    wheel(page, -30)
+    place = page.evaluate(PLACE)
+    expect(fresh).to_have_count(0)
+
+    article = page.locator(f"[data-id='{place[0]}'] article")
+    link = article.get_by_role("link").filter(has=page.locator("time"))
+    link.evaluate("node => node.click()")
+    path = f"/@team/{place[0]}"
+    at(page, path, "Conversation")
+    stays(page, place, "beside a post")
+    page.reload()
+    at(page, path, "Conversation")
+    stays(page, place, "reload beside a post")
+    page.go_back()
+    at(page, "/home", "Home")
+    stays(page, place, "back beside the list")
+    page.reload()
+    stays(page, place, "reload")
+    page.get_by_role("link", name="Search").click()
+    at(page, "/search", "Search")
+    assert page.evaluate("scrollY") == 0
+    page.go_back()
+    at(page, "/home", "Home")
+    stays(page, place, "back from another page")
+    # The keyboard continues at the same post as well.
+    assert page.evaluate("document.activeElement.dataset.id") == place[0]
+    page.go_back()
+    page.go_forward()
+    at(page, "/home", "Home")
+    stays(page, place, "forward")
+
+    # Turn the phone, also while a post covers the list.
+    page.set_viewport_size(phone)
+    stays(page, place, "one column")
+    link.evaluate("node => node.click()")
+    at(page, path, "Conversation")
+    assert page.evaluate("scrollY") == 0
+    page.set_viewport_size({"width": 844, "height": 390})
+    wheel(page, 100)
+    page.get_by_role("link", name="Home").click()
+    at(page, "/home", "Home")
+    stays(page, place, "turned behind a post")
+    page.go_back()
+    at(page, path, "Conversation")
+    page.reload()
+    at(page, path, "Conversation")
+    page.go_forward()
+    at(page, "/home", "Home")
+    stays(page, place, "forward after a reload")
+    page.set_viewport_size(phone)
+    stays(page, place, "turned")
+    inspect(page)
+    stays(page, place, "every size")
+
+    # Others write, edit and delete. A visit to a post tells this page.
+    page.set_viewport_size(wide)
+    bearer = act(page)["access_token"]
+    words = {"status": "Hot off the press", "visibility": "public"}
+    mine = [
+        call(page, "POST", "/api/v1/statuses", words, bearer=bearer)["id"]
+        for _ in range(3)
+    ]
+    # `act` took the page's own bearer, so it has to renew it here as well.
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    expect(fresh).to_have_text("Show 3 new posts")
+    stays(page, place, "new posts")
+    inspect(page)
+    number = int(place[0])
+    world.sql(f"""UPDATE fedis.posts SET edited_at=now(),
+            content_html='<p>Rewritten'||repeat(' at length',300)||'</p>'
+        WHERE id={number + 2};
+        UPDATE fedis.posts SET deleted_at=now(),(url,published_at,received_at,source_text,
+                content_html,spoiler_text,sensitive,audience)
+                =(SELECT NULL,NULL::timestamptz,NULL::timestamptz,NULL,NULL,NULL,NULL::boolean,NULL)
+            WHERE id IN ({number},{number + 1});""")
+    row = "[data-id='{}']".format
+    follows = page.evaluate(
+        "row => document.querySelector(row).getBoundingClientRect().top",
+        row(number - 1),
+    )
+    for changed, text in ((2, "Rewritten"), (1, "is gone"), (0, "is gone")):
+        page.evaluate("path => location.assign(path)", f"/@team/{number + changed}")
+        expect(page.locator("#detail")).to_contain_text(text)
+        if changed:
+            stays(page, place, f"{text} above")
+    expect(page.locator(row(number + 2))).to_contain_text("Rewritten")
+    expect(page.locator(row(number))).to_have_count(0)
+    # The next post stays where it was.
+    now = page.locator(row(number - 1)).bounding_box()["y"]
+    assert abs(now - follows) <= 1, f"a deletion moved the page by {now - follows}"
+
+    page.get_by_role("link", name="Home").click()
+    at(page, "/home", "Home")
+    place = page.evaluate(PLACE)
+    page.route("**/api/v1/timelines/home*", lambda route: route.abort())
+    wheel(page, 30000)
+    retry = page.get_by_role("button", name="Try again")
+    expect(page.get_by_role("main")).to_contain_text("Fedis isn't answering.")
+    wheel(page, -100)
+    lost = page.evaluate(PLACE)
+    page.unroute_all()
+    retry.evaluate("node => node.click()")
+    expect(retry).to_have_count(0)
+    stays(page, lost, "a new attempt")
+
+    fresh.press("Enter")
+    expect(at(page, "/home", "Home")).to_be_focused()
+    expect(fresh).to_have_count(0)
+    expect(page.locator("#list [data-id]").first).to_have_attribute("data-id", mine[2])
+    assert page.evaluate("scrollY") == 0
+    # The beginning needs no memory, only the way back from a post.
+    page.set_viewport_size({"width": 844, "height": 200})
+    page.locator("#list article").nth(3).get_by_role("link").filter(
+        has=page.locator("time")
+    ).evaluate("node => node.click()")
+    expect(page.locator("#detail article")).to_be_visible()
+    page.evaluate("scrollTo(0, 50)")
+    assert page.evaluate("scrollY") == 50
+    page.go_back()
+    at(page, "/home", "Home")
+    expect(page.locator("#list article").first).to_be_in_viewport()
+    page.wait_for_timeout(100)
+    assert page.evaluate("scrollY") == 0
+    page.set_viewport_size(wide)
+    page.mouse.move(300, 200)
+    last = page.get_by_text("No older posts")
+    leap(page, "End", last)
+    assert stories(page) > 380
+    expect(page.locator(row(mine[2]))).to_have_count(0)
+    leap(page, "Home", page.locator(row(mine[2])))
+    call(
+        page, "DELETE", f"/api/v1/statuses/{mine[2]}", bearer=act(page)["access_token"]
+    )
+    # Asking for the list again shows its newest state.
+    wheel(page, 2000)
+    page.get_by_role("link", name="Home").click()
+    expect(page.locator(row(mine[2]))).to_have_count(0)
+    assert page.evaluate("scrollY") == 0
+
+    answers = [(206, []), (200, [])]
+    page.route(
+        "**/api/v1/timelines/home*",
+        lambda route: route.fulfill(
+            status=answers[0][0],
+            json=(answers.pop(0) if answers[1:] else answers[0])[1],
+        ),
+    )
+    page.reload()
+    main = page.get_by_role("main")
+    expect(main).to_contain_text("Follow someone to fill this page.")
+    assert len(answers) == 1, "a page in preparation was not asked for again"
+    inspect(page)
+    page.unroute_all()
+
+    # The saved order puts an old post with a new boost back in its place.
+    old = f"/api/v1/statuses/{story(5)}"
+    boost = call(page, "POST", old + "/reblog", bearer=act(page)["access_token"])["id"]
+    for order, count in (("activity", 1), ("original", 0)):
+        world.sql(f"""INSERT INTO fedis.posting_defaults(membership_id,home_order)
+            SELECT m.id,'{order}' FROM fedis.account_memberships m
+                JOIN fedis.accounts a ON a.id=m.account_id WHERE a.username='sam'
+            ON CONFLICT (membership_id) DO UPDATE SET home_order=excluded.home_order""")
+        page.goto(FEDIS + "/home")
+        expect(page.locator("#list article").first).to_be_visible()
+        expect(page.locator(row(boost))).to_have_count(count)
+    if order == "original":
+        leap(page, "End", last)
+        boosted = page.locator(row(boost))
+        expect(boosted).to_contain_text("sam @sam boosted this")
+        expect(boosted.locator("xpath=following-sibling::li[1]")).to_have_attribute(
+            "data-id", story(5)
+        )
+    world.sql("UPDATE fedis.posting_defaults SET home_order='activity'")
+
+
+def measure(world, member):
+    """Compare a cold start and a long list with docs/web-client.md#budgets."""
+    page = member.context.new_page()
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.add_init_script(OBSERVE)
+    cdp = page.context.new_cdp_session(page)
+    for command, options in {
+        "Network.enable": {},
+        "Network.setCacheDisabled": {"cacheDisabled": True},
+        "Network.emulateNetworkConditions": {
+            "offline": False,
+            "latency": 150,
+            "downloadThroughput": 200_000,
+            "uploadThroughput": 200_000,
+        },
+        "Emulation.setCPUThrottlingRate": {"rate": 4},
+    }.items():
+        cdp.send(command, options)
+    page.goto(FEDIS + "/home")
+    expect(page.get_by_role("article").first).to_be_visible()
+    first, asked = page.evaluate("""() => [window.first,
+        performance.getEntriesByType("resource")
+            .filter(({startTime}) => startTime < window.first)
+            .map(({name}) => new URL(name).pathname)
+            .filter(path => /^.(api|browser)/.test(path))]""")
+    assert asked == ["/browser", "/api/v1/timelines/home"], f"asked for {asked}"
+    cdp.send("Network.disable")
+    cdp.send("Emulation.setCPUThrottlingRate", {"rate": 1})
+
+    def held():
+        cdp.send("HeapProfiler.collectGarbage")
+        return cdp.send("Runtime.getHeapUsage")["usedSize"] / 2**20
+
+    before = held()
+    while stories(page) < 390:
+        wheel(page, 1500)
+    wheel(page, -5000)
+    shifted = page.evaluate("window.shifted")
+    say(
+        f"First post after {first / 1000:.2f} s, layout shift {shifted:.4f}, "
+        f"{stories(page)} posts hold {held() - before:.1f} MiB"
+    )
+    assert first < 2500, "the first post was late"
+    assert shifted == 0, "the page moved by itself"
+    page.close()
 
 
 def walk(context, kept):
@@ -1307,7 +1641,7 @@ def use_parts(page):
     expect(gone).to_have_count(0)
 
     language = page.get_by_role("combobox", name=re.compile("Language|Sprache"))
-    notice = page.get_by_role("status")
+    notice = notice_of(page)
     language.press("D")
     expect(notice).to_have_text("Fedis spricht jetzt Deutsch.")
     expect(page.locator("html")).to_have_attribute("lang", "de")
@@ -1372,6 +1706,19 @@ def explore(page):
     walk(page.context, kept=True)
     page.context.add_init_script("delete window.navigation")
     walk(page.context, kept=False)
+    page = page.context.new_page()
+    page.goto(FEDIS + "/home")
+    expect(page.locator("#list article").first).to_be_visible()
+    wheel(page, 4000)
+    place = page.evaluate(PLACE)
+    page.get_by_role("link", name="Search").click()
+    at(page, "/search", "Search")
+    page.go_back()
+    at(page, "/home", "Home")
+    stays(page, place, "back with a new page")
+    page.reload()
+    stays(page, place, "reload of a new page")
+    page.close()
 
 
 def knock(world, page):
@@ -1459,7 +1806,7 @@ def choose(world, page, other):
     at(other, "/settings", "Choose a profile")
     page.get_by_role("main").get_by_role("button", name="@alex").press("Enter")
     expect(at(page, "/home", "Home")).to_be_focused()
-    expect(page.get_by_role("status")).to_have_text("You now act for @alex.")
+    expect(notice_of(page)).to_have_text("You now act for @alex.")
     other.get_by_role("main").get_by_role("button", name="@team").press("Enter")
     at(other, "/settings", "Settings")
 
@@ -1470,7 +1817,7 @@ def choose(world, page, other):
         menu.get_by_role("button", name="@" + profile).press("Enter")
         expect(theirs).to_have_text("@" + profile)
         expect(at(other, "/settings", "Settings")).to_be_focused()
-        notice = other.get_by_role("status")
+        notice = notice_of(other)
         expect(notice).to_have_text(f"You now act for @{profile}.")
     for tab, button, profile in ((page, you, "@alex"), (other, theirs, "@team")):
         expect(button).to_have_text(profile)
@@ -1593,6 +1940,9 @@ def rehearse(world, browser):
     at(follower, "/", "Home")
     bearer = act(follower)["access_token"]
     assert home(follower, bearer) == samples | set(world.posts.values())
+    read_home(world, follower)
+    if browser.browser_type.name == "chromium":
+        measure(world, follower)
     resist(world, follower)
     look(world, follower)
     look_afar(world, follower)

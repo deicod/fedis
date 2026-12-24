@@ -109,6 +109,8 @@ and handle, time and audience, then text, media, quote and actions.
   media or a quote.
 - Offer Reply, Boost, Like, Save and one menu for everything else. Explain
   why an action is unavailable instead of letting it fail.
+- New posts wait behind a button next to the title of a list. It stays in view,
+  covers no title and takes no space.
 - Counts appear only in the opened conversation. A list says only whether
   there are replies.
 - Tell authors when their own image lacks a description. Do not
@@ -185,6 +187,7 @@ first only before a deletion or a staff decision and name the effect.
 | Another profile chosen | You now act for @project. |
 | Access to the profile lost | You can no longer use this profile. Choose another one. |
 | Empty home | Follow someone to fill this page. Search by name or handle. |
+| Home still in preparation | Fedis is still preparing this page. Try again in a moment. |
 | Case changed by a colleague | Someone else changed this case. This is its current state. |
 
 A refused value keeps its place. Its field names the problem and takes the

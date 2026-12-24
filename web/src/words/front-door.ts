@@ -7,6 +7,8 @@ export const frontDoor = catalog({
     publicText: "Anyone can read this, with or without an account.",
     followers: "Followers",
     followersText: "Only the author's followers can read this.",
+    recent: "Recent posts",
+    quiet: "There are no public posts yet.",
     license: "License of the typeface",
   },
   de: {
@@ -15,6 +17,8 @@ export const frontDoor = catalog({
     publicText: "Das können alle lesen, mit oder ohne Konto.",
     followers: "Follower",
     followersText: "Das können nur die Follower der Person lesen.",
+    recent: "Neue Beiträge",
+    quiet: "Es gibt noch keine öffentlichen Beiträge.",
     license: "Lizenz der Schrift",
   },
 });

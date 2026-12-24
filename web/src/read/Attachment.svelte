@@ -44,6 +44,12 @@
     // An icon stays small, but large enough to hit.
     return { shape, width: `max(8rem, ${width}px)` };
   });
+  /** The file of a restricted post takes a moment. Its button does not. */
+  const label = $derived(
+    [description || words().image, type === "gifv" && words().animation]
+      .filter(Boolean)
+      .join(" "),
+  );
   const { x, y } = $derived(meta.focus ?? { x: 0, y: 0 });
 
   function arrive(node: HTMLElement) {
@@ -90,6 +96,7 @@
       style:--shape={size?.shape}
       style:--width={size?.width}
       aria-haspopup="dialog"
+      aria-label={label}
       onclick={() => (open = true)}
     >
       {@render thumbnail()}

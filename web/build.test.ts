@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { brotliDecompressSync } from "node:zlib";
+import { brotliCompressSync, brotliDecompressSync } from "node:zlib";
 import { build, type Rolldown } from "vite";
 import { expect, test } from "vitest";
 import { budget } from "./budget.ts";
@@ -28,15 +28,24 @@ test("the page contains no inline script, style or data address", async () => {
   expect(text(/OFL.*\.txt$/)).toHaveLength(1);
 });
 
-test("every text file has a Brotli copy with the same content", async () => {
+test("every text file that shrinks has a Brotli copy with the same content", async () => {
   const dir = await mkdtemp(join(tmpdir(), "fedis-web-"));
   try {
     await build({ logLevel: "silent", build: { outDir: dir } });
     const files = (await readdir(dir, { recursive: true })).sort();
     const copies = files.filter((name) => name.endsWith(".br"));
-    expect(copies.map((name) => name.slice(0, -3))).toEqual(
-      files.filter((name) => /\.(html|css|js|txt)$/.test(name)),
+    // A copy that saves next to nothing is not worth its place.
+    const shrinks = await Promise.all(
+      files.map(async (name) => {
+        const source = await readFile(join(dir, name)).catch(() => undefined);
+        if (!source || !/\.(html|css|js|txt)$/.test(name)) return false;
+        return brotliCompressSync(source).length < source.length * 0.9;
+      }),
     );
+    expect(copies.map((name) => name.slice(0, -3))).toEqual(
+      files.filter((_, index) => shrinks[index]),
+    );
+    expect(copies.length).toBeGreaterThan(5);
     for (const name of copies) {
       expect(
         brotliDecompressSync(await readFile(join(dir, name))).equals(

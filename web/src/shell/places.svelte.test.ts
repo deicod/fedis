@@ -4,6 +4,7 @@ import { open, type Reader, routes } from "./places.svelte.ts";
 
 vi.mock("../read/FrontDoor.svelte", () => ({ default: "door" }));
 vi.mock("../account/Choice.svelte", () => ({ default: "choice" }));
+vi.mock("../read/Home.svelte", () => ({ default: "home" }));
 vi.mock("./Unfinished.svelte", () => ({ default: "-" }));
 
 beforeEach(() => {
@@ -68,6 +69,6 @@ test("who asks decides what an address shows", async () => {
     const expected = [address, false, "choice"];
     expect(await shown(address, "undecided")).toEqual(expected);
   }
-  expect(await shown("/", "member")).toEqual(["/home", false, "-"]);
+  expect(await shown("/", "member")).toEqual(["/home", false, "home"]);
   expect(open("/signup", "undecided")).toBeUndefined();
 });
