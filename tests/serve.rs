@@ -2368,6 +2368,14 @@ async fn tracking_params() {
         format!("<p>{}</p>", link("https://youtu.be/v?t=42"))
     );
     assert_eq!(history[1]["content"], clean);
+    // The source does not reveal more than the post.
+    sqlx::query("UPDATE fedis.user_tokens SET scopes=ARRAY['read','write']")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let plain = "https://news.test/a?id=1#text";
+    assert_eq!(read(&format!("{id}/source"), 1, 200)["text"], plain);
+    assert_eq!(mutate("DELETE", &id, 1, "", &[200])["text"], plain);
 }
 
 /// How Fedis writes a web address

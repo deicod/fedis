@@ -47,8 +47,11 @@ pub(crate) fn filter(value: &mut Value) {
     match value {
         Value::Array(items) => items.iter_mut().for_each(filter),
         Value::Object(obj) => {
-            if let Some(Value::String(content)) = obj.get_mut("content") {
-                clean_text(content, true);
+            // The author of a post can also read its source as plain text.
+            for (key, html) in [("content", true), ("text", false)] {
+                if let Some(Value::String(text)) = obj.get_mut(key) {
+                    clean_text(text, html);
+                }
             }
             for key in ["reblog", "quote", "quoted_status", "status", "statuses"] {
                 if let Some(item) = obj.get_mut(key) {

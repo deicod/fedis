@@ -36,7 +36,7 @@ leaves query fields containing one alone.
 Local posts and edits pass input validation before filtering. The cleaned
 text becomes the stored source and supplies the HTML for federation.
 Fedis also filters visible links on status reads, including older posts,
-imported posts, revisions and link previews. A [link](#links-in-m12-03) changes its
+imported posts, revisions, [sources](#complete-edits-in-m12-08) and link previews. A [link](#links-in-m12-03) changes its
 target and its text alike. Reads leave stored content,
 signed inbox messages and object identifiers intact.
 
