@@ -9,7 +9,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::Connection;
+use sqlx::{Connection, PgPool};
 
 pub(super) fn routes() -> Router<Instance> {
     Router::new()
@@ -26,6 +26,18 @@ pub(super) fn routes() -> Router<Instance> {
         .route("/api/v2/notifications/{key}/dismiss", post(group_dismiss))
         .route("/api/v2/notifications/clear", post(clear))
         .layer(DefaultBodyLimit::max(8192))
+}
+
+/// Remove a batch of alerts that have reached their age.
+pub(super) async fn expire(pool: &PgPool, domain: &str) -> Result<(), sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    database::check_session(&mut conn, domain)
+        .await
+        .map_err(|e| sqlx::Error::Protocol(e.into()))?;
+    sqlx::query("SELECT fedis.expire_alerts()")
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 const BAD: Status = Status::BAD_REQUEST;

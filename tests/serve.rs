@@ -5514,6 +5514,8 @@ async fn websocket_and_sse_subscriptions() {
 mod deletions;
 #[path = "serve/edits.rs"]
 mod edits;
+#[path = "serve/inbox.rs"]
+mod inbox;
 #[path = "serve/mutes.rs"]
 mod mutes;
 #[path = "serve/relationships.rs"]
@@ -9215,7 +9217,7 @@ async fn grouped_notifications() -> Result<(), sqlx::Error> {
     let insert = |src: i64, event: i64, hour: i32, filtered: bool| {
         sqlx::query_scalar::<_,i64>(
         "INSERT INTO fedis.notifications(recipient_id,sender_id,kind,source_event_id,created_at,filtered)
-         VALUES($1,$2,'follow',$3,'2025-01-01 00:59Z'::timestamptz+$4*interval '1 hour',$5) RETURNING id")
+         VALUES($1,$2,'follow',$3,date_trunc('day',now(),'UTC')-interval '47:01'+$4*interval '1 hour',$5) RETURNING id")
          .bind(alice).bind(src).bind(event).bind(hour).bind(filtered)
     };
     let first = insert(bob, 1, 0, false).fetch_one(&mut db).await?;

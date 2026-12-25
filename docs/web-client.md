@@ -698,7 +698,7 @@ was a gap.
 | Situation | Behavior |
 | --- | --- |
 | Connection lost or refused | Next attempt after a random part of one second. That limit doubles with each failure up to one minute. A connection that has held for ten seconds starts over. |
-| Attempt after a failure | Begins with the unread count. A socket never says why it was refused, but this request renews a bearer that has ended and notices if the whole sign-in has. |
+| Attempt after a failure | Begins with the unread count. A socket never says why it was refused, but this request renews a bearer that has ended and notices if the whole sign-in has. If the count fails or takes longer than five seconds, the client connects without it. |
 | No answer to the handshake | Given up after 20 seconds |
 | Tab hidden | Closed after five minutes and opened when the tab returns. A tab that opens in the background waits. |
 | Computer asleep | A timer that is 20 seconds late gives it away. The old connection is then replaced without waiting for its end. |

@@ -312,6 +312,9 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
             if crate::mail::cleanup(&pool, &domain).await.is_err() {
                 eprintln!("mail cleanup failed");
             }
+            if let Err(error) = crate::notifications::expire(&pool, &domain).await {
+                crate::database::report("alert cleanup", Some(&error));
+            }
         }
         // Spend at most one free slot on a short, lease-free live batch
         // before rotating through the leased queues.
