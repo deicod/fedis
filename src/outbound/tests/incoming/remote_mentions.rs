@@ -455,6 +455,20 @@ async fn edits_name_other_people() -> Result<(), sqlx::Error> {
         assert_eq!(effects(&mut admin).await?, before);
     }
 
+    // The Create can arrive once more after an edit that kept the text.
+    let first = create(8, &[ALICE], &[], tag(&[ALICE]));
+    let post = import(&mut admin, &pool, &first).await?;
+    let mut quiet = update(&first, 2, &[ALICE, CAROL], &[], tag(&[ALICE, CAROL]));
+    quiet["object"]["content"] = first["object"]["content"].clone();
+    apply(&mut admin, &pool, &quiet).await?;
+    assert_eq!(import(&mut admin, &pool, &first).await?, post);
+    assert_eq!(names(&pool, post).await?, ["alice", "carol@peer.test"]);
+    publish(&pool, "to both", "direct", &[bob, carol], Some(post))
+        .await
+        .unwrap();
+    let answer = sent(&pool).await?.remove(0).1;
+    assert_eq!(answer["object"]["inReplyTo"], first["object"]["id"]);
+
     // A post from before this version names nobody until its next edit.
     let old = create(9, &[PUBLIC], &[], tag(&[DAN]));
     let post = import(&mut admin, &pool, &old).await?;

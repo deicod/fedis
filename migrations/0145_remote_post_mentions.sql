@@ -90,6 +90,9 @@ BEGIN
     FOR edit IN SELECT * FROM (VALUES
         ('import_allowed_note(bigint)','SET addressing=fedis.note_addresses(doc),',
             $a$SET addressing=fedis.note_addresses(doc),named=fedis.note_people(doc->'object'),$a$),
+        -- The same Create can arrive again after an edit that kept the text.
+        ('import_create(bigint)','SET addressees=addresses WHERE incoming_notes.uri=note_uri;',
+            'SET addressees=addresses WHERE incoming_notes.uri=note_uri AND addressees IS NULL;'),
         ('update_live_note(bigint,bigint,text)','original.addressing IS DISTINCT FROM fedis.note_addresses(doc)',
             '(original.addressing IS DISTINCT FROM fedis.note_addresses(doc)
            AND NOT fedis.same_readers(doc,current_post))'),
