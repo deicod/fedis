@@ -77,21 +77,23 @@ export const losesVotes = (before: Version, after: Version) =>
   !!before.poll && !(after.poll && sameChoices(before.poll, after.poll));
 
 /**
- * Whether an edit without an answer has arrived. Then the post has everything
- * that the edit has changed. Fedis removes some parameters of links.
+ * What the post has from an edit without an answer, or undefined if that has not
+ * arrived. Fedis removes some parameters of links. Such a text counts as it is
+ * there now, so the next edit sends it again, which changes nothing.
  */
 export function arrived(
   { opened, sent }: Pick<Edited, "opened" | "sent">,
   post: Post,
   source: Source,
-): boolean {
+): Version | undefined {
   const now = versionOf(post, source);
-  if (!sent || !now.edited_at) return false;
+  if (!sent || !now.edited_at) return undefined;
   const changed = changes(opened, sent);
   // A poll that kept its end has no duration that began with the edit.
   const end = sent.poll?.duration ? undefined : sent.poll?.ends;
-  return (
-    (!("status" in changed) || bare(now.text) === bare(sent.text)) &&
+  const all =
+    (!("status" in changed) ||
+      (now.text !== opened.text && isFiltered(now.text, sent.text))) &&
     (!("spoiler_text" in changed) || now.warning === sent.warning) &&
     (!("sensitive" in changed) || now.sensitive === sent.sensitive) &&
     (!("language" in changed) || now.language === sent.language) &&
@@ -101,13 +103,27 @@ export function arrived(
         { poll: post.poll, created_at: now.edited_at },
         changed.poll ?? undefined,
         end,
-      ))
-  );
+      ));
+  if (!all) return undefined;
+  const text = "status" in changed ? now.text : sent.text;
+  return { ...sent, text, edited_at: now.edited_at };
 }
 
-/** A text without the parameters of its links */
-const bare = (text: string) =>
-  text.replace(/(https?:\/\/[^\s?#]*)\?[^\s#]*/gi, "$1");
+const LINKS = /(https?:\/\/[^\s?#]*)(?:\?([^\s#]*))?/gi;
+
+/** Whether a text differs only by parameters that its links have lost */
+function isFiltered(text: string, sent: string): boolean {
+  const bare = (one: string) => one.replace(LINKS, "$1");
+  const parameters = (one: string) =>
+    [...one.matchAll(LINKS)].map(([, , query]) => query?.split("&") ?? []);
+  const before = parameters(sent);
+  return (
+    bare(text) === bare(sent) &&
+    parameters(text).every((rest, at) =>
+      rest.every((one) => before[at]!.includes(one)),
+    )
+  );
+}
 
 const sameFiles = (one: Version["files"], other: Version["files"]) =>
   one.length === other.length &&

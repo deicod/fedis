@@ -443,12 +443,10 @@ export class Draft implements Omit<Kept, "files"> {
       const { edited_at } = post;
       const { opened, sent } = edits;
       if (edited_at !== opened.edited_at) {
-        if (sent && arrived(edits, post, await original(api, id))) {
+        const saved = sent && arrived(edits, post, await original(api, id));
+        if (saved) {
           // From here on only what has changed since then is new.
-          const mine = keep({
-            opened: { ...sent, edited_at },
-            sent: undefined,
-          });
+          const mine = keep({ opened: saved, sent: undefined });
           if (mine) this.files.settle();
         } else if (sent || edited_at !== known) {
           keep({ sent: undefined });

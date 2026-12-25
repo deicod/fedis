@@ -43,7 +43,7 @@ const found = (
   post: Partial<Post>,
   ...text: Parameters<typeof source>
 ) =>
-  arrived(
+  !!arrived(
     { opened: first, sent: { ...first, ...sent } },
     made({
       edited_at: EDITED,
@@ -59,6 +59,9 @@ test("a lost edit has arrived if all that it changed is there", () => {
   expect(found({ text }, {}, text)).toBe(true);
   expect(found({ text }, {}, "Sun https://a.test/b?c=1#d")).toBe(true);
   expect(found({ text }, {}, "Sun https://a.test/c?c=1#d")).toBe(false);
+  expect(found({ text }, {}, "Sun https://a.test/b#d")).toBe(true);
+  // Fedis never changes the value of a parameter.
+  expect(found({ text }, {}, "Sun https://a.test/b?c=2#d")).toBe(false);
   expect(found({ text }, {}, "Rain")).toBe(false);
   // Without a new version nothing has arrived.
   expect(found({ text }, { edited_at: null }, text)).toBe(false);
@@ -144,4 +147,32 @@ test("whether a poll hides its votes follows from the votes", () => {
   const hidden = poll(["Tea", "Coffee"], at(HOUR), true);
   expect(versionOf(made({ poll: hidden }), source("")).poll!.hidden).toBe(true);
   expect(first.poll!.hidden).toBe(false);
+});
+
+test("a changed parameter is no trace of tracking", () => {
+  const [before, after] = ["a.test/?id=1", "a.test/?id=2&utm_source=x"].map(
+    (link) => `Rain https://${link}`,
+  ) as [string, string];
+  const opened = { ...first, text: before };
+  const now = (text: string) =>
+    arrived(
+      { opened, sent: { ...opened, text: after } },
+      made({ edited_at: EDITED }),
+      source(text, "Wet"),
+    );
+  // Somebody else has changed the warning. The old text is still there.
+  expect(now(before)).toBeUndefined();
+  expect(now("Rain https://a.test/?id=3")).toBeUndefined();
+  // What is there now differs from the draft, so it is sent again.
+  const filtered = "Rain https://a.test/?id=2";
+  expect(now(filtered)).toMatchObject({ text: filtered, edited_at: EDITED });
+  // Without its new parameter the text says the same as before.
+  const more = { ...opened, text: `${before}&page=2` };
+  expect(
+    arrived(
+      { opened, sent: more },
+      made({ edited_at: EDITED }),
+      source(before),
+    ),
+  ).toBeUndefined();
 });

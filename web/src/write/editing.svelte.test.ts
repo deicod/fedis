@@ -66,10 +66,11 @@ class Server {
   }
 
   change(body: Changes) {
-    const { status: text, media_ids, media_attributes, poll, ...rest } = body;
-    if (text !== undefined) {
-      this.text = text.replace("?utm_source=a", "");
-    }
+    const { status, media_ids, media_attributes, poll, ...rest } = body;
+    const text = (status ?? this.text).replace("?utm_source=a", "");
+    // A text that stays the same is no change.
+    if (Object.keys(body).join() === "status" && text === this.text) return;
+    this.text = text;
     this.post = {
       ...this.post,
       ...rest,
@@ -280,7 +281,7 @@ test("an edit that arrived without an answer is not sent again", async () => {
   const server = new Server({ poll: poll() });
   const { api, draft, calls } = await edit(server);
   server.answers = ["late"];
-  draft.text = "Tea? https://a.test/b?utm_source=a";
+  draft.text = "Tea or milk?";
   draft.question.choices = ["Tea", "Milk"];
   draft.question.duration = HOUR;
   await expect(draft.revise(shown(api))).rejects.toThrow(Failure);
@@ -290,6 +291,36 @@ test("an edit that arrived without an answer is not sent again", async () => {
   expect(await draft.revise(shown(api))).toBe(true);
   expect(sent(calls)).toHaveLength(1);
   expect(draft.edits).toBeUndefined();
+});
+
+test("only a text that Fedis has filtered is sent once more", async () => {
+  const server = new Server({ poll: poll() });
+  const { api, draft, calls } = await edit(server);
+  server.answers = ["late"];
+  draft.text = "Tea? https://a.test/b?utm_source=a";
+  draft.question.choices = ["Tea", "Milk"];
+  draft.question.duration = HOUR;
+  await expect(draft.revise(shown(api))).rejects.toThrow(Failure);
+  expect(await draft.revise(shown(api))).toBe(true);
+  // The poll stays out, because it would begin again.
+  expect(sent(calls)[1]).toEqual({
+    status: "Tea? https://a.test/b?utm_source=a",
+  });
+  expect(server).toMatchObject({ version: 1, text: "Tea? https://a.test/b" });
+});
+
+test("a lost change of a parameter does not get lost for good", async () => {
+  const server = new Server();
+  server.text = "Rain https://a.test/?id=1";
+  const { api, draft } = await edit(server);
+  server.answers = ["lost"];
+  draft.text = "Rain https://a.test/?id=2";
+  await expect(draft.revise(shown(api))).rejects.toThrow(Failure);
+  server.change({ spoiler_text: "Weather" });
+  expect(await draft.revise(shown(api))).toBe(false);
+  expect(draft.text).toBe("Rain https://a.test/?id=2");
+  expect(await draft.revise(shown(api))).toBe(true);
+  expect(server.text).toBe("Rain https://a.test/?id=2");
 });
 
 test("an edit that did not arrive is sent again", async () => {

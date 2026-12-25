@@ -425,7 +425,8 @@ a reload and another draft never disappears without a question.
   these two requests goes unnoticed. The earlier versions still have it.
 - After a lost answer the post itself tells whether the edit has arrived. Then all that it
   changed is there. Until the next attempt has found out, the page doesn't call it a change
-  by somebody else.
+  by somebody else. Links can lack parameters that Fedis has removed as tracking. The client
+  then sends the text once more, which changes nothing, so no correction can get lost.
 - A poll that nobody touches is not sent, because Fedis counts it as a change every time.
   With a new answer or another mode [all votes go](posts.md#edits-media-and-polls), and the page
   says so before. The poll keeps its end unless somebody chooses a new duration. A poll that
