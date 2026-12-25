@@ -13,12 +13,13 @@ CREATE UNIQUE INDEX mutes_by_age ON fedis.mutes(muter,page_id);
 CREATE VIEW fedis.active_mutes AS
     SELECT * FROM fedis.mutes WHERE expires_at IS NULL OR expires_at>statement_timestamp();
 -- A muted conversation is everything below the first post of it that is known.
--- A deletion splits it. Its parts have the same number and end together.
+-- A deletion splits it. Its parts keep the number of that post. A part that was
+-- muted on its own before the others arrived has more than one.
 CREATE TABLE fedis.thread_mutes (
     account_id bigint NOT NULL REFERENCES fedis.accounts,
     post_id bigint NOT NULL REFERENCES fedis.posts,
     conversation bigint NOT NULL,
-    PRIMARY KEY (account_id,post_id)
+    PRIMARY KEY (account_id,post_id,conversation)
 );
 CREATE INDEX muted_posts_of_threads ON fedis.thread_mutes(post_id);
 REVOKE ALL ON fedis.mutes, fedis.active_mutes, fedis.thread_mutes
@@ -50,13 +51,15 @@ BEGIN ATOMIC
 END;
 
 -- A deleted post forgets what it answered, so whatever answers it loses the way
--- to the beginning. A mute covers both parts from then on.
+-- to the beginning. A mute covers both parts from then on. Somebody who takes it
+-- back right now comes first or finds both.
 CREATE OR REPLACE FUNCTION fedis.clear_reply() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     IF OLD.reply_to_uri IS NOT NULL THEN
         INSERT INTO fedis.thread_mutes SELECT m.account_id,OLD.id,m.conversation
             FROM fedis.alert_thread(OLD.id) t JOIN fedis.thread_mutes m ON m.post_id=t.id
+            ORDER BY m.account_id,m.post_id,m.conversation FOR SHARE OF m
             ON CONFLICT DO NOTHING;
     END IF;
     NEW.reply_to_uri := NULL;
@@ -187,19 +190,41 @@ SET lock_timeout = '1s' AS $$
 DECLARE
     actor bigint := fedis.lock_mutes(digest,'{}',ARRAY['write','write:mutes']);
     thread bigint[];
-    known bigint[];
+    beginning bigint;
+    held bigint;
 BEGIN
     IF actor IS NULL THEN RETURN NULL; END IF;
     IF NOT EXISTS (SELECT FROM fedis.visible_posts(ARRAY[target],digest) WHERE viewer=actor)
     THEN RETURN false; END IF;
+    -- Nobody cuts this thread from here on. A deletion that was faster has.
+    PERFORM FROM fedis.posts WHERE id=ANY(ARRAY(SELECT id FROM fedis.alert_thread(target)))
+        ORDER BY id FOR SHARE;
     thread := ARRAY(SELECT id FROM fedis.alert_thread(target));
-    known := ARRAY(SELECT conversation FROM fedis.thread_mutes WHERE account_id=actor AND post_id=ANY(thread));
+    beginning := thread[cardinality(thread)];
     IF adding THEN
-        INSERT INTO fedis.thread_mutes VALUES (actor,thread[cardinality(thread)],
-            coalesce(known[1],thread[cardinality(thread)])) ON CONFLICT DO NOTHING;
-    ELSE
-        DELETE FROM fedis.thread_mutes WHERE account_id=actor AND conversation=ANY(known);
+        INSERT INTO fedis.thread_mutes SELECT actor,beginning,beginning WHERE NOT EXISTS (
+            SELECT FROM fedis.thread_mutes WHERE account_id=actor AND post_id=beginning);
+        RETURN true;
     END IF;
+    -- A deletion elsewhere in the conversation may be adding to these. Wait for it
+    -- and take what it leaves as well.
+    LOOP
+        PERFORM FROM fedis.thread_mutes WHERE account_id=actor ORDER BY post_id,conversation FOR UPDATE;
+        GET DIAGNOSTICS held = ROW_COUNT;
+        EXIT WHEN held=(SELECT count(*) FROM fedis.thread_mutes WHERE account_id=actor);
+    END LOOP;
+    -- Everything that is connected by a number or by answers ends together.
+    WITH RECURSIVE known AS MATERIALIZED (
+        SELECT m.post_id,m.conversation,ARRAY(SELECT id FROM fedis.alert_thread(m.post_id)) AS above
+        FROM fedis.thread_mutes m WHERE m.account_id=actor
+    ), part AS (
+        SELECT * FROM known WHERE post_id=ANY(thread) OR beginning=ANY(above)
+        UNION
+        SELECT k.* FROM part p JOIN known k ON k.conversation=p.conversation
+            OR k.post_id=ANY(p.above) OR p.post_id=ANY(k.above)
+    )
+    DELETE FROM fedis.thread_mutes m USING part p
+        WHERE m.account_id=actor AND (m.post_id,m.conversation)=(p.post_id,p.conversation);
     RETURN true;
 END
 $$;

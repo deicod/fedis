@@ -158,8 +158,14 @@ show them as before.
 A muted conversation is the first post that Fedis knows of it and everything below, up to 101
 answers deep. [Deleting a post](posts.md#reply-context-in-m7-01) cuts the link to its parent, so
 `clear_reply` gives every mute to the tombstone as well. Both parts share the number in
-`thread_mutes.conversation` and end together. If the beginning arrives later from another server,
-the mute covers only what it covered before. Muting again includes the rest.
+`thread_mutes.conversation`. A mute that begins after the deletion covers only its own part. If the
+beginning arrives later from another server, the mute covers only what it covered before. Muting
+again includes the rest.
+
+`/unmute` ends everything that is connected by such a number or by answers, however it was muted.
+With 2,000 muted conversations finding that takes about 40 ms. `mute_thread` holds the posts of the
+thread and then the rows of the profile, and a deletion takes them in the same order. So one of
+them waits, and no part stays muted by accident.
 
 ## Reading and grouping
 

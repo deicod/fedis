@@ -1043,3 +1043,159 @@ async fn muted_conversations() {
     act(&start, "unmute", 1, 200);
     assert_eq!(state(), [false, false]);
 }
+
+/// Somebody deletes a post in the middle while Alice changes the mute. Whoever
+/// comes first, the answers below end up as she wants them.
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn deletions_during_a_mute() {
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, _server, mut db, _, [sam, _]) = world().await;
+    defer_home(&mut db).await;
+    let mut other = <sqlx::PgConnection as sqlx::Connection>::connect_with(&cluster.primary())
+        .await
+        .unwrap();
+    let answer =
+        |key, text: &str, parent: &str| publish(key, text, &format!("&in_reply_to_id={parent}"));
+    let change = |post: &str, op: &str| {
+        mutate("POST", &format!("{post}/{op}"), 1, "", &[200]);
+    };
+    for (n, (first, muting, from_below)) in [
+        ("mute", false, false),
+        ("mute", false, true),
+        ("mute", true, true),
+        ("delete", false, false),
+        ("delete", false, true),
+        ("delete", true, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let root = publish(1, &format!("root{n}"), "");
+        let middle = answer(2, &format!("middle{n}"), &root);
+        let below = answer(3, &format!("below{n}"), &middle);
+        let muted = || read(&below, 1, 200)["muted"] == true;
+        if !muting {
+            change(&root, "mute");
+            assert!(muted());
+        }
+        let post = if from_below { &below } else { &root };
+        let mute = format!(
+            "SELECT fedis.mute_thread(sha256('{:064x}'),{post},{muting})",
+            1
+        );
+        let delete = format!(
+            "SELECT count(*) FROM fedis.delete_status({middle},sha256('{:064x}'))",
+            2
+        );
+        // The first one is done but not committed when the second one begins.
+        sql(
+            &mut db,
+            &format!("BEGIN;{}", if first == "mute" { &mute } else { &delete }),
+        )
+        .await;
+        let (verb, path, key) = match (first, muting) {
+            ("mute", _) => ("DELETE", middle.clone(), 2),
+            (_, true) => ("POST", format!("{post}/mute"), 1),
+            _ => ("POST", format!("{post}/unmute"), 1),
+        };
+        let second = std::thread::spawn(move || mutate(verb, &path, key, "", &[200]));
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(400)
+            && !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE wait_event_type='Lock')",
+            )
+            .fetch_one(&mut other)
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        sql(&mut db, "COMMIT").await;
+        second.join().unwrap();
+        assert_eq!(muted(), muting, "{first} first, {muting}, {from_below}");
+        if muting {
+            change(&below, "unmute");
+        }
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.thread_mutes")
+            .fetch_one(&mut other)
+            .await
+            .unwrap();
+        // A mute that was there first covers the beginning as well.
+        assert_eq!(left, 0, "{first} first, {muting}, {from_below}");
+    }
+
+    // Parts that were muted one by one belong together as soon as they meet.
+    let mut parts = vec![];
+    for text in ["top", "upper", "lower"] {
+        parts.push(remote(&mut db, sam, text, &[]).await);
+    }
+    let connect = |n: usize| {
+        format!(
+            "UPDATE fedis.posts SET reply_to_uri=(SELECT object_uri FROM fedis.posts WHERE id={}) WHERE id={}",
+            parts[n - 1],
+            parts[n]
+        )
+    };
+    let state = || [0, 1, 2].map(|n| read(&parts[n], 1, 200)["muted"] == true);
+    let apart = format!("UPDATE fedis.posts SET reply_to_uri=NULL WHERE author_id={sam}");
+    for end in 0..3 {
+        for part in &parts {
+            change(part, "mute");
+        }
+        for n in [1, 2] {
+            sql(&mut db, &connect(n)).await;
+        }
+        change(&parts[end], "unmute");
+        assert_eq!(state(), [false; 3], "{end}");
+        sql(&mut db, &apart).await;
+    }
+    // One part is enough, also if the beginning itself was never muted.
+    change(&parts[2], "mute");
+    for n in [1, 2] {
+        sql(&mut db, &connect(n)).await;
+    }
+    change(&parts[0], "unmute");
+    assert_eq!(state(), [false; 3]);
+    sql(&mut db, &apart).await;
+    // They stay together after the post between them is gone, from both ends.
+    let gone = format!(
+        "UPDATE fedis.posts SET deleted_at=now(),version=version+1,url=NULL,published_at=NULL,
+             received_at=NULL,edited_at=NULL,source_text=NULL,content_html=NULL,spoiler_text=NULL,
+             sensitive=NULL,language=NULL,audience=NULL WHERE id={}",
+        parts[1]
+    );
+    for part in &parts {
+        change(part, "mute");
+    }
+    for n in [1, 2] {
+        sql(&mut db, &connect(n)).await;
+    }
+    sql(&mut db, &gone).await;
+    change(&parts[0], "unmute");
+    assert_eq!(read(&parts[2], 1, 200)["muted"], false);
+
+    // Alice mutes a conversation, a post in it goes, and then its beginning arrives.
+    let root = publish(1, "root", "");
+    let middle = answer(2, "middle", &root);
+    let below = answer(3, "below", &middle);
+    change(&root, "mute");
+    mutate("POST", &format!("{root}/mute"), 2, "", &[200]);
+    mutate("DELETE", &middle, 2, "", &[200]);
+    let late = remote(&mut db, sam, "late", &[]).await;
+    change(&late, "mute");
+    let join = format!(
+        "UPDATE fedis.posts SET reply_to_uri=(SELECT object_uri FROM fedis.posts WHERE id={late}) WHERE id={root}"
+    );
+    sql(&mut db, &join).await;
+    let state = || [&late, &root, &below].map(|post| read(post, 1, 200)["muted"] == true);
+    assert_eq!(state(), [true; 3]);
+    change(&below, "unmute");
+    assert_eq!(state(), [false; 3]);
+    // Bob still has both parts under one number. For Alice they are two by now.
+    change(&root, "mute");
+    change(&below, "mute");
+    change(&root, "unmute");
+    assert_eq!(state(), [false, false, true]);
+    assert_eq!(read(&below, 2, 200)["muted"], true);
+}
