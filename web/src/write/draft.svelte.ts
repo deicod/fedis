@@ -1,5 +1,5 @@
 import type { Connection } from "../api/connection.svelte.ts";
-import type { Post, Status } from "../api/entities.ts";
+import type { Account, Post, Status } from "../api/entities.ts";
 import { isFailure } from "../api/failure.ts";
 import { page, profilePosts } from "../api/reading.ts";
 import type { Store } from "../api/store.ts";
@@ -7,10 +7,30 @@ import { type Letter, publish, type QuotePolicy } from "../api/writing.ts";
 import { draftOf, keepDraft } from "../shell/drafts.ts";
 import { spoken } from "./languages.ts";
 import { blank } from "./length.ts";
+import { namesIn, sameName } from "./names.ts";
 
-/** From the narrowest to the widest. Private mentions follow in M12-05. */
-export const AUDIENCES = ["private", "unlisted", "public"] as const;
+/** From the narrowest to the widest */
+export const AUDIENCES = ["direct", "private", "unlisted", "public"] as const;
 export type Audience = (typeof AUDIENCES)[number];
+
+/** Whether more people can read the first than the second */
+export const isWider = (one: Audience, other: Audience) =>
+  AUDIENCES.indexOf(one) > AUDIENCES.indexOf(other);
+
+/** Whether only chosen people or followers can read it */
+export const isClosed = (audience: Audience | undefined) =>
+  audience === "direct" || audience === "private";
+
+export type Person = Pick<Account, "id" | "acct">;
+
+/** The post that this one answers */
+interface Answered {
+  id: string;
+  /** Its author */
+  acct: string;
+  audience: Audience;
+  warning: string;
+}
 
 /** What Fedis was asked to publish without a usable answer */
 interface Sent {
@@ -29,6 +49,9 @@ interface Kept {
   language: string;
   sensitive: boolean;
   quotes: QuotePolicy;
+  reply: Answered | undefined;
+  /** Who can read it next to followers or alone. Names in the text do not. */
+  recipients: Person[];
   sent: Sent | undefined;
 }
 
@@ -55,6 +78,9 @@ export function audiences({ session }: Connection): Audience[] {
     public: permissions.includes("publish_public"),
     unlisted: permissions.includes("publish_unlisted"),
     private: role !== "editor" && permissions.includes("read_followers_only"),
+    direct:
+      permissions.includes("send_direct") &&
+      permissions.includes("read_direct"),
   };
   return AUDIENCES.filter((audience) => needs[audience]);
 }
@@ -68,21 +94,95 @@ export class Draft implements Kept {
   language = $state("");
   sensitive = $state(false);
   quotes = $state<QuotePolicy>("manual");
+  reply = $state.raw<Answered>();
+  recipients = $state.raw<Person[]>([]);
   sent = $state.raw<Sent>();
   sending = $state(false);
   readonly #api: Connection;
   readonly #store: Store;
   readonly #membership: string;
+  /** This server, which names of its own people can leave out */
+  readonly #home: string;
 
   constructor(api: Connection) {
+    const { membership, account } = api.session!.acting!;
     this.#api = api;
     this.#store = api.store;
-    this.#membership = api.session!.acting!.membership;
+    this.#membership = membership;
+    this.#home = new URL(account.uri).host;
     this.#fill(draftOf(this.#membership) as Partial<Kept> | undefined);
   }
 
+  /** Whether nobody has written anything. A reply begins with some names. */
   get empty(): boolean {
-    return blank(this.text) && blank(this.warning);
+    const { text, warning, reply } = this;
+    return (
+      this.unwritten(text) && (blank(warning) || warning === reply?.warning)
+    );
+  }
+
+  /** Whether a text holds nothing but the names a reply begins with */
+  unwritten(text: string): boolean {
+    const names = this.reply ? this.recipients.map(nameOf) : [];
+    return text
+      .split(/\p{White_Space}/u)
+      .every((word) => !word || names.includes(word));
+  }
+
+  /**
+   * Answer a post in place of what is here. This starts no wider than the post.
+   * The followers of others are other people. `followed` says whether the post
+   * came to a follower. Otherwise its author has chosen its readers.
+   */
+  answer(post: Post, followed: boolean): void {
+    this.#fill();
+    const { account: me } = this.#api.session!.acting!;
+    const { id, acct } = this.#store.account(post.account)!;
+    const others = post.mentions.filter((one) => one.id !== id);
+    this.recipients = [{ id, acct }, ...others]
+      .filter((one) => one.id !== me.id)
+      .map(({ id, acct }) => ({ id, acct }));
+    const own = id === me.id;
+    const audience =
+      post.visibility === "private" && !own && !followed
+        ? "direct"
+        : post.visibility;
+    this.reply = {
+      ...{ id: post.id, acct, audience, warning: post.spoiler_text },
+    };
+    if (this.audience && isWider(this.audience, audience)) {
+      this.audience = audience;
+    }
+    this.warned = !blank(post.spoiler_text);
+    this.warning = post.spoiler_text;
+    if (this.audience !== "direct") this.#name();
+  }
+
+  /**
+   * Choose who can read this. Only a private mention alerts its recipients by
+   * itself. Everywhere else the text has to name them.
+   */
+  address(audience: Audience): void {
+    if (this.audience === "direct" && audience !== "direct") this.#name();
+    this.audience = audience;
+  }
+
+  /** Name every recipient in the text who is missing there. */
+  #name(): void {
+    const named = namesIn(this.text, this.#home);
+    const missing = this.recipients.filter(
+      ({ acct }) => !named.includes(acct.toLowerCase()),
+    );
+    this.text = [...missing.map(nameOf), this.text].join(" ");
+  }
+
+  /** The people whom the text names without adding them. None is asked for. */
+  others(text: string): string[] {
+    const { acct } = this.#api.session!.acting!.account;
+    const known = [acct, ...this.recipients.map(({ acct }) => acct)];
+    return namesIn(text, this.#home).filter(
+      (name) => !known.some((one) => sameName(one, name)),
+    );
   }
 
   /** Begin again with what this member has chosen for new posts. */
@@ -95,22 +195,28 @@ export class Draft implements Kept {
   save(): void {
     if (this.#api.store !== this.#store) return;
     const { text, warning, warned, audience, language, sensitive } = this;
-    const { quotes, sent } = this;
+    const { quotes, reply, recipients, sent } = this;
     const kept: Kept = {
-      ...{ text, warning, warned, audience, language, sensitive, quotes, sent },
+      ...{ text, warning, warned, audience, language, sensitive },
+      ...{ quotes, reply, recipients, sent },
     };
     keepDraft(this.#membership, this.empty ? undefined : kept);
   }
 
-  /** What the button sends. A post for followers alone is not for quoting. */
+  /** What the button sends. Nobody quotes a post that not everybody can read. */
   letter(audience: Audience): Letter {
+    const { reply, recipients } = this;
+    const closed = isClosed(audience);
     return {
       status: this.text,
       visibility: audience,
       spoiler_text: this.warned ? this.warning : "",
       sensitive: this.sensitive,
       language: this.language,
-      quote_policy: audience === "private" ? "nobody" : this.quotes,
+      quote_policy: closed ? "nobody" : this.quotes,
+      ...(reply && { in_reply_to_id: reply.id }),
+      ...(closed &&
+        recipients.length && { recipient_ids: recipients.map(({ id }) => id) }),
     };
   }
 
@@ -199,11 +305,15 @@ export class Draft implements Kept {
     this.language = kept.language ?? source.language ?? spoken();
     this.sensitive = kept.sensitive ?? source.sensitive;
     this.quotes = kept.quotes ?? source.quote_policy ?? "manual";
+    this.reply = kept.reply;
+    this.recipients = kept.recipients ?? [];
     this.sent = kept.sent;
   }
 }
 
 const drafts = new WeakMap<Store, Draft>();
+
+const nameOf = ({ acct }: Person) => `@${acct}`;
 
 /** The draft of the acting profile. All pages share it. */
 export function getDraft(api: Connection): Draft {
@@ -233,14 +343,21 @@ function isLatest(
 const SAME = 2;
 
 /**
- * Whether Fedis has made this post from the letter. 1 means that only the
- * parameters of links differ. Fedis removes some of them, which could be all.
+ * Whether Fedis has made this post from the letter. 1 means that it could be.
+ * Fedis removes some parameters of links, and they could be all that differs.
+ * A post also stops naming its parent or a recipient who is gone.
  */
 export function likeness(post: Status | Post, letter: Letter): number {
+  const { in_reply_to_id: parent = null, recipient_ids = [] } = letter;
+  const author =
+    typeof post.account === "string" ? post.account : post.account.id;
+  // The recipients of a private mention see each other.
+  const seen =
+    letter.visibility === "direct" ? post.mentions.map(({ id }) => id) : [];
   if (
+    (post.in_reply_to_id ?? parent) !== parent ||
+    seen.some((id) => id !== author && !recipient_ids.includes(id)) ||
     // This client does not write any of these yet.
-    post.in_reply_to_id ||
-    post.in_reply_to_account_id ||
     post.quote ||
     post.poll ||
     post.media_attachments.length ||
@@ -252,7 +369,11 @@ export function likeness(post: Status | Post, letter: Letter): number {
     return 0;
   }
   const status = letter.status.replace(/\r\n?/g, "\n");
-  if (source(post).test(status)) return SAME;
+  const whole =
+    post.in_reply_to_id === parent &&
+    (letter.visibility !== "direct" ||
+      recipient_ids.every((id) => seen.includes(id)));
+  if (whole && source(post).test(status)) return SAME;
   return source(post, true).test(status) ? 1 : 0;
 }
 

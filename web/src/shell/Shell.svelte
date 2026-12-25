@@ -28,6 +28,7 @@
     { name: "next", keys: ["j"], held: true, run: () => moving.move(1) },
     { name: "previous", keys: ["k"], held: true, run: () => moving.move(-1) },
     { name: "open", keys: ["o", "Enter"], run: moving.openPost },
+    { name: "reply", keys: ["r"], run: moving.replyTo },
     { ...go("home"), keys: ["g h"] },
     { ...go("search"), keys: ["s", "/"] },
     { ...go("inbox"), keys: ["g n"] },

@@ -1,5 +1,6 @@
 import type { Account, Post } from "../api/entities.ts";
 import type { Store } from "../api/store.ts";
+import { entries } from "../shell/entries.ts";
 
 export interface Link {
   href: string;
@@ -10,6 +11,7 @@ export interface Link {
 
 export const personAddress = (acct: string) => `/@${acct}`;
 export const postAddress = (acct: string, id: string) => `/@${acct}/${id}`;
+export const replyAddress = (id: string) => `${entries.write}?reply=${id}`;
 
 /** Whether a text has anything to see. Marks and invisible characters do not. */
 export const visible = (text: string) =>

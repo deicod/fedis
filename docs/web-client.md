@@ -134,7 +134,7 @@ keep working.
 | `/@alex/with_replies`, `/@alex/media` | The other parts of a profile |
 | `/home`, `/notifications`, `/search`, `/tags/{tag}`, `/public`, `/public/local` | Reading |
 | `/bookmarks`, `/favourites`, `/lists`, `/lists/{id}`, `/follow_requests`, `/blocks`, `/mutes` | Your own collections |
-| `/publish`, `/share?text=…` | Composer. Opening it never publishes. |
+| `/publish`, `/publish?reply=42`, `/share?text=…` | Composer, alone, with a post to answer or with a text. Opening it never publishes. |
 | `/authorize_interaction?uri=…` | Open a person or post another server handed over |
 | `/settings`, `/settings/…`, `/recover`, `/appeal`, `/about` | Your account and this instance |
 | `/admin`, `/admin/…` | [Staff workspace](staff-workspace.md) |
@@ -345,8 +345,8 @@ publishes it. A new page that writes shares it through `getDraft`.
 - The first attempt to publish creates the idempotency key. It stays, together with
   everything that was sent with it, until Fedis confirms the post or refuses it. This
   also covers a reload in the middle.
-- The same key returns the first post even if the text has changed since. The client
-  compares both. If the changes are missing in the post, or nobody can tell, they
+- The same key returns the first post even if the text or its recipients have changed
+  since. The client compares both. If the changes are missing in the post, or nobody can tell, they
   stay in the composer with a link to that post. The next attempt gets a new key.
 - Fedis forgets a key after an hour. The client then first looks for the post among
   all that the profile has published since. Only the same text counts as published. The
@@ -364,6 +364,41 @@ a version of it is out and still has the new text.
 Without them only the server counts. `/share` joins `title`, `text` and `url` with
 spaces, as in Mastodon v5.0.4, and gives way to `/publish`. A reload or a step back
 thus never brings the text again. If there is a draft, it asks which one to keep.
+
+## Replies and recipients
+
+[`Write.svelte`](../web/src/write/Write.svelte) loads the post in `/publish?reply=42`
+and hands it to `Draft.answer`. The address alone decides until somebody writes
+something. From then on the draft holds the post, and `/publish` shows it as well.
+Any other draft stays until its author agrees to replace it.
+
+| Post you answer | Reply starts for |
+| --- | --- |
+| Public or quiet public | The same audience |
+| Followers, by you or somebody you follow | Your followers and the people named |
+| Followers, by anybody else | The people named. The author has chosen you as a reader. |
+| Private mention | The people named |
+
+- A narrower audience that you have saved for new posts comes first. Choosing a wider
+  one is possible and says what it means.
+- The people named are the author and the `mentions` of the post, without yourself. Those
+  that Fedis does not know [are missing](posts.md#names-in-remote-posts-in-m12-02a).
+- They stand in the text, because a reply alerts only whom it names. A private mention
+  alerts its recipients by itself, so its text begins empty. Whoever then chooses a wider
+  audience finds the missing names in the text.
+- `recipient_ids` contains exactly the names in the list. A name in the text never
+  adds anybody, not even one from the suggestions. [`names.ts`](../web/src/write/names.ts)
+  finds names as the server does, and somebody has to press "Add @dave". Only then does
+  Fedis ask another server for a person it does not know.
+- Your followers are other people than those of the author. For example, Carol asks her
+  followers about tea. Alex follows her and answers "Gladly" to his own followers. Carol can
+  read it because she is in the list. Her other followers cannot.
+- A `limited` post looks like one for followers in the API. If you follow its author, the
+  reply starts for your followers and names them in the first line.
+
+Suggestions come from `/api/v1/accounts/search` and `/api/v2/search`, 0.2 seconds after
+the last key and from two characters on. The next key cancels the request. A search that
+fails suggests nothing and reports nothing.
 
 ## Keeping the place
 
@@ -592,7 +627,7 @@ violation, an uncaught error, a request to another origin or a finding of
 [axe](https://github.com/dequelabs/axe-core), which comes with the packages.
 
 The drill visits Chromium, Firefox and WebKit in turn. In each it rehearses
-every part of the client, writes posts and then tells one story twice, by keyboard
+every part of the client, writes posts, answers others and then tells one story twice, by keyboard
 alone and in German at the width of a phone. A visitor follows a shared link, signs in, reads for the
 team and loses access while reading. Each part begins with an empty database.
 Name one engine after the image to run only that. `--story` skips all but the story

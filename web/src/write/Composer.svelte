@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import type { Instance } from "../api/entities.ts";
-  import { Failure } from "../api/failure.ts";
-  import { instance } from "../api/reading.ts";
+  import { Failure, isFailure } from "../api/failure.ts";
+  import { instance, person, post as load } from "../api/reading.ts";
   import Ask from "../parts/Ask.svelte";
   import Button from "../parts/Button.svelte";
   import Empty from "../parts/Empty.svelte";
@@ -10,8 +10,10 @@
   import Icon from "../parts/Icon.svelte";
   import Menu from "../parts/Menu.svelte";
   import { postAddress } from "../read/links.ts";
+  import Post from "../read/Post.svelte";
+  import { entries } from "../shell/entries.ts";
   import { notices } from "../shell/notices.svelte.ts";
-  import { getApi, getPlace } from "../shell/places.svelte.ts";
+  import { getApi, getLive, getPlace } from "../shell/places.svelte.ts";
   import { preferences } from "../shell/preferences.svelte.ts";
   import Title from "../shell/Title.svelte";
   import { explain } from "../words/failures.ts";
@@ -19,15 +21,19 @@
   import { writing } from "../words/writing.ts";
   import {
     type Audience,
-    AUDIENCES,
     audiences,
     getDraft,
+    isClosed,
+    isWider,
   } from "./draft.svelte.ts";
   import { languages } from "./languages.ts";
   import { blank, remaining, scalars } from "./length.ts";
+  import Text from "./Text.svelte";
 
   /** The rest of the text is counted from here on. */
   const SHORT = 500;
+  /** Names are looked for once the keys have rested, in milliseconds. */
+  const REST = 400;
   /** A screen reader hears only when one of these is reached. */
   const STEPS = [20, 100, SHORT];
 
@@ -41,6 +47,8 @@
   /** From the widest to the narrowest */
   const offered = $derived(audiences(api).reverse());
   const audience = $derived(offered.find((one) => one === draft.audience));
+  const closed = $derived(isClosed(audience));
+  const kind = $derived(audience === "direct" ? "direct" : "private");
   const tongues = $derived(
     languages(
       preferences.language,
@@ -59,8 +67,50 @@
   const left = $derived(limits ? remaining(draft.text, limits) : Infinity);
   const step = $derived(STEPS.find((count) => left < count));
 
+  const { store } = api;
+  /** The post that this one answers, also after a reload */
+  const parent = $derived(draft.reply?.id);
+  store.hold(() => ({ posts: parent ? [parent] : [] }), place.signal);
+  let sought = $state(!!draft.reply && !!store.post(draft.reply.id));
+  const gone = $derived(!!parent && sought && !store.post(parent));
+  /** Look whether the post is still there. Without an answer nobody knows. */
+  async function seek() {
+    if (!parent) return;
+    try {
+      await load(api, parent, { signal: place.signal });
+      sought = true;
+    } catch (reason) {
+      sought ||= isFailure(reason, "missing");
+    }
+  }
+  onMount(() => {
+    if (!sought) void seek();
+  });
+  // Nobody announces the end of a post that never reached the own home.
+  getLive()?.follow({ refresh: seek }, place.signal);
+
+  const recipients = $derived(draft.recipients.map(({ acct }) => acct));
+  /** The text once the keys have rested */
+  let rested = $state("");
+  $effect(() => {
+    const { text } = draft;
+    const timer = setTimeout(() => (rested = text), REST);
+    return () => clearTimeout(timer);
+  });
+  /** People who are only named in the text and can perhaps not read it */
+  const others = $derived(closed ? draft.others(rested) : []);
+  /** Who is being looked up */
+  let adding = $state<string>();
+
   /** Who can read the text now that its audience is wider */
-  let wider = $state<Audience>();
+  let wider = $state<Exclude<Audience, "direct">>();
+  /** What to know about the readers now */
+  const readers = $derived([
+    ...(wider ? [words.wider[wider]] : []),
+    ...(audience && draft.reply && isWider(audience, draft.reply.audience)
+      ? [words.widerThanParent]
+      : []),
+  ]);
   type Part = "audience" | "warning" | "text";
   /** What to correct before Fedis is asked */
   let wrong = $state<{ part: Part; text: string }>();
@@ -74,13 +124,55 @@
   $effect(() => draft.save());
 
   function address(next: Audience) {
-    const rank = (one: Audience) => AUDIENCES.indexOf(one);
     wider =
-      audience && !blank(draft.text) && rank(next) > rank(audience)
+      next !== "direct" &&
+      audience &&
+      !blank(draft.text) &&
+      isWider(next, audience)
         ? next
         : undefined;
-    draft.audience = next;
-    if (wrong?.part === "audience") wrong = undefined;
+    draft.address(next);
+    wrong = undefined;
+  }
+
+  async function add(name: string) {
+    if (adding) return;
+    const { activeElement: pressed } = document;
+    adding = name;
+    wrong = error = undefined;
+    try {
+      const found = await person(api, name, { signal: place.signal });
+      if (!found) wrong = { part: "text", text: words.unknown(name) };
+      // The text may have changed since.
+      else if (draft.others(draft.text).includes(name)) {
+        const { id, acct } = found;
+        draft.recipients = [...draft.recipients, { id, acct }];
+      }
+    } catch (reason) {
+      if (reason instanceof Failure) {
+        error = explain(reason, preferences.language, { draft: true });
+      }
+    } finally {
+      adding = undefined;
+      await tick();
+      // Whoever has gone on in the meantime keeps the focus.
+      const { activeElement: now, body } = document;
+      if (now === pressed || now === body) parts.text?.focus();
+    }
+  }
+
+  function remove(id: string) {
+    draft.recipients = draft.recipients.filter((one) => one.id !== id);
+    parts.text?.focus();
+  }
+
+  /** Publish it on its own. The names in the text stay. */
+  function detach() {
+    draft.reply = undefined;
+    draft.save();
+    wrong = error = undefined;
+    if (place.address !== entries.write) return location.replace(entries.write);
+    parts.text?.focus();
   }
 
   async function warn() {
@@ -100,7 +192,12 @@
         scalars(draft.warning) - (limits?.max_spoiler_characters ?? Infinity);
       if (over > 0) return { part: "warning", text: words.tooLong(over) };
     }
-    if (blank(draft.text)) return { part: "text", text: words.noText };
+    if (draft.unwritten(draft.text)) {
+      return { part: "text", text: words.noText };
+    }
+    if (audience === "direct" && !recipients.length) {
+      return { part: "text", text: words.noRecipient };
+    }
     if (left < 0) return { part: "text", text: words.tooLong(-left) };
     return undefined;
   }
@@ -120,6 +217,7 @@
     const left = () =>
       place.signal.aborted ||
       location.pathname + location.search !== place.address;
+    const people = recipients;
     try {
       const published = await draft.publish(audience);
       const page = postAddress(account.acct, published.id);
@@ -129,12 +227,18 @@
       } else {
         wider = undefined;
         if (!left()) location.replace(page);
-        notices.show(writing().posted[published.audience]);
+        notices.show(
+          published.audience === "direct"
+            ? writing().sent(people)
+            : writing().posted[published.audience],
+        );
       }
     } catch (reason) {
       const situation = { profile: account.acct, draft: true };
       if (reason instanceof Failure) {
         error = explain(reason, preferences.language, situation);
+        // The post may have gone in the meantime. Then its place says so.
+        if (reason.kind === "refused") void seek();
       }
       // Another profile cancels the request before this page is gone.
       if (left() || !error) notices.fail(reason, situation);
@@ -143,6 +247,8 @@
 
   async function discard() {
     draft.clear();
+    // The address may still name a post to answer.
+    if (place.address !== entries.write) return location.replace(entries.write);
     wrong = wider = error = earlier = undefined;
     await tick();
     parts.text?.focus();
@@ -155,12 +261,19 @@
   {/if}
 {/snippet}
 
-<Title text={shell().write} />
+<Title text={draft.reply ? words.replyTo(draft.reply.acct) : shell().write} />
+{#if draft.reply && offered.length}
+  {#if gone}
+    <p class="unsure" role="status">{words.parentGone}</p>
+    <Button onclick={detach}>{words.detach}</Button>
+  {:else if store.post(draft.reply.id)}
+    <div class="parent">
+      <Post id={draft.reply.id} part="answered" />
+    </div>
+  {/if}
+{/if}
 {#if offered.length}
-  <div
-    class={["letter", { closed: audience === "private" }]}
-    aria-busy={draft.sending}
-  >
+  <div class={["letter", { closed }]} aria-busy={draft.sending}>
     <div
       class="fields"
       inert={draft.sending}
@@ -176,7 +289,7 @@
         >
           <Menu label={words.audience}>
             {#snippet trigger()}
-              <span class={["trigger", { limited: audience === "private" }]}>
+              <span class={["trigger", { limited: closed }]}>
                 {#if audience}<Icon name={audience} />{/if}
                 {audience ? words.to[audience] : words.choose}
                 <Icon name="more" />
@@ -199,7 +312,23 @@
         </span>
       </div>
       {@render problem("audience")}
-      <p class="wider" role="status">{wider ? words.wider[wider] : ""}</p>
+      <p class="wider" role="status">{readers.join(" ")}</p>
+      {#if closed && (audience === "direct" || recipients.length)}
+        <div class="people" id="{id}-people">
+          <span>
+            {words.recipients[kind]}
+          </span>
+          {#each draft.recipients as { id, acct } (id)}
+            <Button aria-label={words.remove(acct)} onclick={() => remove(id)}>
+              <span class="person">
+                <bdi>@{acct}</bdi><Icon name="close" />
+              </span>
+            </Button>
+          {:else}
+            <span class="hint">{words.nobody}</span>
+          {/each}
+        </div>
+      {/if}
 
       {#if draft.warned}
         <Field
@@ -221,25 +350,29 @@
           {/snippet}
         </Field>
       {/if}
-      <textarea
+      <Text
         aria-label={words.text}
         placeholder={words.prompt}
-        aria-describedby="{id}-head {id}-text-error {id}-left"
+        aria-describedby="{id}-head {id}-people {id}-text-error {id}-left"
         aria-invalid={wrong?.part === "text" ? true : undefined}
-        aria-keyshortcuts="Control+Enter Meta+Enter"
         lang={draft.language}
-        dir="auto"
-        rows="5"
         bind:value={draft.text}
-        onkeydown={(event) => {
-          if (event.key !== "Enter" || event.isComposing || event.repeat)
-            return;
-          if (event.ctrlKey || event.metaKey) void post();
-        }}
-        {@attach (node) => {
+        onsend={() => void post()}
+        {@attach (node: HTMLTextAreaElement) => {
           parts.text = place.start = node;
-        }}></textarea>
+        }}
+      />
       {@render problem("text")}
+      <div class={["named", { others: others.length }]}>
+        <p class="wider" role="status">
+          {others.length ? words.onlyNamed[kind] : ""}
+        </p>
+        {#each others as name (name)}
+          <Button aria-disabled={!!adding} onclick={() => add(name)}>
+            {adding === name ? words.adding(name) : words.add(name)}
+          </Button>
+        {/each}
+      </div>
       <p id="{id}-left" class={{ left: true, error: left < 0 }}>
         {#if left < 0}
           {words.over(-left)}
@@ -280,7 +413,7 @@
             </select>
           {/snippet}
         </Field>
-        {#if audience !== "private"}
+        {#if !closed}
           <Field label={words.quotes}>
             {#snippet control(attributes)}
               <select {...attributes} bind:value={draft.quotes}>
@@ -316,7 +449,11 @@
           {#if draft.sending}
             {words.posting}
           {:else}
-            {audience ? words.post[audience] : words.postUndecided}
+            {audience === "direct"
+              ? words.send(recipients)
+              : audience
+                ? words.post[audience]
+                : words.postUndecided}
           {/if}
         </Button>
       </span>
@@ -406,22 +543,37 @@
     text-decoration: underline;
   }
 
-  textarea {
-    inline-size: 100%;
-    max-block-size: 60dvh;
-    padding: var(--space-2) 0;
-    background: none;
-    border: 0;
-    border-radius: var(--space-1);
-    resize: vertical;
-    /* Grows with the text. Other browsers offer the corner. */
-    field-sizing: content;
-    min-block-size: 9rem;
+  .parent {
+    max-block-size: 40dvh;
+    overflow-y: auto;
+    margin-block-start: var(--space-4);
+    padding-inline-start: var(--space-4);
+    border-inline-start: 3px solid var(--rule);
+  }
 
-    &::placeholder {
-      color: var(--quiet);
-      opacity: 1;
-    }
+  .people,
+  .others {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    overflow-wrap: anywhere;
+  }
+
+  .named:not(.others) {
+    margin-block-start: calc(-1 * var(--space-3));
+  }
+
+  .person {
+    --icon: 1rem;
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .hint {
+    color: var(--quiet);
+    font-size: var(--text-hint);
   }
 
   p {

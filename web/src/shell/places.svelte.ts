@@ -21,7 +21,7 @@ const frontDoor: Area = () => import("../read/FrontDoor.svelte");
 const home: Area = () => import("../read/Home.svelte");
 const profile: Area = () => import("../read/Profile.svelte");
 const conversation: Area = () => import("../read/Conversation.svelte");
-const composer: Area = () => import("../write/Composer.svelte");
+const composer: Area = () => import("../write/Write.svelte");
 const share: Area = () => import("../write/Share.svelte");
 const choice: Area = () => import("../account/Choice.svelte");
 const signIn: Area = () => import("../account/SignIn.svelte");

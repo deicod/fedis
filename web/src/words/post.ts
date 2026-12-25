@@ -31,6 +31,8 @@ export const words = catalog({
     pollEnded: "Final result",
     pollHidden: "The result appears when the poll ends.",
     quote: "Quoted post",
+    answered: "The post you answer",
+    reply: "Reply",
     quotes: {
       pending: "This quote is waiting for approval by the quoted person.",
       denied: "The quoted person didn't allow this quote.",
@@ -85,6 +87,8 @@ export const words = catalog({
     pollEnded: "Endergebnis",
     pollHidden: "Das Ergebnis erscheint, wenn die Umfrage endet.",
     quote: "Zitierter Beitrag",
+    answered: "Der Beitrag, auf den du antwortest",
+    reply: "Antworten",
     quotes: {
       pending: "Dieses Zitat wartet auf die Zustimmung der zitierten Person.",
       denied: "Die zitierte Person hat dieses Zitat nicht erlaubt.",

@@ -9,6 +9,9 @@ export interface Letter {
   sensitive: boolean;
   language: string;
   quote_policy: QuotePolicy;
+  in_reply_to_id?: string;
+  /** Fedis extension: who can read a post for followers or chosen people */
+  recipient_ids?: string[];
 }
 
 /** Anybody may quote the post, only with the consent of its author or nobody. */

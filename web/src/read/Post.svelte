@@ -10,7 +10,7 @@
   import { words } from "../words/post.ts";
   import { exact, when } from "../words/time.ts";
   import Content from "./Content.svelte";
-  import { nameOf, personAddress, postAddress } from "./links.ts";
+  import { nameOf, personAddress, postAddress, replyAddress } from "./links.ts";
   import Media from "./Media.svelte";
   import Poll from "./Poll.svelte";
   import Self from "./Post.svelte";
@@ -19,12 +19,12 @@
   interface Props {
     /** A post or a boost in the store. Without it nothing appears. */
     id: string;
-    /** Inside another post, which already explains why it is there */
-    quoted?: boolean;
+    /** Its part in another post or above a reply. Nobody can choose it there. */
+    part?: "quote" | "answered";
     /** Ends the one post somebody has opened. It also shows the exact time. */
     details?: Snippet<[Post]>;
   }
-  let { id, quoted = false, details }: Props = $props();
+  let { id, part, details }: Props = $props();
   const uid = $props.id();
   const { store, session } = getApi();
 
@@ -45,7 +45,7 @@
         ? words().followers
         : words().limited,
   );
-  const quote = $derived(quoted ? undefined : post?.quote);
+  const quote = $derived(part === "quote" ? undefined : post?.quote);
   const target = $derived(
     quote?.state === "accepted" &&
       quote.quoted_status !== null &&
@@ -53,10 +53,10 @@
       ? quote.quoted_status
       : undefined,
   );
-  /** A post takes the focus as a whole. A quoted one belongs to another. */
-  const part = $derived(
-    quoted
-      ? { "aria-label": words().quote }
+  /** A post takes the focus as a whole. A part belongs to something else. */
+  const name = $derived(
+    part
+      ? { "aria-label": words()[part] }
       : { "aria-labelledby": uid, tabindex: -1 },
   );
   let open = $state(false);
@@ -68,7 +68,7 @@
 {/snippet}
 
 {#if post && author}
-  <article class={{ restricted }} {...part}>
+  <article class={{ restricted }} {...name}>
     {#if booster}
       <p class="boost">
         <Icon name="boost" />
@@ -79,7 +79,7 @@
       </p>
     {/if}
     <header>
-      <svelte:element this={quoted ? "h3" : "h2"} id={uid}>
+      <svelte:element this={part === "quote" ? "h3" : "h2"} id={uid}>
         <a href={personAddress(author.acct)}>
           <span class="avatar"><Avatar src={author.avatar_static} /></span>
           {@render person(author)}
@@ -125,7 +125,7 @@
       {#if quote}
         <div class="quote">
           {#if target}
-            <Self id={target} quoted />
+            <Self id={target} part="quote" />
           {:else}
             <p class={{ hint: true, pending: quote.state === "pending" }}>
               {words().quotes[
@@ -139,6 +139,13 @@
       {/if}
     {/if}
     {@render details?.(post)}
+    {#if !part && session?.acting}
+      <footer>
+        <a class="action" data-key="r" href={replyAddress(post.id)}>
+          <Icon name="reply" />{words().reply}
+        </a>
+      </footer>
+    {/if}
   </article>
 {/if}
 
@@ -249,6 +256,25 @@
     color: var(--resin);
     overflow-wrap: anywhere;
     unicode-bidi: plaintext;
+  }
+
+  footer {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 var(--space-3);
+    margin-block: calc(-1 * var(--space-2));
+  }
+
+  .action {
+    --icon: 1.25rem;
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    min-inline-size: 2.75rem;
+    min-block-size: 2.75rem;
+    color: var(--quiet);
+    font-size: var(--text-hint);
+    text-decoration: none;
   }
 
   .quote {
