@@ -298,6 +298,59 @@ if FEDIS_READER
         current.dig('quote', 'quoted_status').nil?
     end
   end
+
+  # Alice names Bob here, Dana whom both servers know and Erin whom only
+  # Mastodon knows. No address of third.test leads anywhere.
+  %w[dana erin].each do |name|
+    uri = "https://third.test/users/#{name}"
+    Account.create!(username: name, domain: 'third.test', uri:, url: uri, protocol: :activitypub,
+                    inbox_url: "#{uri}/inbox", public_key: OpenSSL::PKey::RSA.new(2048).public_to_pem,
+                    last_webfingered_at: Time.now.utc)
+  end
+  scalar("SELECT fedis.cache_actor($1,'dana','third.test',$1 || '#key','pem',$1 || '/inbox',NULL)",
+         'https://third.test/users/dana')
+  accts = ->(status) { status.fetch('mentions').map { |m| m.fetch('acct') }.sort }
+  %w[public private direct].each do |visibility|
+    texts = Array.new(3) { SecureRandom.hex }
+    post = api(ALICE, 'statuses', :Post,
+               { visibility:, status: "@bob@reader.test @dana@third.test @erin@third.test #{texts[0]}" })
+    source = "statuses/#{post.fetch('id')}"
+    id = measure("Names in a #{visibility} post") do
+      -> { DB.exec_params('SELECT id FROM fedis.posts WHERE object_uri=$1', [post.fetch('uri')]).column_values(0).first }
+    end
+    # Bob sees everybody Mastodon lists, except for Erin.
+    check = lambda do |text, names|
+      status = api(BOB, "statuses/#{id}")
+      raise 'Unexpected text' unless status.fetch('content').include?(text)
+      raise "Fedis lists #{accts.call(status)}" unless accts.call(status) == names
+      theirs = accts.call(api(ALICE, source)) - ['erin@third.test']
+      raise "Mastodon lists #{theirs}" unless theirs.map { |acct| acct.delete_suffix('@reader.test') } == names
+    end
+    check.call(texts[0], %w[bob dana@third.test])
+    edit = lambda do |status|
+      sleep 1
+      EVENTS.clear
+      api(ALICE, source, :Put, { status: })
+      raise unless EVENTS.pop(timeout: 30)&.values_at(0, 2) == ['Update', post.fetch('uri')]
+      measure("Edit of a #{visibility} post") { -> { scalar('SELECT count(*) FROM fedis.inbox') == '0' } }
+    end
+    edit.call("@bob@reader.test @carol@reader.test @erin@third.test #{texts[1]}")
+    check.call(texts[1], %w[bob carol])
+    api(CAROL, "statuses/#{id}", expected: visibility == 'public' ? 200 : 404)
+    # A protected post that no longer addresses Bob keeps its old text here.
+    edit.call("@dana@third.test #{texts[2]}")
+    if visibility == 'public'
+      check.call(texts[2], %w[dana@third.test])
+    else
+      raise unless api(BOB, "statuses/#{id}").fetch('content').include?(texts[1])
+    end
+    api(ALICE, source, :Delete)
+    measure("Deletion of a #{visibility} post") do
+      -> { scalar('SELECT count(*) FROM fedis.posts WHERE id=$1 AND deleted_at IS NOT NULL', id) == '1' }
+    end
+    api(BOB, "statuses/#{id}", expected: 404)
+  end
+  puts 'Names in public, private and direct posts compared before and after edits'
 end
 
 unless FEDIS_READER

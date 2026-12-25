@@ -9,13 +9,16 @@ use axum::{
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 
-const ALICE: &str = "https://local.test/users/alice";
-const ALEX: &str = "https://local.test/users/alex";
-const CAROL: &str = "https://peer.test/users/carol";
-const DAN: &str = "https://gone.test/users/dan";
+pub(super) const ALICE: &str = "https://local.test/users/alice";
+pub(super) const ALEX: &str = "https://local.test/users/alex";
+pub(super) const CAROL: &str = "https://peer.test/users/carol";
+pub(super) const DAN: &str = "https://gone.test/users/dan";
 
 /// Alice, Alex and the remote people Bob, Carol and Dan
-async fn people(admin: &mut PgConnection, pool: &PgPool) -> Result<[i64; 5], sqlx::Error> {
+pub(super) async fn people(
+    admin: &mut PgConnection,
+    pool: &PgPool,
+) -> Result<[i64; 5], sqlx::Error> {
     owner(admin).await?;
     let mut ids = vec![
         sqlx::query_scalar("SELECT id FROM fedis.accounts")
@@ -48,7 +51,7 @@ async fn people(admin: &mut PgConnection, pool: &PgPool) -> Result<[i64; 5], sql
     Ok(ids.try_into().unwrap())
 }
 
-async fn publish(
+pub(super) async fn publish(
     pool: &PgPool,
     text: &str,
     audience: &str,
@@ -75,7 +78,7 @@ async fn edit(pool: &PgPool, post: i64, text: &str) -> Result<(), sqlx::Error> {
 }
 
 /// Everything the workers would send now, ordered by inbox
-async fn sent(pool: &PgPool) -> Result<Vec<(String, Value)>, sqlx::Error> {
+pub(super) async fn sent(pool: &PgPool) -> Result<Vec<(String, Value)>, sqlx::Error> {
     drain(pool, "expand").await?;
     let mut all = vec![];
     while let Some(one) = take(pool).await? {
@@ -110,7 +113,7 @@ async fn readers(pool: &PgPool, post: i64) -> Result<Vec<&'static str>, sqlx::Er
     Ok(able)
 }
 
-async fn names(pool: &PgPool, post: i64) -> Result<Vec<String>, sqlx::Error> {
+pub(super) async fn names(pool: &PgPool, post: i64) -> Result<Vec<String>, sqlx::Error> {
     let status: String =
         sqlx::query_scalar("SELECT payload FROM fedis.status_lookup($1,repeat('b',32)::bytea)")
             .bind(post)
@@ -124,7 +127,7 @@ async fn names(pool: &PgPool, post: i64) -> Result<Vec<String>, sqlx::Error> {
         .collect())
 }
 
-fn tags(people: &[(&str, &str)]) -> Value {
+pub(super) fn tags(people: &[(&str, &str)]) -> Value {
     people
         .iter()
         .map(|(actor, name)| json!({"type":"Mention","href":actor,"name":name}))
