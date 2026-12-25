@@ -593,6 +593,7 @@ pg_ctl -o "-k /tmp -h 0.0.0.0" -l /tmp/server.log -w start""",
         "FEDIS_SMTP_PASSWORD": password,
         "FEDIS_SMTP_CA": "/ca.pem",
         "FEDIS_LISTEN_ADDR": f"{HOST}:{port}",
+        "FEDIS_WEB_CLIENT": "1",
     }
     if origin:
         config["FEDIS_ELK_ORIGIN"] = origin
