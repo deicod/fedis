@@ -842,6 +842,7 @@ every part of the client, writes, edits and deletes posts, votes, likes, boosts
 and saves, adds files, answers others, reads the inbox and then tells one story twice, by keyboard alone and in German at
 the width of a phone. A visitor follows a
 shared link, signs in, reads for the team and loses access while reading. Each part begins with an empty database.
+Most tasks need [only some parts](tasks/README.md#how-much-to-check).
 Name one engine after the image to run only that. `--story` skips all but the story
 and takes about a minute and a half per engine instead of eleven to thirteen. Virtual
 passkeys exist only in Chromium. The others sign in with a password and an

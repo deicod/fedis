@@ -104,6 +104,28 @@ Keep existing IDs stable. Insert a follow-up such as `M1-04a` with its own
 inputs and checks and update the next dependency. Preserve all original
 acceptance criteria. No estimate guarantees actual model usage.
 
+### How much to check
+
+Up to M12-13a a task took 50 to 90 minutes, much of it for checks that nobody
+had asked for. Since 2026-12-26 this is enough, together with the verification
+paragraph of the task.
+
+- **Always.** Focused tests for the change, the Rust or web checks above, the
+  whole Rust suite once before the PR and the Codex review.
+- **Browser drill.** Only the parts that the change touches, in all three
+  engines. Run the whole drill if something changes that most pages share, such
+  as the list of posts, the navigation, the store or the connection, and in
+  [M12-18](m12.md#m12-18).
+- **English WebKit story.** It often misses the time of an answer, with about
+  650 ms instead of 200, on `main` as well. Note it and go on without a
+  comparison. Any other failure needs an explanation.
+- **Weakened copies.** Only for rules about who sees something, permissions and
+  lost data. Run them once, on the final version.
+- **Own scripts.** Try a comparison or a measurement with one small case before
+  the full size.
+
+Say in the result what was left out.
+
 ### Prepare the task result
 
 Update the selected section in its milestone file. Check its box only
