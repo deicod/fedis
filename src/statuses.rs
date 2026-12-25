@@ -44,6 +44,8 @@ impl ComposerLimits {
         let config = json!({
             "statuses": {
                 "max_characters": MAX_CHARACTERS,
+                "characters_reserved_per_url": URL_LENGTH,
+                "max_spoiler_characters": MAX_WARNING,
                 "max_media_attachments": self.max_media_attachments,
             },
             "polls": {

@@ -27,6 +27,16 @@ export interface Account {
   statuses_count?: number;
 }
 
+/** The acting profile. Only its members see how they usually write. */
+export interface Credentials extends Account {
+  source: {
+    privacy: Status["visibility"];
+    sensitive: boolean;
+    language: string | null;
+    quote_policy: "public" | "nobody" | null;
+  };
+}
+
 export interface Relationship {
   id: string;
   following: boolean;
@@ -139,7 +149,14 @@ export interface Instance {
   version: string;
   registrations: { enabled: boolean; url?: string };
   configuration: {
-    statuses: { max_characters: number; max_media_attachments: number };
+    statuses: {
+      max_characters: number;
+      /** The length of a longer link */
+      characters_reserved_per_url: number;
+      /** Fedis extension: the length of a warning */
+      max_spoiler_characters: number;
+      max_media_attachments: number;
+    };
     urls: { streaming: string };
   };
 }

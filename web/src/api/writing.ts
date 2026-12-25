@@ -1,0 +1,29 @@
+import type { Connection } from "./connection.svelte.ts";
+import type { Status } from "./entities.ts";
+
+/** What this client sends to publish a text */
+export interface Letter {
+  status: string;
+  visibility: Status["visibility"];
+  spoiler_text: string;
+  sensitive: boolean;
+  language: string;
+  quote_policy: QuotePolicy;
+}
+
+/** Anybody may quote the post, only with the consent of its author or nobody. */
+export type QuotePolicy = "public" | "manual" | "nobody";
+
+/**
+ * Publish a text once. For an hour the same key leads to the same post, even
+ * if the text has changed since. The answer is the post that exists.
+ */
+export const publish = (api: Connection, key: string, letter: Letter) =>
+  api.write<Status, Status>(
+    "/api/v1/statuses",
+    { method: "POST", body: letter, headers: { "Idempotency-Key": key } },
+    ({ body, store, asOf }) => {
+      store.keepPost(body, asOf);
+      return body;
+    },
+  );

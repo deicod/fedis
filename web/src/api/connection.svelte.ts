@@ -1,4 +1,4 @@
-import type { Account, Profile } from "./entities.ts";
+import type { Credentials, Profile } from "./entities.ts";
 import { Failure, isFailure } from "./failure.ts";
 import { type Answer, type Attempt, send } from "./send.ts";
 import { Store } from "./store.ts";
@@ -10,7 +10,7 @@ const PATIENCE = 5;
 /** Who uses this browser. Without `acting` the person has to choose. */
 export interface Session {
   profiles: Profile[];
-  acting?: { membership: string; account: Account };
+  acting?: { membership: string; account: Credentials };
 }
 
 export interface Options {
@@ -26,7 +26,7 @@ export interface Received<T> extends Answer<T> {
 interface Opened {
   profiles: Profile[];
   membership?: string;
-  account?: Account;
+  account?: Credentials;
   access_token?: string;
   expires_in?: number;
 }

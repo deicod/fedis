@@ -59,7 +59,9 @@ export function held() {
 
 /** What /browser sends for one of the two synthetic profiles */
 export function opened(bearer: string, membership = "1", expires_in = 3600) {
-  const mine = { membership, account: person(membership) };
+  const source = { privacy: "public", sensitive: false, language: null };
+  const account = { ...person(membership), source };
+  const mine = { membership, account };
   return json({
     profiles: [mine, { membership: "3", account: person("3") }].map((one) => ({
       ...one,

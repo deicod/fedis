@@ -28,7 +28,7 @@
     color: var(--page);
   }
 
-  button:disabled {
+  button:is(:disabled, [aria-disabled="true"]) {
     background: none;
     border-color: var(--rule);
     color: var(--quiet);

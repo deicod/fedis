@@ -3,6 +3,7 @@ import type { Connection } from "../api/connection.svelte.ts";
 import type { Profile } from "../api/entities.ts";
 import { Failure, isFailure } from "../api/failure.ts";
 import { shell } from "../words/shell.ts";
+import { dropDrafts } from "./drafts.ts";
 import { notices } from "./notices.svelte.ts";
 
 /**
@@ -30,6 +31,10 @@ export async function enter(api: Connection, announce = false): Promise<void> {
     if (membership && isFailure(error, "missing")) return api.open();
     throw error;
   });
+  // A sign-in that has ended by itself keeps the texts for the next one.
+  if (session || read("localStorage") === "") {
+    dropDrafts(session?.profiles.map((profile) => profile.membership));
+  }
   if (!session) return;
   // Other tabs hear nothing of a value that stays the same.
   if (announce) write("localStorage", undefined);
@@ -51,7 +56,7 @@ export async function act(
   }
 }
 
-/** Sign this browser out and return to the front door. */
+/** Sign this browser out, forget unsent texts and return to the front door. */
 export async function signOut(api: Connection): Promise<void> {
   try {
     await api.forget();
@@ -59,6 +64,7 @@ export async function signOut(api: Connection): Promise<void> {
     return notices.fail(error);
   }
   keep("");
+  dropDrafts();
   await tick();
   location.assign("/");
   notices.show(shell().signedOut);
@@ -70,6 +76,7 @@ export async function signOut(api: Connection): Promise<void> {
  */
 export function follow(api: Connection, event: StorageEvent): void {
   if (event.key !== KEY) return;
+  if (event.newValue === "") dropDrafts();
   if (event.newValue === "" && (api.session || api.changing)) {
     write("sessionStorage", undefined);
     api.end();

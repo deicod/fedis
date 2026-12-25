@@ -51,7 +51,13 @@ profiles then notice the wrong sender before they publish.
   to add that person as a recipient.
 - Widening the audience of a draft redraws the frame and says who can now
   read it. Offer only audiences the member may use.
-- Show the remaining characters once fewer than 500 are left.
+- Show the remaining characters once fewer than 500 are left. A screen reader
+  hears of it at 500, 100 and 20 and when the text is too long.
+- If the saved audience is not on offer, choose none. The button then says "Post"
+  and asks for one. An editor of a profile that writes to followers sees this.
+- The options stand below the text. A post for followers has no choice about
+  quotes, because nobody can quote it.
+- The new post opens in place of the composer. `Ctrl+Enter` publishes as well.
 
 ## Layout
 
@@ -217,6 +223,8 @@ first only before a deletion or a staff decision and name the effect.
 | Passkey cancelled or missing | No passkey was used. Try again or use a password. |
 | Password refused, whatever the reason | This email address and password don't match. Check both. |
 | Code refused | This code doesn't work. Each one works only once, so wait for the next. |
+| Post without an answer | Fedis hasn't confirmed this post. Try again. It won't appear twice. |
+| Earlier version found | Fedis had already published an earlier version. Your changes are still here. |
 | Another profile chosen | You now act for @project. |
 | Access to the profile lost | You can no longer use this profile. Choose another one. |
 | No live connection for 15 seconds | There is no live connection. New posts can take longer to appear. |

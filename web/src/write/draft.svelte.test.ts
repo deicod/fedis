@@ -1,0 +1,297 @@
+import { beforeEach, expect, test, vi } from "vitest";
+import { Connection } from "../api/connection.svelte.ts";
+import type { Status } from "../api/entities.ts";
+import {
+  type Call,
+  empty,
+  held,
+  json,
+  lost,
+  opened,
+  serve,
+  status,
+} from "../api/testing.ts";
+import type { Letter } from "../api/writing.ts";
+import { dropDrafts, hasDrafts } from "../shell/drafts.ts";
+import { audiences, type Draft, getDraft, matches } from "./draft.svelte.ts";
+
+let stored: Map<string, string>;
+
+beforeEach(() => {
+  stored = new Map();
+  vi.stubGlobal("sessionStorage", {
+    getItem: (key: string) => stored.get(key) ?? null,
+    setItem: (key: string, value: string) => stored.set(key, value),
+    removeItem: (key: string) => stored.delete(key),
+  });
+  vi.stubGlobal("navigator", { language: "fr-CA", languages: ["fr-CA"] });
+  return () => vi.unstubAllGlobals();
+});
+
+const now = () => new Date().toISOString();
+/** What Fedis makes from a letter */
+const made = (id: string, letter: Letter, more: Partial<Status> = {}) =>
+  status(id, {
+    created_at: now(),
+    content: `<p>${letter.status}</p>`,
+    visibility: letter.visibility,
+    language: letter.language,
+    ...more,
+  });
+const letterOf = (call: Call) => call.body as unknown as Letter;
+const keys = (calls: Call[]) =>
+  calls
+    .filter(({ path }) => path === "/api/v1/statuses")
+    .map(({ headers }) => headers.get("Idempotency-Key"));
+
+/** Answer publications in turn. `posts` are on the profile. */
+type Answer = (letter: Letter) => Response | Promise<Response>;
+async function write(answers: Answer[], posts: () => Status[] = () => []) {
+  const calls = serve((call) => {
+    if (call.path === "/browser") {
+      return call.body!["action"] === "forget"
+        ? empty(204)
+        : opened("b", call.body!["membership"] as string | undefined);
+    }
+    if (call.path.startsWith("/api/v1/accounts/1/statuses")) {
+      return json(posts());
+    }
+    return answers.shift()!(letterOf(call));
+  });
+  const api = new Connection();
+  await api.open();
+  const draft = getDraft(api);
+  draft.text = "Rain by noon.";
+  return { api, draft, calls };
+}
+
+test("a role and its exceptions decide which audiences are on offer", () => {
+  const offered = (role: string, ...permissions: string[]) =>
+    audiences({
+      session: {
+        acting: { membership: "1" },
+        profiles: [{ membership: "1", role, permissions }],
+      },
+    } as unknown as Connection);
+  const all = ["publish_public", "publish_unlisted", "read_followers_only"];
+  expect(offered("owner", ...all)).toEqual(["private", "unlisted", "public"]);
+  // Fedis lets no editor write to followers, even if they may read them.
+  expect(offered("editor", ...all)).toEqual(["unlisted", "public"]);
+  expect(offered("manager", "publish_public")).toEqual(["public"]);
+  expect(offered("owner")).toEqual([]);
+});
+
+test("a draft begins with what the member has saved for the profile", async () => {
+  const { api } = await write([]);
+  const { account } = api.session!.acting!;
+  const begin = (source: Partial<typeof account.source>) => {
+    Object.assign(account.source, source);
+    const draft = getDraft(api);
+    draft.clear();
+    return draft;
+  };
+  expect(begin({})).toMatchObject({
+    ...{ audience: "public", language: "fr", quotes: "manual" },
+    ...{ sensitive: false, empty: true },
+  });
+  expect(
+    begin({
+      ...{ privacy: "private", language: "de-CH", quote_policy: "nobody" },
+      sensitive: true,
+    }),
+  ).toMatchObject({
+    ...{ audience: "private", language: "de-CH", quotes: "nobody" },
+    sensitive: true,
+  });
+  // A private mention needs people. No wider audience takes its place.
+  expect(begin({ privacy: "direct" }).audience).toBeUndefined();
+});
+
+test("a warning counts only while it is shown, followers never quote", async () => {
+  const { draft } = await write([]);
+  draft.quotes = "public";
+  draft.warning = "Weather";
+  expect(draft.letter("public")).toEqual({
+    ...{ status: "Rain by noon.", visibility: "public", spoiler_text: "" },
+    ...{ sensitive: false, language: "fr", quote_policy: "public" },
+  });
+  draft.warned = true;
+  expect(draft.letter("private")).toMatchObject({
+    ...{ spoiler_text: "Weather", quote_policy: "nobody" },
+  });
+});
+
+test("a draft survives a reload but no other profile sees it", async () => {
+  const { api, draft } = await write([]);
+  draft.audience = "unlisted";
+  draft.save();
+  await api.open("3");
+  expect(getDraft(api)).toMatchObject({ text: "", audience: "public" });
+  await api.open("1");
+  expect(getDraft(api)).not.toBe(draft);
+  expect(getDraft(api)).toMatchObject({
+    ...{ text: "Rain by noon.", audience: "unlisted" },
+  });
+  // Without a text there is nothing to keep.
+  getDraft(api).text = " \n";
+  getDraft(api).save();
+  expect(hasDrafts()).toBe(false);
+});
+
+test("a published draft makes room for the next one", async () => {
+  const { draft, calls } = await write([
+    (letter) => json(made("7", letter)),
+    (letter) => json(made("8", letter)),
+  ]);
+  draft.audience = "private";
+  const sending = draft.publish("private");
+  expect(draft.sending).toBe(true);
+  // A reload in this moment would still know the key.
+  expect([...stored.values()].join()).toContain('"key"');
+  expect(await sending).toEqual({
+    ...{ id: "7", audience: "private", earlier: false },
+  });
+  expect(draft).toMatchObject({
+    ...{ text: "", audience: "public", sending: false, sent: undefined },
+  });
+  expect(hasDrafts()).toBe(false);
+  draft.text = "Dry again.";
+  await draft.publish("public");
+  const [first, second] = keys(calls);
+  expect(first).toMatch(/^[\da-f-]{36}$/);
+  expect(second).not.toBe(first);
+});
+
+test("a lost answer keeps the key, also after a reload", async () => {
+  const { api, draft, calls } = await write([
+    lost,
+    () => empty(503),
+    (letter) => json(made("7", letter)),
+  ]);
+  await expect(draft.publish("public")).rejects.toThrow("unreachable");
+  expect(draft).toMatchObject({ text: "Rain by noon.", sending: false });
+  await expect(draft.publish("public")).rejects.toThrow("unreachable");
+  await api.open("1");
+  const again = getDraft(api);
+  expect(again).not.toBe(draft);
+  expect(await again.publish("public")).toMatchObject({ earlier: false });
+  expect(new Set(keys(calls)).size).toBe(1);
+});
+
+test("a post that is already on the profile is not sent again", async () => {
+  let posts: Status[] = [];
+  const { draft, calls } = await write([lost, lost], () => posts);
+  await expect(draft.publish("public")).rejects.toThrow("unreachable");
+  const letter = draft.letter("public");
+  // The same words from last week are another post.
+  posts = [made("5", letter, { created_at: "2026-01-01T00:00:00.000Z" })];
+  await expect(draft.publish("public")).rejects.toThrow("unreachable");
+  expect(keys(calls)).toHaveLength(2);
+  posts = [made("7", letter), ...posts];
+  expect(await draft.publish("public")).toMatchObject({
+    ...{ id: "7", earlier: false },
+  });
+  expect(keys(calls)).toHaveLength(2);
+  expect(draft.text).toBe("");
+});
+
+test.for([
+  ["Fedis answers with", false],
+  ["the profile has", true],
+] as const)("changes stay if %s an earlier version", async ([, listed]) => {
+  const old: Letter[] = [];
+  const answers: Answer[] = [
+    (letter) => {
+      old.push(letter);
+      return lost();
+    },
+    () => json(made("7", old[0]!)),
+    (letter) => json(made("8", letter)),
+  ];
+  const { draft, calls } = await write(
+    answers.filter((_, turn) => !listed || turn !== 1),
+    () => (listed ? old.map((letter) => made("7", letter)) : []),
+  );
+  await expect(draft.publish("public")).rejects.toThrow("unreachable");
+  draft.text = "Rain by one.";
+  expect(await draft.publish("public")).toMatchObject({
+    ...{ id: "7", earlier: true },
+  });
+  expect(draft).toMatchObject({ text: "Rain by one.", sent: undefined });
+  // Whoever still wants to publish the changes makes a second post.
+  expect(await draft.publish("public")).toMatchObject({ id: "8" });
+  const used = keys(calls);
+  expect(used.at(-1)).not.toBe(used[0]);
+});
+
+test("the changes count as published only if nothing else fits", async () => {
+  const { draft } = await write([
+    lost,
+    (letter) => json(made("7", letter)),
+    lost,
+    (letter) => json(made("8", letter)),
+  ]);
+  await expect(draft.publish("public")).rejects.toThrow();
+  draft.text = "Rain by one.";
+  expect(await draft.publish("public")).toMatchObject({ earlier: false });
+  draft.text = "Rain by two.";
+  await expect(draft.publish("public")).rejects.toThrow();
+  // Nobody can see in a post who may quote it.
+  draft.quotes = "nobody";
+  expect(await draft.publish("public")).toMatchObject({ earlier: true });
+});
+
+test.for([403, 422, 429, 401])(
+  "%d means that nothing is published",
+  async (code) => {
+    const { draft } = await write([() => empty(code), lost, () => empty(code)]);
+    await expect(draft.publish("public")).rejects.toThrow();
+    expect(draft).toMatchObject({ text: "Rain by noon.", sent: undefined });
+    // It says nothing about an earlier attempt.
+    await expect(draft.publish("public")).rejects.toThrow("unreachable");
+    await expect(draft.publish("public")).rejects.toThrow();
+    // A post that was deleted since blocks its key.
+    expect(draft.sent?.letters.length).toBe(code === 403 ? undefined : 1);
+  },
+);
+
+test("a sign-out during the publication leaves no text behind", async () => {
+  const { reply } = held();
+  const { api, draft } = await write([() => reply]);
+  const sending = draft.publish("public");
+  expect(hasDrafts()).toBe(true);
+  api.end();
+  dropDrafts();
+  await expect(sending).rejects.toThrow("signed-out");
+  draft.save();
+  expect(hasDrafts()).toBe(false);
+});
+
+test("a post is recognized by what Fedis makes from a text", () => {
+  const letter: Letter = {
+    status: `<b> "it's" & @Bob@peer.test.\nhttps://a.test/?utm_source=x&b=1) #News`,
+    ...{ visibility: "public", spoiler_text: "Hm", sensitive: true },
+    ...{ language: "en", quote_policy: "manual" },
+  };
+  const post = made("7", letter, {
+    ...{ spoiler_text: "Hm", sensitive: true },
+    content: `<p>&lt;b&gt; &quot;it&#39;s&quot; &amp; <span class="h-card" translate="no"><a href="https://peer.test/@bob" class="u-url mention">@<span>bob</span></a></span>.<br><a href="https://a.test/?b=1"><span class="invisible">https://</span><span class="">a.test/?b=1</span><span class="invisible"></span></a>) <a href="https://one.test/tags/news" class="mention hashtag" rel="tag">#<span>News</span></a></p>`,
+  });
+  expect(matches(post, letter)).toBe(true);
+  for (const change of [
+    { status: letter.status.replace("News", "Old") },
+    { status: letter.status.replace("Bob", "Eve") },
+    { visibility: "unlisted" },
+    { spoiler_text: "" },
+    { sensitive: false },
+    { language: "de" },
+  ] satisfies Partial<Letter>[]) {
+    expect(matches(post, { ...letter, ...change })).toBe(false);
+  }
+});
+
+test("two pages share one draft", async () => {
+  const { api, draft } = await write([]);
+  const same: Draft = getDraft(api);
+  expect(same).toBe(draft);
+});
