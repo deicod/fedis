@@ -3,8 +3,9 @@ import { afterEach, expect, test, vi } from "vitest";
 import { Connection } from "./connection.svelte.ts";
 import { Store, tick } from "./store.ts";
 import { home } from "./reading.ts";
-import type { Status } from "./entities.ts";
+import type { Poll, Status } from "./entities.ts";
 import { json, opened, person, serve, status } from "./testing.ts";
+import { vote } from "./writing.ts";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -413,4 +414,77 @@ test("a renewal does not repeat the effects that load a page", async () => {
   expect(loads).toBe(2);
   stop();
   vi.useRealTimers();
+});
+
+const poll = (more: Partial<Poll> = {}): Poll => ({
+  id: "5",
+  multiple: false,
+  expires_at: at(23),
+  expired: false,
+  votes_count: 0,
+  voters_count: null,
+  options: ["Tea", "Coffee"].map((title) => ({ title, votes_count: 0 })),
+  voted: false,
+  own_votes: [],
+  ...more,
+});
+const voted = { voted: true, own_votes: [1], votes_count: 1 };
+
+test("a vote appears wherever the post does", async () => {
+  const calls = serve(({ path }) =>
+    path === "/browser" ? opened("t1") : json(poll(voted)),
+  );
+  const api = new Connection();
+  await api.open();
+  const { store } = api;
+  const asOf = tick();
+  store.hold(() => ({ posts: ["1", "2"] }));
+  store.keepPost(status("1", { poll: poll() }), asOf);
+  store.keepPost(quoting("2", status("1", { poll: poll() })), asOf);
+  await vote(api, "1", "5", [1]);
+  expect(calls.at(-1)).toMatchObject({
+    ...{ method: "POST", path: "/api/v1/polls/5/votes" },
+    body: { choices: [1] },
+  });
+  expect(store.post("1")!.poll).toMatchObject(voted);
+  // A later copy inside another post counts as usual.
+  const later = poll({ ...voted, votes_count: 9 });
+  store.keepPost(quoting("2", status("1", { poll: later })), tick());
+  expect(store.post("1")!.poll!.votes_count).toBe(9);
+});
+
+test("an answer from before the vote does not take it back", () => {
+  const { store } = reading("1");
+  store.keepPost(status("1", { poll: poll() }), tick());
+  // The post is read again while the vote is on its way.
+  const slow = store.begin();
+  store.keepPoll("1", poll(voted));
+  store.keepPost(status("1", { poll: poll() }), slow);
+  store.keepPost(quoting("2", status("1", { poll: poll() })), slow);
+  expect(store.post("1")!.poll).toMatchObject(voted);
+  // An edit from that time still counts.
+  const edited = { edited_at: at(12), poll: poll({ id: "6" }) };
+  store.keepPost(status("1", edited), slow);
+  expect(store.post("1")!.poll!.id).toBe("6");
+});
+
+test("a vote counts even before the whole post has arrived", () => {
+  const { store } = reading("2");
+  store.keepPost(quoting("2", status("1", { poll: poll() })), tick());
+  const slow = store.begin();
+  store.keepPoll("1", poll(voted));
+  store.keepPost(status("1", { poll: poll() }), slow);
+  expect(store.post("1")!.poll).toMatchObject(voted);
+});
+
+test("a vote in a replaced poll changes nothing", () => {
+  const { store } = reading("1");
+  store.keepPoll("1", poll(voted));
+  expect(store.post("1")).toBeUndefined();
+  store.keepPost(status("1", { poll: poll({ id: "6" }) }), tick());
+  store.keepPoll("1", poll(voted));
+  expect(store.post("1")!.poll).toMatchObject({ id: "6", voted: false });
+  store.keepPost(status("1"), tick());
+  store.keepPoll("1", poll(voted));
+  expect(store.post("1")!.poll).toBeNull();
 });

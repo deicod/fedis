@@ -79,6 +79,15 @@ export class Connection {
     return this.#scope.session;
   }
 
+  /** Whether the role of this member allows it. Fedis checks each request again. */
+  allows(permission: string): boolean {
+    const { profiles, acting } = this.session ?? {};
+    const mine = profiles?.find(
+      ({ membership }) => membership === acting?.membership,
+    );
+    return mine?.permissions.includes(permission) ?? false;
+  }
+
   /** Another profile, a sign-in and a sign-out each bring a new one. */
   get store(): Store {
     return this.#scope.store;

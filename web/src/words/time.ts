@@ -11,6 +11,20 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 
+/** A length of time in the largest unit that fits, given in seconds */
+export function span(seconds: number, language: Language): string {
+  const time = seconds * 1000;
+  const [unit, size] =
+    time >= DAY
+      ? ["day", DAY]
+      : time >= HOUR
+        ? ["hour", HOUR]
+        : ["minute", MINUTE];
+  return new Intl.NumberFormat(language, {
+    ...{ style: "unit", unit, unitDisplay: "long" },
+  }).format(time / size);
+}
+
 /** Relative within one day in both directions, then a date */
 export function when(time: string, now: number, language: Language): string {
   const date = new Date(time);

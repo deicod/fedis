@@ -69,6 +69,9 @@ profiles then notice the wrong sender before they publish.
 - Files stand between the text and the options, one below the other. Each has a small
   picture, a field for its description and buttons to move or remove it. The field says
   whom the description is for, but nobody has to fill it in.
+- A poll takes the place of the files, with one field per answer and another empty one below.
+  Say "Open for 3 days" and never ask for a date. The button that is out of reach
+  stays in place, next to the reason.
 - Say in one sentence why a file stays out, and name the file. If another attempt can
   help, offer it beside the file. A post waits until all of its files are ready.
 - The options stand below the text. A post for followers has no choice about
@@ -132,6 +135,8 @@ and handle, time and audience, then text, media, quote and actions.
 - A request to quote your post shows that post with "Allow quote" and "Refuse quote"
   wherever the quoting post appears. "Withdraw quote" stands only in the opened
   conversation. A refusal and a withdrawal are final, so ask first.
+- A poll names the share of each answer as a number next to its bar, and your own with "Your vote".
+  Before you vote it says that you can't change it later. Authors only see the result.
 - Preview a link with its image, title and server, but only in posts without
   media or a quote.
 - Offer Reply, Boost, Like, Save and one menu for everything else, but only to

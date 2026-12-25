@@ -41,6 +41,7 @@ export const files = catalog({
       many: ({ most }: Limits) => `A post can have up to ${most} files.`,
       alone: () => "Sound needs a post of its own.",
       storage: () => "This server doesn't store files.",
+      poll: () => "A post can have files or a poll. Remove the poll first.",
       rejected: () => "Fedis can't process this file.",
       gone: () => "This file is no longer on the server. Add it again.",
       interrupted: () =>
@@ -78,6 +79,8 @@ export const files = catalog({
         `Ein Beitrag kann höchstens ${most} Dateien haben.`,
       alone: () => "Ton braucht einen eigenen Beitrag.",
       storage: () => "Dieser Server speichert keine Dateien.",
+      poll: () =>
+        "Ein Beitrag kann Dateien oder eine Umfrage haben. Entfern zuerst die Umfrage.",
       rejected: () => "Fedis kann diese Datei nicht verarbeiten.",
       gone: () =>
         "Diese Datei ist nicht mehr auf dem Server. Füg sie noch einmal hinzu.",

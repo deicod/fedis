@@ -1,6 +1,6 @@
 import { beforeEach, expect, test, vi } from "vitest";
 import { Connection } from "../api/connection.svelte.ts";
-import type { Post, Status } from "../api/entities.ts";
+import type { FileLimits, Post, Status } from "../api/entities.ts";
 import {
   type Call,
   empty,
@@ -863,4 +863,112 @@ test("a post is recognized by what it quotes", () => {
   expect(
     likeness({ ...kept, quote: known }, { ...letter, quoted_status_id: "6" }),
   ).toBe(0);
+});
+
+/** What Fedis makes from the poll of a letter */
+const polled = ({ poll }: Letter, expired = false): Partial<Status> => ({
+  poll: {
+    ...{ id: "5", multiple: poll!.multiple, expired },
+    ...{ votes_count: 0, voters_count: null },
+    expires_at: new Date(Date.now() + poll!.expires_in * 1000).toISOString(),
+    options: poll!.options.map((title) => ({
+      ...{ title, votes_count: poll!.hide_totals && !expired ? null : 0 },
+    })),
+  },
+});
+
+test("a poll belongs to the draft while it is shown", async () => {
+  const { api } = await write([
+    (letter) => json(made("9", letter, polled(letter))),
+  ]);
+  const draft = getDraft(api);
+  draft.text = "Tea or coffee?";
+  expect(draft.letter("public")).not.toHaveProperty("poll");
+  draft.ask();
+  draft.question.choices = ["Tea", "Coffee ", ""];
+  draft.question.hidden = true;
+  const poll = { options: ["Tea", "Coffee"], hide_totals: true };
+  expect(draft.letter("public").poll).toMatchObject(poll);
+  // It comes back with its answers.
+  draft.ask();
+  expect(draft.letter("public")).not.toHaveProperty("poll");
+  draft.ask();
+  draft.save();
+  await api.open();
+  const next = getDraft(api);
+  expect(next).not.toBe(draft);
+  expect(next.letter("public").poll).toMatchObject(poll);
+  expect((await next.publish("public")).earlier).toBe(false);
+  expect(next.asked).toBe(false);
+  expect(next.question.choices).toEqual([]);
+  expect(next.empty).toBe(true);
+});
+
+test("a poll alone is worth keeping once it has an answer", async () => {
+  const { api } = await write([]);
+  const draft = getDraft(api);
+  draft.text = "";
+  draft.ask();
+  expect(draft.empty).toBe(true);
+  draft.question.choices = ["", "Tea"];
+  expect(draft.empty).toBe(false);
+  draft.ask();
+  expect(draft.empty).toBe(true);
+  draft.ask();
+  draft.clear();
+  expect(draft.asked).toBe(false);
+  expect(draft.question.choices).toEqual([]);
+});
+
+test("files and a poll exclude each other", async () => {
+  const { api } = await write([]);
+  const draft = getDraft(api);
+  draft.files.restore(
+    [{ name: "a.jpg", kind: "image", description: "" }],
+    false,
+  );
+  draft.ask();
+  expect(draft.asked).toBe(false);
+  draft.files.clear(false);
+  draft.ask();
+  expect(draft.asked).toBe(true);
+  const accepted = Promise.resolve({ limits: {} as FileLimits, most: 4 });
+  const late = await draft.files.add([new File([], "b.jpg")], accepted);
+  expect(late).toEqual([["poll", ["b.jpg"]]]);
+});
+
+test("a post is recognized by its poll", async () => {
+  const { api } = await write([]);
+  const draft = getDraft(api);
+  draft.text = "Tea or coffee?";
+  draft.ask();
+  draft.question.choices = ["Tea", "Coffee"];
+  const letter = draft.letter("public");
+  const { poll, ...plain } = letter;
+  expect(likeness(made("9", letter, polled(letter)), letter)).toBe(2);
+  expect(likeness(made("9", letter), letter)).toBe(0);
+  expect(likeness(made("9", letter, polled(letter)), plain)).toBe(0);
+  const other = { ...letter, poll: { ...poll!, options: ["Tea", "Juice"] } };
+  expect(likeness(made("9", letter, polled(other)), letter)).toBe(0);
+  // Nobody can tell any more whether its votes were hidden.
+  expect(likeness(made("9", letter, polled(letter, true)), letter)).toBe(1);
+});
+
+test("a poll changed after a lost answer stays here", async () => {
+  let first: Letter;
+  const { api } = await write([
+    (letter) => {
+      first = letter;
+      return lost();
+    },
+    () => json(made("9", first, polled(first))),
+  ]);
+  const draft = getDraft(api);
+  draft.text = "Tea or coffee?";
+  draft.ask();
+  draft.question.choices = ["Tea", "Coffee"];
+  await expect(draft.publish("public")).rejects.toThrow();
+  draft.question.duration = 604_800;
+  expect(await draft.publish("public")).toMatchObject({ earlier: true });
+  expect(draft.letter("public").poll).toMatchObject({ expires_in: 604_800 });
 });

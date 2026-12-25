@@ -29,6 +29,8 @@
   import Files from "./Files.svelte";
   import { languages } from "./languages.ts";
   import { blank, remaining, scalars } from "./length.ts";
+  import { flaw } from "./question.ts";
+  import Question from "./Question.svelte";
   import Text from "./Text.svelte";
 
   /** The rest of the text is counted from here on. */
@@ -122,9 +124,7 @@
   const { files } = draft;
   /** Whether this member may add files. Fedis checks each one again. */
   const uploads = $derived(
-    api.session?.profiles
-      .find(({ membership }) => membership === api.session?.acting?.membership)
-      ?.permissions.includes("upload_media"),
+    api.allows("upload_media") && limits?.max_media_attachments !== 0,
   );
   /** What keeps the files from going with the post right now */
   const stuck = $derived.by(() => {
@@ -145,9 +145,14 @@
   /** The files that stay out and why */
   let refused = $state.raw<{ names: string; text: string }[]>([]);
 
-  type Part = "audience" | "warning" | "text" | "files";
+  type Part = "audience" | "warning" | "text" | "files" | "poll";
   /** What to correct before Fedis is asked */
-  let wrong = $state<{ part: Part; text: string }>();
+  let wrong = $state<{
+    part: Part;
+    text: string;
+    /** Which of several fields */
+    at?: number;
+  }>();
   let error = $state<string>();
   /** The post that Fedis has made from an earlier version */
   let earlier = $state<string>();
@@ -215,7 +220,7 @@
     refused = [];
     if (wrong?.part === "files") wrong = undefined;
     try {
-      if (!uploads) throw new Failure("denied");
+      if (!api.allows("upload_media")) throw new Failure("denied");
       const accepted = configure().then(({ statuses, media_attachments }) => ({
         limits: media_attachments,
         most: statuses.max_media_attachments,
@@ -260,6 +265,15 @@
     if (draft.warned) parts.warning?.focus();
   }
 
+  async function ask() {
+    if (files.any) return;
+    draft.ask();
+    refused = [];
+    if (wrong?.part === "poll") wrong = undefined;
+    await tick();
+    if (draft.asked) parts.poll?.querySelector("input")?.focus();
+  }
+
   function check(): typeof wrong {
     if (!audience) return { part: "audience", text: words.noAudience };
     if (draft.warned) {
@@ -277,6 +291,13 @@
       return { part: "text", text: words.noRecipient };
     }
     if (left < 0) return { part: "text", text: words.tooLong(-left) };
+    const found = draft.asked && flaw(draft.question, configuration?.polls);
+    if (found) {
+      const { at, reason, over } = found;
+      const text =
+        reason === "long" ? words.tooLong(over) : words.flaws[reason];
+      return { part: "poll", text, at };
+    }
     return stuck ? { part: "files", text: stuck } : undefined;
   }
 
@@ -287,7 +308,9 @@
     wrong = check();
     if (wrong || !audience) {
       await tick();
-      parts[wrong!.part]?.focus();
+      const { part, at } = wrong!;
+      const node = parts[part];
+      (at === undefined ? node : node?.querySelectorAll("input")[at])?.focus();
       return;
     }
     // The fields rest until Fedis has answered. The button keeps the focus.
@@ -506,6 +529,23 @@
         <p id="{id}-files-error" class="error" role="alert">{stuck}</p>
       {/if}
 
+      {#if draft.asked}
+        <div
+          role="group"
+          aria-label={words.poll}
+          {@attach (node) => {
+            parts.poll = node;
+          }}
+        >
+          <Question
+            bind:question={draft.question}
+            limits={configuration?.polls}
+            language={draft.language}
+            wrong={wrong?.part === "poll" ? wrong : undefined}
+          />
+        </div>
+      {/if}
+
       {#if draft.quoted && store.post(draft.quoted.id)}
         <div class="parent quoted">
           <Post id={draft.quoted.id} part="quoting" />
@@ -516,7 +556,7 @@
       {/if}
 
       <div class="options">
-        {#if uploads && limits?.max_media_attachments !== 0}
+        {#if uploads}
           <input
             type="file"
             multiple
@@ -529,7 +569,26 @@
               picker.value = "";
             }}
           />
-          <Button onclick={() => picker.click()}>{words.addFiles}</Button>
+          <Button
+            aria-disabled={draft.asked}
+            aria-describedby="{id}-either"
+            onclick={() => {
+              if (!draft.asked) picker.click();
+            }}
+          >
+            {words.addFiles}
+          </Button>
+        {/if}
+        <Button
+          aria-expanded={draft.asked}
+          aria-disabled={files.any}
+          aria-describedby="{id}-either"
+          onclick={ask}
+        >
+          {draft.asked ? words.removePoll : words.addPoll}
+        </Button>
+        {#if (draft.asked && uploads) || files.any}
+          <p id="{id}-either" class="hint either">{words.either}</p>
         {/if}
         <Button aria-expanded={draft.warned} onclick={warn}>
           {draft.warned ? words.removeWarning : words.addWarning}
@@ -774,6 +833,10 @@
     gap: var(--space-3) var(--space-4);
     padding-block-start: var(--space-3);
     border-block-start: 1px solid var(--rule);
+  }
+
+  .either {
+    grid-column: 1 / -1;
   }
 
   .options > :global(button) {
