@@ -1,6 +1,6 @@
 import { beforeEach, expect, test, vi } from "vitest";
 import { Connection } from "../api/connection.svelte.ts";
-import type { Status } from "../api/entities.ts";
+import type { Post, Status } from "../api/entities.ts";
 import {
   type Call,
   empty,
@@ -8,6 +8,7 @@ import {
   json,
   lost,
   opened,
+  person,
   serve,
   status,
 } from "../api/testing.ts";
@@ -92,6 +93,10 @@ test("a role and its exceptions decide which audiences are on offer", () => {
   // Fedis lets no editor write to followers, even if they may read them.
   expect(offered("editor", ...all)).toEqual(["unlisted", "public"]);
   expect(offered("manager", "publish_public")).toEqual(["public"]);
+  // Whoever writes a private mention also reads the answers.
+  expect(offered("editor", "send_direct")).toEqual([]);
+  expect(offered("editor", "read_direct")).toEqual([]);
+  expect(offered("editor", "send_direct", "read_direct")).toEqual(["direct"]);
   expect(offered("owner")).toEqual([]);
 });
 
@@ -117,8 +122,9 @@ test("a draft begins with what the member has saved for the profile", async () =
     ...{ audience: "private", language: "de-CH", quotes: "nobody" },
     sensitive: true,
   });
-  // A private mention needs people. No wider audience takes its place.
-  expect(begin({ privacy: "direct" }).audience).toBeUndefined();
+  expect(begin({ privacy: "direct" })).toMatchObject({
+    ...{ audience: "direct", recipients: [] },
+  });
 });
 
 test("a warning counts only while it is shown, followers never quote", async () => {
@@ -441,7 +447,6 @@ test("a post is recognized by what Fedis makes from a text", () => {
   // The same words can answer somebody or belong to a poll.
   for (const more of [
     { in_reply_to_id: "3" },
-    { in_reply_to_account_id: "2" },
     { quote: { state: "accepted", quoted_status: null } },
     { poll: {} as Status["poll"] },
     { media_attachments: [{} as Status["media_attachments"][0]] },
@@ -479,6 +484,167 @@ test("names count only where Fedis has found somebody", () => {
   // Somebody who is blocked now has left the mentions but not the text.
   expect(like("@bob@peer.test", [], mention(AFAR, "bob"))).toBe(1);
   expect(like("@eve@peer.test", [], mention(AFAR, "bob"))).toBe(0);
+});
+
+/** Begin an answer to a post of person 2, who names others in it. */
+async function answer(more: Partial<Status>, followed = true) {
+  const { api, draft, calls } = await write([(one) => json(made("7", one))]);
+  const { store } = api;
+  draft.clear();
+  const carol = { account: person("2", { acct: "carol@peer.test" }) };
+  const asked = status("5", { ...carol, ...more });
+  store.hold(() => ({ posts: ["5"] }));
+  store.keepPost(asked, store.begin());
+  const post: Post = store.post("5")!;
+  draft.answer(post, followed);
+  return { api, draft, calls };
+}
+const EVE = { id: "4", username: "eve", acct: "Eve", url: "" };
+const ME = { id: "1", username: "person1", acct: "person1", url: "" };
+const CAROL = { ...EVE, id: "2", acct: "carol@peer.test" };
+
+test.for([
+  // The saved audience is public.
+  ["public", true, "public", "@carol@peer.test @Eve "],
+  ["unlisted", true, "unlisted", "@carol@peer.test @Eve "],
+  ["private", true, "private", "@carol@peer.test @Eve "],
+  ["private", false, "direct", ""],
+  ["direct", true, "direct", ""],
+] as const)(
+  "an answer to a %s post starts no wider (followed: %s)",
+  async ([visibility, followed, audience, text]) => {
+    // Nobody appears twice and nobody writes to themselves.
+    const mentions = [ME, CAROL, EVE];
+    const { draft } = await answer({ visibility, mentions }, followed);
+    expect(draft).toMatchObject({
+      ...{ audience, text, empty: true, warned: false },
+      reply: { id: "5", acct: "carol@peer.test", audience },
+      recipients: [
+        { id: "2", acct: "carol@peer.test" },
+        { id: "4", acct: "Eve" },
+      ],
+    });
+  },
+);
+
+test("an answer keeps a narrower saved audience and repeats the warning", async () => {
+  const { api, draft } = await answer({ spoiler_text: "Food" });
+  expect(draft).toMatchObject({ warned: true, warning: "Food", empty: true });
+  draft.warning = "Fish";
+  expect(draft.empty).toBe(false);
+  api.session!.acting!.account.source.privacy = "private";
+  draft.answer(api.store.post("5")!, false);
+  expect(draft).toMatchObject({ audience: "private", warning: "Food" });
+  // The followers of the own profile are the same people.
+  const own = { ...api.store.post("5")!, account: "1" };
+  api.store.keepAccount(person("1"), api.store.begin(), true);
+  draft.answer({ ...own, visibility: "private", mentions: [EVE] }, false);
+  expect(draft).toMatchObject({
+    ...{ audience: "private", text: "@Eve " },
+    recipients: [{ id: "4", acct: "Eve" }],
+  });
+});
+
+test("only typed words make an answer worth keeping", async () => {
+  const { api, draft } = await answer({ mentions: [EVE] });
+  draft.save();
+  expect(hasDrafts()).toBe(false);
+  draft.text += "@bob";
+  expect(draft.empty).toBe(false);
+  draft.save();
+  await api.open("3");
+  await api.open("1");
+  expect(getDraft(api)).toMatchObject({
+    ...{ text: "@carol@peer.test @Eve @bob", audience: "public" },
+    reply: { id: "5" },
+    recipients: [{ id: "2" }, { id: "4" }],
+  });
+  getDraft(api).clear();
+  expect(getDraft(api)).toMatchObject({ reply: undefined, recipients: [] });
+  // A new text has no names to begin with, whoever may read it.
+  getDraft(api).recipients = [{ id: "4", acct: "Eve" }];
+  getDraft(api).text = "@Eve";
+  expect(getDraft(api).empty).toBe(false);
+});
+
+test("whoever is only named in the text stays an offer", async () => {
+  const { draft } = await answer({ visibility: "direct" });
+  const text = "@Eve and @EVE@fedis.test meet @carol@peer.test, @person1 too";
+  expect(draft.others(text)).toEqual(["eve"]);
+  draft.text = text;
+  expect(draft.letter("direct")).toMatchObject({
+    ...{ in_reply_to_id: "5", recipient_ids: ["2"], quote_policy: "nobody" },
+  });
+  // Others read a wider answer anyway, and Fedis refuses recipients there.
+  expect(draft.letter("private").recipient_ids).toEqual(["2"]);
+  expect(draft.letter("unlisted")).not.toHaveProperty("recipient_ids");
+  draft.recipients = [...draft.recipients, { id: "4", acct: "Eve" }];
+  expect(draft.others(text)).toEqual([]);
+});
+
+test("a wider audience still alerts the recipients", async () => {
+  const { draft } = await answer({ visibility: "direct", mentions: [EVE] });
+  draft.text = "Ask @eve.";
+  draft.address("private");
+  expect(draft).toMatchObject({
+    ...{ audience: "private", text: "@carol@peer.test Ask @eve." },
+  });
+  // Whoever removes a name afterwards means it.
+  draft.text = "Hello";
+  draft.address("public");
+  expect(draft.text).toBe("Hello");
+  draft.address("direct");
+  expect(draft.text).toBe("Hello");
+});
+
+test("a text without recipients or a parent sends neither", async () => {
+  const { draft } = await write([]);
+  const letter = draft.letter("direct");
+  expect(letter).not.toHaveProperty("recipient_ids");
+  expect(letter).not.toHaveProperty("in_reply_to_id");
+});
+
+test("a post is recognized by its parent and its recipients", () => {
+  const letter = {
+    ...{ status: "Yes", visibility: "direct", spoiler_text: "" },
+    ...{ sensitive: false, language: "en", quote_policy: "nobody" },
+    ...{ in_reply_to_id: "5", recipient_ids: ["2", "4"] },
+  } satisfies Letter;
+  const post = (more: Partial<Status> = {}) =>
+    made("7", letter, {
+      ...{ in_reply_to_id: "5", mentions: [CAROL, EVE], ...more },
+    });
+  expect(likeness(post(), letter)).toBe(2);
+  // Authors can name themselves.
+  expect(likeness(post({ mentions: [ME, CAROL, EVE] }), letter)).toBe(2);
+  expect(likeness(post(), { ...letter, recipient_ids: ["2"] })).toBe(0);
+  expect(likeness(post({ in_reply_to_id: "6" }), letter)).toBe(0);
+  // They can be gone by now, or this is another post.
+  expect(likeness(post({ in_reply_to_id: null }), letter)).toBe(1);
+  expect(likeness(post({ mentions: [CAROL] }), letter)).toBe(1);
+  // Nobody sees the silent recipients of a post for followers.
+  const wide = { ...letter, visibility: "private" } as const;
+  expect(likeness({ ...post(), visibility: "private" }, wide)).toBe(2);
+});
+
+test("a lost answer about other recipients leaves the text here", async () => {
+  const { api, draft } = await answer({ visibility: "direct" });
+  let first: Letter | undefined;
+  const calls = serve(({ body }) => {
+    const letter = body as unknown as Letter;
+    if (!first) {
+      first = letter;
+      return lost();
+    }
+    const mentions = [CAROL];
+    return json(made("7", first, { in_reply_to_id: "5", mentions }));
+  });
+  draft.text = "Dinner?";
+  await expect(draft.publish("direct")).rejects.toMatchObject({});
+  draft.recipients = [...draft.recipients, { id: "4", acct: "Eve" }];
+  expect(await draft.publish("direct")).toMatchObject({ earlier: true });
+  expect(getDraft(api).text).toBe("Dinner?");
+  expect(new Set(keys(calls)).size).toBe(1);
 });
 
 test("two pages share one draft", async () => {

@@ -198,6 +198,18 @@ test("each route has its address", async () => {
   ]);
 });
 
+test("somebody is found by the whole handle alone", async () => {
+  const calls = serve(() =>
+    json([person("2", { acct: "kimberly" }), person("3", { acct: "Kim" })]),
+  );
+  const api = new Connection();
+  expect(await reading.person(api, "kim")).toMatchObject({ id: "3" });
+  expect(await reading.person(api, "ki")).toBeUndefined();
+  expect(calls[0]!.path).toBe(
+    "/api/v1/accounts/search?q=%40kim&limit=5&resolve=true",
+  );
+});
+
 test("a lookup leaves the rest of a known profile alone", async () => {
   const local = person("2", { acct: "Kim", note: "Bio", followers_count: 3 });
   const row = person("2", { acct: "Kim", display_name: "Kim K." });

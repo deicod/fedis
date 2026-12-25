@@ -1750,7 +1750,7 @@ def use_keys(world, browser, page):
         assert near["id"] == first["id"] and moved == 60, f"k led to {near}"
 
         # Someone who scrolls away begins again with what is on screen.
-        wheel(page, 6000)
+        wheel(page, 12000)
         here = begin(page)
         assert here["id"] != first["after"]
         write_more(page, "Show 2 new posts")
@@ -1802,7 +1802,7 @@ def use_keys(world, browser, page):
     # A post can also disappear while it has the focus.
     page.set_viewport_size({"width": 1280, "height": 720})
     visit_home(page)
-    wheel(page, 6000)
+    wheel(page, 9000)
     begin(page)
     waiting = []
     for key, side in (("j", "after"), ("k", "before")):
@@ -2799,7 +2799,8 @@ def explore(page):
     walk(page.context, kept=False)
     page = page.context.new_page()
     page.goto(FEDIS + "/home")
-    expect(page.locator("#list article").first).to_be_visible()
+    # The first page alone can be shorter than the way.
+    expect(page.locator("#list [data-id]").nth(20)).to_be_attached()
     wheel(page, 4000)
     place = page.evaluate(PLACE)
     page.get_by_role("link", name="Search").click()
@@ -3537,6 +3538,290 @@ def compose(world, browser):
         context.close()
 
 
+def reply(world, browser):
+    """Answer Sam as Alex, who does not follow Sam, and read it as Sam and Kim."""
+    world.invite("kim", "kim")
+    world.sql("""UPDATE fedis.users SET state='active',handoff_digest=NULL,
+        handoff_expires_at=NULL WHERE email='kim@one.test'""")
+    page = elsewhere(world, browser, "alex")[0]
+    asker, caller = elsewhere(world, browser, "sam")
+    sam = caller("sam")
+    reader, caller = elsewhere(world, browser, "kim")
+    kim = caller("kim")
+    visitor = new_context(world, browser).new_page()
+    people = "SELECT id FROM fedis.{} WHERE {}"
+    ids = {
+        name: world.sql(people.format("accounts", f"username='{name}'"))
+        for name in ("alex", "sam", "kim")
+    }
+    ids["carol"] = world.sql(
+        "SELECT account_id FROM fedis.remote_actors WHERE handle='carol@peer.test'"
+    )
+    main = page.get_by_role("main")
+    text = page.get_by_role("textbox", name="Text")
+    alert = main.get_by_role("alert")
+    parent = page.get_by_role("article", name="The post you answer")
+    offers = page.get_by_role("listbox", name="Suggestions")
+
+    def button(name):
+        return main.get_by_role("button", name=name, exact=True)
+
+    def ask(words, audience="public", to=(), write=sam):
+        """Publish something to answer and return its number."""
+        world.sql("DELETE FROM fedis.abuse_counts")
+        body = {"status": words, "visibility": audience}
+        if to:
+            body["recipient_ids"] = [ids[name] for name in to]
+        return write("POST", "/statuses", body)["id"]
+
+    def answer(number, author="sam"):
+        """Open the page of a post and answer it by keyboard."""
+        path = f"/@{author}/{number}"
+        page.goto(FEDIS + path)
+        at(page, path, "Conversation")
+        expect(page.locator(f"[data-id='{number}'] > article")).to_be_focused()
+        page.keyboard.press("r")
+        at(page, f"/publish?reply={number}", f"Reply to @{author}")
+        expect(text).to_be_focused()
+
+    def arrived(notice, number):
+        """Expect the answer below what it answers and return its number."""
+        expect(page).to_have_url(re.compile(r"/@alex/\d+$"))
+        answer = page.url.rpartition("/")[2]
+        expect(notice_of(page)).to_have_text(notice)
+        rows = page.locator("#detail [data-id]")
+        expect(rows).to_have_count(2)
+        expect(rows.first).to_have_attribute("data-id", number)
+        return answer
+
+    def choose_audience(now, name):
+        button(now).press("Enter")
+        menu = main.get_by_role("group", name="Who can read this")
+        menu.get_by_role("button", name=re.compile(f"^{name}")).press("Enter")
+
+    def alerts(name, number):
+        return world.sql(f"""SELECT count(*) FROM fedis.notifications
+            WHERE recipient_id={ids[name]} AND kind='mention' AND post_id={number}""")
+
+    def sent(number):
+        """Count what has gone out to Carol's own inbox."""
+        return world.sql(f"""SELECT count(*) FROM fedis.deliveries d
+            JOIN fedis.post_events e ON e.id=d.event
+            JOIN fedis.delivery_recipients r ON r.delivery=d.id
+            WHERE e.post_id={number} AND r.recipient={ids["carol"]} AND r.personal""")
+
+    page.goto(FEDIS + "/publish")
+    main.get_by_role("button", name="@alex").press("Enter")
+    at(page, "/publish", "Write")
+    wider = "More people can read this than the post you answer."
+
+    # Everybody in a public conversation is named and hears of the answer.
+    asked = ask("Who has the key, @alex or @kim?")
+    answer(asked)
+    expect(text).to_have_value("@sam @kim ")
+    expect(button("To everyone")).to_be_visible()
+    expect(parent).to_contain_text("Who has the key")
+    expect(parent.get_by_role("link", name="Reply")).to_have_count(0)
+    page.keyboard.press("ControlOrMeta+Enter")
+    expect(alert).to_have_text("Write something first.")
+    page.keyboard.type("Under the mat.")
+    inspect(page)
+    page.keyboard.press("ControlOrMeta+Enter")
+    number = arrived("Posted publicly.", asked)
+    for name in ("sam", "kim"):
+        admin.wait_for(lambda name=name: alerts(name, number) == "1")
+    visitor.goto(f"{FEDIS}/@alex/{number}")
+    expect(visitor.get_by_role("article")).to_have_count(2)
+    expect(visitor.get_by_role("link", name="Reply")).to_have_count(0)
+
+    # A quiet post starts a quiet answer. Anything wider says so.
+    asked = ask("Quietly?", "unlisted")
+    answer(asked)
+    expect(button("To everyone, quietly")).to_be_visible()
+    expect(main).not_to_contain_text(wider)
+    choose_audience("To everyone, quietly", "Public")
+    expect(main).to_contain_text(wider)
+    choose_audience("To everyone", "Quiet public")
+    expect(main).not_to_contain_text(wider)
+    text.press("End")
+    page.keyboard.type("Yes")
+    press(main, "Post quietly")
+    arrived("Posted quietly.", asked)
+
+    # Carol writes to followers, and Alex is one. The own followers are others,
+    # so Carol stays a reader by name.
+    afar = world.sql("""INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,
+            received_at,audience,content_html)
+        SELECT (SELECT max(id)+1 FROM fedis.posts),account_id,'https://peer.test/notes/3',
+            'https://peer.test/@carol/3',now(),now(),'followers','<p>Tea?</p>'
+        FROM fedis.remote_actors WHERE handle='carol@peer.test' RETURNING id""")
+    answer(afar, "carol@peer.test")
+    expect(text).to_have_value("@carol@peer.test ")
+    expect(button("To followers")).to_be_visible()
+    expect(button("Remove @carol@peer.test")).to_be_visible()
+    text.press("End")
+    page.keyboard.type("Gladly, @kim")
+    expect(main).to_contain_text("only if they follow you")
+    inspect(page)
+    press(main, "Post to followers")
+    number = arrived("Posted to followers.", afar)
+    granted = "SELECT count(*) FROM fedis.post_recipients WHERE granted AND post_id="
+    assert world.sql(granted + number) == "1"
+    withheld(reader, number)
+
+    # Sam wrote to followers and to Alex, who is none. The answer is for Sam alone.
+    asked = ask("Only for you", "private", ["alex"])
+    answer(asked)
+    expect(text).to_have_value("")
+    expect(button("Private mention")).to_be_visible()
+    choose_audience("Private mention", "Followers")
+    expect(text).to_have_value("@sam ")
+    expect(main).to_contain_text(wider)
+    choose_audience("To followers", "Private mention")
+    text.fill("Ask @kim and @nobody.")
+    expect(main).to_contain_text("only named and can't read this")
+    inspect(page)
+    button("Add @nobody").press("Enter")
+    expect(alert).to_have_text("Fedis can't find @nobody. Check the name.")
+    expect(text).to_be_focused()
+    press(main, "Send to @sam")
+    number = arrived("Sent to @sam.", asked)
+    withheld(reader, number)
+    asker.goto(f"{FEDIS}/@alex/{number}")
+    expect(asker.get_by_role("article").nth(1)).to_contain_text("Ask @kim and")
+
+    # A conversation across servers. One leaves and somebody else is added.
+    asked = ask("Dinner at six?", "direct", ["alex", "carol"])
+    answer(asked)
+    button("Remove @carol@peer.test").press("Enter")
+    expect(text).to_be_focused()
+    page.keyboard.type("Come along @kim")
+    button("Add @kim").press("Enter")
+    expect(button("Remove @kim")).to_be_visible()
+    expect(main).not_to_contain_text("only named")
+    page.reload()
+    expect(text).to_have_value("Come along @kim")
+    expect(button("Remove @kim")).to_be_visible()
+    press(main, "Send to 2 people")
+    number = arrived("Sent to 2 people.", asked)
+    mentions = kim("GET", f"/statuses/{number}")["mentions"]
+    assert {one["acct"] for one in mentions} == {"sam", "kim"}
+    assert sent(number) == "0", "the answer went to somebody who was removed"
+    # Kim cannot see the question. Carol gets the next answer again.
+    assert kim("GET", f"/statuses/{number}")["in_reply_to_id"] is None
+    answer(asked)
+    page.keyboard.type("At seven")
+    press(main, "Send to 2 people")
+    number = arrived("Sent to 2 people.", asked)
+    admin.wait_for(lambda: sent(number) == "1")
+
+    # A new private mention begins without anybody.
+    page.goto(FEDIS + "/publish")
+    choose_audience("To everyone", "Private mention")
+    text.fill("Hello")
+    press(main, "Send")
+    expect(alert).to_have_text("Add who should read this first.")
+    inspect(page)
+
+    # Typing goes on while the search is slow or fails.
+    pattern = re.compile(r"/api/v1/accounts/search")
+    waiting = []
+    page.route(pattern, waiting.append)
+    text.fill("")
+    page.keyboard.type("@ki")
+    admin.wait_for(lambda: page.wait_for_timeout(50) or waiting)
+    page.keyboard.type("m, hello")
+    expect(text).to_have_value("@kim, hello")
+    page.unroute(pattern)
+    page.route(pattern, lambda route: route.fulfill(status=503, body="{}"))
+    page.keyboard.type(" @sa")
+    page.wait_for_timeout(600)
+    expect(offers).to_have_count(0)
+    page.keyboard.type("m!")
+    expect(text).to_have_value("@kim, hello @sam!")
+    page.unroute(pattern)
+
+    # The arrow keys choose a name or a hashtag. Without them Enter begins a line.
+    ask("It stays dry #rainless")
+    text.fill("")
+    page.keyboard.type("Hi @ki")
+    option = offers.get_by_role("option")
+    expect(option).to_have_text(re.compile("@kim"))
+    inspect(page)
+    page.keyboard.press("Enter")
+    expect(offers).to_have_count(0)
+    page.keyboard.type("@ki")
+    expect(option).to_be_visible()
+    page.keyboard.press("ArrowDown")
+    expect(option).to_have_attribute("aria-selected", "true")
+    page.keyboard.press("Enter")
+    expect(text).to_have_value("Hi @ki\n@kim ")
+    page.keyboard.type("#rainl")
+    expect(option).to_have_text("#rainless")
+    page.keyboard.press("Escape")
+    expect(offers).to_have_count(0)
+    page.keyboard.type("e")
+    page.wait_for_timeout(400)
+    expect(offers).to_have_count(0)
+    page.keyboard.type(" #rainl")
+    option.click()
+    expect(text).to_be_focused()
+    expect(text).to_have_value("Hi @ki\n@kim #rainle #rainless ")
+
+    # An answer replaces another draft only after a question.
+    asked = ask("Still there?")
+    path = f"/publish?reply={asked}"
+    for choice in ("Keep draft", "Replace draft"):
+        page.goto(FEDIS + path)
+        dialog = page.get_by_role("dialog", name="Replace your draft?")
+        expect(dialog).to_be_visible()
+        press(dialog, choice)
+        if choice == "Keep draft":
+            at(page, "/publish", "Write")
+            expect(text).to_have_value(re.compile("^Hi @ki"))
+    at(page, path, "Reply to @sam")
+    expect(text).to_have_value("@sam ")
+    text.press("End")
+    page.keyboard.type("Yes, still")
+    # The page of a new text shows it as what it is.
+    page.goto(FEDIS + "/publish")
+    at(page, "/publish", "Reply to @sam")
+    expect(parent).to_contain_text("Still there?")
+    expect(text).to_have_value("@sam Yes, still")
+
+    # The post goes while somebody answers it. The refusal leads to a look at it.
+    sam("DELETE", f"/statuses/{asked}")
+    press(main, "Post publicly")
+    expect(alert).to_contain_text("Fedis didn't accept this.")
+    expect(main).to_contain_text("The post you answer is gone")
+    expect(parent).to_have_count(0)
+    inspect(page)
+    press(main, "Post without it")
+    at(page, "/publish", "Write")
+    press(main, "Post publicly")
+    expect(page).to_have_url(re.compile(r"/@alex/\d+$"))
+    expect(page.locator("#detail article")).to_have_count(1)
+    expect(notice_of(page)).to_have_text("Posted publicly.")
+    page.goto(FEDIS + path)
+    expect(main).to_contain_text("This post is gone or not visible to you.")
+    page.goto(FEDIS + "/publish")
+    at(page, "/publish", "Write")
+    expect(text).to_have_value("")
+
+    # A list answers as well. Without words the names alone are no draft.
+    page.goto(FEDIS + "/home")
+    link = page.locator("#list article").first.get_by_role("link", name="Reply")
+    link.click()
+    expect(main.get_by_role("heading", level=1)).to_contain_text("Reply to @")
+    page.go_back()
+    at(page, "/home", "Home")
+    page.keyboard.press("n")
+    at(page, "/publish", "Write")
+    expect(text).to_have_value("")
+    for context in {one.context for one in (page, asker, reader, visitor)}:
+        context.close()
+
+
 def set_scene(world, browser):
     """Let Sam ask everybody something and answer only the followers, like the team."""
     seed_stories(world)
@@ -3932,7 +4217,9 @@ def main():
     for number in admin.STOPS:
         signal.signal(number, signal.default_int_handler)
     # Each part starts with fresh data.
-    parts = {} if options.story else {"rehearsal": rehearse, "composer": compose}
+    parts = {"rehearsal": rehearse, "composer": compose, "replies": reply}
+    if options.story:
+        parts = {}
     parts |= {
         "story by keyboard": partial(tell, language="en"),
         "story in German": partial(tell, language="de"),

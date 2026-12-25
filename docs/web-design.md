@@ -46,13 +46,21 @@ profiles then notice the wrong sender before they publish.
 - Start with the audience you [saved for this profile](authentication.md#authorized-identity).
   A reply starts no wider than the post it answers. The menu explains each
   choice in one sentence.
+- A reply shows the post it answers above the letter. It begins with the names of
+  its author and everybody named there. If more people can read the reply than that
+  post, the first line says so for as long as it is true.
 - A private mention lists its recipients as removable names. A name in
   the text alone [grants no access](posts.md#who-can-read-a-post). Offer
-  to add that person as a recipient.
+  to add that person as a recipient. A post for followers lists the people who
+  can read it without following you.
+- Suggestions for a name or a hashtag open below the text. The arrow keys choose
+  one, and Enter or Tab takes it. Nothing is chosen at first, so Enter still
+  begins a new line.
 - Widening the audience of a draft redraws the frame and says who can now
   read it. Offer only audiences the member may use.
 - Show the remaining characters once fewer than 500 are left. A screen reader
   hears of it at 500, 100 and 20 and when the text is too long.
+- If the post you answer is gone, say so in its place and offer to post without it.
 - If the saved audience is not on offer, choose none. The button then says "Post"
   and asks for one. An editor of a profile that writes to followers sees this.
 - The options stand below the text. A post for followers has no choice about
@@ -114,7 +122,8 @@ and handle, time and audience, then text, media, quote and actions.
   audience is limited. Say why a quote is missing.
 - Preview a link with its image, title and server, but only in posts without
   media or a quote.
-- Offer Reply, Boost, Like, Save and one menu for everything else. Explain
+- Offer Reply, Boost, Like, Save and one menu for everything else, but only to
+  members. A post that is part of another or of a reply has no actions. Explain
   why an action is unavailable instead of letting it fail.
 - New posts wait behind a button next to the title of a list. It stays in view,
   covers no title and takes no space.
@@ -223,6 +232,8 @@ first only before a deletion or a staff decision and name the effect.
 | Passkey cancelled or missing | No passkey was used. Try again or use a password. |
 | Password refused, whatever the reason | This email address and password don't match. Check both. |
 | Code refused | This code doesn't work. Each one works only once, so wait for the next. |
+| Nobody has this name | Fedis can't find @dave. Check the name. |
+| Post you answer is gone | The post you answer is gone or not visible to you. |
 | Post without an answer | Fedis hasn't confirmed this post. Try again. It won't appear twice. |
 | Another version found | Fedis has already published a version of this. Compare it before you post again. |
 | Another profile chosen | You now act for @project. |

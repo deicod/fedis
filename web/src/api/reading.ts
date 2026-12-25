@@ -133,6 +133,38 @@ export const lookup = (
     },
   );
 
+/** Find people whose handle or name begins like this. */
+export const people = (api: Connection, q: string, options: Options = {}) =>
+  api.read<Account[], Account[]>(
+    `/api/v1/accounts/search?${new URLSearchParams({ q, limit: "5" })}`,
+    options,
+    body,
+  );
+
+/**
+ * Find somebody by the whole handle. Fedis asks the other server if it does
+ * not know this person yet.
+ */
+export const person = (
+  api: Connection,
+  handle: string,
+  options: Options = {},
+) =>
+  api.read<Account[], Account | undefined>(
+    `/api/v1/accounts/search?${new URLSearchParams({ q: `@${handle}`, limit: "5", resolve: "true" })}`,
+    options,
+    ({ body }) =>
+      body.find(({ acct }) => acct.toLowerCase() === handle.toLowerCase()),
+  );
+
+/** Find hashtags that begin like this. */
+export const hashtags = (api: Connection, q: string, options: Options = {}) =>
+  api.read<{ hashtags: { name: string }[] }, string[]>(
+    `/api/v2/search?${new URLSearchParams({ q, type: "hashtags", limit: "5" })}`,
+    options,
+    ({ body }) => body.hashtags.map(({ name }) => name),
+  );
+
 /** Load the relationships to at most 80 people into the store. */
 export const relationships = (
   api: Connection,

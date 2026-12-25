@@ -139,6 +139,14 @@ function reveal(post: Element): void {
   if (top < start !== bottom > end) box.scrollTop += top - start;
 }
 
+/** Answer the post with the focus. */
+export function replyTo(): boolean {
+  const post = document.activeElement?.closest(POST);
+  const link = post?.querySelector<HTMLElement>(":scope > footer [data-key=r]");
+  link?.click();
+  return !!link;
+}
+
 /** Open the post with the focus. Inside it Enter belongs to links and buttons. */
 export function openPost({ key }: KeyboardEvent): boolean {
   const { activeElement: active } = document;

@@ -1,5 +1,8 @@
 import { catalog } from "./catalog.ts";
 
+const group = ([first, ...others]: string[], people: string) =>
+  others.length ? `${others.length + 1} ${people}` : `@${first}`;
+
 export const writing = catalog({
   en: {
     from: "From",
@@ -7,6 +10,7 @@ export const writing = catalog({
       public: "To everyone",
       unlisted: "To everyone, quietly",
       private: "To followers",
+      direct: "Private mention",
     },
     choose: "Choose who can read this",
     audience: "Who can read this",
@@ -14,12 +18,34 @@ export const writing = catalog({
       public: "Public",
       unlisted: "Quiet public",
       private: "Followers",
+      direct: "Private mention",
     },
     readers: {
       public: "Everyone can read it. It appears in public lists.",
       unlisted: "Everyone can read it. It stays out of public lists.",
       private: "Only your followers can read it.",
+      direct: "Only the people you add can read it.",
     },
+    /** What stands before the people who are added */
+    recipients: { private: "And to", direct: "To" },
+    nobody: "Write @name in the text and add who should read this.",
+    remove: (name: string) => `Remove @${name}`,
+    onlyNamed: {
+      private: "These people read this only if they follow you.",
+      direct: "These people are only named and can't read this.",
+    },
+    add: (name: string) => `Add @${name}`,
+    adding: (name: string) => `Looking for @${name}…`,
+    unknown: (name: string) => `Fedis can't find @${name}. Check the name.`,
+    replyTo: (name: string) => `Reply to @${name}`,
+    widerThanParent: "More people can read this than the post you answer.",
+    parentGone: "The post you answer is gone or not visible to you.",
+    detach: "Post without it",
+    suggestions: "Suggestions",
+    suggested: (count: number) =>
+      count === 1
+        ? "1 suggestion. Choose it with the arrow keys."
+        : `${count} suggestions. Choose one with the arrow keys.`,
     /** After the audience has become wider */
     wider: {
       public: "Now everyone can read this. It appears in public lists.",
@@ -48,19 +74,22 @@ export const writing = catalog({
       private: "Post to followers",
     },
     postUndecided: "Post",
+    send: (people: string[]) =>
+      people.length ? `Send to ${group(people, "people")}` : "Send",
     posting: "Posting…",
     posted: {
       public: "Posted publicly.",
       unlisted: "Posted quietly.",
       private: "Posted to followers.",
-      direct: "Sent.",
     },
+    sent: (people: string[]) => `Sent to ${group(people, "people")}.`,
     left: (count: number) =>
       count === 1 ? "1 character left" : `${count} characters left`,
     over: (count: number) =>
       count === 1 ? "1 character too many" : `${count} characters too many`,
     fewer: (count: number) => `Fewer than ${count} characters left`,
     noText: "Write something first.",
+    noRecipient: "Add who should read this first.",
     noWarning: "Say what readers should know, or remove the warning.",
     noAudience: "Choose who can read this first.",
     tooLong: (count: number) =>
@@ -76,6 +105,8 @@ export const writing = catalog({
     replace: "Replace your draft?",
     replaceText:
       "You have an unsent text here. The shared text would take its place.",
+    replaceWithReply:
+      "You have an unsent text here. The reply would take its place.",
     useShared: "Replace draft",
     keepDraft: "Keep draft",
   },
@@ -85,6 +116,7 @@ export const writing = catalog({
       public: "An alle",
       unlisted: "Still an alle",
       private: "An Follower",
+      direct: "Private Erwähnung",
     },
     choose: "Wähl, wer das lesen kann",
     audience: "Wer das lesen kann",
@@ -92,13 +124,36 @@ export const writing = catalog({
       public: "Öffentlich",
       unlisted: "Öffentlich (still)",
       private: "Follower",
+      direct: "Private Erwähnung",
     },
     readers: {
       public: "Alle können ihn lesen. Er erscheint in öffentlichen Listen.",
       unlisted:
         "Alle können ihn lesen. Er erscheint nicht in öffentlichen Listen.",
       private: "Nur deine Follower können ihn lesen.",
+      direct: "Nur wen du hinzufügst, kann ihn lesen.",
     },
+    recipients: { private: "Und an", direct: "An" },
+    nobody: "Schreib @name in den Text und füg hinzu, wer das lesen soll.",
+    remove: (name: string) => `@${name} entfernen`,
+    onlyNamed: {
+      private: "Diese Personen lesen das nur, wenn sie dir folgen.",
+      direct: "Diese Personen sind nur genannt und können das nicht lesen.",
+    },
+    add: (name: string) => `@${name} hinzufügen`,
+    adding: (name: string) => `Suche @${name} …`,
+    unknown: (name: string) => `Fedis findet @${name} nicht. Prüf den Namen.`,
+    replyTo: (name: string) => `Antwort an @${name}`,
+    widerThanParent:
+      "Das können mehr Leute lesen als den Beitrag, auf den du antwortest.",
+    parentGone:
+      "Der Beitrag, auf den du antwortest, ist weg oder für dich nicht sichtbar.",
+    detach: "Ohne ihn posten",
+    suggestions: "Vorschläge",
+    suggested: (count: number) =>
+      count === 1
+        ? "1 Vorschlag. Wähl ihn mit den Pfeiltasten."
+        : `${count} Vorschläge. Wähl einen mit den Pfeiltasten.`,
     wider: {
       public:
         "Jetzt können das alle lesen. Es erscheint in öffentlichen Listen.",
@@ -128,17 +183,20 @@ export const writing = catalog({
       private: "An Follower posten",
     },
     postUndecided: "Posten",
+    send: (people: string[]) =>
+      people.length ? `An ${group(people, "Personen")} senden` : "Senden",
     posting: "Wird gepostet …",
     posted: {
       public: "Öffentlich gepostet.",
       unlisted: "Still gepostet.",
       private: "An Follower gepostet.",
-      direct: "Gesendet.",
     },
+    sent: (people: string[]) => `An ${group(people, "Personen")} gesendet.`,
     left: (count: number) => `Noch ${count} Zeichen`,
     over: (count: number) => `${count} Zeichen zu viel`,
     fewer: (count: number) => `Weniger als ${count} Zeichen übrig`,
     noText: "Schreib zuerst etwas.",
+    noRecipient: "Füg zuerst hinzu, wer das lesen soll.",
     noWarning: "Sag, worum es geht, oder entfern die Warnung.",
     noAudience: "Wähl zuerst, wer das lesen kann.",
     tooLong: (count: number) => `Das ist um ${count} Zeichen zu lang.`,
@@ -153,6 +211,8 @@ export const writing = catalog({
     replace: "Entwurf ersetzen?",
     replaceText:
       "Hier steht noch ein ungesendeter Text. Der geteilte Text würde ihn ersetzen.",
+    replaceWithReply:
+      "Hier steht noch ein ungesendeter Text. Die Antwort würde ihn ersetzen.",
     useShared: "Entwurf ersetzen",
     keepDraft: "Entwurf behalten",
   },
