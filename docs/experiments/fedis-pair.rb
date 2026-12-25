@@ -348,6 +348,117 @@ unless FEDIS_READER
   raise unless ResolveURLService.new.call(page).nil?
   puts 'Pages of the profile and the post resolved, edit and deletion verified'
 
+  # A private conversation with two people. Everybody has an own delivery to
+  # their personal inbox, and Dave on the same server gets nothing.
+  dave = User.create!(account: Account.new(username: 'dave'), email: 'dave@reader.test',
+                      password: SecureRandom.hex, agreement: true,
+                      bypass_registration_checks: true, confirmed_at: Time.current)
+  dave.approve!
+  viewers = { 'bob' => BOB, 'carol' => CAROL, 'dave' => credential('dave') }
+  EVENTS.clear
+  deliver = lambda do |kind, item, copies|
+    events = []
+    measure("Private #{kind} for #{copies}") do
+      lambda do
+        events << EVENTS.pop until EVENTS.empty?
+        next if events.size < copies
+        raise 'Unexpected delivery' unless events.size == copies && events.uniq.size == 1
+        raise 'Unexpected activity' unless events[0].values_at(0, 2) == [kind, item.fetch('uri')]
+        completed(events[0][1]) == copies
+      end
+    end
+    Status.uncached { Status.find_by(uri: item.fetch('uri'))&.id.to_s }
+  end
+  # Compare access, audience, names and text for all three of them.
+  check = lambda do |id, readers, text = nil, names = %w[alice@author.test bob carol], audience = 'direct'|
+    viewers.each do |name, token|
+      status = api(token, "statuses/#{id}", expected: readers.include?(name) ? 200 : 404)
+      next unless readers.include?(name)
+      raise "#{name}: #{status['visibility']}" unless status.fetch('visibility') == audience
+      raise unless status.fetch('content').include?(text)
+      raise unless (status.fetch('mentions').map { |m| m.fetch('acct') } - names).empty?
+    end
+  end
+  write = lambda do |form, copies|
+    key = SecureRandom.hex
+    form = { visibility: 'direct' }.merge(form)
+    item = api(ALICE, 'statuses', :Post, form, retry_key: key)
+    raise 'Retry differs' unless api(ALICE, 'statuses', :Post, form, retry_key: key).fetch('id') == item.fetch('id')
+    [item, deliver.call('Create', item, copies)]
+  end
+  both = %w[bob carol]
+  handles = both.map { |name| "@#{name}@reader.test" }.join(' ')
+  ids = both.to_h { |name| [name, scalar('SELECT account_id FROM fedis.remote_actors WHERE handle=$1', "#{name}@reader.test")] }
+
+  # As Elk and Mastodon for Android write it, and with the field of Fedis
+  root, root_id = write.call({ status: "#{handles} lunch?" }, 2)
+  raise unless root.fetch('mentions').map { |m| m.fetch('acct') } == %w[bob@reader.test carol@reader.test]
+  check.call(root_id, both, 'lunch?')
+  only, only_id = write.call({ status: 'surprise for Carol', recipient_ids: [ids['bob']] }, 1)
+  check.call(only_id, %w[bob], 'surprise')
+
+  answer = api(BOB, 'statuses', :Post, { visibility: 'direct', in_reply_to_id: root_id,
+                                         status: '@alice@author.test @carol noon' })
+  local = measure('Private answer') do
+    -> { api(ALICE, "statuses/#{root.fetch('id')}/context").fetch('descendants').first }
+  end
+  raise unless local.fetch('uri') == answer.fetch('uri') && local.fetch('visibility') == 'direct'
+  last, last_id = write.call({ status: "#{handles} see you", in_reply_to_id: local.fetch('id') }, 2)
+  check.call(last_id, both, 'see you')
+  both.each do |name|
+    status = api(viewers[name], "statuses/#{last_id}")
+    raise 'Thread lost' unless status.fetch('in_reply_to_id') == answer.fetch('id')
+  end
+  measure('Private alert and conversation') do
+    lambda do
+      api(BOB, 'notifications?types[]=mention').any? { |n| n.dig('status', 'id') == last_id } &&
+        api(BOB, 'conversations').any? { |c| c.dig('last_status', 'id') == last_id }
+    end
+  end
+  # Mastodon holds back what Carol gets from somebody she does not follow.
+  measure('Request to Carol') do
+    -> { api(CAROL, 'notifications/requests').any? { |r| r.dig('account', 'acct') == 'alice@author.test' } }
+  end
+  raise unless Status.where(id: [root_id, answer.fetch('id'), last_id]).pluck(:conversation_id).uniq.size == 1
+  raise unless Status.find(only_id).conversation_id != Status.find(root_id).conversation_id
+
+  # An edit without Carol's name keeps her, and no edit adds anybody.
+  sleep 1
+  api(ALICE, "statuses/#{root.fetch('id')}", :Put, { status: '@bob@reader.test @dave@reader.test at one' })
+  raise unless deliver.call('Update', root, 2) == root_id
+  check.call(root_id, both, 'at one')
+  api(ALICE, "statuses/#{only.fetch('id')}", :Delete)
+  deliver.call('Delete', only, 1)
+  check.call(only_id, [])
+
+  # Bob follows Alice. A name in a private post gives Carol nothing, her ID does.
+  named, named_id = write.call({ visibility: 'private', status: "#{handles} for followers" }, 1)
+  check.call(named_id, %w[bob], 'for followers', [], 'private')
+  raise unless named.fetch('mentions').empty?
+  silent, silent_id = write.call({ visibility: 'private', status: 'silent copy', recipient_ids: [ids['carol']] }, 2)
+  check.call(silent_id, both, 'silent copy', [], 'private')
+  raise unless silent.fetch('mentions').empty?
+  sleep 1
+  api(ALICE, "statuses/#{silent.fetch('id')}", :Put, { status: 'now for @carol@reader.test' })
+  deliver.call('Update', silent, 2)
+  check.call(silent_id, both, 'now for', %w[carol], 'private')
+
+  refuse = lambda do |status|
+    api(ALICE, 'statuses', :Post, { visibility: 'direct', status: }, expected: 422)
+  end
+  refuse.call("#{handles} @dave@reader.test")
+  api(ALICE, "accounts/#{ids['carol']}/block", :Post)
+  refuse.call(handles)
+  post, id = write.call({ status: '@bob@reader.test without her' }, 1)
+  check.call(id, %w[bob], 'without her')
+  api(ALICE, "statuses/#{last.fetch('id')}", :Put, { status: 'only for Bob now' })
+  deliver.call('Update', last, 1)
+  api(ALICE, "statuses/#{post.fetch('id')}", :Delete)
+  deliver.call('Delete', post, 1)
+  check.call(id, [])
+  puts 'Private conversation, edit, deletion and refusals checked for three people'
+  EVENTS.clear
+
   name = "Alice #{SecureRandom.hex(3)}"
   api(ALICE, 'accounts/update_credentials', :Patch, { display_name: name, note: 'New bio' })
   measure('Profile Update') do

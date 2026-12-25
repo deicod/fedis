@@ -6,7 +6,7 @@ def credential(name)
                                  resource_owner_id: user.id, scopes: 'read write').token
 end
 
-def api(token, path, verb = :Get, form = nil, expected: 200)
+def api(token, path, verb = :Get, form = nil, expected: 200, retry_key: nil)
   host = token == ALICE ? 'author.test' : 'reader.test'
   http = Net::HTTP.new(host, 443, nil)
   http.use_ssl = true
@@ -14,7 +14,8 @@ def api(token, path, verb = :Get, form = nil, expected: 200)
   http.open_timeout = http.read_timeout = 5
   req = Net::HTTP.const_get(verb).new("/api/v1/#{path}")
   req['Authorization'] = "Bearer #{token}"
-  if form&.key?(:poll)
+  req['Idempotency-Key'] = retry_key if retry_key
+  if form&.key?(:poll) || form&.key?(:recipient_ids)
     req['Content-Type'] = 'application/json'
     req.body = JSON.generate(form)
   elsif path == 'accounts/update_credentials'

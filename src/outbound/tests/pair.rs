@@ -145,6 +145,12 @@ async fn mixed_peer() -> Result<(), sqlx::Error> {
         let remote = discovery::resolve(&pool, &transport, address, &signer)
             .await
             .unwrap();
+        // The API process cannot reach the peer, so private mentions need both.
+        if peer == "reader.test" {
+            discovery::resolve(&pool, &transport, "carol@reader.test", &signer)
+                .await
+                .unwrap();
+        }
         if peer == "author.test" {
             let uri: String =
                 sqlx::query_scalar("SELECT actor_uri FROM fedis.account_ids WHERE id=$1")

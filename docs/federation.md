@@ -539,8 +539,8 @@ Migration 0039 captures a local Create at the first post event. Its URI
 is the object URI plus `/activity`. Explicit grants (including blind ones)
 must be resolved into post recipients before recording the event. They
 always use personal inboxes. `outbound::wire_payload` removes blind fields
-recursively before serialization. The public API still accepts only local
-recipient IDs.
+recursively before serialization. The public API accepts [recipients on other
+servers](#private-recipients-in-m12-02) since migration 0144.
 
 Migration 0121 routes a new public or unlisted reply to the personal
 inbox of the author of its public or unlisted remote parent, even without
@@ -556,14 +556,15 @@ Each eligible mention gets a personal delivery, a Mention tag and a
 `cc` entry. Removing a mention on edit keeps a silent route for the
 existing copy. Text never grants access to a restricted post. The
 migration does not replay old posts. [Local names](posts.md#names-in-m12-01) add
-neither a tag nor a delivery.
+neither a tag nor a delivery, except for the tags of a [direct
+post](#private-recipients-in-m12-02).
 
 Migration 0044 freezes the Create and embedded Note at publication. Both
 use the same UTC publication time and addressing. A followers-only post
 names only the actor's `/followers` collection in `to` and leaves `cc` empty.
 Public posts put the public collection in `to` and followers in `cc`.
-Unlisted posts reverse those fields. Direct posts with silent recipients
-leave both lists empty. An edit or deletion clears the stale payload.
+Unlisted posts reverse those fields. Direct posts name their visible
+[recipients](#private-recipients-in-m12-02) in `to`. An edit or deletion clears the stale payload.
 Migration 0046 freezes a local Update at each subsequent edit with a
 distinct `/updates/{version}` activity URI. It inherits the previous event's
 explicit grants, publication snapshot and upper follower ID. Following
@@ -617,6 +618,31 @@ the same activity ID. A successful response records acceptance by the peer.
 After a local deletion, cancel obsolete content and send a separate `Delete`
 to destinations that may have received it. Fedis cannot guarantee removal
 of copies already held by remote servers.
+
+### Private recipients in M12-02
+
+A direct Note names all its recipients in `to`, each with a Mention tag, including
+those on this server. Everybody can answer everybody. `cc` stays empty. Each person
+elsewhere gets a delivery to their personal inbox, so an unreachable server holds up
+nobody else.
+
+A private post keeps its followers collection in `to`. Its recipients elsewhere are
+silent until the text [names them](posts.md#names-in-m12-01). An inbox alone does not tell
+the receiver who may read such a post. Mastodon v5.0.4 [looks up the owner](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/activitypub/inboxes_controller.rb#L38-L40)
+only for `/users/{name}/inbox`, while new accounts have `/ap/users/{id}/inbox`. Fedis grants
+nothing for it [either](#receiving-an-activity). All copies for the server of a recipient
+therefore name that person in `cc`. Copies for other servers do not. A signed read of
+the Note returns what the server of the signer received.
+
+These addresses stay as published. Fedis drops an Update whose addresses differ from
+the Create, so an edit never changes them. A later block or suspension stops the delivery
+to that person. A copy for somebody else on the same server still names them.
+
+A direct reply sends `inReplyTo` for a protected parent if every recipient elsewhere
+wrote or received that parent. Otherwise the parent stays unnamed, and the reply starts a
+new thread there. For this check `incoming_notes.addressees` keeps the addresses of
+incoming protected Notes until they are deleted. Notes from before migration 0144 have
+none, so only their author counts.
 
 ## PostgreSQL 19 experiment
 

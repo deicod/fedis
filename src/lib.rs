@@ -572,9 +572,11 @@ async fn serve_configured(
         )
         .route(
             "/api/v1/statuses",
-            axum::routing::post(statuses::create).layer(axum::extract::DefaultBodyLimit::max(
-                statuses::MAX_REQUEST_BYTES,
-            )),
+            axum::routing::post(statuses::create)
+                .layer::<_, std::convert::Infallible>(axum::Extension(_verifier.clone()))
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    statuses::MAX_REQUEST_BYTES,
+                )),
         )
         .route(
             "/api/v1/apps",

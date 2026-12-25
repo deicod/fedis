@@ -1178,7 +1178,7 @@ repeats the steps on Fedis.
 | Mentioned person who has a block with the reader | Listed | Left out, as for remote people |
 | Stranger named in a private post | Mention, alert and lasting access | Nothing |
 | Follower named in a private post who unfollows | Keeps access | Loses access |
-| Direct post | The text selects the recipients, a stranger's alert is filtered | `recipient_ids` select them, the alert is filtered as well |
+| Direct post | The text selects the recipients, a stranger's alert is filtered | The same since [M12-02](#m12-02-private-mentions), or `recipient_ids` select them |
 | Name removed from a direct post | Leaves `mentions`, keeps access | Stays in `mentions`, keeps access |
 | `@alice/`, `„@alice“` | Mention | Plain text, as for remote handles |
 
@@ -1192,3 +1192,42 @@ Notifications tab reported that `createdAt` was missing in an account and showed
 nothing. With complete accounts it listed the mention and, for a followed sender, the
 private mention under that name. Reply started with `@bob @carol`, and both were
 alerted once. Lock screen and push remain with [M9-23](tasks/m9.md#m9-23).
+
+### M12-02 Private mentions
+
+On 2026-12-25 `bash docs/experiments/mastodon-pair.sh author` held a private conversation
+between Alice on Fedis and Bob, Carol and Dave on Mastodon v5.0.4. All three were asked
+for each post through the API.
+
+| Step | Result on Mastodon |
+| --- | --- |
+| Alice names Bob and Carol, once more with the same key | One post for both as `direct` with all names. Dave gets 404. |
+| Alice writes to Bob by ID | Bob reads it, Carol and Dave get 404 |
+| Bob answers, Alice answers both | The same thread and conversation for Bob and Carol |
+| Alice removes Carol's name and adds Dave's | Both see the edit, Dave still gets 404 |
+| Alice deletes a post | 404 for everybody |
+| Private post naming Carol, who does not follow | Bob reads it as a follower, Carol gets 404 |
+| Private post with Carol's ID | Carol reads it, without her name until an edit adds it |
+| One name is unknown, or Alice blocks one person | 422, nothing arrives |
+
+Carol does not follow Alice, so Mastodon keeps the mention as a notification request.
+Mastodon binds a delivery to the owner of an inbox only under `/users/{name}/inbox`.
+Without her address in `cc`, Carol got 404 for the private post at
+`/ap/users/{id}/inbox`. [Our copies](federation.md#private-recipients-in-m12-02) name her.
+
+| Case | Mastodon v5.0.4 | Fedis |
+| --- | --- | --- |
+| Unknown name in a direct post | Stays text, the others receive the post | 422 for the whole post |
+| Direct post without any name | Visible to its author only | 422 |
+| Name added to a direct post by an edit | Gets access | Stays text |
+| Name of a stranger in a private post | Gets access | Stays text |
+
+**Elk v1.0.1** answered a private mention of Bob to Alex and Carol with `@bob @carol
+gladly`, `visibility=direct` and no field unknown to Mastodon. Both received it. A new
+post to `@dana@peer.test @boob` showed the reason for the 422. Without the second name it
+went to Dana alone.
+
+**Mastodon for Android v2.13.8**, set up as for M12-01, did the same with `@bob @carol yes`
+and showed the reason in its dialog with "Retry". Both clients take the names from
+`mentions`. Posts from other servers still return none, so an answer to them names only
+the author until [M12-02a](tasks/m12.md#m12-02a).

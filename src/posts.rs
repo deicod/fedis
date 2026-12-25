@@ -60,7 +60,7 @@ pub(crate) async fn publish(
     instance: &crate::Instance,
     profile: &crate::verification::Profile,
     key: Option<&str>,
-    post: Publication,
+    post: &Publication,
 ) -> Result<serde_json::Value, sqlx::Error> {
     let digest = profile.digest.as_slice();
     let mut tx = instance.pool.begin().await?;
@@ -72,10 +72,10 @@ pub(crate) async fn publish(
     )
     .bind(digest)
     .bind(key)
-    .bind(post.source)
-    .bind(post.warning)
+    .bind(&post.source)
+    .bind(&post.warning)
     .bind(post.sensitive)
-    .bind(post.language)
+    .bind(&post.language)
     .bind(match post.audience {
         Audience::Public => "public",
         Audience::Unlisted => "unlisted",
@@ -83,11 +83,11 @@ pub(crate) async fn publish(
         Audience::Direct => "direct",
         Audience::Limited => return Err(sqlx::Error::Protocol("invalid audience".into())),
     })
-    .bind(post.recipients)
+    .bind(&post.recipients)
     .bind(post.parent)
     .bind(post.quoted)
-    .bind(post.policy)
-    .bind(post.poll).bind(post.attachments)
+    .bind(&post.policy)
+    .bind(&post.poll).bind(&post.attachments)
     .fetch_one(&mut *tx)
     .await?;
     // A retry can refer to an earlier post with different content. Only

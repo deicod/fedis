@@ -12,7 +12,7 @@ async fn follow(db: &mut PgConnection) -> Result<(), sqlx::Error> {
         .execute(db).await?;
     Ok(())
 }
-async fn drain(pool: &PgPool, kind: &str) -> Result<usize, sqlx::Error> {
+pub(super) async fn drain(pool: &PgPool, kind: &str) -> Result<usize, sqlx::Error> {
     for n in 0..20 {
         let Some(job) = crate::jobs::claim(pool, "local.test", kind, 1).await?.pop() else {
             return Ok(n);
@@ -27,7 +27,7 @@ async fn drain(pool: &PgPool, kind: &str) -> Result<usize, sqlx::Error> {
     }
     panic!("queue {kind} did not drain")
 }
-async fn take(pool: &PgPool) -> Result<Option<(String, Value)>, sqlx::Error> {
+pub(super) async fn take(pool: &PgPool) -> Result<Option<(String, Value)>, sqlx::Error> {
     let Some((j, t, d)) =
         sqlx::query_as::<_, (i64, i64, i64)>("SELECT * FROM fedis.claim_deliveries(1)")
             .fetch_optional(pool)
