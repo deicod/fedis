@@ -82,7 +82,9 @@ publisher a 503 or the worker its lease. Migration 0132 adds
 `fedis.lock_profiles` for publishing (author, recipients and quoted author),
 relationships and reports. The home and notification workers already lock
 their readers in this order. The same locks now cover the removal of a deleted
-post, which could otherwise cross a rebuild.
+post, which could otherwise cross a rebuild. The [rules for all workers](jobs.md#lock-order-in-m12-11a)
+add likes, boosts, votes and deletions. A batch that meets a post which somebody
+is changing gives its job back instead of waiting.
 
 [Author counts](#author-counts-in-m11-12c) change when the transaction commits,
 so they come after all of these locks.

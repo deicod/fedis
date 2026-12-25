@@ -5888,14 +5888,6 @@ async fn author_counts() -> Result<(), sqlx::Error> {
     let _port = HTTP_PORT.lock().await;
     let (cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
     defer_home(&mut admin).await;
-    // Alerts about a follow lock it before the account and can cross an unfollow.
-    // M12-11a covers that.
-    sqlx::query(
-        "CREATE TRIGGER defer_follows BEFORE INSERT ON fedis.jobs FOR EACH ROW
-        WHEN (NEW.kind IN ('follow','follow_request')) EXECUTE FUNCTION public.defer_home()",
-    )
-    .execute(&mut admin)
-    .await?;
     for (account, key) in [(alice, 1), (bob, 2), (carol, 3)] {
         grant(&mut admin, account, key, "write").await;
     }

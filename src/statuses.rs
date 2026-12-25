@@ -555,18 +555,27 @@ async fn mutate(
     } else {
         None
     };
+    let task = if edit.is_some() {
+        "edit of a post"
+    } else {
+        "deletion of a post"
+    };
+    let failed = |cause: Option<&sqlx::Error>| {
+        crate::database::report(task, cause);
+        Err(error(StatusCode::SERVICE_UNAVAILABLE))
+    };
     let update = apply(&instance, id, &profile.digest, edit);
     match tokio::time::timeout(Duration::from_secs(3), update).await {
         Ok(Ok(Some(status))) => {
             Ok(([(header::CACHE_CONTROL, "no-store")], Json(status)).into_response())
         }
         Ok(Ok(None)) => Err(error(StatusCode::NOT_FOUND)),
-        Ok(Err(sqlx::Error::Database(e))) => Err(error(match e.code().as_deref() {
-            Some("42501") => StatusCode::FORBIDDEN,
-            Some("22023") => StatusCode::UNPROCESSABLE_ENTITY,
-            _ => StatusCode::SERVICE_UNAVAILABLE,
-        })),
-        _ => Err(error(StatusCode::SERVICE_UNAVAILABLE)),
+        Ok(Err(cause)) => match cause.as_database_error().and_then(|e| e.code()).as_deref() {
+            Some("42501") => Err(error(StatusCode::FORBIDDEN)),
+            Some("22023") => Err(error(StatusCode::UNPROCESSABLE_ENTITY)),
+            _ => failed(Some(&cause)),
+        },
+        Err(_) => failed(None),
     }
 }
 

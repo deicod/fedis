@@ -49,19 +49,6 @@ async fn sql(admin: &mut sqlx::PgConnection, script: &str) {
         .unwrap();
 }
 
-/// Following and leaving quickly can meet the job that writes the alert, until
-/// M12-11a settles the order of their locks.
-async fn defer_follows(admin: &mut sqlx::PgConnection) {
-    sql(
-        admin,
-        "CREATE FUNCTION public.defer_follows() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN NEW.run_at := now()+interval '1 day'; RETURN NEW; END $$;
-         CREATE TRIGGER defer_follows BEFORE INSERT ON fedis.jobs FOR EACH ROW
-         WHEN (NEW.kind IN ('follow','follow_request')) EXECUTE FUNCTION public.defer_follows()",
-    )
-    .await;
-}
-
 /// Give a key both a write and a read scope.
 async fn scopes(admin: &mut sqlx::PgConnection, key: u8, list: &str) {
     sql(
@@ -96,7 +83,6 @@ async fn relationship_commands() {
     let _port = HTTP_PORT.lock().await;
     let (_cluster, _server, mut db, [alice, bob, carol]) = local_accounts().await;
     defer_home(&mut db).await;
-    defer_follows(&mut db).await;
     for (account, key) in [(alice, 1), (bob, 2), (carol, 3)] {
         grant(&mut db, account, key, "read").await;
         scopes(&mut db, key, "read write").await;
@@ -219,7 +205,6 @@ async fn alerts_on_follow() {
     use status_http::send;
     let _port = HTTP_PORT.lock().await;
     let (_cluster, _server, mut db, [alice, bob, _]) = local_accounts().await;
-    defer_follows(&mut db).await;
     for (account, key) in [(alice, 1), (bob, 2)] {
         grant(&mut db, account, key, "read").await;
         scopes(&mut db, key, "read write").await;
@@ -308,7 +293,6 @@ async fn people_lists() {
     let _port = HTTP_PORT.lock().await;
     let (_cluster, _server, mut db, [alice, bob, carol]) = local_accounts().await;
     defer_home(&mut db).await;
-    defer_follows(&mut db).await;
     grant(&mut db, alice, 1, "read").await;
     scopes(&mut db, 1, "read write").await;
     grant(&mut db, bob, 2, "read").await;
@@ -483,7 +467,6 @@ async fn unblock_races() {
     let _port = HTTP_PORT.lock().await;
     let (_cluster, _server, mut db, [alice, bob, _]) = local_accounts().await;
     defer_home(&mut db).await;
-    defer_follows(&mut db).await;
     for (account, key) in [(alice, 1), (bob, 2)] {
         grant(&mut db, account, key, "follow").await;
     }
@@ -537,7 +520,6 @@ async fn unblock_races() {
 async fn removed_remote_followers() {
     let _port = HTTP_PORT.lock().await;
     let (_cluster, _server, mut db, [alice, _, _]) = local_accounts().await;
-    defer_follows(&mut db).await;
     grant(&mut db, alice, 1, "read").await;
     scopes(&mut db, 1, "read write").await;
     let peer: i64 = sqlx::query_scalar(

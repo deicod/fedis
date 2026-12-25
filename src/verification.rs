@@ -352,8 +352,16 @@ async fn change_relationship(
             );
         }
     }
+    let failed = |error: Option<&sqlx::Error>| {
+        database::report(&format!("relationship command {op}"), error);
+        unavailable()
+    };
     let change = async {
-        let mut conn = instance.pool.acquire().await.map_err(|_| unavailable())?;
+        let mut conn = instance
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| failed(Some(&e)))?;
         database::check_session(&mut conn, &instance.domain)
             .await
             .map_err(|_| unavailable())?;
@@ -369,13 +377,13 @@ async fn change_relationship(
                 if e.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501") {
                     error(StatusCode::FORBIDDEN, "This action is not allowed")
                 } else {
-                    unavailable()
+                    failed(Some(&e))
                 }
             })
     };
     let relationship = tokio::time::timeout(Duration::from_secs(3), change)
         .await
-        .map_err(|_| unavailable())??
+        .map_err(|_| failed(None))??
         .ok_or_else(missing)?;
     let relationship: Value = serde_json::from_str(&relationship).map_err(|_| unavailable())?;
     Ok((cache, Json(relationship)).into_response())
