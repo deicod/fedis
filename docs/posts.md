@@ -190,12 +190,13 @@ in name order to bound the number of repeated URLs.
 
 ### Editing local text and reading history
 
-`PUT /api/v1/statuses/{id}` accepts only `status` as JSON or URL-encoded
-form data up to 96 KiB. Supply a user token for the author account with
-`write` or `write:statuses`. Check `edit_public` or `edit_unlisted` for
-those audiences. For private and direct posts use the same permissions
-as publication. Another account receives 404. Preserve all other content
-fields and return ID, URI, URL, creation and edit times, HTML and visibility.
+`PUT /api/v1/statuses/{id}` takes [the fields of an edit](#complete-edits-in-m12-08)
+as JSON or URL-encoded form data up to 96 KiB. Supply a user token for the
+author account with `write` or `write:statuses`. Check `edit_public` or
+`edit_unlisted` for those audiences. For private and direct posts use the
+same permissions as publication. Another account receives 404. Return the
+status like a lookup with the same token. A token without status read access
+receives only the `id`.
 
 `GET /api/v1/statuses/{id}/history` uses the same authorization as lookup.
 Each version includes its start time as `created_at`, rendered content,
@@ -203,11 +204,47 @@ warning, sensitivity, language and the current account summary. To bound
 a complete history response, M4 accepts up to 64 versions including the
 original. Further edits return 422 and leave the full history intact.
 
+### Complete edits in M12-08
+
+**Decision.** An edit names what it changes. An omitted field keeps its value, and an
+empty one removes it. Migration 0148 applies all of them to the locked post, so two edits
+of different fields both count.
+
+| Field | Omitted | Empty | Limits |
+| --- | --- | --- | --- |
+| `status` | Text stays | 422 | [Text](#edits-media-and-polls) |
+| `spoiler_text` | Warning stays | `""` or null removes it | 500 characters |
+| `sensitive` | Stays | `false` or null | |
+| `language` | Stays | `""` or null removes it | A language tag |
+| `media_ids` | Files stay | `[]` or null removes them | [Files](#edits-media-and-polls), `media_attributes` only together with the list |
+| `poll` | Poll and votes stay | null removes both | [Polls](#edits-media-and-polls) |
+
+A form cannot express an empty list or a poll. The warning and `sensitive` do not depend
+on each other, as on publication.
+
+The audience, the recipients, the parent, the quoted post and the quote policy never
+change. Elk and Mastodon's own clients repeat them, so `visibility`, `in_reply_to_id`,
+`quoted_status_id` and `quote_approval_policy` may state what the post already has. Another
+value returns 422 instead of a success that changed nothing. Null states nothing. For posts
+to followers and private mentions the quote policy does not matter and any value passes.
+All other fields return 422.
+
+An edit that changes nothing returns the status without a new version, event or activity.
+Repeating an edit after a lost answer is therefore safe, even at the last possible version.
+A poll sent again gets a new end and always counts as a change.
+
+`GET /api/v1/statuses/{id}/source` returns `id`, `text` and `spoiler_text` as the author
+wrote them, after [link filtering](#tracking-parameters). It needs a user token with `read` or `read:statuses`, a post that this
+token can look up and the permission to edit it. A member who can only read the post
+receives 403. Everybody else receives 404, unlike in the [reference](compatibility.md#m12-08-edits-and-sources).
+
 ### Deleting local text
 
 `DELETE /api/v1/statuses/{id}` uses the author's edit permissions for
-the stored audience and returns only the decimal string `id`. Other
-accounts and repeated deletes receive 404. The version limit for edits
+the stored audience. It returns the status like a lookup with the same token
+just before, with the source as `text` in place of `content`. A token
+without status read access receives only the `id`. Files are not kept for another
+post. Other accounts and repeated deletes receive 404. The version limit for edits
 does not prevent deletion. A retry with an unexpired publication key
 for the deleted post receives 403.
 
@@ -591,7 +628,7 @@ Supply optional JSON `media_attributes` entries for listed IDs, for example
 `{"id":"7","description":"Sunrise","focus":"0,0.5"}`. Use the same limits
 as draft uploads. Explicit attachment lists require status write access
 and the uploading membership's `upload_media` permission for new files.
-On edit, omit the list to preserve attachments or send `[]` to remove them.
+On edit, [omit the list](#complete-edits-in-m12-08) to preserve attachments or send `[]` to remove them.
 A file stays bound to its original post for history. Each revision records
 the ordered IDs, file versions, descriptions and focus in `post_media`.
 Status and history reads return `media_attachments` under the post's access
@@ -599,7 +636,7 @@ checks. File serving awaits M7-16.
 
 For local polls, send a JSON `poll` object with 2–4 distinct `options` (up
 to 100 characters each), `expires_in` (1–2,592,000 seconds) and optional
-`multiple` and `hide_totals` booleans. A text-only edit preserves the poll.
+`multiple` and `hide_totals` booleans. An edit without `poll` preserves it, and null removes it.
 A replacement with different choices, order or mode gets a fresh ID. Other
 updates retain ballots and set expiry relative to the edit. The current
 status and `GET /api/v1/polls/{id}` show participation counts. With

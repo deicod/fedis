@@ -383,6 +383,20 @@ unless FEDIS_READER
     end
   end
 
+  # An edit without the text takes the rest of the post away.
+  full = api(ALICE, 'statuses', :Post, { visibility: 'public', status: SecureRandom.hex, spoiler_text: 'Rain',
+    sensitive: true, language: 'de', poll: { options: %w[one two], expires_in: 600 } })
+  shape = ->(status) { status.values_at('spoiler_text', 'sensitive', 'language') + [status['poll'].nil?] }
+  remote = observe('Create', full.fetch('uri')).last
+  raise unless shape.(api(BOB, "statuses/#{remote}")) == ['Rain', true, 'de', false]
+  full = api(ALICE, "statuses/#{full.fetch('id')}", :Put,
+    { spoiler_text: '', sensitive: false, language: nil, poll: nil })
+  raise unless observe('Update', full.fetch('uri')).last == remote
+  shown = api(BOB, "statuses/#{remote}")
+  raise "Unexpected edit #{shape.(shown)}" unless [full, shown].all? { |s| shape.(s) == ['', false, nil, true] }
+  raise unless shown.fetch('content') == full.fetch('content')
+  puts 'Mastodon follows an edit that removes the warning, the language and the poll'
+
   post = api(ALICE, 'statuses', :Post, { visibility: 'public', quote_approval_policy: 'public',
                                          status: "Hello @bob@reader.test, https://example.org/a?b=1&c=\"2\" " \
                                                  "#Rain <b> #{SecureRandom.hex}" })

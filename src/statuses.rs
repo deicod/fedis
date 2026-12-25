@@ -85,9 +85,12 @@ fn valid_status(text: &str) -> bool {
     length <= MAX_CHARACTERS
 }
 
-// A present policy must be a string. Null must not select a default.
-fn present_policy<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
-    String::deserialize(input).map(Some)
+// Tell a null from an omitted field. A policy, for example, must be a string,
+// because null must not select a default.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
 }
 
 fn quote_policy(
@@ -123,9 +126,9 @@ struct Input {
     media_attributes: Vec<Attribute>,
     poll: Option<polls::Spec>,
     quoted_status_id: Option<String>,
-    #[serde(default, deserialize_with = "present_policy")]
+    #[serde(default, deserialize_with = "present")]
     quote_policy: Option<String>,
-    #[serde(default, deserialize_with = "present_policy")]
+    #[serde(default, deserialize_with = "present")]
     quote_approval_policy: Option<String>,
     in_reply_to_id: Option<String>,
     status: String,
@@ -199,46 +202,52 @@ pub(crate) fn valid_language(tag: &str) -> bool {
         })
 }
 
-fn parse(limit: ComposerLimits, media: &str, body: &[u8]) -> Option<Publication> {
-    let input: Input = if media.eq_ignore_ascii_case("application/json") {
+fn media_type(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::CONTENT_TYPE)?.to_str().ok()?;
+    Some(value.split(';').next()?.trim())
+}
+
+/// Read a post from JSON or from a form with string lists such as `media_ids[]`.
+fn fields<T: serde::de::DeserializeOwned>(media: &str, body: &[u8]) -> Option<T> {
+    if media.eq_ignore_ascii_case("application/json") {
         if body.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
             return None;
         }
-        serde_json::from_slice(body).ok()?
-    } else if media.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
-        let mut fields = json!({});
-        let mut ids = vec![];
-        let mut files = vec![];
-        for (k, v) in url::form_urlencoded::parse(body) {
-            if v.contains('\u{fffd}') || fields.get(k.as_ref()).is_some() {
-                return None;
-            }
-            match k.as_ref() {
-                "media_ids[]" => files.push(v.into_owned()),
-                "recipient_ids[]" => ids.push(v.into_owned()),
-                "sensitive" => fields["sensitive"] = Value::Bool(v.parse().ok()?),
-                "quote_policy"
-                | "quote_approval_policy"
-                | "quoted_status_id"
-                | "in_reply_to_id"
-                | "status"
-                | "visibility"
-                | "language"
-                | "spoiler_text" => fields[k.as_ref()] = Value::String(v.into_owned()),
-                _ => return None,
-            }
-        }
-        if !files.is_empty() {
-            fields["media_ids"] = json!(files);
-        }
-        fields["recipient_ids"] = json!(ids);
-        serde_json::from_value(fields).ok()?
-    } else {
+        return serde_json::from_slice(body).ok();
+    }
+    if !media.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
         return None;
-    };
+    }
+    let mut fields = serde_json::Map::new();
+    for (name, value) in url::form_urlencoded::parse(body) {
+        if value.contains('\u{fffd}') {
+            return None;
+        }
+        if let Some(name) = name.strip_suffix("[]") {
+            let list = fields.entry(name).or_insert_with(|| json!([]));
+            list.as_array_mut()?.push(json!(value));
+            continue;
+        }
+        let item = if name == "sensitive" {
+            Value::Bool(value.parse().ok()?)
+        } else {
+            json!(value)
+        };
+        if fields.insert(name.into_owned(), item).is_some() {
+            return None;
+        }
+    }
+    serde_json::from_value(Value::Object(fields)).ok()
+}
+
+fn valid_warning(text: &str) -> bool {
+    text.chars().count() <= MAX_WARNING && !text.contains('\0')
+}
+
+fn parse(limit: ComposerLimits, media: &str, body: &[u8]) -> Option<Publication> {
+    let input: Input = fields(media, body)?;
     if !valid_status(&input.status)
-        || input.spoiler_text.chars().count() > MAX_WARNING
-        || input.spoiler_text.contains('\0')
+        || !valid_warning(&input.spoiler_text)
         || input.recipient_ids.len() > 64
     {
         return None;
@@ -337,12 +346,9 @@ pub(super) async fn create(
     {
         return Err(invalid());
     }
-    let media = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(';').next())
+    let mut post = media_type(&headers)
+        .and_then(|media| parse(limit, media, &body))
         .ok_or_else(invalid)?;
-    let mut post = parse(limit, media.trim(), &body).ok_or_else(invalid)?;
     crate::tracking::source(&mut post.source);
     crate::abuse::Attempt::post(&post.source, post.recipients.len())
         .local(&instance, &profile.digest)
@@ -426,45 +432,86 @@ pub(crate) fn status_id(raw: &str) -> Option<i64> {
         .filter(|n| *n > 0 && n.to_string() == raw)
 }
 
+/// An omitted field keeps its value. Null and other empty values remove it,
+/// except for the text, which every local post needs.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Edit {
-    media_ids: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    status: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    spoiler_text: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    sensitive: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "present")]
+    language: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    media_ids: Option<Option<Vec<String>>>,
     #[serde(default)]
     media_attributes: Vec<Attribute>,
-    poll: Option<polls::Spec>,
-    status: String,
+    #[serde(default, deserialize_with = "present")]
+    poll: Option<Option<polls::Spec>>,
+    // Elk and Mastodon's own clients repeat what an edit cannot change.
+    // fedis.edit_status refuses another value.
+    visibility: Option<String>,
+    in_reply_to_id: Option<String>,
+    quoted_status_id: Option<String>,
+    quote_approval_policy: Option<String>,
 }
 
-fn edit_text(headers: &HeaderMap, body: &[u8]) -> Option<Edit> {
-    let media = headers
-        .get(header::CONTENT_TYPE)?
-        .to_str()
-        .ok()?
-        .split(';')
-        .next()?
-        .trim();
-    let edit = if media.eq_ignore_ascii_case("application/json") {
-        if body.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
-            return None;
-        }
-        serde_json::from_slice::<Edit>(body).ok()?
-    } else if media.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
-        let mut fields = url::form_urlencoded::parse(body);
-        let (key, value) = fields.next()?;
-        if key != "status" || fields.next().is_some() || value.contains('\u{fffd}') {
-            return None;
-        }
-        Edit {
-            status: value.into_owned(),
-            media_ids: None,
-            media_attributes: vec![],
-            poll: None,
-        }
-    } else {
+/// The arguments of fedis.edit_status. None keeps a value.
+struct Change {
+    source: Option<String>,
+    poll: Option<String>,
+    attachments: Option<String>,
+    warning: Option<String>,
+    sensitive: Option<bool>,
+    language: Option<String>,
+    visibility: Option<String>,
+    parent: Option<i64>,
+    quoted: Option<i64>,
+    policy: Option<String>,
+}
+
+fn change(limit: ComposerLimits, media: &str, body: &[u8]) -> Option<Change> {
+    let input: Edit = fields(media, body)?;
+    let warning = input.spoiler_text.map(Option::unwrap_or_default);
+    let language = input.language.map(Option::unwrap_or_default);
+    let facts = [&input.visibility, &input.quote_approval_policy];
+    if facts.into_iter().flatten().any(|text| text.contains('\0'))
+        || !input.status.as_deref().is_none_or(valid_status)
+        || !warning.as_deref().is_none_or(valid_warning)
+        || !language
+            .as_deref()
+            .is_none_or(|tag| tag.is_empty() || valid_language(tag))
+    {
         return None;
+    }
+    let reference = |raw: Option<String>| match raw {
+        Some(raw) => status_id(&raw).map(Some),
+        None => Some(None),
     };
-    valid_status(&edit.status).then_some(edit)
+    Some(Change {
+        source: input.status,
+        attachments: attachments(
+            limit,
+            input.media_ids.map(Option::unwrap_or_default),
+            input.media_attributes,
+            matches!(input.poll, Some(Some(_))),
+        )?,
+        poll: match input.poll {
+            Some(Some(spec)) => Some(spec.encode()?),
+            Some(None) => Some("null".into()),
+            None => None,
+        },
+        warning,
+        sensitive: input.sensitive.map(Option::unwrap_or_default),
+        language,
+        visibility: input.visibility,
+        parent: reference(input.in_reply_to_id)?,
+        quoted: reference(input.quoted_status_id)?,
+        policy: input.quote_approval_policy,
+    })
 }
 
 pub(super) async fn edit(
@@ -494,55 +541,25 @@ async fn mutate(
     let profile =
         verification::profile(&instance, headers.clone(), &["write", "write:statuses"]).await?;
     let id = status_id(&raw).ok_or_else(|| error(StatusCode::NOT_FOUND))?;
-    let query = if let Some((limit, body)) = edit {
-        let mut edit =
-            edit_text(&headers, &body).ok_or_else(|| error(StatusCode::UNPROCESSABLE_ENTITY))?;
-        crate::tracking::source(&mut edit.status);
-        crate::abuse::Attempt::post(&edit.status, 0)
+    let edit = if let Some((limit, body)) = edit {
+        let mut edit = media_type(&headers)
+            .and_then(|media| change(limit, media, &body))
+            .ok_or_else(|| error(StatusCode::UNPROCESSABLE_ENTITY))?;
+        if let Some(text) = &mut edit.source {
+            crate::tracking::source(text);
+        }
+        crate::abuse::Attempt::post(edit.source.as_deref().unwrap_or_default(), 0)
             .local(&instance, &profile.digest)
             .await?;
-        let files = attachments(
-            limit,
-            edit.media_ids,
-            edit.media_attributes,
-            edit.poll.is_some(),
-        )
-        .ok_or_else(|| error(StatusCode::UNPROCESSABLE_ENTITY))?;
-        sqlx::query_scalar::<_, Option<String>>(
-            "SELECT fedis.edit_status($1,$2,$3,$4::text::jsonb,$5::text::jsonb)",
-        )
-        .bind(id)
-        .bind(profile.digest.as_slice())
-        .bind(edit.status)
-        .bind(match edit.poll {
-            Some(spec) => Some(
-                spec.encode()
-                    .ok_or_else(|| error(StatusCode::UNPROCESSABLE_ENTITY))?,
-            ),
-            None => None,
-        })
-        .bind(files)
+        Some(edit)
     } else {
-        sqlx::query_scalar::<_, Option<String>>("SELECT fedis.delete_status($1,$2)")
-            .bind(id)
-            .bind(profile.digest.as_slice())
+        None
     };
-    let update = async {
-        let mut conn = instance.pool.acquire().await?;
-        crate::database::check_session(&mut conn, &instance.domain)
-            .await
-            .map_err(|e| sqlx::Error::Protocol(e.into()))?;
-        query.fetch_one(&mut *conn).await
-    };
+    let update = apply(&instance, id, &profile.digest, edit);
     match tokio::time::timeout(Duration::from_secs(3), update).await {
-        Ok(Ok(Some(payload))) => Ok((
-            [
-                (header::CACHE_CONTROL, "no-store"),
-                (header::CONTENT_TYPE, "application/json"),
-            ],
-            payload,
-        )
-            .into_response()),
+        Ok(Ok(Some(status))) => {
+            Ok(([(header::CACHE_CONTROL, "no-store")], Json(status)).into_response())
+        }
         Ok(Ok(None)) => Err(error(StatusCode::NOT_FOUND)),
         Ok(Err(sqlx::Error::Database(e))) => Err(error(match e.code().as_deref() {
             Some("42501") => StatusCode::FORBIDDEN,
@@ -553,8 +570,64 @@ async fn mutate(
     }
 }
 
+/// Edit a post, or delete it without an edit. Return what the same token can
+/// look up, or only the ID if it cannot read.
+async fn apply(
+    instance: &Instance,
+    id: i64,
+    digest: &[u8; 32],
+    edit: Option<Change>,
+) -> Result<Option<Value>, sqlx::Error> {
+    use sqlx::Row;
+    let mut tx = instance.pool.begin().await?;
+    crate::database::check_session(&mut tx, &instance.domain)
+        .await
+        .map_err(|e| sqlx::Error::Protocol(e.into()))?;
+    let deleting = edit.is_none();
+    let answer = if let Some(edit) = edit {
+        let found: bool = sqlx::query_scalar(
+            "SELECT fedis.edit_status($1,$2,$3,$4::text::jsonb,$5::text::jsonb,$6,$7,$8,$9,$10,$11,$12)",
+        )
+        .bind(id)
+        .bind(digest.as_slice())
+        .bind(edit.source)
+        .bind(edit.poll)
+        .bind(edit.attachments)
+        .bind(edit.warning)
+        .bind(edit.sensitive)
+        .bind(edit.language)
+        .bind(edit.visibility)
+        .bind(edit.parent)
+        .bind(edit.quoted)
+        .bind(edit.policy)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !found {
+            return Ok(None);
+        }
+        "SELECT * FROM fedis.status_lookup($1,$2)"
+    } else {
+        "SELECT * FROM fedis.delete_status($1,$2)"
+    };
+    let row = sqlx::query(answer)
+        .bind(id)
+        .bind(digest.as_slice())
+        .fetch_optional(&mut *tx)
+        .await?;
+    let status = match row {
+        Some(row) if row.try_get::<Option<i64>, _>("viewer")?.is_some() => {
+            render(&row, true, false)?
+        }
+        None if deleting => return Ok(None),
+        _ => None,
+    };
+    tx.commit().await?;
+    Ok(Some(status.unwrap_or_else(|| json!({"id":id.to_string()}))))
+}
+
 enum Read {
     Status,
+    Source,
     History(bool),
     Context,
 }
@@ -577,6 +650,14 @@ pub(super) async fn show(
     read(instance, raw, headers, Read::Status, service.as_deref()).await
 }
 
+pub(super) async fn source(
+    State(instance): State<Instance>,
+    axum::extract::Path(raw): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    read(instance, raw, headers, Read::Source, None).await
+}
+
 pub(super) async fn history(
     axum::extract::RawQuery(query): axum::extract::RawQuery,
     State(instance): State<Instance>,
@@ -595,7 +676,8 @@ async fn read(
     mode: Read,
     service: Option<&crate::incoming::Service>,
 ) -> Result<Response, Response> {
-    let digest = if headers.contains_key(header::AUTHORIZATION) {
+    // Only members see a source, so visitors have to sign in.
+    let digest = if matches!(mode, Read::Source) || headers.contains_key(header::AUTHORIZATION) {
         Some(
             verification::profile(&instance, headers, &["read", "read:statuses"])
                 .await?
@@ -618,6 +700,8 @@ async fn read(
     }
     let single = matches!(mode, Read::Status);
     match tokio::time::timeout(Duration::from_secs(3), lookup(&instance, id, digest, mode)).await {
+        // A member who can read the post but not edit it
+        Ok(Ok(Some(Value::Null))) => Err(error(StatusCode::FORBIDDEN)),
         Ok(Ok(Some(mut status))) => {
             if single && let Some(service) = service {
                 remote::enrich(
@@ -688,11 +772,10 @@ async fn lookup(
         }
         return Ok(root.then(|| json!({"ancestors":ancestors,"descendants":descendants})));
     }
-    let history = matches!(mode, Read::History(_));
-    let Some(row) = sqlx::query(if history {
-        "SELECT * FROM fedis.status_history($1,$2)"
-    } else {
-        "SELECT * FROM fedis.status_lookup($1,$2)"
+    let Some(row) = sqlx::query(match mode {
+        Read::History(_) => "SELECT * FROM fedis.status_history($1,$2)",
+        Read::Source => "SELECT * FROM fedis.status_source($1,$2)",
+        _ => "SELECT * FROM fedis.status_lookup($1,$2)",
     })
     .bind(id)
     .bind(digest.as_ref().map(|d| d.as_slice()))
@@ -701,7 +784,8 @@ async fn lookup(
     else {
         return Ok(None);
     };
-    let mut result = render(&row, digest.is_some(), history)?;
+    let bare = matches!(mode, Read::History(_) | Read::Source);
+    let mut result = render(&row, digest.is_some(), bare)?;
     if matches!(mode, Read::History(true))
         && let Some(Value::Array(versions)) = &mut result
     {
@@ -715,7 +799,7 @@ async fn lookup(
 pub(crate) fn render(
     row: &sqlx::postgres::PgRow,
     authenticated: bool,
-    history: bool,
+    bare: bool,
 ) -> Result<Option<Value>, sqlx::Error> {
     use sqlx::Row;
     let author = row.try_get("author")?;
@@ -744,7 +828,7 @@ pub(crate) fn render(
     let mut status: Value = serde_json::from_str(row.try_get("payload")?)
         .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
     crate::tracking::filter(&mut status);
-    if history {
+    if bare {
         return Ok(Some(status));
     }
     status["visibility"] = json!(match audience {
@@ -1546,6 +1630,67 @@ mod tests {
                 .is_none()
             );
         }
+    }
+
+    #[test]
+    fn omitted_and_empty_fields_of_an_edit() {
+        let edit = |body: &str| {
+            let media = if body.starts_with('{') {
+                "application/json"
+            } else {
+                "application/x-www-form-urlencoded"
+            };
+            change(ComposerLimits::new(true), media, body.as_bytes())
+        };
+        let kept = edit("{}").unwrap();
+        assert!(kept.source.is_none() && kept.warning.is_none() && kept.language.is_none());
+        assert!(kept.sensitive.is_none() && kept.poll.is_none() && kept.attachments.is_none());
+        let empty = |body: &str| {
+            let empty = edit(body).unwrap();
+            assert!(empty.source.is_none());
+            assert_eq!(empty.warning.as_deref(), Some(""), "{body}");
+            assert_eq!(empty.language.as_deref(), Some(""), "{body}");
+            assert_eq!(empty.sensitive, Some(false), "{body}");
+            empty
+        };
+        let nulls = empty(
+            r#"{"spoiler_text":null,"language":null,"sensitive":null,"poll":null,"media_ids":null}"#,
+        );
+        assert_eq!(nulls.poll.as_deref(), Some("null"));
+        assert_eq!(nulls.attachments.as_deref(), Some("[]"));
+        empty("spoiler_text=&language=&sensitive=false");
+        empty(r#"{"spoiler_text":"","language":"","sensitive":false,"media_ids":[]}"#);
+        let form = edit("status=a&media_ids[]=7&media_ids[]=8&in_reply_to_id=5").unwrap();
+        assert_eq!(form.source.as_deref(), Some("a"));
+        assert_eq!(form.attachments.as_deref(), Some(r#"[{"id":7},{"id":8}]"#));
+        assert_eq!(form.parent, Some(5));
+        let warning = "x".repeat(MAX_WARNING);
+        assert!(edit(&format!("spoiler_text={warning}")).is_some());
+        for body in [
+            r#"{"status":null}"#,
+            r#"{"status":" "}"#,
+            r#"{"status":"a","status":"b"}"#,
+            r#"{"language":"d"}"#,
+            r#"{"spoiler_text":"\u0000"}"#,
+            r#"{"visibility":"\u0000"}"#,
+            r#"{"quote_approval_policy":"\u0000"}"#,
+            r#"{"recipient_ids":["1"]}"#,
+            r#"{"quote_policy":"public"}"#,
+            r#"{"in_reply_to_id":"05"}"#,
+            r#"{"media_attributes":[{"id":"7","description":"x"}]}"#,
+            r#"{"media_ids":["7"],"poll":{"options":["a","b"],"expires_in":60}}"#,
+            r#"{"poll":{"options":["a"],"expires_in":60}}"#,
+            "status=a&status=b",
+            "status=%ff",
+            "sensitive=yes",
+            "media_ids=7",
+            "media_ids[]=7&media_ids=8",
+            "recipient_ids[]=1",
+            "[]",
+        ] {
+            assert!(edit(body).is_none(), "{body}");
+        }
+        assert!(edit(&format!("spoiler_text={warning}x")).is_none());
     }
 
     #[test]

@@ -361,7 +361,6 @@ async fn edits_go_first() -> Result<(), sqlx::Error> {
     )
     .fetch_one(&pool)
     .await?;
-    let edit = "SELECT fedis.edit_status($1,sha256('alice'),$2)::jsonb->>'content'";
     let mut writer = connect(&cluster.primary().username("fedis_runtime"))
         .await
         .unwrap();
@@ -404,13 +403,13 @@ async fn edits_go_first() -> Result<(), sqlx::Error> {
     )
     .execute(&mut admin)
     .await?;
-    let html: String = sqlx::query_scalar(edit)
-        .bind(post)
-        .bind("new https://b.test/")
-        .fetch_one(&mut *writing)
-        .await?;
+    let found: bool =
+        sqlx::query_scalar("SELECT fedis.edit_status($1,sha256('alice'),'new https://b.test/')")
+            .bind(post)
+            .fetch_one(&mut *writing)
+            .await?;
+    assert!(found);
     let new = format!("<p>new {}</p>", short_link("https://b.test/"));
-    assert_eq!(html, new);
     let job = claim(&pool, "one.test", "links", 1).await?.pop().unwrap();
     let (done, _) = tokio::join!(
         job.finish(&pool, "one.test", async |tx| process_batch(

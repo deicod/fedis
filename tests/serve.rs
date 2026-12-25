@@ -1785,7 +1785,8 @@ async fn composer_limits() {
     let form = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("status", &edited)
         .finish();
-    let result = status_http::mutate("PUT", id, 1, &form, &[200]);
+    status_http::mutate("PUT", id, 1, &form, &[200]);
+    let result = status_http::read(id, 0, 200);
     assert_eq!(result["content"], format!("<p>{edited}</p>"));
     status_http::mutate("PUT", id, 1, &format!("status={text}x"), &[422]);
     let link = limits["statuses"]["characters_reserved_per_url"]
@@ -2328,7 +2329,8 @@ async fn tracking_params() {
         format!("<p>{}</p>", link("https://youtu.be/v?t=42"))
     );
     let edit = r#"{"status":"https://news.test/a?id=1&at_medium=social#text"}"#;
-    let updated = mutate("PUT", &id, 1, edit, &[200]);
+    mutate("PUT", &id, 1, edit, &[200]);
+    let updated = read(&id, 0, 200);
     let clean = format!("<p>{}</p>", link("https://news.test/a?id=1#text"));
     assert_eq!(updated["content"], clean);
     let sources: (String,String) = sqlx::query_as(
@@ -2349,9 +2351,9 @@ async fn tracking_params() {
         read(&id, 0, 200)["content"],
         format!("<p>{}</p>", link("https://youtu.be/v?si=x&t=42"))
     );
-    let updated = mutate("PUT", &id, 1, edit, &[200]);
+    mutate("PUT", &id, 1, edit, &[200]);
     assert_eq!(
-        updated["content"],
+        read(&id, 0, 200)["content"],
         format!(
             "<p>{}</p>",
             link("https://news.test/a?id=1&at_medium=social#text")
@@ -2774,24 +2776,19 @@ async fn local_post_compatibility() {
         read(id, 5, 404);
 
         let edit = mutate("PUT", id, 1, "status=second+version", &[200]);
+        assert_eq!(edit, post);
         let after = read(id, 4, 200);
-        for status in [&edit, &after] {
-            for field in ["id", "uri", "url", "created_at", "visibility"] {
-                assert_eq!(status.get(field).unwrap(), &before[field]);
-            }
-            assert!(status["edited_at"].is_string());
-            assert_eq!(status["content"], "<p>second version</p>");
+        for field in ["id", "uri", "url", "created_at", "visibility"] {
+            assert_eq!(after.get(field).unwrap(), &before[field]);
         }
+        assert!(after["edited_at"].is_string());
+        assert_eq!(after["content"], "<p>second version</p>");
         let history = format!("{id}/history");
         let versions = read(&history, 4, 200);
         assert_eq!(versions.as_array().unwrap().len(), 2);
         assert_eq!(versions[0]["content"], before["content"]);
         assert_eq!(versions[1]["content"], after["content"]);
-        for (label, value) in [
-            ("Lookup", &before),
-            ("Edit", &edit),
-            ("History item", &versions[0]),
-        ] {
+        for (label, value) in [("Lookup", &before), ("History item", &versions[0])] {
             println!(
                 "{label} fields {:?}",
                 value.as_object().unwrap().keys().collect::<Vec<_>>()
@@ -2879,10 +2876,11 @@ async fn status_visibility() {
     edit(3, "status=read", 403);
     edit(1, "status=new&visibility=public", 422);
     edit(1, r#"{"status":" "}"#, 422);
+    // This token cannot read, so it only gets the ID.
     let edited = edit(1, "status=second+version", 200);
+    assert_eq!(edited, serde_json::json!({"id":id}));
     let latest = read(&id, 4, 200);
     for field in ["id", "url", "uri", "created_at", "visibility"] {
-        assert_eq!(edited[field], status[field]);
         assert_eq!(latest[field], status[field]);
     }
     assert_eq!(latest["content"], "<p>second version</p>");
@@ -5506,6 +5504,8 @@ async fn websocket_and_sse_subscriptions() {
 
 #[path = "serve/deletions.rs"]
 mod deletions;
+#[path = "serve/edits.rs"]
+mod edits;
 
 #[cfg(all(target_os = "linux", not(debug_assertions)))]
 #[path = "serve/feed_load.rs"]
@@ -6028,7 +6028,7 @@ async fn author_counts() -> Result<(), sqlx::Error> {
         assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    sqlx::query("SELECT fedis.delete_text_status($1::text::bigint,$2)")
+    sqlx::query("SELECT fedis.delete_status($1::text::bigint,$2)")
         .bind(&parent)
         .bind(Sha256::digest(format!("{:064x}", 2)).as_slice())
         .execute(&mut *deletion)
