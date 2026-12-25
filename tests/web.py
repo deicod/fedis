@@ -2845,7 +2845,10 @@ def follow_live(world, browser, context):
     expect(fresh).to_have_text("Show 7 new posts")
     as_new(page, "seven posts")
 
-    # Nobody can tell the page what happens during a restart.
+    # Nobody can tell the page what happens during a restart. It connects again
+    # even if Fedis cannot count what is unread.
+    counting = "**/api/v2/notifications/unread_count"
+    page.route(counting, lambda route: route.fulfill(status=503))
     serve = world.services[0]
     admin.docker("stop", serve)
     lose(old[0], old[1])
@@ -2853,6 +2856,10 @@ def follow_live(world, browser, context):
     expect(in_list(page, old[1])).to_have_count(0, timeout=60_000)
     publish("After the restart")
     as_new(page, "a restart")
+    publish("Live without a count", alex)
+    expect(fresh).to_have_text("Show 1 new post")
+    as_new(page, "a new connection")
+    page.unroute(counting)
 
     count = len(sockets)
     lose(old[2], old[3])

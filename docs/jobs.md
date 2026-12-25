@@ -133,6 +133,9 @@ prevent that.
    Whoever cancels jobs of a post calls `fedis.cancel_post_jobs`, which leaves
    out running ones. Such a job finds the post held or changed and does nothing.
 
+Removing [old alerts](notifications.md#how-long-alerts-stay) is no job and never waits. It skips busy
+profiles as well.
+
 `fedis.hold_posts` takes posts for a worker. After its locks a worker has to
 read again what it is about, because anything can have changed until then.
 

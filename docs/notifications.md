@@ -238,10 +238,50 @@ unless already full. Avatar URLs are empty until profile images exist.
 `/unread_count`, POST `/:key/dismiss` and POST `/clear` share v1 membership
 state. Group dismissal covers only visible events at the time of the write.
 
-Both APIs check every alert of the profile before they pick a page or count what is unread.
-On 2026-12-25 a page took about 180 ms with 1,000 alerts and 1.1 s with 10,000, a count 115 ms
-and 1.0 s. A request ends after 2 s, and nothing removes old alerts yet.
-[M12-13a](tasks/m12.md#m12-13a) changes that.
+### A full inbox in M12-13a
+
+A request ends after two seconds, whatever an inbox holds. [Migration 0152](../migrations/0152_inbox_speed.sql)
+therefore reads only what the answer needs. The answers stay the same.
+
+- `fedis.alert_page` goes through the alerts of a profile in ID order until it has enough groups for
+  the page or the count. It takes 64 alerts first and up to 8,192 at a time after that. The filters of
+  the request come first because they cost little. As soon as a group is found, the rest of it is
+  skipped. The v1 API is the same with every alert on its own.
+- `fedis.member_alerts` says which of the given alerts a member may see. It checks each person, server and
+  post among them once. `fedis.alert_visible` applies the same rules with the same two functions,
+  `alert_people` and `alert_posts`, when an alert begins.
+- `fedis.group_members` reads the members of the groups on a page. The number in a group counts all
+  of them, so one with 25,000 likes needs 25,000 checks.
+- Devices and open streams check only the alert they are about. Until 0152 each new alert read the
+  whole inbox once for every member, even if nobody had registered a device.
+
+Measured on 2026-12-26 with PostgreSQL 19 in memory, in milliseconds. The senders were spread over 2,000
+servers and half as many as the alerts. All alerts were unread unless the table says otherwise.
+
+| | 1,000 before | 1,000 | 10,000 before | 10,000 | 100,000 |
+| --- | --- | --- | --- | --- | --- |
+| Page of 40 groups | 140 | 36 | 1,640 | 55 | 81 |
+| Page of 40 single alerts | 140 | 15 | 1,194 | 22 | 36 |
+| Count up to 100 unread groups | 161 | 12 | 1,202 | 37 | 50 |
+| Count up to 1,000 unread groups | 166 | 15 | 1,208 | 118 | 235 |
+| Count with everything read | 134 | 0.5 | 1,152 | 0.5 | 0.5 |
+| Page with one group that holds them all | | 28 | | 105 | 912 |
+| Page if the staff has suspended all senders | 61 | 19 | 589 | 109 | 991 |
+
+The last two rows are the limits of this design. With 100,000 mentions of different posts by suspended
+senders a page took 1.6 seconds. "Clear" helps at once, because nothing reads what lies below that mark.
+
+#### How long alerts stay
+
+Fedis keeps an alert for 180 days, read or not, also one that waits in a
+[request](#filtering-and-requests). Mastodon keeps them without a limit. What an alert is about stays: the
+post, the follower and the open follow request, which `GET /api/v1/follow_requests` still lists.
+A group loses its oldest members first and thus counts less.
+
+Each worker calls `fedis.expire_alerts` when it starts and every ten seconds. One call removes up to 256
+alerts, thus 2.2 million a day for each worker. It locks the profiles first and leaves out whatever is busy, so nobody waits for it and it follows
+the [lock order](jobs.md#lock-order-in-m12-11a). An edit runs the job for mentions again, and
+so does a decision about a quote. Both kinds therefore leave a row in `notification_suppression`.
 
 ## Web Push
 

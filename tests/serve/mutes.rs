@@ -47,7 +47,7 @@ fn id(entity: &Value) -> String {
     entity["id"].as_str().unwrap().to_owned()
 }
 
-fn publish(key: u8, text: &str, more: &str) -> String {
+pub(super) fn publish(key: u8, text: &str, more: &str) -> String {
     let body = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("status", text)
         .finish();
@@ -82,7 +82,7 @@ fn gone(before: &Places, now: &Places, place: &str) -> Vec<String> {
 }
 
 /// Alice follows both others and Sam from another server. Pat is a stranger.
-async fn world() -> (Cluster, Server, sqlx::PgConnection, [i64; 3], [i64; 2]) {
+pub(super) async fn world() -> (Cluster, Server, sqlx::PgConnection, [i64; 3], [i64; 2]) {
     let (cluster, server, mut db, people) = local_accounts().await;
     for (account, key) in people.into_iter().zip(1..) {
         grant(&mut db, account, key, "read").await;
@@ -132,7 +132,7 @@ async fn remote(db: &mut sqlx::PgConnection, author: i64, text: &str, named: &[&
 }
 
 /// Wait until the worker has nothing to do any more.
-async fn settle(db: &mut sqlx::PgConnection) {
+pub(super) async fn settle(db: &mut sqlx::PgConnection) {
     let start = Instant::now();
     while sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT FROM fedis.jobs WHERE run_at<=now() OR lease_until IS NOT NULL)",

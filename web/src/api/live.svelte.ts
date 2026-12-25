@@ -13,6 +13,8 @@ const HIDDEN = 5 * MINUTE;
 const OUTAGE = 15 * SECOND;
 /** Give up on a handshake without an answer. */
 const HANDSHAKE = 20 * SECOND;
+/** Connect without the unread count if it takes longer than this. */
+const ENOUGH = 5 * SECOND;
 /** After a connection that lasted this long the pauses start over. */
 const HELD = 10 * SECOND;
 const BEAT = 10 * SECOND;
@@ -162,9 +164,7 @@ export class Live {
       this.#retry = setTimeout(this.#connect, Math.random() * pause);
     };
     try {
-      // A socket does not say why it was refused. This request renews a bearer
-      // that has ended and notices if the whole sign-in has.
-      if (this.#failures) await this.#count(signal);
+      if (this.#failures && !(await this.#ask(signal))) return again();
       const socket = await this.#api.stream(signal);
       const patience = setTimeout(again, HANDSHAKE);
       signal.addEventListener("abort", () => {
@@ -184,6 +184,20 @@ export class Live {
       again();
     }
   };
+
+  /**
+   * A socket does not say why it was refused. The count renews a bearer that
+   * has ended and notices if the whole sign-in has. Nothing else about it
+   * matters for the connection, so it may fail or stay without an answer.
+   */
+  async #ask(signal: AbortSignal): Promise<boolean> {
+    const { store } = this.#api;
+    await Promise.race([
+      this.#count(signal).catch(() => {}),
+      new Promise((done) => setTimeout(done, ENOUGH)),
+    ]);
+    return !signal.aborted && this.#api.store === store;
+  }
 
   /** Fedis has subscribed this connection before it accepts it. */
   #opened(): void {

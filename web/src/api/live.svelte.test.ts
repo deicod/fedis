@@ -60,6 +60,8 @@ let calls: Call[] = [];
 let unread = 0;
 let signedIn = true;
 let refused: string[] = [];
+/** What Fedis says instead of the count */
+let instead: (() => Response | Promise<Response>) | undefined;
 let page: EventTarget & { hidden: boolean };
 let end: AbortController;
 
@@ -69,6 +71,7 @@ beforeEach(() => {
   unread = 0;
   signedIn = true;
   refused = [];
+  instead = undefined;
   end = new AbortController();
   page = Object.assign(new EventTarget(), { hidden: false });
   const frame = new EventTarget();
@@ -83,7 +86,8 @@ beforeEach(() => {
     if (path === "/browser") {
       return signedIn ? opened(`bearer${++bearers}`) : empty(403);
     }
-    return refused.includes(bearer!) ? empty(401) : json({ count: unread });
+    if (refused.includes(bearer!)) return empty(401);
+    return instead?.() ?? json({ count: unread });
   });
 });
 afterEach(() => {
@@ -272,6 +276,35 @@ test("a revoked grant signs out instead of trying again", async () => {
   await pass(10 * MINUTE);
   expect(sockets).toHaveLength(1);
   expect(calls).toHaveLength(count);
+});
+
+test("a count that always fails does not keep the connection away", async () => {
+  vi.spyOn(Math, "random").mockReturnValue(LAST);
+  const { live, refresh, published } = await start();
+  newest().onopen!();
+  await pass(1250);
+  instead = () => empty(503);
+  newest().onclose!();
+  // A pause of one second and three attempts to count
+  await pass(4000);
+  expect(sockets).toHaveLength(2);
+  newest().onopen!();
+  expect(refresh).toHaveBeenLastCalledWith(true);
+  published.mockClear();
+  newest().say("update", status("6"));
+  await pass(1250);
+  expect(published).toHaveBeenCalledTimes(1);
+
+  // Not even one without an answer
+  await pass(MINUTE);
+  instead = () => held().reply;
+  newest().onclose!();
+  await pass(5990);
+  expect(sockets).toHaveLength(2);
+  await pass(10);
+  expect(sockets).toHaveLength(3);
+  newest().onopen!();
+  expect(live.down).toBe(false);
 });
 
 test("a hidden tab closes its connection after five minutes", async () => {
