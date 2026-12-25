@@ -87,6 +87,18 @@
   }
   void load();
 
+  /** Read the chosen post again. The original remains without its boost. */
+  async function renew() {
+    if (root !== id && store.post(id)) {
+      try {
+        return await post(api, id, { signal });
+      } catch (error) {
+        if (!isFailure(error, "missing")) throw error;
+      }
+    }
+    return post(api, root, { signal });
+  }
+
   const looking = latest();
   /** Whatever is new appears below or above. The posts on screen stay. */
   async function refresh(gap: boolean) {
@@ -95,7 +107,7 @@
     const current = looking();
     try {
       await Promise.all([
-        post(api, root, { signal }),
+        renew(),
         // Show it at once. The store keeps only what a page needs.
         context(api, root, { signal }).then((rest) => {
           if (current()) around = rest;

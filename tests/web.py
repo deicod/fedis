@@ -5073,6 +5073,13 @@ def respond(world, browser):
     expect(notice_of(tab)).to_have_text("Boost undone.")
     pressed(own)
     expect(own).to_contain_text("Boat at ten")
+    # So does the address of a boost that somebody else undoes during a gap.
+    tab.goto(FEDIS + f"/@team/{boost}")
+    expect(own).to_contain_text("team @team boosted this")
+    delete(world, boost)
+    expire(world, world.people["sam"])
+    expect(own).not_to_contain_text("boosted this")
+    expect(own).to_contain_text("Boat at nine")
     tab.close()
 
     # Deleted meanwhile, and no event has told this page.
@@ -5120,13 +5127,13 @@ def respond(world, browser):
     world.sql(role.format("manager", "editor"))
     page.goto(FEDIS + f"/@alex/{number}")
     button(article, "Like").press("Enter")
-    known(number, "Boost", "Like", who="team")
+    known(number, "Like", who="team")
     world.sql(role.format("editor", "manager"))
     button(article, "Save").press("Enter")
     expect(notice_of(page)).to_have_text(re.compile("That didn't go through|Your role"))
     expect(button(article, "Save")).to_have_attribute("aria-disabled", "true")
     expect(button(article, "Save")).to_have_attribute("aria-pressed", "false")
-    known(number, "Boost", "Like", who="team")
+    known(number, "Like", who="team")
     colleague.close()
 
 

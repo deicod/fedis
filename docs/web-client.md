@@ -506,12 +506,14 @@ list, a boost and a conversation agree.
 - For each post and kind only one request is on its way. Whoever taps again meanwhile changes
   the wish, and the next request sends the last one. Five quick taps cost two requests at most.
 - After a failure the post itself tells within five seconds what counts. If the reaction has
-  arrived after all, nobody hears of the failure. Otherwise it is taken back and the page says why.
+  arrived after all, nobody hears of the failure. A tap from the meantime is sent next.
+  Otherwise the reaction is taken back and the page says why.
   If the post is gone, it leaves the page and its neighbor takes the focus.
 - Another tab learns of it within a minute, or with the next answer about this post. Repeating
   what is already so changes nothing in Fedis.
 - After a boost a notice says who sees it and offers "Undo". The undo removes the own boost from
-  every list. The page at its address goes on showing the original.
+  every list. The page at its address goes on showing the original, also if somebody else
+  undoes a boost.
 - An own boost is no news, so home does not offer it as a new post. It appears with the next ones.
 - Only public and quiet public posts [can be boosted](posts.md#boosts-in-m7-03). That needs the
   permission to publish for the same audience as well. An unavailable button stays, and pressing

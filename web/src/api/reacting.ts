@@ -32,9 +32,11 @@ export async function react(
   if (underway) return undefined;
 
   const wanted = () => store.post(id)?.[reaction];
-  let sent = on;
-  try {
-    for (;;) {
+  let next = on;
+  let sent: boolean;
+  do {
+    sent = next;
+    try {
       await api.write<Status, void>(
         `/api/v1/statuses/${encodeURIComponent(id)}/${ROUTES[reaction][sent ? 0 : 1]}`,
         { method: "POST" },
@@ -42,25 +44,25 @@ export async function react(
           store.keepPost(body, asOf);
         },
       );
-      const next = wanted() ?? sent;
-      if (next === sent) break;
-      sent = next;
+    } catch (error) {
+      if (api.store !== store) throw error;
+      // After a lost answer only the post itself tells what counts.
+      const signal = AbortSignal.timeout(PATIENCE);
+      const reason: unknown = await post(api, id, { signal }).then(
+        () => undefined,
+        (other) => (isFailure(other, "missing") ? other : error),
+      );
+      const last = wanted();
+      store.wish(id, reaction);
+      if (reason || last === undefined) throw reason ?? error;
+      const arrived = wanted() === last;
+      if (!arrived && last === sent) throw error;
+      // It counts after all, or somebody has tapped again and that is next.
+      store.wish(id, reaction, last);
+      if (arrived) sent = last;
     }
-  } catch (error) {
-    if (api.store !== store) throw error;
-    // After a lost answer only the post itself tells what counts.
-    const signal = AbortSignal.timeout(PATIENCE);
-    const reason: unknown = await post(api, id, { signal }).then(
-      () => error,
-      (other) => (isFailure(other, "missing") ? other : error),
-    );
-    const last = wanted();
-    store.wish(id, reaction);
-    if (last === undefined || wanted() !== last) throw reason;
-    // It has arrived after all.
-    store.wish(id, reaction, last);
-    sent = last;
-  }
+    next = wanted() ?? sent;
+  } while (next !== sent);
   store.grant(id, reaction);
   if (reaction === "reblogged" && !sent && me) {
     // The event of the deletion can take a while.

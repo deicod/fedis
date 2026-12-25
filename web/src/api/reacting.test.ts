@@ -202,6 +202,40 @@ test("a tap before a lost answer counts as well", async () => {
   expect(paths().filter(([method]) => method === "POST")).toHaveLength(1);
 });
 
+test("a tap after a request whose answer got lost is still sent", async () => {
+  let boosted = false;
+  const { api, now, paths } = await acting(({ method, path }) => {
+    if (method === "GET" || !boosted) {
+      boosted ||= path.endsWith("/reblog");
+      const count = boosted ? 3 : 2;
+      const answer = { ...plain, reblogged: boosted, reblogs_count: count };
+      return method === "GET" ? json(status("7", answer)) : lost();
+    }
+    boosted = false;
+    return json(status("7", plain));
+  });
+  const done = react(api, "7", "reblogged", true);
+  void react(api, "7", "reblogged", false);
+  expect(await done).toBe(false);
+  expect(now()).toEqual([false, 2, false, 3, false]);
+  expect(paths()).toEqual([
+    ["POST", `${PATH}/reblog`],
+    ["GET", PATH],
+    ["POST", `${PATH}/unreblog`],
+  ]);
+});
+
+test("nobody claims to know what counts without an answer", async () => {
+  const { api, store, now } = await acting(({ method }) =>
+    method === "POST" ? lost() : empty(403),
+  );
+  const done = react(api, "7", "favourited", true);
+  void react(api, "7", "favourited", false);
+  await expect(done).rejects.toMatchObject({ kind: "unreachable" });
+  expect(now()).toEqual([false, 2, false, 3, false]);
+  expect(store.waits("7", "favourited")).toBe(false);
+});
+
 test("without any answer it is taken back after a while", async () => {
   vi.useFakeTimers();
   const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
