@@ -1066,6 +1066,15 @@ pub(super) fn migrations() -> Vec<Migration> {
             )),
             false,
         ),
+        Migration::new(
+            145,
+            "remote post mentions".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!(
+                "../../migrations/0145_remote_post_mentions.sql"
+            )),
+            false,
+        ),
     ]
 }
 
@@ -1821,7 +1830,8 @@ mod tests {
                 (141, true),
                 (142, true),
                 (143, true),
-                (144, true)
+                (144, true),
+                (145, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")

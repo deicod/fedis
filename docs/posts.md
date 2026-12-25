@@ -302,6 +302,22 @@ see each other. Jo changes the text to `@carol lunch at one?`. Alex and Bob keep
 Carol gets 404. [Migration 0144](../migrations/0144_remote_private_mentions.sql) holds the
 rules, and [federation](federation.md#private-recipients-in-m12-02) describes the delivery.
 
+### Names in remote posts in M12-02a
+
+A post from another server names people with Mention tags. `mentions` lists those that
+are known here, up to 16 per version, so a client can answer everybody. The entries and
+the rules for blocks and suspension are those of local posts. Fedis asks no server about
+the others. They appear as soon as somebody here has found them.
+
+The link of a tag decides who is meant, not the name beside it. A tag grants nothing and
+alerts nobody. For example, Bob on another server writes to Alex and tags Carol as well.
+Alex sees both names and can answer both. Carol gets 404 for Bob's post, because he did
+not address her.
+
+[Federation](federation.md#names-and-edits-in-m12-02a) describes edits. Posts from before
+[migration 0145](../migrations/0145_remote_post_mentions.sql) get their names with the
+next edit.
+
 ## Replies, quotes and boosts
 
 - **Reply.** Link to the immediate parent. Resolve late parents by URI.

@@ -390,7 +390,8 @@ add a new recipient but cannot replace content or restore a deleted row.
 For verified text Updates, `outbound::discovery::reconcile_update` takes
 an inbox work ID and a local signer for origin reads. Migration 0046
 serializes changes on the imported Note and checks the stored author and
-normalized Create addressing. It never writes recipient grants. Older
+normalized Create addressing. [Other names](#names-and-edits-in-m12-02a) may
+change that addressing. It never writes recipient grants. Older
 timestamps and previously applied activity IDs cannot replace the text.
 A missing Create returns `Retry`. A missing or tied timestamp requires a
 signed GET of the exact object and matching Note JSON apart from
@@ -634,15 +635,37 @@ nothing for it [either](#receiving-an-activity). All copies for the server of a 
 therefore name that person in `cc`. Copies for other servers do not. A signed read of
 the Note returns what the server of the signer received.
 
-These addresses stay as published. Fedis drops an Update whose addresses differ from
-the Create, so an edit never changes them. A later block or suspension stops the delivery
-to that person. A copy for somebody else on the same server still names them.
+These addresses stay as published. Fedis before migration 0145 drops an Update whose
+addresses differ from the Create, so an edit never changes them. A later block or
+suspension stops the delivery to that person. A copy for somebody else on the same
+server still names them.
 
 A direct reply sends `inReplyTo` for a protected parent if every recipient elsewhere
 wrote or received that parent. Otherwise the parent stays unnamed, and the reply starts a
 new thread there. For this check `incoming_notes.addressees` keeps the addresses of
-incoming protected Notes until they are deleted. Notes from before migration 0144 have
-none, so only their author counts.
+incoming protected Notes until they are deleted. An edit replaces them. Notes from
+before migration 0144 have none, so only their author counts.
+
+### Names and edits in M12-02a
+
+`incoming_notes.named` keeps the links in the Mention tags of the current version. That is
+apart from the recipients, so a tag reaches neither access nor alerts nor the search.
+Only an exact actor URI leads to an account. `fedis.status_mentions` looks it up for each
+reader and [leaves out](posts.md#names-in-remote-posts-in-m12-02a) accounts without a
+confirmed handle, because an answer to such a handle could reach somebody else.
+
+Mastodon v5.0.4 [addresses everybody a post names](https://github.com/mastodon/mastodon/blob/v5.0.4/app/lib/activitypub/tag_manager.rb).
+An edit that adds or removes a name therefore arrives with other addresses. Fedis used to
+drop it together with its new text. `fedis.same_readers` now accepts it on two conditions:
+
+- The audience is the same. A public post stays public, and a direct post stays direct.
+- A followers-only or direct post still addresses everybody here whom it reached by
+  address. Somebody the author has removed must not see the new text. The post then keeps
+  its old text and names for everybody here.
+
+An accepted edit gives nobody access. If Bob adds Carol to a direct post, Alex sees her
+name and Carol still gets 404. Other names under the same text replace the old ones
+without a new version or live event.
 
 ## PostgreSQL 19 experiment
 

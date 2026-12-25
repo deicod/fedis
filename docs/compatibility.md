@@ -1229,5 +1229,40 @@ went to Dana alone.
 
 **Mastodon for Android v2.13.8**, set up as for M12-01, did the same with `@bob @carol yes`
 and showed the reason in its dialog with "Retry". Both clients take the names from
-`mentions`. Posts from other servers still return none, so an answer to them names only
-the author until [M12-02a](tasks/m12.md#m12-02a).
+`mentions`. Posts from other servers returned none until
+[M12-02a](#m12-02a-names-in-remote-posts).
+
+### M12-02a Names in remote posts
+
+On 2026-12-25 `bash docs/experiments/mastodon-pair.sh reader` let Alice on Mastodon v5.0.4
+name Bob on Fedis, Dana on a third server and Erin, whom Fedis does not know. Both servers
+were asked for `mentions` after each step.
+
+| Step in a public, a private and a direct post | Mastodon, the author's server | Fedis |
+| --- | --- | --- |
+| New post | Bob, Dana, Erin | Bob, Dana |
+| The edit names Bob, Carol and Erin | Bob, Carol, Erin | Bob, Carol. Carol gets 404 unless the post is public |
+| The edit names Dana only | Dana | Dana in the public post. The other two keep their last version |
+| Deletion | Gone | 404 |
+
+The same kinds of Notes then went to a single Mastodon v5.0.4 without a network, as the
+receiver. `src/outbound/tests/incoming/remote_mentions.rs` holds the cases for Fedis.
+
+| Case | Mastodon v5.0.4 as the receiver | Fedis |
+| --- | --- | --- |
+| Link of Alex with the name of Carol | Alex | Same |
+| The same person twice, a list of types | One mention | Same |
+| No link, a script | Nobody | Same |
+| Unknown person | Asks their server, nobody without an answer | Nobody until they are known |
+| Local person added to a private or direct post by an edit | Gets access | Named, 404 |
+| Local person removed from a private or direct post by an edit | Sees the new text | The edit does not count |
+| Tag without an address in a direct post | Named, gets access | Named, 404 |
+| Same text with other names | Other names, no new version | Same |
+| 40 tags | 40 mentions | The first 16 |
+| Page of a local profile, `http` or a fragment in the link | Finds the account | Nobody |
+| Suspended person, or one with a block | Listed | Left out, as in local posts |
+
+**Elk v1.0.1** and **Mastodon for Android v2.13.8**, set up as for M12-01, answered a
+private mention and a public post of Rob on another server. Both started with
+`@rob@peer.test @carol @dana@third.test`, and the answer named all three. Carol could read
+it. Erin was unknown and stayed out.
