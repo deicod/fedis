@@ -238,6 +238,12 @@ const SAME = 2;
  */
 export function likeness(post: Status | Post, letter: Letter): number {
   if (
+    // This client does not write any of these yet.
+    post.in_reply_to_id ||
+    post.in_reply_to_account_id ||
+    post.quote ||
+    post.poll ||
+    post.media_attachments.length ||
     post.visibility !== letter.visibility ||
     post.spoiler_text !== letter.spoiler_text ||
     post.sensitive !== letter.sensitive ||

@@ -116,22 +116,28 @@
     }
     // The fields rest until Fedis has answered. The button keeps the focus.
     button.focus();
+    /** Whoever has gone on reading in the meantime stays there. */
+    const left = () =>
+      place.signal.aborted ||
+      location.pathname + location.search !== place.address;
     try {
       const published = await draft.publish(audience);
       const page = postAddress(account.acct, published.id);
       if (published.earlier) {
         earlier = page;
+        if (left()) notices.show(writing().earlier);
       } else {
         wider = undefined;
-        // Whoever has gone on reading in the meantime stays there.
-        if (!place.signal.aborted) location.replace(page);
+        if (!left()) location.replace(page);
         notices.show(writing().posted[published.audience]);
       }
     } catch (reason) {
       const situation = { profile: account.acct, draft: true };
-      if (place.signal.aborted) notices.fail(reason, situation);
-      else if (!(reason instanceof Failure)) throw reason;
-      else error = explain(reason, preferences.language, situation);
+      if (reason instanceof Failure) {
+        error = explain(reason, preferences.language, situation);
+      }
+      // Another profile cancels the request before this page is gone.
+      if (left() || !error) notices.fail(reason, situation);
     }
   }
 

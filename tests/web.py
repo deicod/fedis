@@ -217,6 +217,17 @@ LOSE = """() => {
         throw new TypeError("The answer is lost");
     };
 }"""
+# The next post never leaves the page. Only the client can end the request.
+HANG = """() => {
+    const real = window.fetch;
+    window.fetch = (path, options) => {
+        if (path !== "/api/v1/statuses") return real(path, options);
+        window.fetch = real;
+        const { signal } = options;
+        return new Promise((_, end) =>
+            signal.addEventListener("abort", () => end(signal.reason)));
+    };
+}"""
 # An hour passes for the unanswered attempt of this tab.
 AGE = """() => {
     const drafts = JSON.parse(sessionStorage.getItem("fedis-drafts"));
@@ -3353,6 +3364,36 @@ def compose(world, browser):
     expect(notice_of(page)).to_have_text("Posted publicly.")
     at(page, "/home", "Home")
     assert count() == before + 1
+
+    # A profile opens beside the composer or covers it. It stays as well.
+    for wide in (True, False):
+        begin(f"On the side, {wide}")
+        press(main, "Post publicly")
+        expect(button("Posting…")).to_be_visible()
+        if not wide:
+            page.set_viewport_size({"width": 390, "height": 844})
+        you.press("Enter")
+        page.get_by_role("link", name="Profile", exact=True).press("Enter")
+        at(page, "/@alex", "@alex", "alex")
+        expect(notice_of(page)).to_have_text("Posted publicly.")
+        at(page, "/@alex", "@alex", "alex")
+        page.go_back()
+        at(page, "/publish", "Write")
+        expect(text).to_have_value("")
+        page.set_viewport_size({"width": 1280, "height": 720})
+        assert count() == before + 1
+
+    # Another profile cancels a request. The text waits for the next attempt.
+    begin("Interrupted")
+    page.evaluate(HANG)
+    press(main, "Post publicly")
+    expect(button("Posting…")).to_be_visible()
+    act_for("team")
+    expect(text).to_have_value("The team decides")
+    act_for("alex")
+    expect(text).to_have_value("Interrupted")
+    expect(main).to_contain_text(doubt)
+    assert count() == before
 
     # A shared text takes the place of one that is on its way.
     begin("On its way")

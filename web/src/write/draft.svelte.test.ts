@@ -19,6 +19,7 @@ let stored: Map<string, string>;
 
 beforeEach(() => {
   stored = new Map();
+  dropDrafts();
   vi.stubGlobal("sessionStorage", {
     getItem: (key: string) => stored.get(key) ?? null,
     setItem: (key: string, value: string) => stored.set(key, value),
@@ -149,6 +150,34 @@ test("a draft survives a reload but no other profile sees it", async () => {
   getDraft(api).text = " \n";
   getDraft(api).save();
   expect(hasDrafts()).toBe(false);
+});
+
+test("a browser that stores nothing keeps the texts of this page", async () => {
+  const { api, draft } = await write([]);
+  const refuse = () => {
+    throw new DOMException("Storage is blocked", "SecurityError");
+  };
+  vi.stubGlobal("sessionStorage", {
+    ...{ getItem: refuse, setItem: refuse, removeItem: refuse },
+  });
+  draft.save();
+  expect(hasDrafts()).toBe(true);
+  await api.open("3");
+  expect(getDraft(api).text).toBe("");
+  await api.open("1");
+  expect(getDraft(api).text).toBe("Rain by noon.");
+  getDraft(api).clear();
+  expect(hasDrafts()).toBe(false);
+});
+
+test("another profile cancels a publication without losing it", async () => {
+  const { reply } = held();
+  const { api, draft } = await write([() => reply]);
+  const sending = draft.publish("public");
+  await api.open("3");
+  await expect(sending).rejects.toThrow(DOMException);
+  await api.open("1");
+  expect(getDraft(api).sent?.letters).toHaveLength(1);
 });
 
 test("a published draft makes room for the next one", async () => {
@@ -393,6 +422,16 @@ test("a post is recognized by what Fedis makes from a text", () => {
     { language: "de" },
   ] satisfies Partial<Letter>[]) {
     expect(likeness(same, { ...letter, ...change })).toBe(0);
+  }
+  // The same words can answer somebody or belong to a poll.
+  for (const more of [
+    { in_reply_to_id: "3" },
+    { in_reply_to_account_id: "2" },
+    { quote: { state: "accepted", quoted_status: null } },
+    { poll: {} as Status["poll"] },
+    { media_attachments: [{} as Status["media_attachments"][0]] },
+  ] satisfies Partial<Status>[]) {
+    expect(likeness({ ...same, ...more }, letter)).toBe(0);
   }
 });
 

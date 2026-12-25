@@ -4,12 +4,17 @@
  */
 const KEY = "fedis-drafts";
 type Drafts = Record<string, unknown>;
+/** What the browser did not store. It lasts until the page is left. */
+let unsaved: Drafts | undefined;
 
 export const draftOf = (membership: string): unknown => read()[membership];
 
 /** Without a draft this one is forgotten. */
 export function keepDraft(membership: string, draft?: unknown): void {
-  write({ ...read(), [membership]: draft });
+  const drafts = { ...read() };
+  if (draft === undefined) delete drafts[membership];
+  else drafts[membership] = draft;
+  write(drafts);
 }
 
 export const hasDrafts = () => Object.keys(read()).length > 0;
@@ -26,6 +31,7 @@ export function dropDrafts(except: string[] = []): void {
 }
 
 function read(): Drafts {
+  if (unsaved) return unsaved;
   try {
     return (JSON.parse(sessionStorage.getItem(KEY)!) as Drafts | null) ?? {};
   } catch {
@@ -38,7 +44,8 @@ function write(drafts: Drafts): void {
     const json = JSON.stringify(drafts);
     if (json === "{}") sessionStorage.removeItem(KEY);
     else sessionStorage.setItem(KEY, json);
+    unsaved = undefined;
   } catch {
-    // A browser that stores nothing keeps a text until the page is left.
+    unsaved = drafts;
   }
 }

@@ -23,12 +23,21 @@
     onclose,
   }: Props = $props();
 
+  let done = false;
+  /** Chromium reports the end late. By then the same question can be open again. */
+  function finish() {
+    if (done) return;
+    done = true;
+    onclose();
+  }
   /** Closing it properly returns the focus. */
-  const close = ({ currentTarget }: MouseEvent) =>
+  function close({ currentTarget }: MouseEvent) {
     (currentTarget as Element).closest("dialog")!.close();
+    finish();
+  }
 </script>
 
-<Dialog {title} {onclose}>
+<Dialog {title} onclose={finish}>
   <p>{text}</p>
   <div>
     <Button onclick={close}>{no}</Button>
