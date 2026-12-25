@@ -195,7 +195,7 @@ async fn home_lock_order() -> Result<(), sqlx::Error> {
             profile(70002),
             home(),
             sql(
-                "SELECT outgoing FROM fedis.local_relationship(sha256('70003'),70002,'follow',NULL)",
+                "SELECT (fedis.local_relationship(sha256('70003'),70002,'follow',NULL,NULL)::jsonb->>'following')::boolean",
             ),
             false,
         ),

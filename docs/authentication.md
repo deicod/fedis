@@ -611,7 +611,7 @@ is compared byte for byte at authorization and exchange. It does not
 identify a trusted application. Fragments and user information are rejected.
 The optional `website` accepts HTTP or HTTPS.
 
-The space-separated scope list accepts `read` (the default), `read:accounts`, `read:filters`, `read:statuses`,
+The space-separated scope list accepts `read` (the default), `read:accounts`, `read:blocks`, `read:filters`, `read:statuses`,
 `write`, `write:accounts`, `write:statuses`, `write:follows`, `write:blocks`, `follow`, `push` and `profile`. Registration records requested
 scopes without granting access. The server admits ten validated attempts
 per rolling minute across the process, including failed database attempts.

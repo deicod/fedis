@@ -1096,6 +1096,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0148_complete_edits.sql")),
             false,
         ),
+        Migration::new(
+            149,
+            "relationships".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0149_relationships.sql")),
+            false,
+        ),
     ]
 }
 
@@ -2072,7 +2079,8 @@ mod tests {
                 (145, true),
                 (146, true),
                 (147, true),
-                (148, true)
+                (148, true),
+                (149, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -2119,6 +2127,8 @@ mod tests {
             "DELETE FROM fedis.incoming_follows",
             "SELECT fedis.answer_follow(1,2,true)",
             "SELECT fedis.queue_follow(1,2,false)",
+            "SELECT fedis.end_incoming_follow(1,2,true)",
+            "SELECT fedis.relationship(1,2)",
             "SELECT * FROM fedis.create_target(1,2,3)",
             "DELETE FROM fedis.delivery_origins",
             "SELECT * FROM fedis.claim_queue_jobs('deliver',1)",

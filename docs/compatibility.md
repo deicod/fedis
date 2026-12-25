@@ -1204,6 +1204,30 @@ these edits because of `visibility`. Three limits remain.
 `bash docs/experiments/mastodon-pair.sh author` removed a warning, a language and a poll in
 one edit. Mastodon then showed the post without them and with the same text.
 
+### M12-11 Blocks, followers and following
+
+On 2026-12-25 one client sent 56 groups of requests to Mastodon v5.0.4 and Fedis over HTTP.
+Both returned the same relationships after following with and without `notify`, blocking,
+unblocking and removing, also when repeated, and the same fields as a read. The order of all
+three lists, the pages forward and back, cursors after a removal and the status codes of six
+scopes were the same as well. Apart from the forms of addresses both sent the same `Reject`
+for a removed follower and for a blocked request. The people in the reference hid their
+followers and following. These answers differ.
+
+| Case | Mastodon v5.0.4 | Fedis |
+| --- | --- | --- |
+| Suspended follower or followed person | Stays in the list | Missing, as in the list of blocks |
+| Followers of somebody with a block | Empty list | 404, like the profile |
+| Following somebody despite a block | 403 | 404 |
+| `unblock` or `remove_from_followers` for oneself | 200 | 403 |
+| `limit` | 40 by default, larger values up to 80 | 20 by default, 400 above 40 |
+| Page that is not full | No `next` link | `next` link to an empty page |
+| Blocking somebody on another server | Sends `Block` | Sends only the `Reject` of their follow |
+| `reblogs` and `languages` on follow | Stored | Ignored |
+
+An isolated Mastodon v5.0.4 also received the `Reject` in the form of Fedis. It ended a follow
+that had been accepted and one that was still waiting.
+
 ### M12-01 Local mentions
 
 On 2026-12-24 four synthetic people wrote to each other through the services of an

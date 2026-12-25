@@ -518,7 +518,7 @@ async fn followers_create() -> Result<(), sqlx::Error> {
     );
     assert!(
         sqlx::query_scalar::<_, bool>(
-            "SELECT incoming FROM fedis.local_relationship(repeat('b',32)::bytea,$1,'authorize',1)"
+            "SELECT (fedis.local_relationship(repeat('b',32)::bytea,$1,'authorize',1,NULL)::jsonb->>'followed_by')::boolean"
         )
         .bind(keys[0].0)
         .fetch_one(&pool)

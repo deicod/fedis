@@ -209,7 +209,7 @@ async fn oauth_metadata(State(instance): State<Instance>) -> Discovery {
         "code_challenge_methods_supported": ["S256"],
         "prompt_values_supported": prompts,
         // Only advertise scopes backed by protected resources.
-        "scopes_supported": ["read", "read:accounts","read:follows","read:statuses","read:search","read:filters","read:notifications","write:notifications","profile", "write:accounts", "write:statuses", "write:follows","write:blocks","write:media","write:reports", "write", "follow"]
+        "scopes_supported": ["read", "read:accounts","read:follows","read:blocks","read:statuses","read:search","read:filters","read:notifications","write:notifications","profile", "write:accounts", "write:statuses", "write:follows","write:blocks","write:media","write:reports", "write", "follow"]
     })))
 }
 
@@ -446,6 +446,14 @@ async fn serve_configured(
             get(profiles::relationships).head(reject),
         )
         .route(
+            "/api/v1/accounts/{id}/followers",
+            profiles::connections(statuses::People::Followers).head(reject),
+        )
+        .route(
+            "/api/v1/accounts/{id}/following",
+            profiles::connections(statuses::People::Following).head(reject),
+        )
+        .route(
             "/api/v1/accounts/{id}/featured_tags",
             get(profiles::featured).head(reject),
         )
@@ -632,6 +640,15 @@ async fn serve_configured(
             "/api/v1/accounts/{id}/block",
             verification::relationship("block"),
         )
+        .route(
+            "/api/v1/accounts/{id}/unblock",
+            verification::relationship("unblock"),
+        )
+        .route(
+            "/api/v1/accounts/{id}/remove_from_followers",
+            verification::relationship("remove_from_followers"),
+        )
+        .route("/api/v1/blocks", get(statuses::blocks).head(reject))
         .route(
             "/api/v1/follow_requests",
             get(statuses::follow_requests).head(reject),

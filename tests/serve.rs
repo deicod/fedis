@@ -923,7 +923,7 @@ fn metadata() -> serde_json::Value {
             "token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"],
             "code_challenge_methods_supported":["S256"],
             "prompt_values_supported":["login"],
-            "scopes_supported":["read","read:accounts","read:follows","read:statuses","read:search","read:filters","read:notifications","write:notifications","profile","write:accounts","write:statuses","write:follows","write:blocks","write:media","write:reports","write","follow"]
+            "scopes_supported":["read","read:accounts","read:follows","read:blocks","read:statuses","read:search","read:filters","read:notifications","write:notifications","profile","write:accounts","write:statuses","write:follows","write:blocks","write:media","write:reports","write","follow"]
         })
     );
     data
@@ -1667,7 +1667,7 @@ async fn local_accounts() -> (Cluster, Server, sqlx::PgConnection, [i64; 3]) {
     let _server = serving(&cluster.address(5432), "one.test");
     register(
         "application/json",
-        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read read:accounts read:follows read:statuses read:search read:filters read:notifications write:notifications write follow write:follows write:blocks write:media write:reports write:accounts write:statuses"}"#,
+        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read read:accounts read:follows read:blocks read:statuses read:search read:filters read:notifications write:notifications write follow write:follows write:blocks write:media write:reports write:accounts write:statuses"}"#,
         200,
     );
     let mut ids = vec![];
@@ -5514,6 +5514,8 @@ async fn websocket_and_sse_subscriptions() {
 mod deletions;
 #[path = "serve/edits.rs"]
 mod edits;
+#[path = "serve/relationships.rs"]
+mod relationships;
 
 #[cfg(all(target_os = "linux", not(debug_assertions)))]
 #[path = "serve/feed_load.rs"]
