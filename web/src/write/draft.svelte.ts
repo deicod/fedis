@@ -251,8 +251,11 @@ export function likeness(post: Status | Post, letter: Letter): number {
   ) {
     return 0;
   }
-  const texts = [plain(post.content), letter.status.replace(/\r\n?/g, "\n")];
-  const [made, meant] = texts.map((text) => named(text, post));
+  // Fedis writes line breaks and the sign before a hashtag in one way.
+  const status = letter.status.replace(/\r\n?/g, "\n");
+  const [made, meant] = [plain(post.content), status].map((text) =>
+    named(text.replaceAll("＃", "#"), post),
+  );
   if (made === meant) return SAME;
   return bare(made!) === bare(meant!) ? 1 : 0;
 }

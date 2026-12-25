@@ -393,7 +393,7 @@ test("a sign-out during the publication leaves no text behind", async () => {
 
 test("a post is recognized by what Fedis makes from a text", () => {
   const letter: Letter = {
-    status: `<b> "it's" & @Bob@peer.test. @Eve @kim@fedis.test @carol\r\nhttps://a.test/x?utm_source=x&b=1#c) #News`,
+    status: `<b> "it's" & @Bob@peer.test. @Eve @kim@fedis.test @carol\r\nhttps://a.test/x?utm_source=x&b=1#c) ＃News`,
     ...{ visibility: "public", spoiler_text: "Hm", sensitive: true },
     ...{ language: "en", quote_policy: "manual" },
   };

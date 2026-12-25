@@ -3296,7 +3296,7 @@ def compose(world, browser):
     # The answer is lost. The second attempt finds the post, even if Fedis has
     # forgotten the key after an hour.
     for forgotten in (False, True):
-        begin(f"@Sam is it out? https://a.test/x?b=1&c=2#d {forgotten}")
+        begin(f"@Sam is ＃日本 out? https://a.test/x?b=1&c=2#d {forgotten}")
         page.evaluate(LOSE)
         press(main, "Post publicly")
         expect(alert).to_have_text(silence)
