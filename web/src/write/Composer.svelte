@@ -90,14 +90,15 @@
   getLive()?.follow({ refresh: seek }, place.signal);
 
   const recipients = $derived(draft.recipients.map(({ acct }) => acct));
-  /** People who are only named in the text and can perhaps not read it */
-  let others = $state.raw<string[]>([]);
+  /** The text once the keys have rested */
+  let rested = $state("");
   $effect(() => {
     const { text } = draft;
-    const look = () => (others = closed ? draft.others(text) : []);
-    const timer = setTimeout(look, others.length ? 0 : REST);
+    const timer = setTimeout(() => (rested = text), REST);
     return () => clearTimeout(timer);
   });
+  /** People who are only named in the text and can perhaps not read it */
+  const others = $derived(closed ? draft.others(rested) : []);
   /** Who is being looked up */
   let adding = $state<string>();
 

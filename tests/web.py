@@ -168,6 +168,13 @@ FOCUSED = """() => {
 BEGINS = """() => [...document.querySelectorAll("#list [data-id] > article")]
     .filter(post => post.getBoundingClientRect().top < innerHeight)
     .find(post => post.getBoundingClientRect().top >= 0)?.parentElement.dataset.id"""
+# How many timers a page starts while nobody does anything
+IDLE = """() => new Promise(done => {
+    const real = window.setTimeout;
+    let count = 0;
+    window.setTimeout = (...rest) => { count += 1; return real(...rest); };
+    real(() => { window.setTimeout = real; done(count); }, 900);
+})"""
 # How far the page moved by itself, and when the first post arrived
 OBSERVE = """window.shifted = 0;
 if (PerformanceObserver.supportedEntryTypes.includes("layout-shift"))
@@ -3680,6 +3687,8 @@ def reply(world, browser):
     choose_audience("To followers", "Private mention")
     text.fill("Ask @kim and @nobody.")
     expect(main).to_contain_text("only named and can't read this")
+    started = page.evaluate(IDLE)
+    assert started == 0, f"the page started {started} timers by itself"
     inspect(page)
     button("Add @nobody").press("Enter")
     expect(alert).to_have_text("Fedis can't find @nobody. Check the name.")
@@ -3717,6 +3726,10 @@ def reply(world, browser):
 
     # A new private mention begins without anybody.
     page.goto(FEDIS + "/publish")
+    expect(text).to_be_visible()
+    page.wait_for_timeout(600)
+    started = page.evaluate(IDLE)
+    assert started == 0, f"an empty page started {started} timers by itself"
     choose_audience("To everyone", "Private mention")
     text.fill("Hello")
     press(main, "Send")
