@@ -1,9 +1,23 @@
 import type { Connection } from "../api/connection.svelte.ts";
 import type { Account, Attachment, Post, Status } from "../api/entities.ts";
-import { isFailure } from "../api/failure.ts";
-import { page, profilePosts } from "../api/reading.ts";
+import { Failure, isFailure } from "../api/failure.ts";
+import {
+  page,
+  post as load,
+  profilePosts,
+  type Source,
+  source as original,
+} from "../api/reading.ts";
 import type { Store } from "../api/store.ts";
-import { type Letter, publish, type QuotePolicy } from "../api/writing.ts";
+import {
+  type Audience,
+  audiences,
+  AUDIENCES,
+  type Letter,
+  publish,
+  type QuotePolicy,
+  revise,
+} from "../api/writing.ts";
 import { draftOf, keepDraft } from "../shell/drafts.ts";
 import { Files, type KeptFile } from "./files.svelte.ts";
 import { spoken } from "./languages.ts";
@@ -16,10 +30,15 @@ import {
   type Question,
   samePoll,
 } from "./question.ts";
-
-/** From the narrowest to the widest */
-export const AUDIENCES = ["direct", "private", "unlisted", "public"] as const;
-export type Audience = (typeof AUDIENCES)[number];
+import {
+  arrived,
+  changes,
+  differ,
+  type Edited,
+  losesVotes,
+  type Version,
+  versionOf,
+} from "./version.ts";
 
 /** Whether more people can read the first than the second */
 export const isWider = (one: Audience, other: Audience) =>
@@ -65,6 +84,8 @@ interface Kept {
   quotes: QuotePolicy;
   reply: Answered | undefined;
   quoted: Quoted | undefined;
+  /** The published post that this one changes. Its audience stays. */
+  edits: Edited | undefined;
   /** Who can read it next to followers or alone. Names in the text do not. */
   recipients: Person[];
   files: KeptFile[];
@@ -86,24 +107,6 @@ const SKEW = 5 * 60_000;
 /** Fedis remembers a key for an hour. */
 const KEPT = 55 * 60_000;
 
-/** The audiences this member may use. Fedis checks each post again. */
-export function audiences({ session }: Connection): Audience[] {
-  const acting = session?.profiles.find(
-    ({ membership }) => membership === session.acting?.membership,
-  );
-  if (!acting) return [];
-  const { role, permissions } = acting;
-  const needs = {
-    public: permissions.includes("publish_public"),
-    unlisted: permissions.includes("publish_unlisted"),
-    private: role !== "editor" && permissions.includes("read_followers_only"),
-    direct:
-      permissions.includes("send_direct") &&
-      permissions.includes("read_direct"),
-  };
-  return AUDIENCES.filter((audience) => needs[audience]);
-}
-
 /** One unsent text per profile and tab. It outlives its page and a reload. */
 export class Draft implements Omit<Kept, "files"> {
   text = $state("");
@@ -115,6 +118,7 @@ export class Draft implements Omit<Kept, "files"> {
   quotes = $state<QuotePolicy>("manual");
   reply = $state.raw<Answered>();
   quoted = $state.raw<Quoted>();
+  edits = $state.raw<Edited>();
   recipients = $state.raw<Person[]>([]);
   asked = $state(false);
   question = $state(newQuestion());
@@ -143,17 +147,48 @@ export class Draft implements Omit<Kept, "files"> {
 
   /**
    * The audiences on offer. Whoever decides about a quote, or their server, has
-   * to be able to read it.
+   * to be able to read it. An edit never changes the audience.
    */
   get offered(): Audience[] {
-    const { quoted } = this;
+    const { quoted, edits, audience } = this;
+    if (edits) return audience ? [audience] : [];
     const checked = quoted && (quoted.decides || quoted.acct.includes("@"));
     return audiences(this.#api).filter((one) => !checked || !isClosed(one));
   }
 
+  /** What an edit would make of its post */
+  get version(): Version {
+    const { text, warned, warning, sensitive, language } = this;
+    return {
+      ...{ text, sensitive, language },
+      edited_at: this.edits?.opened.edited_at ?? null,
+      warning: warned ? warning : "",
+      files: this.files.list.map(({ id, description }) => ({
+        ...{ id, description },
+      })),
+      poll: this.asked ? this.question : undefined,
+    };
+  }
+
+  /** Whether an edit deletes the votes so far */
+  get losesVotes(): boolean {
+    return !!this.edits && losesVotes(this.edits.opened, this.version);
+  }
+
+  /** Whether an edit changes the poll. Otherwise nothing about it is checked. */
+  get asksAnew(): boolean {
+    const { edits, version } = this;
+    return !edits || "poll" in changes(edits.opened, version);
+  }
+
   /** Whether nobody has added anything. A reply begins with some names. */
   get empty(): boolean {
-    const { text, warning, reply, files, asked, question } = this;
+    const { text, warning, reply, files, asked, question, edits } = this;
+    if (edits) {
+      return (
+        !edits.sent && !files.adding && !differ(edits.opened, this.version)
+      );
+    }
     return (
       this.unwritten(text) &&
       (blank(warning) || warning === reply?.warning) &&
@@ -211,6 +246,45 @@ export class Draft implements Omit<Kept, "files"> {
     }
   }
 
+  /** Change a published post in place of what is here. */
+  edit(post: Post, source: Source): void {
+    this.#fill();
+    const { account: me } = this.#api.session!.acting!;
+    const opened = versionOf(post, source);
+    this.text = opened.text;
+    this.warning = opened.warning;
+    this.warned = !blank(opened.warning);
+    this.sensitive = opened.sensitive;
+    this.language = opened.language;
+    this.audience = post.visibility;
+    this.recipients = post.mentions
+      .filter((one) => one.id !== me.id)
+      .map(({ id, acct }) => ({ id, acct }));
+    this.asked = !!opened.poll;
+    if (opened.poll) this.question = { ...opened.poll };
+    this.files.open(post.media_attachments);
+    this.edits = { id: post.id, opened };
+  }
+
+  /**
+   * Go on without the post that this one answers, quotes or edits. The files of
+   * a post that is gone went with it.
+   */
+  detach(): void {
+    const { edits, question } = this;
+    this.reply = this.quoted = this.edits = undefined;
+    if (edits) {
+      this.files.renew(edits.opened.files.flatMap(({ id }) => id ?? []));
+      this.language ||= newLanguage(this.#api);
+      const { duration } = newQuestion();
+      this.question = {
+        ...{ ...question, duration: question.duration || duration },
+        ends: undefined,
+      };
+    }
+    this.save();
+  }
+
   /**
    * Choose who can read this. Only a private mention alerts its recipients by
    * itself. Everywhere else the text has to name them.
@@ -254,10 +328,12 @@ export class Draft implements Omit<Kept, "files"> {
     if (this.#api.store !== this.#store) return;
     const { text, warning, warned, audience, language, sensitive } = this;
     const { quotes, reply, quoted, recipients, asked, question, sent } = this;
+    const { edits } = this;
     const { kept: files } = this.files;
     const kept: Kept = {
       ...{ text, warning, warned, audience, language, sensitive },
       ...{ quotes, reply, quoted, recipients, files, asked, question, sent },
+      edits,
     };
     keepDraft(this.#membership, this.empty ? undefined : kept);
   }
@@ -341,6 +417,79 @@ export class Draft implements Omit<Kept, "files"> {
     }
   }
 
+  /**
+   * Save what has changed since the post was opened. False if somebody else has
+   * changed it since. `known` is the last version that this member could see
+   * here, so saving again goes on.
+   */
+  async revise(known: string | null | undefined): Promise<boolean> {
+    const api = this.#api;
+    const next = $state.snapshot(this.version) as Version;
+    let edits = this.edits!;
+    /** Keep what is known about the post, unless another draft is here by now. */
+    const keep = (more: Partial<Edited>) => {
+      const mine = this.edits === edits;
+      edits = { ...edits, ...more };
+      if (mine) this.edits = edits;
+      this.save();
+      return mine;
+    };
+    const { id } = edits;
+    this.sending = true;
+    try {
+      await load(api, id);
+      const post = this.#store.post(id);
+      if (!post) throw new Failure("missing");
+      const { edited_at } = post;
+      const { opened, sent } = edits;
+      if (edited_at !== opened.edited_at) {
+        if (sent && arrived(edits, post, await original(api, id))) {
+          // From here on only what has changed since then is new.
+          const mine = keep({
+            opened: { ...sent, edited_at },
+            sent: undefined,
+          });
+          if (mine) this.files.settle();
+        } else if (sent || edited_at !== known) {
+          keep({ sent: undefined });
+          return false;
+        } else keep({ opened: { ...opened, edited_at } });
+      }
+      const body = changes(edits.opened, next);
+      if (Object.keys(body).length) {
+        keep({ sent: next });
+        try {
+          await revise(api, id, body);
+        } catch (error) {
+          // With these answers Fedis has changed nothing.
+          if (
+            isFailure(
+              error,
+              ...([
+                "refused",
+                "denied",
+                "limited",
+                "expired",
+                "missing",
+              ] as const),
+            )
+          ) {
+            const mine = keep({ sent: undefined });
+            if (mine && isFailure(error, "refused", "denied")) {
+              void this.files.check();
+            }
+          }
+          throw error;
+        }
+      }
+      if (this.edits === edits) this.#fill({}, true);
+      return true;
+    } finally {
+      this.sending = false;
+      this.save();
+    }
+  }
+
   /** Look for the post among all that the profile has published since. */
   async #find({ since, letters }: Sent): Promise<Post | undefined> {
     const { store, session } = this.#api;
@@ -378,22 +527,30 @@ export class Draft implements Omit<Kept, "files"> {
       "text" in kept
         ? kept.audience
         : AUDIENCES.find((audience) => audience === source.privacy);
-    this.language = kept.language ?? source.language ?? spoken();
+    this.language = kept.language ?? newLanguage(this.#api);
     this.sensitive = kept.sensitive ?? source.sensitive;
     this.quotes = kept.quotes ?? source.quote_policy ?? "manual";
     this.reply = kept.reply;
     this.quoted = kept.quoted;
+    this.edits = kept.edits;
     this.recipients = kept.recipients ?? [];
     this.asked = kept.asked ?? false;
     this.question = kept.question ?? newQuestion();
     this.sent = kept.sent;
-    this.files.restore(kept.files ?? [], kept.sent !== undefined);
+    this.files.restore(
+      kept.files ?? [],
+      (kept.sent ?? kept.edits?.sent) !== undefined,
+    );
   }
 }
 
 const drafts = new WeakMap<Store, Draft>();
 
 const nameOf = ({ acct }: Person) => `@${acct}`;
+
+/** The language of a new post */
+const newLanguage = ({ session }: Connection) =>
+  session!.acting!.account.source.language ?? spoken();
 
 /** The draft of the acting profile. All pages share it. */
 export function getDraft(api: Connection): Draft {

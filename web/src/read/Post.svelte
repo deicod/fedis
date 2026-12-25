@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
   import type { Account, Post } from "../api/entities.ts";
+  import { audiences } from "../api/writing.ts";
   import Avatar from "../parts/Avatar.svelte";
   import Button from "../parts/Button.svelte";
   import Icon from "../parts/Icon.svelte";
@@ -18,9 +19,11 @@
     replyAddress,
   } from "./links.ts";
   import Media from "./Media.svelte";
+  import More from "./More.svelte";
   import Poll from "./Poll.svelte";
   import Preview from "./Preview.svelte";
   import Quote from "./Quote.svelte";
+  import Versions from "./Versions.svelte";
 
   interface Props {
     /** A post or a boost in the store. Without it nothing appears. */
@@ -32,7 +35,8 @@
   }
   let { id, part, details }: Props = $props();
   const uid = $props.id();
-  const { store, session } = getApi();
+  const api = getApi();
+  const { store, session } = api;
 
   const found = $derived(store.post(id));
   const booster = $derived(found?.reblog && store.account(found.account));
@@ -60,7 +64,13 @@
       ? { "aria-label": words()[part === "answered" ? part : "quote"] }
       : { "aria-labelledby": uid, tabindex: -1 },
   );
+  /** Whoever may edit a post may delete it as well. */
+  const changeable = $derived(
+    own && !!post && audiences(api, "edit").includes(post.visibility),
+  );
   let open = $state(false);
+  /** The earlier versions are on screen. */
+  let comparing = $state(false);
 </script>
 
 {#snippet person(account: Account)}
@@ -95,6 +105,16 @@
           </time>
         </a>
         <span class="audience"><Icon name={post.visibility} />{audience}</span>
+        <!-- The opened post says when, next to its earlier versions. -->
+        {#if post.edited_at && !details}
+          {#if part}
+            <span>{words().changed}</span>
+          {:else}
+            <button type="button" onclick={() => (comparing = true)}>
+              {words().changed}
+            </button>
+          {/if}
+        {/if}
         {#if post.visibility === "direct"}
           {#each post.mentions as { id, acct } (id)}
             <a class="handle" href={personAddress(acct)}>@{acct}</a>
@@ -138,7 +158,11 @@
             <Icon name="quote" />{words().quoteThis}
           </a>
         {/if}
+        {#if changeable}<More {post} chosen={!!details} />{/if}
       </footer>
+    {/if}
+    {#if comparing}
+      <Versions {post} onclose={() => (comparing = false)} />
     {/if}
   </article>
 {/if}
@@ -244,6 +268,18 @@
     color: var(--heather);
   }
 
+  /* Easy to hit without making the line higher */
+  .facts button {
+    min-inline-size: 2.75rem;
+    margin-block: -0.75rem;
+    padding: 0.75rem 0;
+    background: none;
+    border: 0;
+    color: inherit;
+    font: inherit;
+    text-decoration: underline;
+  }
+
   .warning {
     max-inline-size: var(--measure);
     color: var(--resin);
@@ -258,7 +294,7 @@
     margin-block: calc(-1 * var(--space-2));
   }
 
-  .action {
+  footer :global(.action) {
     --icon: 1.25rem;
     display: flex;
     align-items: center;

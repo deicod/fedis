@@ -13,6 +13,7 @@ export const personAddress = (acct: string) => `/@${acct}`;
 export const postAddress = (acct: string, id: string) => `/@${acct}/${id}`;
 export const replyAddress = (id: string) => `${entries.write}?reply=${id}`;
 export const quoteAddress = (id: string) => `${entries.write}?quote=${id}`;
+export const editAddress = (id: string) => `${entries.write}?edit=${id}`;
 
 /** Whether a text has anything to see. Marks and invisible characters do not. */
 export const visible = (text: string) =>

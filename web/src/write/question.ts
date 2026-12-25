@@ -10,15 +10,17 @@ export interface Question {
   multiple: boolean;
   /** Nobody sees the votes of each answer before the end. */
   hidden: boolean;
-  /** How long people can vote, in seconds */
+  /** How long people can vote, in seconds. 0 keeps the end below. */
   duration: number;
+  /** When the poll of a published post ends */
+  ends?: string | undefined;
 }
 
 /** Why Fedis would refuse a choice */
 export interface Flaw {
-  /** The field to correct */
+  /** The field to correct. -1 is the duration at the end. */
   at: number;
-  reason: "few" | "twice" | "long";
+  reason: "few" | "twice" | "long" | "ended";
   /** How many characters are too many */
   over: number;
 }
@@ -56,9 +58,25 @@ export function fields(choices: string[], limits?: PollLimits): number {
 export const isBegun = ({ choices }: Question) =>
   choices.some((choice) => choice.trim());
 
+const written = ({ choices }: Question) =>
+  choices.map((choice) => choice.trim()).filter(Boolean);
+
+/** Whether votes for one still count for the other */
+export function sameChoices(one: Question, other: Question): boolean {
+  const [mine, theirs] = [written(one), written(other)];
+  return (
+    one.multiple === other.multiple &&
+    mine.length === theirs.length &&
+    mine.every((choice, at) => choice === theirs[at])
+  );
+}
+
+/** How many seconds are left until the poll of a published post ends */
+const rest = (ends = "") => Math.ceil((Date.parse(ends) - Date.now()) / 1000);
+
 /** The first thing to correct before Fedis is asked */
 export function flaw(
-  { choices }: Question,
+  { choices, duration, ends }: Question,
   limits?: PollLimits,
 ): Flaw | undefined {
   const texts = choices.map((choice) => choice.trim());
@@ -71,42 +89,46 @@ export function flaw(
     (text, at) => text && texts.indexOf(text) !== at,
   );
   if (twice >= 0) return { at: twice, reason: "twice", over: 0 };
-  if (texts.filter(Boolean).length > 1) return undefined;
+  if (texts.filter(Boolean).length > 1) {
+    return duration || rest(ends) >= (limits?.min_expiration ?? 1)
+      ? undefined
+      : { at: -1, reason: "ended", over: 0 };
+  }
   const open = texts.indexOf("");
   return { at: open < 0 ? texts.length : open, reason: "few", over: 0 };
 }
 
 /** What Fedis gets. Spaces around a choice mean nothing. */
-export const posed = ({
-  choices,
-  multiple,
-  hidden,
-  duration,
-}: Question): NonNullable<Letter["poll"]> => ({
-  options: choices.map((choice) => choice.trim()).filter(Boolean),
-  expires_in: duration,
-  multiple,
-  hide_totals: hidden,
+export const posed = (question: Question): NonNullable<Letter["poll"]> => ({
+  options: written(question),
+  expires_in: question.duration || rest(question.ends),
+  multiple: question.multiple,
+  hide_totals: question.hidden,
 });
 
 /**
  * Whether Fedis has made the poll of a post from the letter. After the end
- * nobody can tell any more whether its votes were hidden.
+ * nobody can tell any more whether its votes were hidden. An edit can keep the
+ * end that the poll had.
  */
 export function samePoll(
   { poll, created_at }: Pick<Status, "poll" | "created_at">,
   sent: Letter["poll"],
+  end?: string,
 ): boolean {
   if (!poll || !sent) return !poll === !sent;
   const { options, multiple, expires_at, expired } = poll;
-  const duration = (Date.parse(expires_at) - Date.parse(created_at)) / 1000;
+  const wanted = end
+    ? Date.parse(end)
+    : Date.parse(created_at) + sent.expires_in * 1000;
+  const late = (Date.parse(expires_at) - wanted) / 1000;
   const hidden = options.some(({ votes_count }) => votes_count === null);
   return (
     multiple === sent.multiple &&
     options.length === sent.options.length &&
     options.every(({ title }, at) => title === sent.options[at]) &&
     // Fedis counts from the moment it has saved the text.
-    Math.abs(duration - sent.expires_in) < MINUTE &&
+    Math.abs(late) < MINUTE &&
     (expired || hidden === sent.hide_totals)
   );
 }

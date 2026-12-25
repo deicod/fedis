@@ -1,11 +1,10 @@
 import type { Connection } from "../api/connection.svelte.ts";
-import type { FileLimits } from "../api/entities.ts";
+import type { Attachment, FileLimits } from "../api/entities.ts";
 import { Failure, isFailure } from "../api/failure.ts";
 import { retire, upload, uploaded } from "../api/writing.ts";
 import {
   convert,
   examine,
-  type Kind,
   type Obstacle,
   type Prepared,
   Refused,
@@ -33,12 +32,21 @@ export interface Accepted {
 }
 
 export interface KeptFile {
+  /** Empty for the file of a published post */
   name: string;
-  kind: Kind;
+  /** Other clients can publish more types than this one. */
+  kind: Attachment["type"];
   description: string;
   /** Absent until the file has arrived */
   id?: string | undefined;
+  /** The post that somebody edits contains it, so it stays with Fedis. */
+  published?: boolean;
+  /** The picture of a published file */
+  preview?: string | undefined;
 }
+
+/** Sound and video have a post for themselves. */
+const alone = (kind: KeptFile["kind"]) => kind === "audio" || kind === "video";
 
 /** The longest pause before Fedis is asked again, in milliseconds */
 const PAUSE = 5000;
@@ -47,7 +55,8 @@ const PAUSE = 5000;
 export class Attached {
   readonly key = crypto.randomUUID();
   readonly name: string;
-  readonly kind: Kind;
+  readonly kind: KeptFile["kind"];
+  published: boolean;
   description = $state("");
   step = $state<"preparing" | "sending" | "processing" | "ready" | "failed">(
     "preparing",
@@ -64,9 +73,14 @@ export class Attached {
   id: string | undefined;
   leave = new AbortController();
 
-  constructor({ name, kind }: Pick<KeptFile, "name" | "kind">) {
+  constructor({
+    name,
+    kind,
+    published = false,
+  }: Omit<KeptFile, "description">) {
     this.name = name;
     this.kind = kind;
+    this.published = published;
   }
 
   /** Whether another attempt can help */
@@ -118,9 +132,12 @@ export class Files {
   }
 
   get kept(): KeptFile[] {
-    return this.list.map(({ name, kind, description, id }) => ({
-      ...{ name, kind, description, id },
-    }));
+    return this.list.map(
+      ({ name, kind, description, id, published, preview }) => ({
+        ...{ name, kind, description, id },
+        ...(published && { published, preview }),
+      }),
+    );
   }
 
   /**
@@ -168,10 +185,7 @@ export class Files {
         if (round !== this.#round) return [];
         const { list } = this;
         if (list.length >= most) refuse("many", file);
-        else if (
-          list.length &&
-          (kind === "audio" || list[0]!.kind === "audio")
-        ) {
+        else if (list.length && (alone(kind) || alone(list[0]!.kind))) {
           refuse("alone", file);
         } else {
           const one = new Attached({ name: file.name, kind });
@@ -196,10 +210,27 @@ export class Files {
       const one = new Attached(file);
       one.description = file.description;
       one.id = file.id;
-      if (one.id) void this.#deliver(one, undefined, sent);
+      if (one.published) {
+        one.preview = file.preview;
+        one.step = "ready";
+      } else if (one.id) void this.#deliver(one, undefined, sent);
       else this.#fail(one, "interrupted");
       return one;
     });
+  }
+
+  /** Begin with the files of a published post. */
+  open(files: Attachment[]): void {
+    const kept = files.map(({ id, type, description, preview_url }) => ({
+      ...{ id, name: "", kind: type, description: description ?? "" },
+      ...{ published: true, preview: preview_url ?? undefined },
+    }));
+    this.restore(kept, false);
+  }
+
+  /** An edit has arrived. The post contains these files from now on. */
+  settle(): void {
+    for (const one of this.list) one.published ||= one.id !== undefined;
   }
 
   retry(one: Attached): void {
@@ -236,7 +267,7 @@ export class Files {
     await Promise.all(
       this.list.map(async (one) => {
         const { id } = one;
-        if (!id || one.step !== "ready") return;
+        if (!id || one.published || one.step !== "ready") return;
         try {
           const { signal } = one.leave;
           await this.#ask(() => uploaded(this.#api, id, { signal }));
@@ -252,6 +283,7 @@ export class Files {
     for (const one of this.list) {
       if (!one.id || !ids.includes(one.id)) continue;
       one.id = one.preview = undefined;
+      one.published = false;
       if (one.copy) void this.#deliver(one);
       else this.#fail(one, "gone");
     }
@@ -329,9 +361,10 @@ export class Files {
     }
   }
 
-  #retire({ id }: Attached): void {
+  #retire({ id, published }: Attached): void {
     // Without an answer Fedis deletes it after a day.
-    if (id) this.#ask(() => retire(this.#api, id)).catch(() => {});
+    if (id && !published)
+      this.#ask(() => retire(this.#api, id)).catch(() => {});
   }
 
   /** Never ask as another profile, which may act for this tab by now. */

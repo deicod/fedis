@@ -1,5 +1,34 @@
 import type { Connection, Options } from "./connection.svelte.ts";
 import type { Attachment, Decision, Poll, Status } from "./entities.ts";
+import { isFailure } from "./failure.ts";
+
+/** From the narrowest to the widest */
+export const AUDIENCES = ["direct", "private", "unlisted", "public"] as const;
+export type Audience = (typeof AUDIENCES)[number];
+
+/**
+ * For whom this member may write new posts or change the posts of the profile.
+ * Fedis checks each request again.
+ */
+export function audiences(
+  { session }: Connection,
+  act: "publish" | "edit" = "publish",
+): Audience[] {
+  const acting = session?.profiles.find(
+    ({ membership }) => membership === session.acting?.membership,
+  );
+  if (!acting) return [];
+  const { role, permissions } = acting;
+  const needs = {
+    public: permissions.includes(`${act}_public`),
+    unlisted: permissions.includes(`${act}_unlisted`),
+    private: role !== "editor" && permissions.includes("read_followers_only"),
+    direct:
+      permissions.includes("send_direct") &&
+      permissions.includes("read_direct"),
+  };
+  return AUDIENCES.filter((audience) => needs[audience]);
+}
 
 /** What this client sends to publish a text */
 export interface Letter {
@@ -41,6 +70,44 @@ export const publish = (api: Connection, key: string, letter: Letter) =>
       return body;
     },
   );
+
+/** What an edit changes. Everything else stays as it is. */
+export interface Changes {
+  status?: string;
+  spoiler_text?: string;
+  sensitive?: boolean;
+  language?: string;
+  /** All files in their order */
+  media_ids?: string[];
+  media_attributes?: { id: string; description: string }[];
+  /** Null removes it together with its votes. */
+  poll?: Letter["poll"] | null;
+}
+
+/** Change a post. Without a poll the same request can be repeated safely. */
+export const revise = (api: Connection, id: string, changes: Changes) =>
+  api.write<Status, void>(
+    postPath(id),
+    { method: "PUT", body: changes },
+    ({ body, store, asOf }) => {
+      store.keepPost(body, asOf);
+    },
+  );
+
+/** Delete a post for good. One that is gone already is a success as well. */
+export async function erase(api: Connection, id: string): Promise<void> {
+  const { store } = api;
+  try {
+    await api.write<unknown, void>(
+      postPath(id),
+      { method: "DELETE" },
+      () => {},
+    );
+  } catch (error) {
+    if (!isFailure(error, "missing")) throw error;
+  }
+  store.removePost(id);
+}
 
 /** Upload a file for a later post and return its ID. */
 export function upload(
@@ -100,3 +167,5 @@ export const decide = (api: Connection, id: string, decision: Decision) =>
     { method: "POST" },
     () => {},
   );
+
+const postPath = (id: string) => `/api/v1/statuses/${encodeURIComponent(id)}`;

@@ -1,4 +1,4 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import type { Poll } from "../api/entities.ts";
 import { status } from "../api/testing.ts";
 import {
@@ -121,4 +121,26 @@ test("a poll is recognized by everything that was sent", () => {
   const { created_at } = status("1");
   expect(samePoll({ poll: null, created_at }, undefined)).toBe(true);
   expect(samePoll({ poll: null, created_at }, sent)).toBe(false);
+});
+
+test("the poll of a published post keeps its end until somebody chooses", () => {
+  const from = Date.parse("2026-01-01T00:00:00Z");
+  vi.useFakeTimers({ now: from });
+  const ends = "2026-01-01T01:00:00.400Z";
+  const kept = { ...asking("Tea", "Coffee"), duration: 0, ends };
+  const patient = { ...limits, min_expiration: 300 };
+  expect(posed(kept).expires_in).toBe(3601);
+  expect(posed({ ...kept, duration: 300 }).expires_in).toBe(300);
+  expect(flaw(kept, patient)).toBeUndefined();
+
+  // Fedis refuses an end that is too close or has passed.
+  vi.setSystemTime(from + 3500_000);
+  expect(flaw(kept, patient)).toMatchObject({ at: -1, reason: "ended" });
+  expect(flaw(kept)).toBeUndefined();
+  vi.setSystemTime(from + 3700_000);
+  expect(flaw(kept)).toMatchObject({ at: -1, reason: "ended" });
+  expect(flaw({ ...kept, duration: 300 })).toBeUndefined();
+  // The answers come first.
+  expect(flaw({ ...kept, choices: ["Tea"] })).toMatchObject({ reason: "few" });
+  vi.useRealTimers();
 });
