@@ -265,8 +265,8 @@ test("a similar post is no proof that this one is published", async () => {
   const other = (id: string, content: string) =>
     made(id, draft.letter("public"), { content: `<p>Read ${content}</p>` });
   posts = [
-    other("7", "https://news.test/a?id=1"),
-    other("6", "https://news.test/b?id=2"),
+    other("7", link("https://news.test/a?id=1")),
+    other("6", link("https://news.test/b?id=2")),
   ];
   wait(60);
   // Fedis could have removed a parameter, so somebody has to look.
@@ -391,20 +391,31 @@ test("a sign-out during the publication leaves no text behind", async () => {
   expect(hasDrafts()).toBe(false);
 });
 
+const link = (address: string) =>
+  `<a href="${address}" target="_blank" rel="nofollow noopener" translate="no"><span class="invisible">https://</span><span class="">${address.slice(8)}</span><span class="invisible"></span></a>`;
+const mention = (url: string, name: string) =>
+  `<span class="h-card" translate="no"><a href="${url}" class="u-url mention">@<span>${name}</span></a></span>`;
+const people = (...accts: string[]) =>
+  accts.map((acct, id) => {
+    const [username = "", server = "fedis.test"] = acct.split("@");
+    const url = `https://${server}/@${username}`;
+    return { id: String(id), username, acct, url };
+  });
+const BOB = "https://fedis.test/@bob";
+const AFAR = "https://peer.test/@bob";
+
 test("a post is recognized by what Fedis makes from a text", () => {
   const letter: Letter = {
-    status: `<b> "it's" & @Bob@peer.test. @Eve @kim@fedis.test @carol\r\nhttps://a.test/x?utm_source=x&b=1#c) ＃News`,
+    status: `<b> "it's" & (@Bob@peer.test) @Eve @eve@fedis.test @carol\r\n$1 https://a.test/x?utm_source=x&b=1#c) ＃News`,
     ...{ visibility: "public", spoiler_text: "Hm", sensitive: true },
     ...{ language: "en", quote_policy: "manual" },
   };
-  const people = ["bob@peer.test", "eve", "kim", "eve@peer.test"];
+  const eve = mention("https://fedis.test/@eve", "eve");
   const post = (query: string) =>
     made("7", letter, {
       ...{ spoiler_text: "Hm", sensitive: true },
-      mentions: people.map((acct, id) => ({
-        ...{ id: String(id), username: acct.split("@")[0]!, acct, url: "" },
-      })),
-      content: `<p>&lt;b&gt; &quot;it&#39;s&quot; &amp; <span class="h-card" translate="no"><a href="https://peer.test/@bob" class="u-url mention">@<span>bob</span></a></span>. @<span>eve</span> @kim @carol<br><a href="https://a.test/x?${query}#c"><span class="invisible">https://</span><span class="">a.test/x?${query}#c</span><span class="invisible"></span></a>) <a href="https://fedis.test/tags/news" class="mention hashtag" rel="tag">#<span>News</span></a></p>`,
+      mentions: people("bob@peer.test", "eve"),
+      content: `<p>&lt;b&gt; &quot;it&#39;s&quot; &amp; (${mention(AFAR, "bob")}) ${eve} ${eve} @carol<br>$1 ${link(`https://a.test/x?${query}#c`)}) <a href="https://fedis.test/tags/news" class="mention hashtag" rel="tag">#<span>News</span></a></p>`,
     });
   const same = post("utm_source=x&amp;b=1");
   expect(likeness(same, letter)).toBe(2);
@@ -412,10 +423,14 @@ test("a post is recognized by what Fedis makes from a text", () => {
   expect(likeness(post("b=1"), letter)).toBe(1);
   for (const change of [
     { status: letter.status.replace("News", "Old") },
+    { status: letter.status.replace("News", "news") },
+    { status: letter.status.replace("#c", "＃c") },
     { status: letter.status.replace("Bob", "Eve") },
-    { status: letter.status.replace("Bob@peer", "bob@pear") },
+    { status: letter.status.replace("Bob@peer.test", "bob@pear.test") },
+    { status: letter.status.replace("Bob@peer.test", "bob") },
     { status: letter.status.replace("a.test/x", "a.test/y") },
     { status: letter.status.replace("#c)", "#d)") },
+    { status: letter.status + "!" },
     { visibility: "unlisted" },
     { spoiler_text: "" },
     { sensitive: false },
@@ -433,6 +448,37 @@ test("a post is recognized by what Fedis makes from a text", () => {
   ] satisfies Partial<Status>[]) {
     expect(likeness({ ...same, ...more }, letter)).toBe(0);
   }
+});
+
+test("names count only where Fedis has found somebody", () => {
+  const like = (text: string, accts: string[], content: string) => {
+    const letter = { status: text, visibility: "public", language: "en" };
+    return likeness(
+      status("7", { content: `<p>${content}</p>`, mentions: people(...accts) }),
+      { ...letter, spoiler_text: "", sensitive: false } as Letter,
+    );
+  };
+  const local = mention(BOB, "bob");
+  // The address of a page is no name.
+  const page = `Read ${link("https://a.test/@bob@fedis.test")} ${local}`;
+  expect(like("Read https://a.test/@bob @bob", ["bob"], page)).toBe(0);
+  expect(like("Read https://a.test/@bob@fedis.test @BOB", ["bob"], page)).toBe(
+    2,
+  );
+  expect(like("@bob@pear.test", ["bob"], local)).toBe(0);
+  // Both are called Bob. Fedis lists them in any order.
+  const both = `${local} ${mention(AFAR, "bob@peer.test")}`;
+  for (const accts of [
+    ["bob", "bob@peer.test"],
+    ["bob@peer.test", "bob"],
+  ]) {
+    expect(like("@bob @bob@peer.test", accts, both)).toBe(2);
+    expect(like("@bob@peer.test @bob", accts, both)).toBe(0);
+    expect(like("@bob @bob", accts, both)).toBe(0);
+  }
+  // Somebody who is blocked now has left the mentions but not the text.
+  expect(like("@bob@peer.test", [], mention(AFAR, "bob"))).toBe(1);
+  expect(like("@eve@peer.test", [], mention(AFAR, "bob"))).toBe(0);
 });
 
 test("two pages share one draft", async () => {

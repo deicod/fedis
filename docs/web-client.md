@@ -349,7 +349,8 @@ publishes it. A new page that writes shares it through `getDraft`.
   compares both. If the changes are missing in the post, or nobody can tell, they
   stay in the composer with a link to that post. The next attempt gets a new key.
 - Fedis forgets a key after an hour. The client then first looks for the post among
-  all that the profile has published since. Only the same text counts as published. If
+  all that the profile has published since. Only the same text counts as published. The
+  [links that Fedis has set](posts.md#links-in-m12-03) tell which text that was. If
   just the parameters of a link differ, Fedis may have removed them as tracking or
   it is another post. The text then stays as well.
 - A publication goes on if somebody leaves the page. A notice then tells the result.

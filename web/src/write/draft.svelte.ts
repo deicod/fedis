@@ -251,14 +251,52 @@ export function likeness(post: Status | Post, letter: Letter): number {
   ) {
     return 0;
   }
-  // Fedis writes line breaks and the sign before a hashtag in one way.
   const status = letter.status.replace(/\r\n?/g, "\n");
-  const [made, meant] = [plain(post.content), status].map((text) =>
-    named(text.replaceAll("＃", "#"), post),
-  );
-  if (made === meant) return SAME;
-  return bare(made!) === bare(meant!) ? 1 : 0;
+  if (source(post).test(status)) return SAME;
+  return source(post, true).test(status) ? 1 : 0;
 }
+
+/**
+ * Which texts Fedis turns into this post. It marks whatever it has linked, and
+ * everything else stands there as written. `loose` accepts further parameters
+ * in links and names that the post does not explain any more.
+ */
+function source(
+  { content, mentions, uri }: Status | Post,
+  loose = false,
+): RegExp {
+  const home = URL.parse(uri)?.host ?? "";
+  // Links and the text between them take turns.
+  const parts = content.split(/(<a [^>]*>.*?<\/a>)/s).map((part, index) => {
+    const text = plain(part);
+    if (index % 2 === 0) return exactly(text);
+    // Fedis writes both signs before a hashtag in one way.
+    if (part.includes('class="mention hashtag"')) {
+      return `[#＃]${exactly(text.slice(1))}`;
+    }
+    const [, href = ""] = /href="([^"]*)"/.exec(part) ?? [];
+    if (!part.includes('class="u-url mention"')) {
+      if (!loose) return exactly(text);
+      const [, address = "", rest = ""] = /^([^?#]*)[^#]*(.*)$/s.exec(text)!;
+      return `${exactly(address)}(?:\\?\\S*?)?${exactly(rest)}`;
+    }
+    const acct = mentions.find(({ url }) => url === plain(href))?.acct;
+    if (!acct) return loose ? `${anyCase(text)}(?:@[\\w.-]+)?` : "(?!)";
+    // Only people of this server can be named without it.
+    return acct.includes("@")
+      ? anyCase(`@${acct}`)
+      : `${anyCase(`@${acct}`)}(?:${anyCase(`@${home}`)})?`;
+  });
+  return new RegExp(`^${parts.join("")}$`);
+}
+
+const exactly = (text: string) => text.replace(/[\\^$.*+?()[\]{}|/-]/g, "\\$&");
+
+const anyCase = (name: string) =>
+  exactly(name).replace(
+    /[a-z]/gi,
+    (letter) => `[${letter.toLowerCase()}${letter.toUpperCase()}]`,
+  );
 
 const ENTITIES: Record<string, string> = {
   "&amp;": "&",
@@ -268,26 +306,9 @@ const ENTITIES: Record<string, string> = {
   "&#39;": "'",
 };
 
-/** The text of a local post. The result is only compared and never shown. */
+/** The text in the HTML of Fedis. The result is only compared and never shown. */
 const plain = (html: string) =>
   html
     .replace(/<br>/g, "\n")
     .replace(/<[^>]*>/g, "")
     .replace(/&(?:amp|lt|gt|quot|#39);/g, (entity) => ENTITIES[entity]!);
-
-/** Write everybody whom the post mentions with their server and in one way. */
-const named = (text: string, { mentions, uri }: Status | Post) =>
-  mentions.reduce((rest, { acct }) => {
-    const [name, server = URL.parse(uri)?.host ?? ""] = acct.split("@");
-    const [who, where] = [name!, server].map((part) =>
-      part.replace(/\W/g, "\\$&"),
-    );
-    return rest.replace(
-      new RegExp(`@${who}(?:@${where})?(?![\\w@])`, "gi"),
-      `@${name}@${server}`.toLowerCase(),
-    );
-  }, text);
-
-/** Without the parameters of its links */
-const bare = (text: string) =>
-  text.replace(/(https?:\/\/[^\s?#]*)\?[^\s#]*/gi, "$1");
