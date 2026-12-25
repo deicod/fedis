@@ -58,11 +58,16 @@ export async function examine(file: Blob, limits: FileLimits): Promise<Kind> {
     }
     return "audio";
   }
-  if (isAnimated(bytes)) {
+  const moving = animation(bytes);
+  if (moving) {
     const area = view.getUint16(6, true) * view.getUint16(8, true);
     if (
       file.size > limits.image_size_limit ||
-      area > limits.video_matrix_limit
+      area > limits.video_matrix_limit ||
+      moving.images > limits.video_frame_limit ||
+      moving.time > limits.video_duration_limit * 100 ||
+      moving.shortest * limits.video_frame_rate_limit < 100 ||
+      !moving.whole
     ) {
       throw new Refused("animation");
     }
@@ -95,25 +100,43 @@ function duration(bytes: Uint8Array, view: DataView): number {
   return Infinity;
 }
 
-/** Whether this is a GIF with a second image */
-export function isAnimated(bytes: Uint8Array): boolean {
-  if (!begins(bytes, "GIF8")) return false;
+/** What Fedis limits in an animation. Times are hundredths of a second. */
+interface Animation {
+  images: number;
+  time: number;
+  /** How long the shortest image stays */
+  shortest: number;
+  /** Whether each image replaces the whole one before it */
+  whole: boolean;
+}
+
+/** Look through a GIF. Undefined without a second image. */
+export function animation(bytes: Uint8Array): Animation | undefined {
+  if (!begins(bytes, "GIF8")) return undefined;
+  const number = (at: number) => (bytes[at] ?? 0) + (bytes[at + 1] ?? 0) * 256;
   /** The length of the color table that these flags announce */
   const colors = (flags = 0) => (flags & 0x80 ? 6 << (flags & 7) : 0);
+  const found = { images: 0, time: 0, shortest: Infinity, whole: true };
+  let delay = 0;
   let at = 13 + colors(bytes[10]);
-  let images = 0;
-  while (images < 2) {
+  for (;;) {
     const block = bytes[at];
-    if (block === 0x21) at += 2;
-    else if (block === 0x2c) {
-      images++;
+    if (block === 0x21) {
+      if (bytes[at + 1] === 0xf9) delay = number(at + 4);
+      at += 2;
+    } else if (block === 0x2c) {
+      found.images++;
+      found.time += delay;
+      found.shortest = Math.min(found.shortest, delay);
+      found.whole &&=
+        number(at + 5) === number(6) && number(at + 7) === number(8);
+      delay = 0;
       at += 11 + colors(bytes[at + 9]);
-    } else return false;
+    } else return found.images > 1 ? found : undefined;
     // The content follows in pieces that each begin with their length.
     while (bytes[at]) at += bytes[at]! + 1;
     at++;
   }
-  return true;
 }
 
 /** What goes to Fedis and what this page shows of it */

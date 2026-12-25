@@ -77,6 +77,8 @@ export interface FileLimits {
   audio_duration_limit: number;
   /** Pixels of one frame. All limits for video hold for animations as well. */
   video_matrix_limit: number;
+  /** Frames per second */
+  video_frame_rate_limit: number;
   /** Fedis extension */
   video_duration_limit: number;
   /** Fedis extension */

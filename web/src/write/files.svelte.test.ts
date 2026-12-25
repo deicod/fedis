@@ -25,10 +25,16 @@ const limits = {
   audio_size_limit: 1000,
   audio_duration_limit: 60,
   video_matrix_limit: 1000,
+  video_frame_rate_limit: 25,
+  video_duration_limit: 10,
+  video_frame_limit: 60,
 } as FileLimits;
+const accept = (most = 4) => Promise.resolve({ limits, most });
 
 /** A file that Fedis gets as it is */
-const image = [0x2c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0];
+const image = [0x21, 0xf9, 4, 0, 9, 0, 0, 0].concat([
+  0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 1, 0, 0,
+]);
 const gif = (name: string) => {
   const head = [...new TextEncoder().encode("GIF89a"), 1, 0, 1, 0, 0, 0, 0];
   return new File([new Uint8Array([...head, ...image, ...image])], name);
@@ -83,7 +89,7 @@ test("a file goes from here to a post one step after the other", async () => {
   const { files, calls, save, seen } = await start(({ method }) =>
     method === "POST" ? upload.reply : ++polls < 3 ? processing() : ready("7"),
   );
-  expect(await files.add([gif("loop.gif")], limits, 4)).toEqual([]);
+  expect(await files.add([gif("loop.gif")], accept())).toEqual([]);
   await settle();
   const [one] = files.list as [Attached];
   expect(one).toMatchObject({ step: "sending", progress: 0.5, kind: "gifv" });
@@ -107,14 +113,63 @@ test("a file goes from here to a post one step after the other", async () => {
 test("the rules hold for what is there and for what comes", async () => {
   const { files } = await start(obliging());
   const names = ["a", "b", "c", "d", "e"];
-  expect(await files.add(names.map(gif), limits, 4)).toEqual([["many", ["e"]]]);
-  expect(await files.add([wav("f")], limits, 5)).toEqual([["alone", ["f"]]]);
+  expect(await files.add(names.map(gif), accept())).toEqual([["many", ["e"]]]);
+  expect(await files.add([wav("f")], accept(5))).toEqual([["alone", ["f"]]]);
   expect(files.list.map(({ name }) => name)).toEqual(["a", "b", "c", "d"]);
   files.clear(false);
-  expect(await files.add([wav("g"), gif("h"), wav("i")], limits, 4)).toEqual([
+  expect(await files.add([wav("g"), gif("h"), wav("i")], accept())).toEqual([
     ["alone", ["h", "i"]],
   ]);
   expect(files.list.map(({ kind }) => kind)).toEqual(["audio"]);
+});
+
+test("a server without storage takes nothing", async () => {
+  const { files, seen } = await start(obliging());
+  const nothing = Promise.resolve({ limits: undefined, most: 0 });
+  expect(await files.add([gif("a"), wav("b")], nothing)).toEqual([
+    ["storage", ["a", "b"]],
+  ]);
+  expect(files.list).toEqual([]);
+  expect(seen()).toEqual([]);
+});
+
+test("nothing reaches a draft that has taken the place of another", async () => {
+  const { files, seen } = await start(obliging());
+  // The limits are not there yet.
+  let release!: () => void;
+  const limited = new Promise<void>((done) => (release = done)).then(() =>
+    accept(),
+  );
+  const early = files.add([gif("a")], limited);
+  expect(files.adding).toBe(1);
+  files.clear(false);
+  expect(files.adding).toBe(0);
+  // The next draft is waiting for a file of its own.
+  const slow = gif("b");
+  let read!: () => void;
+  const reading = new Promise<void>((done) => (read = done));
+  vi.spyOn(slow, "slice").mockReturnValueOnce({
+    arrayBuffer: () => reading.then(() => new ArrayBuffer(12)),
+  } as Blob);
+  const late = files.add([slow, gif("c")], accept());
+  release();
+  expect(await early).toEqual([]);
+  expect(files.adding).toBe(1);
+  files.clear(false);
+  read();
+  expect(await late).toEqual([]);
+  expect(files.adding).toBe(0);
+  await settle();
+  expect(files.list).toEqual([]);
+  expect(seen()).toEqual([]);
+
+  // Without limits somebody hears why, unless the draft is gone as well.
+  const lost = () => Promise.reject(new Error("lost"));
+  await expect(files.add([gif("d")], lost())).rejects.toThrow("lost");
+  expect(files.adding).toBe(0);
+  const given = files.add([gif("d")], lost());
+  files.clear(false);
+  expect(await given).toEqual([]);
 });
 
 test("only one file leaves at a time", async () => {
@@ -125,7 +180,7 @@ test("only one file leaves at a time", async () => {
     waiting.push(upload);
     return upload.reply;
   });
-  await files.add([gif("a"), gif("b")], limits, 4);
+  await files.add([gif("a"), gif("b")], accept());
   await settle();
   expect(steps(files)).toEqual(["sending", "preparing"]);
   waiting[0]!.release(accepted("1"));
@@ -135,7 +190,7 @@ test("only one file leaves at a time", async () => {
   waiting[1]!.release(empty(503));
   await settle();
   expect(steps(files)).toEqual(["ready", "failed"]);
-  await files.add([gif("c")], limits, 4);
+  await files.add([gif("c")], accept());
   await settle();
   expect(waiting).toHaveLength(3);
 });
@@ -147,13 +202,13 @@ test("a cancelled upload leaves nothing behind", async () => {
     method === "POST" ? uploads[next++]!.reply : json({}),
   );
   // Fedis gets only a part and drops it.
-  await files.add([gif("a")], limits, 4);
+  await files.add([gif("a")], accept());
   await settle();
   files.remove(files.list[0]!);
   await settle();
   expect(calls[1]!.aborted).toBe(true);
   // Everything has left. Fedis has the file and only the answer names it.
-  await files.add([gif("b")], limits, 4);
+  await files.add([gif("b")], accept());
   await settle();
   calls[2]!.sent!();
   files.remove(files.list[0]!);
@@ -178,7 +233,7 @@ test("another attempt continues where the last one ended", async () => {
   ];
   for (const [answer, kind, repeatable] of cases) {
     answers = [answer];
-    await files.add([gif("a")], limits, 4);
+    await files.add([gif("a")], accept());
     await settle();
     const one = files.list[0]!;
     expect(one).toMatchObject({ step: "failed", repeatable });
@@ -201,7 +256,7 @@ test("another attempt continues where the last one ended", async () => {
   expect(seen().filter((one) => one.startsWith("POST"))).toHaveLength(7);
   // Fedis could not process it. The same file fails again.
   answers = [() => accepted("6"), () => empty(422), () => json({})];
-  await files.add([gif("a")], limits, 4);
+  await files.add([gif("a")], accept());
   await settle();
   const [one] = files.list as [Attached];
   expect(one).toMatchObject({ reason: "rejected", repeatable: false });
@@ -241,7 +296,7 @@ test("a reload continues with files that had arrived", async () => {
 
 test("a published file is sent again for another post", async () => {
   const { files, seen } = await start(obliging());
-  await files.add([gif("a"), gif("b")], limits, 4);
+  await files.add([gif("a"), gif("b")], accept());
   await settle();
   files.renew(["1"]);
   await settle();
@@ -254,7 +309,7 @@ test("a published file is sent again for another post", async () => {
 
 test("files change places", async () => {
   const { files, seen } = await start(obliging());
-  await files.add(["a", "b", "c"].map(gif), limits, 4);
+  await files.add(["a", "b", "c"].map(gif), accept());
   await settle();
   const [a, , c] = files.list as [Attached, Attached, Attached];
   const names = () => files.list.map(({ name }) => name).join("");
@@ -272,7 +327,7 @@ test("no file reaches another profile", async () => {
   const { api, files, calls } = await start(({ method }) =>
     method === "POST" ? upload.reply : processing(),
   );
-  await files.add([gif("a"), gif("b")], limits, 4);
+  await files.add([gif("a"), gif("b")], accept());
   await settle();
   await api.open("3");
   const before = calls.length;
@@ -285,7 +340,7 @@ test("no file reaches another profile", async () => {
 
 test("only silence ends an upload, not a slow connection", async () => {
   const { files, calls } = await start(() => new Promise(() => {}));
-  await files.add([gif("a")], limits, 4);
+  await files.add([gif("a")], accept());
   await settle(19_000);
   calls[1]!.sent!();
   await settle(19_000);

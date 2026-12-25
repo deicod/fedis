@@ -34,7 +34,7 @@ export const files = catalog({
       sound: (limits: Limits) =>
         `Sound has to be a WAV file with 16 bits, up to ${limits.audio_duration_limit} seconds and ${megabytes(limits.audio_size_limit)} MB.`,
       animation: (limits: Limits) =>
-        `An animated GIF can have ${limits.video_frame_limit} full frames in ${limits.video_duration_limit} seconds and an area of ${side(limits.video_matrix_limit)} × ${side(limits.video_matrix_limit)} pixels.`,
+        `An animated GIF can have ${limits.video_frame_limit} full frames, ${limits.video_frame_rate_limit} per second, ${limits.video_duration_limit} seconds and an area of ${side(limits.video_matrix_limit)} × ${side(limits.video_matrix_limit)} pixels at most.`,
       unreadable: () => "This browser can't open it as an image.",
       blocked: () =>
         "Your browser keeps pages from reading images. Allow it here and add the file again.",
@@ -70,7 +70,7 @@ export const files = catalog({
       sound: (limits: Limits) =>
         `Ton muss eine WAV-Datei mit 16 Bit sein, höchstens ${limits.audio_duration_limit} Sekunden und ${megabytes(limits.audio_size_limit)} MB.`,
       animation: (limits: Limits) =>
-        `Ein animiertes GIF kann ${limits.video_frame_limit} volle Einzelbilder in ${limits.video_duration_limit} Sekunden haben und so groß sein wie ${side(limits.video_matrix_limit)} × ${side(limits.video_matrix_limit)} Pixel.`,
+        `Ein animiertes GIF kann höchstens ${limits.video_frame_limit} volle Einzelbilder, ${limits.video_frame_rate_limit} pro Sekunde, ${limits.video_duration_limit} Sekunden und die Fläche von ${side(limits.video_matrix_limit)} × ${side(limits.video_matrix_limit)} Pixeln haben.`,
       unreadable: () => "Dieser Browser kann das nicht als Bild öffnen.",
       blocked: () =>
         "Dein Browser lässt Seiten keine Bilder lesen. Erlaub es hier und füg die Datei noch einmal hinzu.",
@@ -88,7 +88,7 @@ export const files = catalog({
 });
 
 /** Why files were not added */
-export const refusal = (reason: Rule | "storage", limits: Limits) =>
+export const refusal = (reason: Rule, limits: Limits) =>
   files().refusals[reason](limits);
 
 /** Why a file that was added cannot go with the post */
@@ -102,8 +102,7 @@ export function trouble(
     return explain(reason, preferences.language, { profile, about: "file" });
   }
   const { refusals } = files();
-  if (reason !== "rejected" || !limits || kind === "image") {
-    return refusals[reason](limits ?? {});
-  }
-  return refusals[kind === "audio" ? "sound" : "animation"](limits);
+  // The client cannot check everything that Fedis expects of a sound.
+  const sound = reason === "rejected" && kind === "audio" && limits;
+  return refusals[sound ? "sound" : reason](limits ?? {});
 }

@@ -4416,6 +4416,12 @@ def attach(world, browser):
     # Whatever Fedis cannot take stays here and one sentence says why.
     begin("Refused")
     clip = b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom"
+    partial_frame, slow, broken = bytearray(gif()), bytearray(gif()), bytearray(gif())
+    last = partial_frame.rindex(b"\x2c" + bytes(4))
+    partial_frame[last + 5] = 8
+    slow[slow.rindex(b"\x21\xf9") + 4 : slow.rindex(b"\x21\xf9") + 6] = b"\xb7\x03"
+    # The colors of the last frame make no sense.
+    broken[last + 12 : last + 12 + 193] = bytes(193)
     long = bytearray(wav())
     long[28:32] = (100).to_bytes(4, "little")
     choose(
@@ -4423,6 +4429,8 @@ def attach(world, browser):
         ("song.mp3", "audio/mpeg", b"ID3\x04" + bytes(40)),
         ("long.wav", "audio/wav", bytes(long)),
         ("wide.gif", "image/gif", gif()[:6] + b"\x01\x02\x01\x02" + gif()[10:]),
+        ("partial.gif", "image/gif", bytes(partial_frame)),
+        ("slow.gif", "image/gif", bytes(slow)),
     )
     expect(alert).to_have_text(
         [
@@ -4432,8 +4440,9 @@ def attach(world, browser):
                 "up to 60 seconds and 8 MB."
             ),
             (
-                "wide.gif: An animated GIF can have 60 full frames in 10 seconds "
-                "and an area of 512 × 512 pixels."
+                "wide.gif, partial.gif, slow.gif: An animated GIF can have 60 full "
+                "frames, 25 per second, 10 seconds and an area of 512 × 512 pixels "
+                "at most."
             ),
         ]
     )
@@ -4453,10 +4462,8 @@ def attach(world, browser):
     expect(text).to_be_focused()
 
     # Fedis takes an animation and finds out later that it cannot use it.
-    partial_frame = bytearray(gif())
-    partial_frame[partial_frame.rindex(b"\x2c") + 5] = 8
-    choose(("partial.gif", "image/gif", bytes(partial_frame)))
-    expect(alert).to_contain_text("60 full frames", timeout=20_000)
+    choose(("broken.gif", "image/gif", bytes(broken)))
+    expect(alert).to_have_text("Fedis can't process this file.", timeout=20_000)
     press(rows.first, "Remove file")
     it.left(0)
 
@@ -4526,20 +4533,29 @@ def stray(world, browser):
     arrives()
     it.discard()
 
-    # Before Fedis has told its limits, nobody posts without a file by mistake.
+    # Before Fedis has told its limits, nobody posts without a file by mistake. A file
+    # of a discarded draft does not come back either.
     limits = []
-    page.route("**/api/v2/instance", limits.append)
-    begin("Too early")
-    choose(small)
-    press(main, "Post publicly")
-    expect(alert).to_contain_text("Your files haven't arrived yet.")
-    expect(rows).to_have_count(0)
-    for route in limits:
-        route.continue_()
-    page.unroute("**/api/v2/instance")
-    arrives()
-    expect(alert).to_have_count(0)
-    it.discard()
+    for discarded in (False, True):
+        page.route("**/api/v2/instance", limits.append)
+        begin("Too early")
+        choose(small)
+        press(main, "Post publicly")
+        expect(alert).to_contain_text("Your files haven't arrived yet.")
+        expect(rows).to_have_count(0)
+        if discarded:
+            it.discard()
+        while limits:
+            limits.pop().continue_()
+        page.unroute("**/api/v2/instance")
+        if discarded:
+            page.wait_for_timeout(1000)
+            expect(rows).to_have_count(0)
+            assert not page.evaluate(UPLOADED), "a discarded file was sent"
+        else:
+            arrives()
+            expect(alert).to_have_count(0)
+            it.discard()
 
     # Whoever removes a file also takes it off the server.
     text.fill("Changed my mind")

@@ -607,8 +607,10 @@ as part of the [draft](#unsent-texts).
 - Files come from the picker, the clipboard or a drop anywhere on the page. If the
   clipboard also holds formatted text, the text counts, because office programs add a
   picture of whatever they copy.
-- Check number, combination, size and length before anything is sent. Only Fedis finds
-  out whether all frames of an animation are complete.
+- Check number, combination, size and length before anything is sent, for an animation
+  also its frames. Only Fedis decodes animations and sound, so it can still refuse one.
+- Whoever adds a file before the limits have arrived cannot post without it. If the draft
+  is discarded or replaced in the meantime, the file goes with it.
 - Convert one photo after the other, and upload one file after the other. Fedis accepts
   [four transfers](media.md#initial-v2-upload-limits) at once from all of its members.
 - Uploads go on if somebody leaves the page, but never as another profile. Removing a

@@ -126,11 +126,9 @@
       .find(({ membership }) => membership === api.session?.acting?.membership)
       ?.permissions.includes("upload_media"),
   );
-  /** How many times files were added that are not in the list yet */
-  let coming = $state(0);
   /** What keeps the files from going with the post right now */
   const stuck = $derived.by(() => {
-    if (coming) return words.pending;
+    if (files.adding) return words.pending;
     const steps = files.list.map(({ step }) => step);
     if (steps.includes("failed")) return words.failed;
     if (steps.some((step) => step !== "ready")) return words.pending;
@@ -216,24 +214,23 @@
     error = undefined;
     refused = [];
     if (wrong?.part === "files") wrong = undefined;
-    coming++;
     try {
       if (!uploads) throw new Failure("denied");
-      const { statuses, media_attachments: accepted } = await configure();
-      const most = statuses.max_media_attachments;
-      const reasons = accepted
-        ? await files.add(added, accepted, most)
-        : [["storage", added.map(({ name }) => name)] as const];
+      const accepted = configure().then(({ statuses, media_attachments }) => ({
+        limits: media_attachments,
+        most: statuses.max_media_attachments,
+      }));
+      const reasons = await files.add(added, accepted);
+      if (!reasons.length) return;
+      const { limits, most } = await accepted;
       refused = reasons.map(([reason, names]) => ({
         names: names.join(", "),
-        text: refusal(reason, { ...accepted, most }),
+        text: refusal(reason, { ...limits, most }),
       }));
     } catch (reason) {
       if (!(reason instanceof Failure)) return;
       const { language } = preferences;
       error = explain(reason, language, { profile: account.acct, draft: true });
-    } finally {
-      coming--;
     }
   }
 

@@ -23,7 +23,14 @@ export type Reason =
   | "interrupted";
 
 /** Why files were not added */
-export type Rule = Obstacle | "many" | "alone";
+export type Rule = Obstacle | "many" | "alone" | "storage";
+
+/** What the server takes. One that stores no files has no limits. */
+export interface Accepted {
+  limits: FileLimits | undefined;
+  /** How many files a post can have */
+  most: number;
+}
 
 export interface KeptFile {
   name: string;
@@ -84,6 +91,10 @@ function queue() {
 /** The files of a draft. They go on arriving after their page is left. */
 export class Files {
   list = $state.raw<Attached[]>([]);
+  /** How many additions are not in the list yet */
+  adding = $state(0);
+  /** Changes with the draft, so that nothing reaches the next one */
+  #round = 0;
   readonly #api: Connection;
   readonly #store: Connection["store"];
   readonly #save: () => void;
@@ -104,11 +115,30 @@ export class Files {
     }));
   }
 
-  /** Add what the rules allow. Return the names of the others by reason. */
+  /**
+   * Add what the rules allow as soon as they are known. Return the names of the
+   * others by reason. A draft that is given up meanwhile gets nothing.
+   */
   async add(
     files: File[],
-    limits: FileLimits,
-    most: number,
+    accepted: Promise<Accepted>,
+  ): Promise<[Rule, string[]][]> {
+    const round = this.#round;
+    this.adding++;
+    try {
+      return await this.#admit(files, await accepted, round);
+    } catch (error) {
+      if (round !== this.#round) return [];
+      throw error;
+    } finally {
+      if (round === this.#round) this.adding--;
+    }
+  }
+
+  async #admit(
+    files: File[],
+    { limits, most }: Accepted,
+    round: number,
   ): Promise<[Rule, string[]][]> {
     const refused: [Rule, string[]][] = [];
     const refuse = (rule: Rule, { name }: File) => {
@@ -117,8 +147,13 @@ export class Files {
       else refused.push([rule, [name]]);
     };
     for (const file of files) {
+      if (!limits) {
+        refuse("storage", file);
+        continue;
+      }
       try {
         const kind = await examine(file, limits);
+        if (round !== this.#round) return [];
         const { list } = this;
         if (list.length >= most) refuse("many", file);
         else if (
@@ -176,6 +211,8 @@ export class Files {
   clear(published: boolean): void {
     const { list } = this;
     this.list = [];
+    this.#round++;
+    this.adding = 0;
     for (const one of list) {
       one.leave.abort();
       if (!published) this.#retire(one);
