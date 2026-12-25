@@ -1128,9 +1128,10 @@ def home(page, bearer):
 
 def at(page, path, title, name=None):
     """Expect one page with its address, its window title and its heading. A
-    profile has a name for a heading."""
+    profile has a name for a heading. The title can begin with an unread count."""
     expect(page).to_have_url(FEDIS + path)
-    expect(page).to_have_title(title if title == "Fedis" else f"{title} · Fedis")
+    whole = title if title == "Fedis" else f"{title} · Fedis"
+    expect(page).to_have_title(re.compile(rf"^(\(\d+\+?\) )?{re.escape(whole)}$"))
     column = page.locator("#detail" if path.startswith("/@") else "#list")
     heading = column.get_by_role("heading", level=1)
     expect(heading).to_have_text(name or title)
@@ -1445,10 +1446,13 @@ def read_parts(world, page):
     page.unroute_all()
 
 
-def seed_stories(world, first=1, last=STORIES):
-    """Let the team publish long ago what fills many pages."""
+def seed_stories(world, first=1, last=STORIES, silent=False):
+    """Let the team publish long ago what fills many pages. Without `silent` its
+    followers get an event for each post, which takes a while."""
     pictures = ",".join(world.pictures)
-    world.sql(f"""INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,
+    role = "replica" if silent else "origin"
+    world.sql(f"""SET session_replication_role={role};
+        INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,
                 received_at,audience,source_text,content_html)
             SELECT 100000+n,a.id,uri,uri,since,since,'public','-',
                 '<p>Story '||n||repeat(' goes on',abs(n)*7%60)||'</p>'
@@ -2459,7 +2463,7 @@ def measure(world, member):
             .map(({name}) => new URL(name).pathname)
             .filter(path => /^.(api|browser)/.test(path))]""")
     # The unread count follows the live connection. No post waits for either.
-    beside = "/api/v1/notifications/unread_count"
+    beside = "/api/v2/notifications/unread_count"
     needed = [path for path in asked if path != beside]
     assert needed == ["/browser", "/api/v1/timelines/home"], f"asked for {asked}"
     cdp.send("Network.disable")
@@ -2525,7 +2529,7 @@ def walk(context, kept):
         expect(heading).to_be_focused()
     page.get_by_role("link", name="Inbox").click()
     at(page, "/notifications", "Inbox")
-    expect(page.locator("nav [aria-current]")).to_contain_text("Inbox")
+    expect(page.locator("nav").first.locator("[aria-current]")).to_contain_text("Inbox")
     page.go_back()
     at(page, "/search", "Search")
     page.go_back()
@@ -5219,6 +5223,420 @@ def collect(world, browser):
     inspect(page)
 
 
+def begin_with_inbox(world, browser):
+    """Let Alex follow the others and empty all inboxes. Add steps for both parts."""
+    it = begin_with_posts(world, browser)
+    page, main = it.page, it.main
+    it.ids = {
+        name: world.sql(f"SELECT id FROM fedis.accounts WHERE username='{name}'")
+        for name in ("alex", "sam", "team", "carol")
+    }
+
+    def reported(count, name="alex"):
+        """Wait until Fedis has worked off the events."""
+        found = f"""SELECT count(*) FROM fedis.notifications
+            WHERE recipient_id={it.ids[name]}"""
+        admin.wait_for(lambda: world.sql(found) == str(count))
+
+    def told(*sentences, tab=page):
+        """Expect these entries from top to bottom. A post inside has an h3."""
+        expect(tab.locator("#list h2")).to_have_text(list(sentences))
+
+    def entry(sentence, tab=page):
+        heading = tab.get_by_role("heading", name=sentence, exact=True, level=2)
+        return tab.locator("#list [data-id] > article").filter(has=heading)
+
+    def show(offer, tab=page):
+        """Ask for new entries. They have waited until now."""
+        waiting = tab.get_by_role("button", name=re.compile("^Show .* new entr"))
+        expect(waiting).to_have_text(offer)
+        waiting.click()
+        expect(waiting).to_have_count(0)
+
+    def counted(title, count="", tab=page):
+        """The window and the navigation tell the same."""
+        name = f"{title} · Fedis"
+        expect(tab).to_have_title(f"({count}) {name}" if count else name)
+        expect(tab.locator("nav a[href='/notifications']").first).to_have_text(
+            re.compile(rf"^\s*Inbox\s*{re.escape(count)}\s*$")
+        )
+
+    admin.wait_for(
+        lambda: world.sql("SELECT count(*) FROM fedis.jobs WHERE run_at<=now()") == "0"
+    )
+    world.sql(f"""INSERT INTO fedis.local_follows(follower,followed,active,notify)
+        VALUES ({it.ids["alex"]},{it.ids["sam"]},true,false),
+            ({it.ids["alex"]},{it.ids["team"]},true,true),
+            ({it.ids["team"]},{it.ids["sam"]},true,false);""")
+    for name in ("sam", "team"):
+        admin.wait_for(
+            lambda name=name: (
+                world.sql(f"""SELECT count(*) FROM fedis.notifications n
+                JOIN fedis.local_follows f ON f.notification_event=source_event_id
+                WHERE recipient_id={it.ids[name]} AND follower={it.ids["alex"]}""")
+                == "1"
+            )
+        )
+    world.sql("DELETE FROM fedis.notifications")
+    it.reported, it.told, it.entry = reported, told, entry
+    it.show, it.counted, it.main = show, counted, main
+    return it
+
+
+def receive(world, browser):
+    """Alex reads the inbox while the others write, like and follow."""
+    it = begin_with_inbox(world, browser)
+    page, main, sam, ids = it.page, it.main, it.sam, it.ids
+    told, entry, show, counted = it.told, it.entry, it.show, it.counted
+    colleague, caller = elsewhere(world, browser, "jo")
+    team = caller("team")
+    new = main.get_by_text("New", exact=True)
+
+    def write(words, **more):
+        return it.publish(words, sam, **more)
+
+    # Everything Fedis reports, one after the other
+    own = it.publish("Soup at eight", quote_policy="public")
+    shy = it.publish("Ask before you quote this", quote_policy="manual")
+    events = [
+        lambda: team("POST", f"/accounts/{ids['alex']}/follow"),
+        lambda: sam("POST", f"/statuses/{own}/favourite"),
+        lambda: team("POST", f"/statuses/{own}/favourite"),
+        lambda: team("POST", f"/statuses/{own}/reblog"),
+        lambda: write("Lunch, @alex?"),
+        lambda: write("@alex I bring bread", in_reply_to_id=own),
+        lambda: write(
+            "The key is below the mat", visibility="direct", recipient_ids=[ids["alex"]]
+        ),
+        lambda: write("Come along", quoted_status_id=own),
+        lambda: write("May I?", quoted_status_id=shy),
+        lambda: it.publish("The hall is open", team),
+    ]
+    answers = []
+    for count, event in enumerate(events, start=1):
+        answers.append(event())
+        it.reported(count)
+    mention, direct = answers[4], answers[6]
+    follows = "team @team follows you"
+    liked = "team @team and sam @sam liked your post"
+    mentions = ("sam sent you a private mention", "sam replied to you")
+    sentences = [
+        "team published a new post",
+        "sam wants to quote your post",
+        "sam quoted your post",
+        *mentions,
+        "sam mentioned you",
+        "team @team boosted your post",
+        liked,
+        follows,
+    ]
+
+    # Two tabs tell how much is unread until one of them shows it.
+    page.goto(FEDIS + "/home")
+    counted("Home", "9")
+    other = page.context.new_page()
+    other.goto(FEDIS + "/home")
+    counted("Home", "9", other)
+    page.keyboard.press("g")
+    page.keyboard.press("n")
+    at(page, "/notifications", "Inbox")
+    told(*sentences)
+    expect(new).to_have_count(9)
+    counted("Inbox")
+    counted("Home", tab=other)
+    expect(entry(liked)).to_contain_text("Soup at eight")
+    inspect(page)
+    page.reload()
+    told(*sentences)
+    expect(new).to_have_count(0)
+
+    # Whoever joins a group waits like everything else. The entry then moves.
+    world.sql(f"""INSERT INTO fedis.interactions(account_id,post_id,kind)
+        VALUES ({ids["carol"]},{own},'favourite')""")
+    counted("Inbox", "1")
+    counted("Home", "1", other)
+    told(*sentences)
+    show("Show 1 new entry")
+    grown = "Carol @carol@peer.test, team @team and 1 other liked your post"
+    sentences.remove(liked)
+    told(grown, *sentences)
+    expect(new).to_have_count(1)
+    counted("Inbox")
+    counted("Home", tab=other)
+    other.close()
+
+    # The keys work on entries as they do on posts.
+    page.locator("#list h1").focus()
+    page.keyboard.press("j")
+    expect(entry(grown)).to_be_focused()
+    page.keyboard.press("o")
+    at(page, f"/@alex/{own}", "Conversation")
+    page.go_back()
+    told(grown, *sentences)
+    entry("sam replied to you").focus()
+    page.keyboard.press("r")
+    at(page, f"/publish?reply={answers[5]}", "Reply to @sam")
+    page.go_back()
+
+    # A private mention opens as a conversation, on a phone above the list.
+    size = page.viewport_size
+    page.set_viewport_size({"width": 390, "height": 700})
+    private = entry(mentions[0])
+    private.locator("time").click()
+    at(page, f"/@sam/{direct}", "Conversation")
+    expect(it.row(page.locator("#detail"), direct)).to_contain_text("below the mat")
+    expect(private).to_be_hidden()
+    page.go_back()
+    expect(private).to_be_in_viewport()
+    page.set_viewport_size(size)
+
+    # Mentions alone say nothing about the rest, so everything stays unread.
+    main.get_by_role("link", name="Mentions").click()
+    at(page, "/notifications/mentions", "Inbox")
+    told(*mentions, "sam mentioned you")
+    expect(page.locator("nav a[href='/notifications']").first).to_have_attribute(
+        "aria-current", "page"
+    )
+    write("@alex, are you there?")
+    counted("Inbox", "1")
+    show("Show 1 new entry")
+    told("sam mentioned you", *mentions, "sam mentioned you")
+    expect(new).to_have_count(1)
+    page.wait_for_timeout(500)
+    counted("Inbox", "1")
+    # The page appears in a tab that nobody looks at. It reports once somebody does.
+    hide_tab = """hidden => {
+        Object.defineProperty(document, "hidden", {configurable: true, get: () => hidden});
+        document.dispatchEvent(new Event("visibilitychange"));
+    }"""
+    page.evaluate(hide_tab, True)
+    main.get_by_role("link", name="Everything").click()
+    at(page, "/notifications", "Inbox")
+    told("sam mentioned you", grown, *sentences)
+    page.wait_for_timeout(1000)
+    counted("Inbox", "1")
+    page.evaluate(hide_tab, False)
+    counted("Inbox")
+
+    # A decision about a quote changes the sentence, and a post takes its entry along.
+    asked = main.get_by_role("article").filter(has_text="May I?").first
+    press(asked, "Allow quote")
+    expect(asked.locator("h2")).to_have_text("sam quoted your post")
+    sam("DELETE", f"/statuses/{mention}")
+    expect(main).not_to_contain_text("Lunch, @alex?")
+
+    # An entry that cannot be dismissed returns.
+    page.route("**/dismiss", lambda route: route.abort())
+    press(entry(follows), "Dismiss")
+    expect(notice_of(page)).to_have_text("Fedis isn't answering.")
+    expect(entry(follows)).to_be_visible()
+    page.unroute("**/dismiss")
+    press(entry(follows), "Dismiss")
+    expect(entry(follows)).to_have_count(0)
+    # It was the last one. The focus goes to the entry above.
+    expect(entry("team @team boosted your post")).to_be_focused()
+    # WebKit ends the request with the page. Wait until Fedis knows.
+    admin.wait_for(
+        lambda: world.sql("SELECT count(*) FROM fedis.notification_dismissals") == "1"
+    )
+    page.reload()
+    expect(entry("team @team boosted your post")).to_be_visible()
+    expect(entry(follows)).to_have_count(0)
+
+    # Both act for the team, but only Jo may read private mentions and answer
+    # requests. Each of them has an inbox.
+    world.sql("UPDATE fedis.accounts SET locked=true WHERE username='team'")
+    world.sql(f"DELETE FROM fedis.notifications WHERE recipient_id={ids['team']}")
+    sam("POST", f"/statuses/{answers[9]}/favourite")
+    it.reported(1, "team")
+    write("Only for the team", visibility="direct", recipient_ids=[ids["team"]])
+    it.reported(2, "team")
+    world.sql(f"""INSERT INTO fedis.local_follows(follower,followed,active)
+        VALUES ({ids["carol"]},{ids["team"]},false)""")
+    it.reported(3, "team")
+    colleague.goto(FEDIS + "/settings")
+    wants = "Carol @carol@peer.test wants to follow you"
+    likes = "sam @sam liked your post"
+    everything = (wants, mentions[0], likes)
+    counted("Settings", "3", colleague)
+    it.act_for("team")
+    page.goto(FEDIS + "/settings")
+    counted("Settings", "2")
+    page.goto(FEDIS + "/notifications")
+    told(wants, likes)
+    expect(entry(wants)).to_contain_text(
+        "Your role on @team doesn't allow this. Ask an owner."
+    )
+    expect(entry(wants).get_by_role("button")).to_have_count(1)
+    press(entry(likes), "Dismiss")
+    told(wants)
+    counted("Inbox")
+    counted("Settings", "3", colleague)
+    colleague.goto(FEDIS + "/notifications")
+    told(*everything, tab=colleague)
+    expect(
+        entry(wants, colleague).get_by_role("button", name="Approve")
+    ).to_be_visible()
+
+    # Emptying the inbox needs a second thought and is nobody else's business.
+    press(main, "Clear inbox")
+    dialog = page.get_by_role("dialog", name="Clear the whole inbox?")
+    expect(dialog).to_contain_text("Nothing changes for others who act for @team.")
+    inspect(page)
+    press(dialog, "Cancel")
+    told(wants)
+    press(main, "Clear inbox")
+    press(dialog, "Clear inbox")
+    expect(notice_of(page)).to_have_text("Inbox cleared.")
+    told()
+    expect(main).to_contain_text("Nothing here yet.")
+    inspect(page)
+    colleague.reload()
+    told(*everything, tab=colleague)
+
+
+def sift(world, browser):
+    """Answer follow requests and read an inbox with a thousand unread entries."""
+    seed_stories(world, 1, 1000, silent=True)
+    it = begin_with_inbox(world, browser)
+    page, main, sam, ids = it.page, it.main, it.sam, it.ids
+    told, entry, show, counted = it.told, it.entry, it.show, it.counted
+    follow = f"/accounts/{ids['alex']}/follow"
+    unfollow = f"/accounts/{ids['alex']}/unfollow"
+    wants, follows = "sam @sam wants to follow you", "sam @sam follows you"
+    gone = "This request from @sam is no longer open. A new one appears as a new entry."
+
+    def state():
+        return world.sql(f"""SELECT active FROM fedis.local_follows
+            WHERE follower={ids["sam"]} AND followed={ids["alex"]}""")
+
+    world.sql("UPDATE fedis.accounts SET locked=true WHERE username='alex'")
+    page.goto(FEDIS + "/notifications")
+    expect(main).to_contain_text("Nothing here yet.")
+
+    # Rejected, and then approved
+    sam("POST", unfollow)
+    sam("POST", follow)
+    show("Show 1 new entry")
+    told(wants)
+    inspect(page)
+    press(entry(wants), "Reject")
+    expect(notice_of(page)).to_have_text("Request rejected. @sam can ask again.")
+    told()
+    assert state() == ""
+    sam("POST", follow)
+    show("Show 1 new entry")
+    press(entry(wants), "Approve")
+    expect(notice_of(page)).to_have_text(
+        "@sam follows you now and can read your posts to followers."
+    )
+    assert state() == "t"
+    show("Show 1 new entry")
+    told(follows)
+
+    # Withdrawn while the entry is on screen
+    sam("POST", unfollow)
+    sam("POST", follow)
+    show("Show 1 new entry")
+    expect(entry(wants)).to_be_visible()
+    sam("POST", unfollow)
+    press(entry(wants), "Approve")
+    expect(notice_of(page)).to_have_text(gone)
+    expect(entry(wants)).to_have_count(0)
+    assert state() == ""
+
+    # Withdrawn while it waits. The next look takes the offer back.
+    sam("POST", follow)
+    offer = page.get_by_role("button", name="Show 1 new entry")
+    expect(offer).to_be_visible()
+    sam("POST", unfollow)
+    expect(offer).to_have_count(0, timeout=75_000)
+
+    # Replaced. Only the entry of the new request approves it.
+    sam("POST", follow)
+    show("Show 1 new entry")
+    sam("POST", unfollow)
+    sam("POST", follow)
+    expect(offer).to_be_visible()
+    press(entry(wants), "Approve")
+    expect(notice_of(page)).to_have_text(gone)
+    assert state() == "f"
+    show("Show 1 new entry")
+    press(entry(wants), "Approve")
+    expect(notice_of(page)).to_contain_text("@sam follows you now")
+    assert state() == "t"
+
+    show("Show 1 new entry")
+    expect(entry(follows)).to_be_visible()
+
+    # A thousand mentions. Three likes of one post lie between them.
+    world.sql("DELETE FROM fedis.notifications")
+    own = it.publish("Soup at eight")
+
+    def mentioned(first, last):
+        world.sql(f"""SET session_replication_role=replica;
+            INSERT INTO fedis.notifications(recipient_id,kind,source_event_id,sender_id,post_id)
+            SELECT {ids["alex"]},'mention',100000+n,{ids["team"]},100000+n
+            FROM generate_series({first},{last}) n ORDER BY n""")
+
+    def like(name):
+        world.sql(f"""INSERT INTO fedis.interactions(account_id,post_id,kind)
+            VALUES ({ids[name]},{own},'favourite')""")
+
+    mentioned(1, 900)
+    like("sam")
+    it.reported(901)
+    mentioned(901, 970)
+    like("team")
+    it.reported(972)
+    mentioned(971, 1000)
+    like("carol")
+    it.reported(1003)
+    page.goto(FEDIS + "/home")
+    counted("Home", "99+")
+    page.goto(FEDIS + "/notifications")
+    grown = "Carol @carol@peer.test, team @team and 1 other liked your post"
+    expect(page.locator("#list h2").first).to_have_text(grown)
+    counted("Inbox")
+
+    # Down through the entries. None is missing and the group appears only once.
+    seen = {}
+    page.mouse.move(400, 300)
+    while len(seen) < 180:
+        for number, words in page.evaluate("""() =>
+                [...document.querySelectorAll("#list [data-id]")].map(row =>
+                    [row.dataset.id, row.querySelector("h2").innerText])"""):
+            seen[int(number)] = words
+        page.mouse.wheel(0, 3000)
+        page.wait_for_timeout(50)
+    assert sum("liked" in words for words in seen.values()) == 1
+    wanted = world.sql(f"""SELECT string_agg(id::text,',' ORDER BY id DESC)
+        FROM fedis.notifications WHERE recipient_id={ids["alex"]} AND id>={min(seen)}
+            AND (kind='mention' OR id={max(seen)})""")
+    assert ",".join(map(str, sorted(seen, reverse=True))) == wanted
+
+    # The reader stays in place, whatever arrives, and after a reload.
+    page.wait_for_timeout(500)
+    place = page.evaluate(PLACE, "#list")
+    write = partial(it.publish, "Hello @alex", sam)
+    write()
+    it.reported(1004)
+    counted("Inbox", "1")
+    stays(page, place, "a new entry moved the list")
+    page.reload()
+    stays(page, place, "the inbox forgot its place")
+    expect(page.get_by_role("button", name="Show 1 new entry")).to_be_visible()
+    # Older entries are on screen. They do not take the marker back.
+    marker = f"""SELECT last_read FROM fedis.notification_markers m
+        JOIN fedis.account_memberships a ON a.id=m.membership_id
+        WHERE account_id={ids["alex"]}"""
+    assert world.sql(marker) == str(max(seen))
+    show("Show 1 new entry")
+    expect(page.locator("#list h2").first).to_have_text("sam mentioned you")
+    counted("Inbox")
+    assert world.sql(marker) == world.sql("SELECT max(id) FROM fedis.notifications")
+
+
 def photo(page):
     """Take a landscape photo with 48 megapixels that a phone has turned upright."""
     data = bytearray(base64.b64decode(page.evaluate(PHOTO)))
@@ -6168,6 +6586,7 @@ def main():
     parts |= {"quotes": quote, "polls": poll, "files": attach}
     parts |= {"stray files": stray, "edits": amend}
     parts |= {"deletions": withdraw, "reactions": respond, "saved posts": collect}
+    parts |= {"inbox": receive, "long inbox": sift}
     if options.story:
         parts = {}
     parts |= {

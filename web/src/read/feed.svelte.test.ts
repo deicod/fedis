@@ -4,6 +4,7 @@ import { home } from "../api/reading.ts";
 import {
   type Call,
   empty,
+  held,
   json,
   opened,
   person,
@@ -66,11 +67,57 @@ async function down(feed: Feed, pages: number) {
   for (let n = 0; n < pages; n++) await feed.older();
 }
 
+const settled = () => new Promise((done) => setTimeout(done));
+
 /** What the history remembers about a post on screen */
 const left = (feed: Feed, id: string): Position => ({
   reader: undefined,
   seen: [[id, 100]],
   ...feed.find(id)!,
+});
+
+test.each([
+  ["the first", true],
+  ["the second", false],
+])(
+  "two looks for newer posts lose nothing if %s ends before",
+  async (_, inOrder) => {
+    const { feed } = open();
+    await feed.older();
+    posts = numbers(1001, 1);
+    const [one, two] = [held(), held()];
+    let slow = true;
+    serve((call) => {
+      if (slow && call.path.includes("min_id=1001")) return one.reply;
+      if (slow && call.path.includes("min_id=1002")) return two.reply;
+      return answer(call);
+    });
+    const first = feed.check();
+    await settled();
+    // The first look has its last answer. It has not arrived when a post does.
+    posts = numbers(1002, 1);
+    const second = feed.check();
+    await settled();
+    slow = false;
+    for (const { release } of inOrder ? [one, two] : [two, one]) {
+      release(json([]));
+      await settled();
+    }
+    await Promise.all([first, second]);
+    expect(feed.fresh).toEqual(["1002", "1001"]);
+  },
+);
+
+test("after a gap the posts that wait are read again", async () => {
+  const { feed } = open();
+  await feed.older();
+  posts = numbers(1002, 1);
+  await feed.check();
+  expect(feed.fresh).toEqual(["1002", "1001"]);
+  // One of them is hidden by now.
+  posts = [1002, ...numbers(1000, 1)];
+  await feed.refresh(() => ids(1000, 995), true);
+  expect(feed.fresh).toEqual(["1002"]);
 });
 
 test("pages follow each other until an empty one", async () => {

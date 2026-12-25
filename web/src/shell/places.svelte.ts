@@ -24,6 +24,7 @@ const conversation: Area = () => import("../read/Conversation.svelte");
 /** Two pages, not parts of the same one */
 const saved: Area = () => import("../read/Saved.svelte");
 const liked: Area = () => import("../read/Saved.svelte");
+const inbox: Area = () => import("../read/Inbox.svelte");
 const composer: Area = () => import("../write/Write.svelte");
 const share: Area = () => import("../write/Share.svelte");
 const choice: Area = () => import("../account/Choice.svelte");
@@ -37,7 +38,8 @@ export const routes: Record<string, Route> = {
   "/@{name}/media": { area: profile, detail: true },
   "/@{name}/{id}": { area: conversation, detail: true },
   "/home": { area: home, members: true },
-  "/notifications": { area: unfinished, members: true },
+  "/notifications": { area: inbox, members: true },
+  "/notifications/mentions": { area: inbox, members: true },
   "/search": { area: unfinished, members: true },
   "/tags/{tag}": { area: unfinished },
   "/public": { area: unfinished },

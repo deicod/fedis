@@ -35,6 +35,9 @@
   const current = ({ membership }: Profile) =>
     membership === acting?.membership;
   const words = $derived(shell());
+  /** The page itself or a part of it */
+  const here = (href: string) =>
+    href === address || address.startsWith(`${href}/`);
   const id = $props.id();
   /** Signing out would discard a draft. */
   let asking = $state(false);
@@ -42,10 +45,10 @@
 
 <nav aria-label={words.navigation}>
   {#each links as { name, href } (name)}
-    <a {href} aria-current={href === address ? "page" : undefined}>
+    <a {href} aria-current={here(href) ? "page" : undefined}>
       <Icon {name} />{words[name]}
-      {#if name === "inbox" && live?.unread}
-        <span class="count">{live.unread > 99 ? "99+" : live.unread}</span>
+      {#if name === "inbox" && live?.badge}
+        <span class="count">{live.badge}</span>
       {/if}
     </a>
   {/each}

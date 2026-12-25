@@ -183,6 +183,28 @@ export interface Post extends StatusCore {
   quote?: Quote<string>;
 }
 
+/** What Fedis reports in the inbox */
+export type AlertType =
+  | "follow"
+  | "follow_request"
+  | "mention"
+  | "status"
+  | "quote"
+  | "reblog"
+  | "favourite";
+
+/** Alerts about the same thing, or a single one */
+export interface AlertGroup {
+  group_key: string;
+  type: AlertType;
+  notifications_count: number;
+  most_recent_notification_id: string;
+  latest_page_notification_at: string;
+  /** Up to eight people, the latest first */
+  sample_account_ids: string[];
+  status_id?: string;
+}
+
 export interface Revision {
   created_at: string;
   content: string;

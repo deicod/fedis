@@ -21,6 +21,7 @@ const PAGES: &[&str] = &[
     "/@{name}/{id}",
     "/home",
     "/notifications",
+    "/notifications/mentions",
     "/search",
     "/tags/{tag}",
     "/public",

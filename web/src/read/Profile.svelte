@@ -12,6 +12,7 @@
   import Button from "../parts/Button.svelte";
   import Empty from "../parts/Empty.svelte";
   import Icon from "../parts/Icon.svelte";
+  import Parts from "../parts/Parts.svelte";
   import { entries } from "../shell/entries.ts";
   import { scroller } from "../shell/moving.ts";
   import {
@@ -228,16 +229,15 @@
     {#if account}{@render about(account)}{/if}
   </header>
   {#if !gone}
-    <nav bind:this={nav} aria-label={words().parts}>
-      {#each parts as one (one)}
-        <a
-          href={base + PARTS[one]}
-          aria-current={one === part ? "page" : undefined}
-        >
-          {words()[one]}
-        </a>
-      {/each}
-    </nav>
+    <Parts
+      bind:element={nav}
+      label={words().parts}
+      links={parts.map((one) => ({
+        href: base + PARTS[one],
+        text: words()[one],
+        current: one === part,
+      }))}
+    />
   {/if}
 </Posts>
 
@@ -380,32 +380,6 @@
 
   .original {
     padding-block: var(--space-2);
-  }
-
-  nav {
-    display: flex;
-    flex-wrap: wrap;
-    border-block-end: 1px solid var(--rule);
-  }
-
-  nav a {
-    display: grid;
-    place-items: center;
-    min-inline-size: 2.75rem;
-    min-block-size: 2.75rem;
-    padding-inline: var(--space-4);
-    border-block-end: 3px solid transparent;
-    text-decoration: none;
-  }
-
-  nav a:hover {
-    text-decoration: underline;
-  }
-
-  nav a[aria-current] {
-    border-color: currentcolor;
-    color: var(--ink);
-    font-weight: 600;
   }
 
   .end {

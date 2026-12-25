@@ -238,6 +238,11 @@ unless already full. Avatar URLs are empty until profile images exist.
 `/unread_count`, POST `/:key/dismiss` and POST `/clear` share v1 membership
 state. Group dismissal covers only visible events at the time of the write.
 
+Both APIs check every alert of the profile before they pick a page or count what is unread.
+On 2026-12-25 a page took about 180 ms with 1,000 alerts and 1.1 s with 10,000, a count 115 ms
+and 1.0 s. A request ends after 2 s, and nothing removes old alerts yet.
+[M12-13a](tasks/m12.md#m12-13a) changes that.
+
 ## Web Push
 
 Follow [`/api/v1/push/subscription`](https://docs.joinmastodon.org/methods/push/)

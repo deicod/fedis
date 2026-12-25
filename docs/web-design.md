@@ -193,6 +193,20 @@ has to know what an icon or a badge means.
   that Fedis knows only some of them.
 - An image that does not load leaves a quiet area of the same size.
 
+## The inbox
+
+Each entry is a sentence, such as "Carol, Dave and 3 others liked your post". It names two
+people at most and counts the others. An icon or the face of a single person stands before it.
+
+- Whatever others have written stands below as a whole post with its actions. Of the own post
+  the first two lines suffice, or its warning if it has one. They lead to the conversation.
+- "Everything" and "Mentions" are the only choice. There are no filters by type.
+- Say "New" in words next to what was unread. Never color a whole entry.
+- Decisions stand in the entry itself, "Approve" and "Reject" for a follow request and those
+  [for a quote](#a-post). An answered follow request goes, and a notice repeats the result.
+- "Dismiss" stands at the end of each sentence. "Clear inbox" stands apart from the title,
+  because the offer of new entries needs that space.
+
 ## Color and type
 
 | Token | Light | Dark | Use |
@@ -271,6 +285,10 @@ first only before a deletion or a staff decision and name the effect.
 | Post you edit is gone | The post you edit is gone or not visible to you. Your text is still here. |
 | Post boosted | Boosted. Your followers see it in Home and everyone on your profile. |
 | Boost of a restricted post | Only a post that everyone can read can be boosted. |
+| Follow request approved | @dave follows you now and can read your posts to followers. |
+| Follow request rejected | Request rejected. @dave can ask again. |
+| Follow request withdrawn, replaced or answered | This request from @dave is no longer open. A new one appears as a new entry. |
+| Before the inbox is cleared | All entries go for good, also those you haven't seen yet. Posts and follow requests stay. Nothing changes for others who act for @project. |
 | Before a deletion | It will be gone here for good, together with its boosts, likes and votes. Copies on other servers can remain. |
 | Another profile chosen | You now act for @project. |
 | Access to the profile lost | You can no longer use this profile. Choose another one. |

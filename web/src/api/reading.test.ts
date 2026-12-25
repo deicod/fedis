@@ -193,7 +193,7 @@ test("each route has its address", async () => {
     "/api/v1/accounts/lookup?acct=carol%40peer.test",
     "/api/v1/accounts/relationships?id%5B%5D=2&id%5B%5D=3",
     "/api/v2/instance",
-    "/api/v1/notifications/unread_count",
+    "/api/v2/notifications/unread_count",
     "/media/4/1/full",
   ]);
 });

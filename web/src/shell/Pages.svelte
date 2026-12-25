@@ -35,7 +35,12 @@
     },
     session ? (session.acting ? "member" : "undecided") : "visitor",
   );
-  const title = $derived(router.current.title);
+  /** Tabs of a member tell how much of the inbox is unread. */
+  const title = $derived.by(() => {
+    const { title } = router.current;
+    const name = title && title !== "Fedis" ? `${title} · Fedis` : "Fedis";
+    return live?.badge ? `(${live.badge}) ${name}` : name;
+  });
 
   onMount(() => {
     if (changed) {
@@ -56,7 +61,7 @@
 </script>
 
 <svelte:head>
-  <title>{title && title !== "Fedis" ? `${title} · Fedis` : "Fedis"}</title>
+  <title>{title}</title>
 </svelte:head>
 
 <a class="skip" href="#content">{shell().skip}</a>

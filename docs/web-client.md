@@ -136,7 +136,8 @@ keep working.
 | `/` | Front door for visitors, home after sign-in |
 | `/@alex`, `/@carol@peer.test`, `/@alex/42` | Profile and conversation |
 | `/@alex/with_replies`, `/@alex/media` | The other parts of a profile |
-| `/home`, `/notifications`, `/search`, `/tags/{tag}`, `/public`, `/public/local` | Reading |
+| `/home`, `/search`, `/tags/{tag}`, `/public`, `/public/local` | Reading |
+| `/notifications`, `/notifications/mentions` | [Inbox](#the-inbox), with everything or mentions only |
 | `/bookmarks`, `/favourites`, `/lists`, `/lists/{id}`, `/follow_requests`, `/blocks`, `/mutes` | Your own collections |
 | `/publish`, `/publish?reply=42`, `/publish?edit=42`, `/share?text=…` | Composer, alone, with a post to answer or to edit or with a text. Opening it never publishes. |
 | `/authorize_interaction?uri=…` | Open a person or post another server handed over |
@@ -531,6 +532,48 @@ its list. For members without this right Fedis sends an empty one, and the page 
 - A post out of reach is missing without a word, and the list goes on below it. Its entry
   remains and returns with the access.
 
+## The inbox
+
+[`Inbox.svelte`](../web/src/read/Inbox.svelte) shows the
+[grouped notifications](notifications.md#grouped-api-in-m8-10) in the same list as
+[posts](#keeping-the-place). New entries therefore wait, and the reader keeps the place.
+[`Inbox`](../web/src/read/inbox.svelte.ts) holds the entries and the read position.
+
+- An entry is a group as Fedis sent it, named by its latest event. If somebody joins the
+  group, a new entry waits and then replaces the old one. A group can return on an older page.
+  The list shows only the latest entry, as long as that is among the 400 it keeps.
+- An entry disappears together with its post. If its latest event is withdrawn, the next look
+  corrects it. That also reads the entries that wait, because nothing announces a withdrawal.
+- The unread number counts entries, up to 100. It stands in the navigation and in front of
+  the title of the window. Beyond 99 both say "99+".
+- [Markers](notifications.md#reading-and-grouping) are shared by all devices of a member. As
+  soon as an entry is on screen, the marker moves there and everything below counts as read, as
+  in the reference. An entry that waits behind the button stays unread. A hidden tab reports
+  nothing until somebody looks at it.
+- The client sends the version it knows with each move. After a conflict it reads the marker
+  again and goes on only if it has seen something later. So no tab moves it back.
+- Whoever looks only at mentions has not seen the rest. `/notifications/mentions` leaves the
+  marker alone, and its entries stay unread until "Everything" shows them.
+- "New" marks what was unread when the list was opened. It stays until the list begins again.
+- Tabs of the same member tell each other with a `BroadcastChannel` to count again. The message
+  is empty. Other devices follow within a minute.
+- "Dismiss" takes an entry away at once. It returns if the request fails. Fedis removes the
+  whole group, also somebody who has just joined it and still waits. "Clear inbox" asks first.
+  Both apply only to the acting member.
+
+A follow request is answered in its entry. [`answer`](../web/src/api/alerts.ts) reads the
+[number of the request](accounts.md#individual-permissions) and then checks that the entry still
+exists. Fedis deletes an entry together with its request, so that number belongs to it.
+If somebody withdrew the request, replaced it or a colleague has answered it, the page says so
+and the next request appears as a new entry. After a lost answer another press on "Approve"
+succeeds if the person already follows. Members without `manage_follows` see why they cannot
+answer.
+
+Private mentions appear only to members who may read them, because Fedis leaves them out for
+everybody else. The time of the post opens the conversation. Fedis
+[filters](notifications.md#filtering-and-requests) those from strangers until
+[M12-15](tasks/m12.md#m12-15) shows them.
+
 ## Keeping the place
 
 Reading must not jump. New posts wait behind a control that says how many
@@ -539,7 +582,8 @@ at most 400 posts per list and drop those farthest away.
 
 [`Posts.svelte`](../web/src/read/Posts.svelte) shows any list of posts and
 [`Feed`](../web/src/read/feed.svelte.ts) loads it. A page needs only a function
-for the newest posts and a text for an empty list.
+for the newest posts and a text for an empty list. With a `Kind` and a `row` the same
+list holds something else, such as the entries of the inbox.
 
 - A list is a run of adjacent pages without a gap. Only the server's links
   decide the order, so the saved home order applies. Whole pages leave at the
@@ -606,7 +650,8 @@ beside it.
 
 [`moving.ts`](../web/src/shell/moving.ts) moves the focus with `j` and `k`. It
 finds the posts of any page as `[data-id] > article`, so a new list needs only
-this markup. Quoted posts lack it.
+this markup. Quoted posts lack it. An entry of the inbox contains its post, so the keys
+reach the actions of that post. Without one `data-open` marks the link for `o`.
 
 - The keys work in the pane with the focus, otherwise in the detail or the list.
   They continue from the post with the focus. If it is off screen or there is none,
@@ -631,8 +676,8 @@ the connection before it accepts it. Lists follow in
 [M12-17](tasks/m12.md#m12-17). Visitors have no stream.
 
 - **Edits and deletions** go into the store at once and thus apply on every page.
-- **New posts and notifications** only cause a request. The server's links keep
-  deciding the order of a list and the server counts what is unread. One request
+- **New posts and notifications** only cause a request, for the list and for the unread
+  number. The server's links keep deciding the order of a list and the server counts. One request
   covers everything that arrives within a short time. It waits 0.25 to 1.25 seconds
   at random, so the followers of a popular person do not all ask at once. The first
   connection causes one as well, because posts can arrive between the list and it.
@@ -794,11 +839,11 @@ violation, an uncaught error, a request to another origin or a finding of
 
 The drill visits Chromium, Firefox and WebKit in turn. In each it rehearses
 every part of the client, writes, edits and deletes posts, votes, likes, boosts
-and saves, adds files, answers others and then tells one story twice, by keyboard alone and in German at
+and saves, adds files, answers others, reads the inbox and then tells one story twice, by keyboard alone and in German at
 the width of a phone. A visitor follows a
 shared link, signs in, reads for the team and loses access while reading. Each part begins with an empty database.
 Name one engine after the image to run only that. `--story` skips all but the story
-and takes about a minute and a half per engine instead of nine to eleven. Virtual
+and takes about a minute and a half per engine instead of eleven to thirteen. Virtual
 passkeys exist only in Chromium. The others sign in with a password and an
 authenticator app. All engines run in Playwright's container image, which
 the first run downloads (2.5 GB). The container has no network. A gateway

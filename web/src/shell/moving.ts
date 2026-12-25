@@ -159,18 +159,22 @@ function reveal(post: Element): void {
 /** Use an action of the post with the focus. It carries the key of the action. */
 export function act({ key }: KeyboardEvent): boolean {
   const post = document.activeElement?.closest(POST);
-  const action = post?.querySelector<HTMLElement>(
-    `:scope > footer [data-key="${key}"]`,
-  );
+  // Only one post in here has actions. An entry of the inbox contains it.
+  const action = post?.querySelector<HTMLElement>(`[data-key="${key}"]`);
   action?.click();
   return !!action;
 }
 
-/** Open the post with the focus. Inside it Enter belongs to links and buttons. */
+/**
+ * Open the post with the focus. Inside it Enter belongs to links and buttons.
+ * An entry of the inbox marks its link if it does not contain the post itself.
+ */
 export function openPost({ key }: KeyboardEvent): boolean {
   const { activeElement: active } = document;
   const post = active?.closest(POST);
-  const link = post?.querySelector("time")?.closest("a");
+  const link = post?.querySelector<HTMLAnchorElement>(
+    "a:has(> time), a[data-open]",
+  );
   if (!link || (key === "Enter" && post !== active)) return false;
   // The conversation of the chosen post is already here.
   const here = link.href === location.href && link.closest("#detail");
