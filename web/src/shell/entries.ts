@@ -5,9 +5,12 @@ export const entries = {
   inbox: "/notifications",
   lists: "/lists",
   write: "/publish",
+  saved: "/bookmarks",
+  liked: "/favourites",
 } as const;
 
-export type Entry = keyof typeof entries;
+/** Those with an icon of their own. The menu behind "You" has the others. */
+export type Entry = Exclude<keyof typeof entries, "saved" | "liked">;
 
 export const orders: Record<"bar" | "rail", Entry[]> = {
   bar: ["home", "search", "write", "inbox"],

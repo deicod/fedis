@@ -1,3 +1,4 @@
+import { tick } from "svelte";
 import type { Seen } from "./memory.ts";
 
 /** Lists put each post into an element with its ID, but no quoted one. */
@@ -91,6 +92,22 @@ export function bookmark(
 }
 
 /**
+ * Call this before a step and the result after it. If the focus is lost by
+ * then, it returns to this element, its neighbor or the title of the page.
+ * Whoever has gone on in the meantime keeps it.
+ */
+export function keepFocus(element: Element): () => Promise<void> {
+  const next = bookmark(element);
+  const title = element.closest("section")?.querySelector("h1");
+  return async () => {
+    await tick();
+    if (document.activeElement !== document.body) return;
+    const target = next() ?? title;
+    if (target instanceof HTMLElement) target.focus({ preventScroll: true });
+  };
+}
+
+/**
  * Give the focus to the next or the previous post, so Tab continues inside it.
  * Begin with the first one on screen if the focus is somewhere else.
  */
@@ -142,11 +159,11 @@ function reveal(post: Element): void {
 /** Use an action of the post with the focus. It carries the key of the action. */
 export function act({ key }: KeyboardEvent): boolean {
   const post = document.activeElement?.closest(POST);
-  const link = post?.querySelector<HTMLElement>(
+  const action = post?.querySelector<HTMLElement>(
     `:scope > footer [data-key="${key}"]`,
   );
-  link?.click();
-  return !!link;
+  action?.click();
+  return !!action;
 }
 
 /** Open the post with the focus. Inside it Enter belongs to links and buttons. */

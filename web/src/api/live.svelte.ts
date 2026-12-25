@@ -192,7 +192,7 @@ export class Live {
         return this.#soon(this.#publish);
       case "status.update": {
         const asOf = store.begin();
-        store.keepPost(JSON.parse(payload!) as Status, asOf);
+        store.keepPost(JSON.parse(payload!) as Status, asOf, { event: true });
         return store.end(asOf);
       }
       case "delete":

@@ -107,7 +107,8 @@ profiles then notice the wrong sender before they publish.
   the list keeps its place. Leave the pane empty until something is selected.
 
 Lists have no entry in the bottom bar. There they are in the menu behind
-"You", next to the profile, the settings and the keyboard shortcuts.
+"You", next to the profile, the settings and the keyboard shortcuts. The menu
+leads to saved and liked posts on every screen.
 Visitors see only "Home", "Sign in" and "You". "Sign in" is absent where the page
 itself is the sign-in.
 
@@ -145,6 +146,10 @@ and handle, time and audience, then text, media, quote and actions.
 - Offer Reply, Boost, Like, Save and one menu for everything else, but only to
   members. A post that is part of another or of a reply has no actions. Explain
   why an action is unavailable instead of letting it fail.
+- On a phone the actions are icons in one line. With more space each has its word. A
+  reaction that counts has a line below it and a filled icon.
+- Tell after a boost who sees it and offer "Undo" there as well. A post that not everyone can
+  read keeps a pale "Boost", which says why when it is pressed.
 - "Edited" stands next to the audience and opens the earlier versions. In a post that is
   part of another it is only a word.
 - "More" stands behind the other actions and only if it has something to offer. For an own
@@ -264,6 +269,8 @@ first only before a deletion or a staff decision and name the effect.
 | Edit without an answer | Fedis hasn't confirmed your changes. Try again. |
 | Post changed since it was opened | This post has changed since you opened it. If you save anyway, only what you changed here replaces the newer version. |
 | Post you edit is gone | The post you edit is gone or not visible to you. Your text is still here. |
+| Post boosted | Boosted. Your followers see it in Home and everyone on your profile. |
+| Boost of a restricted post | Only a post that everyone can read can be boosted. |
 | Before a deletion | It will be gone here for good, together with its boosts, likes and votes. Copies on other servers can remain. |
 | Another profile chosen | You now act for @project. |
 | Access to the profile lost | You can no longer use this profile. Choose another one. |
@@ -296,6 +303,6 @@ Meet [WCAG 2.2](https://www.w3.org/TR/WCAG22/) level AA.
   that runs right to left. Forced colors remove backgrounds and shadows,
   so a button that stands on its own also needs a border.
 - Use the reference's [keys](https://github.com/mastodon/mastodon/blob/v5.0.4/app/javascript/mastodon/features/keyboard_shortcuts/index.jsx#L41-L128),
-  such as `j` and `k` to move, `r` to reply, `q` to quote and `/` to search. `?` lists
-  them. One switch turns single-key shortcuts off. `u` undoes the last step
-  while its notice is visible, because the button can be far away.
+  such as `j` and `k` to move, `r` to reply, `q` to quote, `b` to boost, `f` to like
+  and `/` to search. `?` lists them. One switch turns single-key shortcuts off. `u`
+  undoes the last step while its notice is visible, because the button can be far away.

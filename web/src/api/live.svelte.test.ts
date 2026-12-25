@@ -129,6 +129,11 @@ test("events apply at once or cause one request", async () => {
   api.store.hold(() => ({ posts: ["5"] }), end.signal);
   newest().say("status.update", status("5", { content: "<p>Edited</p>" }));
   expect(api.store.post("5")?.content).toBe("<p>Edited</p>");
+  // An event from before a like can arrive after it.
+  api.store.wish("5", "favourited", true);
+  api.store.grant("5", "favourited");
+  newest().say("status.update", status("5", { favourited: false }));
+  expect(api.store.post("5")?.favourited).toBe(true);
   newest().say("delete", "5");
   expect(api.store.post("5")).toBeUndefined();
 

@@ -38,11 +38,14 @@
   /** It is there, but the chosen post is not. */
   let early: Context | undefined;
   let failure = $state.raw<unknown>();
-  /** A boost leads to the conversation of its original. */
-  const root = $derived(store.post(id)?.reblog ?? id);
+  let original: string | undefined;
+  /** A boost leads to the conversation of its original, even after an undo. */
+  const root = $derived((original = store.post(id)?.reblog ?? original) ?? id);
   const chosen = $derived(store.post(root));
+  /** The boost says who has boosted the post. */
+  const shown = $derived(store.post(id) ? id : root);
   const there = $derived(chosen !== undefined);
-  const original = $derived(web(chosen?.url ?? null));
+  const source = $derived(web(chosen?.url ?? null));
   const ancestors = $derived(
     around?.ancestors.filter((id) => store.post(id)) ?? [],
   );
@@ -51,6 +54,7 @@
     () => ({
       posts: [
         id,
+        root,
         ...[around, early].flatMap((context) => [
           ...(context?.ancestors ?? []),
           ...[...(context?.replies.values() ?? [])].flat().map(({ id }) => id),
@@ -83,6 +87,18 @@
   }
   void load();
 
+  /** Read the chosen post again. The original remains without its boost. */
+  async function renew() {
+    if (root !== id && store.post(id)) {
+      try {
+        return await post(api, id, { signal });
+      } catch (error) {
+        if (!isFailure(error, "missing")) throw error;
+      }
+    }
+    return post(api, root, { signal });
+  }
+
   const looking = latest();
   /** Whatever is new appears below or above. The posts on screen stay. */
   async function refresh(gap: boolean) {
@@ -91,7 +107,7 @@
     const current = looking();
     try {
       await Promise.all([
-        post(api, id, { signal }),
+        renew(),
         // Show it at once. The store keeps only what a page needs.
         context(api, root, { signal }).then((rest) => {
           if (current()) around = rest;
@@ -269,7 +285,7 @@
     {/if}
     <!-- Below a parent the page is long enough to leave the post in place. -->
     <div class={{ room: chosen.in_reply_to_id }}>
-      <div class="row chosen" data-id={id}><Post {id} {details} /></div>
+      <div class="row chosen" data-id={id}><Post id={shown} {details} /></div>
       <!-- It is there before the replies, so their arrival is announced. -->
       <div class="hint news" aria-live="polite">
         {#if around}
@@ -287,8 +303,8 @@
         {#if continues(root)}
           <div class="more">
             <p class="hint">{words().incomplete}</p>
-            {#if original && original.host !== location.host}
-              <a href={original.href}>{words().original(original.host)}</a>
+            {#if source && source.host !== location.host}
+              <a href={source.href}>{words().original(source.host)}</a>
             {/if}
           </div>
         {/if}

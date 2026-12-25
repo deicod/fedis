@@ -1,5 +1,12 @@
 import { SvelteMap } from "svelte/reactivity";
-import type { Account, Poll, Post, Relationship, Status } from "./entities.ts";
+import type {
+  Account,
+  Poll,
+  Post,
+  Reaction,
+  Relationship,
+  Status,
+} from "./entities.ts";
 
 /** Wait this many milliseconds, so the next page can take over from the last. */
 const REST = 1000;
@@ -24,10 +31,30 @@ interface Kept<T> extends Dated<T> {
   arrived: number;
 }
 
+/** What the reader wants for a post, whatever older answers say about it */
+interface Wish {
+  on: boolean;
+  /** The last tick before the server's answer. Later requests know the wish. */
+  until: number;
+}
+type Wishes = Partial<Record<Reaction, Wish>>;
+
+interface KeptPost extends Kept<Post> {
+  wishes?: Wishes | undefined;
+}
+
 /** The ID of a person or of a post with its author */
 interface Known {
   account: string;
   post?: string;
+}
+
+/** Where a post comes from, unless it is the answer to a request for it */
+interface Origin {
+  /** Another post quotes it. Such a copy lacks parts. */
+  quoted?: boolean;
+  /** An event brought it and can be older than its arrival. */
+  event?: boolean;
 }
 
 /** What a page shows. Whatever that refers to stays as well. */
@@ -42,7 +69,7 @@ export interface Needs {
  * What no page needs any more leaves.
  */
 export class Store {
-  #posts = new SvelteMap<string, Kept<Post>>();
+  #posts = new SvelteMap<string, KeptPost>();
   #accounts = new SvelteMap<string, Kept<Account>>();
   #relationships = new SvelteMap<string, Kept<Relationship>>();
   #removed = new Map<string, number>();
@@ -53,7 +80,15 @@ export class Store {
   #sweeping: ReturnType<typeof setTimeout> | undefined;
 
   post(id: string): Post | undefined {
-    return this.#posts.get(id)?.value;
+    const kept = this.#posts.get(id);
+    return kept?.wishes ? fulfilled(kept.value, kept.wishes) : kept?.value;
+  }
+
+  /** The boosts of a post by somebody. There is only one unless it was undone. */
+  boosts(id: string, by: string): string[] {
+    return [...this.#posts]
+      .filter(([, { value }]) => value.reblog === id && value.account === by)
+      .map(([boost]) => boost);
   }
 
   account(id: string): Account | undefined {
@@ -104,11 +139,13 @@ export class Store {
   }
 
   /** Keep a post with its people. False if it was removed in the meantime. */
-  keepPost(status: Status, asOf: number, quoted = false): boolean {
+  keepPost(status: Status, asOf: number, origin: Origin = {}): boolean {
     if ((this.#removed.get(status.id) ?? 0) > asOf) return false;
     const { account, reblog, quote, ...core } = status;
-    if (reblog && !this.keepPost(reblog, asOf)) return false;
-    if (quote?.quoted_status) this.keepPost(quote.quoted_status, asOf, true);
+    if (reblog && !this.keepPost(reblog, asOf, origin)) return false;
+    if (quote?.quoted_status) {
+      this.keepPost(quote.quoted_status, asOf, { ...origin, quoted: true });
+    }
     this.keepAccount(account, asOf);
 
     this.#remember(status, { account: account.id, post: status.id });
@@ -122,17 +159,48 @@ export class Store {
         quote: { ...quote, quoted_status: quote.quoted_status?.id ?? null },
       }),
     };
-    this.#posts.set(
-      status.id,
-      combine(this.#posts.get(status.id), { value, asOf }, !quoted, {
+    const kept = this.#posts.get(status.id);
+    this.#posts.set(status.id, {
+      ...combine(kept, { value, asOf }, !origin.quoted, {
         later: (a, b) => edited(a.value) - edited(b.value) || a.asOf - b.asOf,
         // Fedis leaves the quote and mostly the card out of a quoted post. A
         // null card is withheld and counts as sent.
         fill: (whole, copy) =>
           edited(whole) === edited(copy) ? { ...whole, ...copy } : copy,
       }),
-    );
+      wishes: pick(
+        kept?.wishes,
+        (reaction, { until }) =>
+          origin.event || asOf <= until || core[reaction] === undefined,
+      ),
+    });
     return true;
+  }
+
+  /** Whether the server has not answered yet what the reader wants */
+  waits(id: string, reaction: Reaction): boolean {
+    return this.#posts.get(id)?.wishes?.[reaction]?.until === Infinity;
+  }
+
+  /**
+   * Show a reaction before the server knows it. Each count follows. Without
+   * `on` the wish ends and the last answer counts again.
+   */
+  wish(id: string, reaction: Reaction, on?: boolean): void {
+    const kept = this.#posts.get(id);
+    if (!kept) return;
+    const wishes = pick(kept.wishes, (one) => one !== reaction) ?? {};
+    if (on !== undefined) wishes[reaction] = { on, until: Infinity };
+    this.#posts.set(id, { ...kept, wishes: pick(wishes) });
+  }
+
+  /** The server has agreed. No request sent before knows about it. */
+  grant(id: string, reaction: Reaction): void {
+    const kept = this.#posts.get(id);
+    const wish = kept?.wishes?.[reaction];
+    if (!kept || !wish) return;
+    const wishes = { ...kept.wishes, [reaction]: { ...wish, until: tick() } };
+    this.#posts.set(id, { ...kept, wishes });
   }
 
   /**
@@ -148,6 +216,7 @@ export class Store {
     });
     const { whole, copy } = kept;
     this.#posts.set(id, {
+      ...kept,
       ...next(kept),
       whole: whole && next(whole),
       copy: copy && next(copy),
@@ -249,6 +318,10 @@ export class Store {
       page.posts?.forEach(show);
       page.people?.forEach((id) => people.add(id));
     }
+    // An answer from before could take a reaction back.
+    for (const [id, { wishes = {} }] of this.#posts) {
+      if (Object.values(wishes).some(({ until }) => until >= oldest)) show(id);
+    }
     drop(this.#posts, new Set([...shown, ...quoted]));
     // A quote inside a quoted post is not on screen. Without its target the
     // post becomes what Fedis sends there, one that does not mention a quote.
@@ -323,6 +396,35 @@ function combine<T>(
       : (both.whole ?? both.copy ?? next).value;
   const asOf = Math.max(kept?.asOf ?? 0, next.asOf);
   return { ...both, value, asOf, arrived: ticks };
+}
+
+const COUNTS = {
+  favourited: "favourites_count",
+  reblogged: "reblogs_count",
+  bookmarked: undefined,
+} as const;
+
+/** The post as if the server knew all wishes */
+function fulfilled(post: Post, wishes: Wishes): Post {
+  const next = { ...post };
+  for (const [reaction, { on }] of entries(wishes)) {
+    const count = COUNTS[reaction];
+    if (count && on !== !!post[reaction]) next[count] += on ? 1 : -1;
+    next[reaction] = on;
+  }
+  return next;
+}
+
+const entries = (wishes: Wishes) =>
+  Object.entries(wishes) as [Reaction, Wish][];
+
+/** Those wishes that remain, or undefined without any */
+function pick(
+  wishes: Wishes | undefined,
+  remains: (reaction: Reaction, wish: Wish) => boolean = () => true,
+): Wishes | undefined {
+  const rest = entries(wishes ?? {}).filter((one) => remains(...one));
+  return rest.length ? Object.fromEntries(rest) : undefined;
 }
 
 /** A vote is final. Only an answer from before it says anything else. */

@@ -44,6 +44,14 @@ export const words = catalog({
     answered: "The post you answer",
     reply: "Reply",
     quoteThis: "Quote",
+    boost: "Boost",
+    like: "Like",
+    save: "Save",
+    /** Who sees it. A public and a quiet public post reach the same people. */
+    boostedPost:
+      "Boosted. Your followers see it in Home and everyone on your profile.",
+    unboostedPost: "Boost undone.",
+    unboostable: "Only a post that everyone can read can be boosted.",
     more: "More",
     edit: "Edit post",
     delete: "Delete post",
@@ -140,6 +148,13 @@ export const words = catalog({
     answered: "Der Beitrag, auf den du antwortest",
     reply: "Antworten",
     quoteThis: "Zitieren",
+    boost: "Teilen",
+    like: "Liken",
+    save: "Speichern",
+    boostedPost:
+      "Geteilt. Deine Follower sehen es auf ihrer Startseite und alle anderen auf deinem Profil.",
+    unboostedPost: "Nicht mehr geteilt.",
+    unboostable: "Teilen lässt sich nur ein Beitrag, den alle lesen können.",
     more: "Mehr",
     edit: "Beitrag bearbeiten",
     delete: "Beitrag löschen",

@@ -21,6 +21,9 @@ const frontDoor: Area = () => import("../read/FrontDoor.svelte");
 const home: Area = () => import("../read/Home.svelte");
 const profile: Area = () => import("../read/Profile.svelte");
 const conversation: Area = () => import("../read/Conversation.svelte");
+/** Two pages, not parts of the same one */
+const saved: Area = () => import("../read/Saved.svelte");
+const liked: Area = () => import("../read/Saved.svelte");
 const composer: Area = () => import("../write/Write.svelte");
 const share: Area = () => import("../write/Share.svelte");
 const choice: Area = () => import("../account/Choice.svelte");
@@ -39,8 +42,8 @@ export const routes: Record<string, Route> = {
   "/tags/{tag}": { area: unfinished },
   "/public": { area: unfinished },
   "/public/local": { area: unfinished },
-  "/bookmarks": { area: unfinished, members: true },
-  "/favourites": { area: unfinished, members: true },
+  "/bookmarks": { area: saved, members: true },
+  "/favourites": { area: liked, members: true },
   "/lists": { area: unfinished, members: true },
   "/lists/{id}": { area: unfinished, members: true },
   "/follow_requests": { area: unfinished, members: true },

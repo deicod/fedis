@@ -8,6 +8,12 @@ export const posts = catalog({
         : `Show ${count}${more ? "+" : ""} new posts`,
     end: "No older posts",
     emptyHome: "Follow someone to fill this page. Search by name or handle.",
+    none: {
+      saved: (profile: string) =>
+        `Posts you save appear here. Only people who act for @${profile} see them.`,
+      liked: () =>
+        "Posts you like appear here. Their authors learn who likes them.",
+    },
   },
   de: {
     fresh: (count: number, more: boolean) =>
@@ -17,5 +23,11 @@ export const posts = catalog({
     end: "Keine älteren Beiträge",
     emptyHome:
       "Folg jemandem, um diese Seite zu füllen. Such nach Name oder Handle.",
+    none: {
+      saved: (profile: string) =>
+        `Hier erscheinen Beiträge, die du speicherst. Nur wer für @${profile} handelt, sieht sie.`,
+      liked: () =>
+        "Hier erscheinen Beiträge, die du likst. Wer sie geschrieben hat, erfährt davon.",
+    },
   },
 });

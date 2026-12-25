@@ -19,6 +19,8 @@
     first: First;
     /** Fedis announces new posts of this list. */
     live?: boolean;
+    /** Whatever leaves this list stays in its place until the page is left. */
+    fixed?: boolean;
     /** Above the posts */
     children?: Snippet;
     /** What to say without any post */
@@ -31,6 +33,7 @@
   let {
     first,
     live = false,
+    fixed = false,
     children,
     empty,
     end: last,
@@ -213,7 +216,8 @@
   }
   getLive()?.follow(
     {
-      refresh: (gap) => feed.refresh(shown, gap),
+      refresh: (gap) =>
+        fixed && !gap ? feed.review(shown()) : feed.refresh(shown, gap),
       published: untrack(() => live) ? check : undefined,
     },
     place.signal,

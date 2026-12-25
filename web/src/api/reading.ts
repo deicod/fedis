@@ -40,6 +40,13 @@ export const home = (api: Connection, options?: Options) =>
 export const localPosts = (api: Connection, options?: Options) =>
   page(api, "/api/v1/timelines/public?local=true", options);
 
+/** The newest addition first, whenever the post itself was written */
+export const savedPosts = (api: Connection, options?: Options) =>
+  page(api, "/api/v1/bookmarks", options);
+
+export const likedPosts = (api: Connection, options?: Options) =>
+  page(api, "/api/v1/favourites", options);
+
 const PARTS = {
   posts: "?exclude_replies=true",
   replies: "",
