@@ -98,6 +98,12 @@ export const writing = catalog({
     noRecipient: "Add who should read this first.",
     noWarning: "Say what readers should know, or remove the warning.",
     noAudience: "Choose who can read this first.",
+    files: "Files",
+    addFiles: "Add images or sound",
+    pending: "Your files haven't arrived yet. Wait until they are ready.",
+    failed: "Remove the file that didn't work, or try it again.",
+    descriptionTooLong: (count: number) =>
+      `A description is too long by ${count === 1 ? "1 character" : `${count} characters`}.`,
     tooLong: (count: number) =>
       `This is too long by ${count === 1 ? "1 character" : `${count} characters`}.`,
     unsure:
@@ -106,7 +112,7 @@ export const writing = catalog({
       "Fedis has already published a version of this. Compare it before you post again.",
     showEarlier: "Show the published post",
     discard: "Discard draft",
-    discardText: "Your text will be gone for good.",
+    discardText: "Your text and files will be gone for good.",
     keep: "Keep writing",
     replace: "Replace your draft?",
     replaceText:
@@ -215,6 +221,13 @@ export const writing = catalog({
     noRecipient: "Füg zuerst hinzu, wer das lesen soll.",
     noWarning: "Sag, worum es geht, oder entfern die Warnung.",
     noAudience: "Wähl zuerst, wer das lesen kann.",
+    files: "Dateien",
+    addFiles: "Bilder oder Ton hinzufügen",
+    pending: "Deine Dateien sind noch unterwegs. Warte, bis sie bereit sind.",
+    failed:
+      "Entfern die Datei, die nicht geklappt hat, oder versuch es noch einmal.",
+    descriptionTooLong: (count: number) =>
+      `Eine Beschreibung ist um ${count} Zeichen zu lang.`,
     tooLong: (count: number) => `Das ist um ${count} Zeichen zu lang.`,
     unsure:
       "Fedis hat diesen Beitrag nicht bestätigt. Versuch es noch einmal. Er erscheint nicht doppelt.",
@@ -222,7 +235,7 @@ export const writing = catalog({
       "Fedis hat davon schon eine Fassung veröffentlicht. Vergleich sie, bevor du noch einmal postest.",
     showEarlier: "Veröffentlichten Beitrag zeigen",
     discard: "Entwurf verwerfen",
-    discardText: "Dein Text ist dann endgültig weg.",
+    discardText: "Text und Dateien sind dann endgültig weg.",
     keep: "Weiterschreiben",
     replace: "Entwurf ersetzen?",
     replaceText:

@@ -1,10 +1,11 @@
 import type { Connection } from "../api/connection.svelte.ts";
-import type { Account, Post, Status } from "../api/entities.ts";
+import type { Account, Attachment, Post, Status } from "../api/entities.ts";
 import { isFailure } from "../api/failure.ts";
 import { page, profilePosts } from "../api/reading.ts";
 import type { Store } from "../api/store.ts";
 import { type Letter, publish, type QuotePolicy } from "../api/writing.ts";
 import { draftOf, keepDraft } from "../shell/drafts.ts";
+import { Files, type KeptFile } from "./files.svelte.ts";
 import { spoken } from "./languages.ts";
 import { blank } from "./length.ts";
 import { namesIn, sameName } from "./names.ts";
@@ -59,6 +60,7 @@ interface Kept {
   quoted: Quoted | undefined;
   /** Who can read it next to followers or alone. Names in the text do not. */
   recipients: Person[];
+  files: KeptFile[];
   sent: Sent | undefined;
 }
 
@@ -93,7 +95,7 @@ export function audiences({ session }: Connection): Audience[] {
 }
 
 /** One unsent text per profile and tab. It outlives its page and a reload. */
-export class Draft implements Kept {
+export class Draft implements Omit<Kept, "files"> {
   text = $state("");
   warning = $state("");
   warned = $state(false);
@@ -106,6 +108,7 @@ export class Draft implements Kept {
   recipients = $state.raw<Person[]>([]);
   sent = $state.raw<Sent>();
   sending = $state(false);
+  readonly files: Files;
   readonly #api: Connection;
   readonly #store: Store;
   readonly #membership: string;
@@ -118,6 +121,7 @@ export class Draft implements Kept {
     this.#store = api.store;
     this.#membership = membership;
     this.#home = new URL(account.uri).host;
+    this.files = new Files(api, () => this.save());
     this.#fill(draftOf(this.#membership) as Partial<Kept> | undefined);
   }
 
@@ -131,11 +135,13 @@ export class Draft implements Kept {
     return audiences(this.#api).filter((one) => !checked || !isClosed(one));
   }
 
-  /** Whether nobody has written anything. A reply begins with some names. */
+  /** Whether nobody has added anything. A reply begins with some names. */
   get empty(): boolean {
-    const { text, warning, reply } = this;
+    const { text, warning, reply, files } = this;
     return (
-      this.unwritten(text) && (blank(warning) || warning === reply?.warning)
+      this.unwritten(text) &&
+      (blank(warning) || warning === reply?.warning) &&
+      !files.list.length
     );
   }
 
@@ -226,9 +232,10 @@ export class Draft implements Kept {
     if (this.#api.store !== this.#store) return;
     const { text, warning, warned, audience, language, sensitive } = this;
     const { quotes, reply, quoted, recipients, sent } = this;
+    const { kept: files } = this.files;
     const kept: Kept = {
       ...{ text, warning, warned, audience, language, sensitive },
-      ...{ quotes, reply, quoted, recipients, sent },
+      ...{ quotes, reply, quoted, recipients, files, sent },
     };
     keepDraft(this.#membership, this.empty ? undefined : kept);
   }
@@ -237,6 +244,9 @@ export class Draft implements Kept {
   letter(audience: Audience): Letter {
     const { reply, quoted, recipients } = this;
     const closed = isClosed(audience);
+    const files = this.files.list.map(({ id, description }) => ({
+      ...{ id: id!, description },
+    }));
     return {
       status: this.text,
       visibility: audience,
@@ -248,6 +258,10 @@ export class Draft implements Kept {
       ...(quoted && { quoted_status_id: quoted.id }),
       ...(closed &&
         recipients.length && { recipient_ids: recipients.map(({ id }) => id) }),
+      ...(files.length && {
+        media_ids: files.map(({ id }) => id),
+        media_attributes: files,
+      }),
     };
   }
 
@@ -280,7 +294,12 @@ export class Draft implements Kept {
       const earlier =
         !isLatest(post, letter, letters) ||
         (found !== undefined && likeness(found, letter) < SAME);
-      if (!earlier && this.sent === sent) this.#fill();
+      if (this.sent === sent) {
+        // The published version keeps its files.
+        if (earlier) {
+          this.files.renew(post.media_attachments.map(({ id }) => id));
+        } else this.#fill({}, true);
+      }
       settle(undefined);
       return { id: post.id, audience: post.visibility, earlier };
     } catch (error) {
@@ -291,6 +310,7 @@ export class Draft implements Kept {
         // The key can also belong to a post that has been deleted since.
         settle(undefined);
       }
+      if (isFailure(error, "refused", "denied")) void this.files.check();
       throw error;
     } finally {
       this.sending = false;
@@ -323,8 +343,10 @@ export class Draft implements Kept {
     }
   }
 
-  #fill(kept: Partial<Kept> = {}): void {
+  /** Replace everything. A post that is or could be out keeps its files. */
+  #fill(kept: Partial<Kept> = {}, published = this.sending): void {
     const { source } = this.#api.session!.acting!.account;
+    this.files.clear(published);
     this.text = kept.text ?? "";
     this.warning = kept.warning ?? "";
     this.warned = kept.warned ?? false;
@@ -340,6 +362,7 @@ export class Draft implements Kept {
     this.quoted = kept.quoted;
     this.recipients = kept.recipients ?? [];
     this.sent = kept.sent;
+    this.files.restore(kept.files ?? [], kept.sent !== undefined);
   }
 }
 
@@ -395,9 +418,9 @@ export function likeness(post: Status | Post, letter: Letter): number {
     seen.some((id) => id !== author && !recipient_ids.includes(id)) ||
     !post.quote !== !quoted_status_id ||
     (quoted && quoted !== quoted_status_id) ||
-    // This client does not write any of these yet.
+    // This client does not write polls yet.
     post.poll ||
-    post.media_attachments.length ||
+    !sameFiles(post.media_attachments, letter.media_attributes) ||
     post.visibility !== letter.visibility ||
     post.spoiler_text !== letter.spoiler_text ||
     post.sensitive !== letter.sensitive ||
@@ -414,6 +437,17 @@ export function likeness(post: Status | Post, letter: Letter): number {
   if (whole && source(post).test(status)) return SAME;
   return source(post, true).test(status) ? 1 : 0;
 }
+
+/** Whether both have the same files in the same order with the same words */
+const sameFiles = (
+  files: Attachment[],
+  sent: NonNullable<Letter["media_attributes"]> = [],
+) =>
+  files.length === sent.length &&
+  files.every(
+    ({ id, description }, at) =>
+      id === sent[at]!.id && (description ?? "") === sent[at]!.description,
+  );
 
 /**
  * Which texts Fedis turns into this post. It marks whatever it has linked, and

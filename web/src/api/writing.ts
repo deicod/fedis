@@ -1,5 +1,5 @@
-import type { Connection } from "./connection.svelte.ts";
-import type { Decision, Status } from "./entities.ts";
+import type { Connection, Options } from "./connection.svelte.ts";
+import type { Attachment, Decision, Status } from "./entities.ts";
 
 /** What this client sends to publish a text */
 export interface Letter {
@@ -13,6 +13,9 @@ export interface Letter {
   quoted_status_id?: string;
   /** Fedis extension: who can read a post for followers or chosen people */
   recipient_ids?: string[];
+  /** Uploaded files in their order */
+  media_ids?: string[];
+  media_attributes?: { id: string; description: string }[];
 }
 
 /** Anybody may quote the post, only with the consent of its author or nobody. */
@@ -30,6 +33,41 @@ export const publish = (api: Connection, key: string, letter: Letter) =>
       store.keepPost(body, asOf);
       return body;
     },
+  );
+
+/** Upload a file for a later post and return its ID. */
+export function upload(
+  api: Connection,
+  file: Blob,
+  options: Options & { progress: (part: number) => void },
+): Promise<string> {
+  const body = new FormData();
+  // The name of a file can tell something about its author.
+  body.append("file", file, "file");
+  return api.write<Attachment, string>(
+    "/api/v2/media",
+    { method: "POST", body, ...options },
+    ({ body }) => body.id,
+  );
+}
+
+/**
+ * Look at an uploaded file that no post contains yet. Undefined while Fedis
+ * processes it. A file that Fedis could not process fails as `refused`.
+ */
+export const uploaded = (api: Connection, id: string, options: Options) =>
+  api.read<Attachment, Attachment | undefined>(
+    `/api/v1/media/${id}`,
+    options,
+    ({ body, partial }) => (partial ? undefined : body),
+  );
+
+/** Give up an uploaded file that no post contains. */
+export const retire = (api: Connection, id: string) =>
+  api.write<unknown, void>(
+    `/api/v1/media/${id}`,
+    { method: "DELETE" },
+    () => {},
   );
 
 /** Decide about a quote of an own post. A refusal and a withdrawal are final. */

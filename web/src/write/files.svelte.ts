@@ -1,0 +1,294 @@
+import type { Connection } from "../api/connection.svelte.ts";
+import type { FileLimits } from "../api/entities.ts";
+import { Failure, isFailure } from "../api/failure.ts";
+import { retire, upload, uploaded } from "../api/writing.ts";
+import {
+  convert,
+  examine,
+  type Kind,
+  type Obstacle,
+  type Prepared,
+  Refused,
+} from "./convert.ts";
+
+/** Why a file cannot go with the post */
+export type Reason =
+  | Failure
+  | Obstacle
+  /** Fedis could not process it. */
+  | "rejected"
+  /** Fedis has deleted it or it belongs to a published post. */
+  | "gone"
+  /** The page was left before it had arrived. */
+  | "interrupted";
+
+/** Why files were not added */
+export type Rule = Obstacle | "many" | "alone";
+
+export interface KeptFile {
+  name: string;
+  kind: Kind;
+  description: string;
+  /** Absent until the file has arrived */
+  id?: string | undefined;
+}
+
+/** The longest pause before Fedis is asked again, in milliseconds */
+const PAUSE = 5000;
+
+/** A file on its way into the post */
+export class Attached {
+  readonly key = crypto.randomUUID();
+  readonly name: string;
+  readonly kind: Kind;
+  description = $state("");
+  step = $state<"preparing" | "sending" | "processing" | "ready" | "failed">(
+    "preparing",
+  );
+  /** Which part has left, from 0 to 1 */
+  progress = $state(0);
+  reason = $state.raw<Reason>();
+  /** What Fedis gets. A reload loses it. */
+  copy = $state.raw<Blob>();
+  /** What this page shows of it */
+  small = $state.raw<Blob>();
+  /** The address of the picture that Fedis has made */
+  preview = $state<string>();
+  id: string | undefined;
+  leave = new AbortController();
+
+  constructor({ name, kind }: Pick<KeptFile, "name" | "kind">) {
+    this.name = name;
+    this.kind = kind;
+  }
+
+  /** Whether another attempt can help */
+  get repeatable(): boolean {
+    return (
+      (this.copy !== undefined || this.id !== undefined) &&
+      isFailure(this.reason, "unreachable", "limited", "full", "expired")
+    );
+  }
+}
+
+/** Do one thing after the other. */
+function queue() {
+  let last: Promise<unknown> = Promise.resolve();
+  return <T>(work: () => Promise<T>): Promise<T> => {
+    const next = last.then(work);
+    last = next.catch(() => {});
+    return next;
+  };
+}
+
+/** The files of a draft. They go on arriving after their page is left. */
+export class Files {
+  list = $state.raw<Attached[]>([]);
+  readonly #api: Connection;
+  readonly #store: Connection["store"];
+  readonly #save: () => void;
+  // Four decoded photos do not fit into the memory of a phone.
+  readonly #converting = queue();
+  // Fedis accepts four files at once from all its members.
+  readonly #sending = queue();
+
+  constructor(api: Connection, save: () => void) {
+    this.#api = api;
+    this.#store = api.store;
+    this.#save = save;
+  }
+
+  get kept(): KeptFile[] {
+    return this.list.map(({ name, kind, description, id }) => ({
+      ...{ name, kind, description, id },
+    }));
+  }
+
+  /** Add what the rules allow. Return the names of the others by reason. */
+  async add(
+    files: File[],
+    limits: FileLimits,
+    most: number,
+  ): Promise<[Rule, string[]][]> {
+    const refused: [Rule, string[]][] = [];
+    const refuse = (rule: Rule, { name }: File) => {
+      const others = refused.find(([reason]) => reason === rule);
+      if (others) others[1].push(name);
+      else refused.push([rule, [name]]);
+    };
+    for (const file of files) {
+      try {
+        const kind = await examine(file, limits);
+        const { list } = this;
+        if (list.length >= most) refuse("many", file);
+        else if (
+          list.length &&
+          (kind === "audio" || list[0]!.kind === "audio")
+        ) {
+          refuse("alone", file);
+        } else {
+          const one = new Attached({ name: file.name, kind });
+          this.list = [...list, one];
+          void this.#deliver(one, () =>
+            kind === "image"
+              ? convert(file, limits)
+              : Promise.resolve({ copy: file }),
+          );
+        }
+      } catch (error) {
+        refuse(error instanceof Refused ? error.obstacle : "unreadable", file);
+      }
+    }
+    this.#save();
+    return refused;
+  }
+
+  /** Continue with what a reload has left. `sent` files can be in a post. */
+  restore(kept: KeptFile[], sent: boolean): void {
+    this.list = kept.map((file) => {
+      const one = new Attached(file);
+      one.description = file.description;
+      one.id = file.id;
+      if (one.id) void this.#deliver(one, undefined, sent);
+      else this.#fail(one, "interrupted");
+      return one;
+    });
+  }
+
+  retry(one: Attached): void {
+    void this.#deliver(one);
+  }
+
+  /** Put a file one place earlier or later. */
+  move(one: Attached, by: -1 | 1): void {
+    const list = this.list.filter((other) => other !== one);
+    list.splice(this.list.indexOf(one) + by, 0, one);
+    this.list = list;
+  }
+
+  remove(one: Attached): void {
+    this.list = this.list.filter((other) => other !== one);
+    one.leave.abort();
+    this.#retire(one);
+  }
+
+  /** Take all files away. Fedis keeps those that belong to a post. */
+  clear(published: boolean): void {
+    const { list } = this;
+    this.list = [];
+    for (const one of list) {
+      one.leave.abort();
+      if (!published) this.#retire(one);
+    }
+  }
+
+  /** Fedis has refused the post. Perhaps a file is not there any more. */
+  async check(): Promise<void> {
+    await Promise.all(
+      this.list.map(async (one) => {
+        const { id } = one;
+        if (!id || one.step !== "ready") return;
+        try {
+          const { signal } = one.leave;
+          await this.#ask(() => uploaded(this.#api, id, { signal }));
+        } catch (error) {
+          if (isFailure(error, "missing")) this.renew([id]);
+        }
+      }),
+    );
+  }
+
+  /** A file belongs to one post only. Another one needs it again. */
+  renew(ids: string[]): void {
+    for (const one of this.list) {
+      if (!one.id || !ids.includes(one.id)) continue;
+      one.id = one.preview = undefined;
+      if (one.copy) void this.#deliver(one);
+      else this.#fail(one, "gone");
+    }
+    this.#save();
+  }
+
+  /** Take a file from wherever it is until a post can contain it. */
+  async #deliver(
+    one: Attached,
+    prepare?: () => Promise<Prepared>,
+    sent = false,
+  ): Promise<void> {
+    one.leave = new AbortController();
+    const { signal } = one.leave;
+    one.reason = undefined;
+    try {
+      if (!one.id) {
+        one.step = "preparing";
+        if (!one.copy) {
+          const { copy, small } = await this.#converting(() => {
+            signal.throwIfAborted();
+            return prepare!();
+          });
+          one.copy = copy;
+          one.small = small;
+        }
+        await this.#sending(() => this.#send(one, one.copy!, signal));
+      }
+      one.step = "processing";
+      one.preview = await this.#processed(one.id!, signal);
+      one.step = "ready";
+    } catch (error) {
+      if (error instanceof Refused) this.#fail(one, error.obstacle);
+      else if (isFailure(error, "refused")) this.#fail(one, "rejected");
+      // The next attempt to publish finds the post that contains the file.
+      else if (isFailure(error, "missing") && sent) one.step = "ready";
+      else if (isFailure(error, "missing")) this.#fail(one, "gone");
+      else {
+        const failure = error instanceof Failure ? error : undefined;
+        this.#fail(one, failure ?? new Failure("unreachable"));
+      }
+    }
+  }
+
+  #fail(one: Attached, reason: Reason): void {
+    one.reason = reason;
+    one.step = "failed";
+  }
+
+  /** Once everything has left, only the answer tells which file to retire. */
+  async #send(one: Attached, copy: Blob, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    one.progress = 0;
+    one.step = "sending";
+    const request = new AbortController();
+    signal.addEventListener("abort", () => {
+      if (one.progress < 1) request.abort(signal.reason);
+    });
+    one.id = await this.#ask(() =>
+      upload(this.#api, copy, {
+        signal: request.signal,
+        progress: (part) => (one.progress = part),
+      }),
+    );
+    if (signal.aborted) this.#retire(one);
+    signal.throwIfAborted();
+    this.#save();
+  }
+
+  async #processed(id: string, signal: AbortSignal) {
+    for (let pause = PAUSE / 20; ; pause = Math.min(pause * 2, PAUSE)) {
+      const file = await this.#ask(() => uploaded(this.#api, id, { signal }));
+      if (file) return file.preview_url ?? undefined;
+      await new Promise((done) => setTimeout(done, pause));
+    }
+  }
+
+  #retire({ id }: Attached): void {
+    // Without an answer Fedis deletes it after a day.
+    if (id) this.#ask(() => retire(this.#api, id)).catch(() => {});
+  }
+
+  /** Never ask as another profile, which may act for this tab by now. */
+  #ask<T>(request: () => Promise<T>): Promise<T> {
+    return this.#api.store === this.#store
+      ? request()
+      : Promise.reject(new Failure("signed-out"));
+  }
+}

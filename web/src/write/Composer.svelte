@@ -17,6 +17,7 @@
   import { preferences } from "../shell/preferences.svelte.ts";
   import Title from "../shell/Title.svelte";
   import { explain } from "../words/failures.ts";
+  import { refusal } from "../words/files.ts";
   import { shell } from "../words/shell.ts";
   import { writing } from "../words/writing.ts";
   import {
@@ -25,6 +26,7 @@
     isClosed,
     isWider,
   } from "./draft.svelte.ts";
+  import Files from "./Files.svelte";
   import { languages } from "./languages.ts";
   import { blank, remaining, scalars } from "./length.ts";
   import Text from "./Text.svelte";
@@ -55,13 +57,14 @@
     ),
   );
 
-  let limits = $state.raw<Instance["configuration"]["statuses"]>();
+  let configuration = $state.raw<Instance["configuration"]>();
+  const limits = $derived(configuration?.statuses);
+  const configure = async () =>
+    (configuration ??= (await instance(api, { signal: place.signal }))
+      .configuration);
   onMount(() => {
     // Without the limits only Fedis counts.
-    instance(api, { signal: place.signal }).then(
-      ({ configuration }) => (limits = configuration.statuses),
-      () => {},
-    );
+    configure().catch(() => {});
   });
   const left = $derived(limits ? remaining(draft.text, limits) : Infinity);
   const step = $derived(STEPS.find((count) => left < count));
@@ -116,7 +119,35 @@
       ? [words.widerThanQuoted]
       : []),
   ]);
-  type Part = "audience" | "warning" | "text";
+  const { files } = draft;
+  /** Whether this member may add files. Fedis checks each one again. */
+  const uploads = $derived(
+    api.session?.profiles
+      .find(({ membership }) => membership === api.session?.acting?.membership)
+      ?.permissions.includes("upload_media"),
+  );
+  /** How many times files were added that are not in the list yet */
+  let coming = $state(0);
+  /** What keeps the files from going with the post right now */
+  const stuck = $derived.by(() => {
+    if (coming) return words.pending;
+    const steps = files.list.map(({ step }) => step);
+    if (steps.includes("failed")) return words.failed;
+    if (steps.some((step) => step !== "ready")) return words.pending;
+    const most = configuration?.media_attachments?.description_limit;
+    const over =
+      Math.max(...files.list.map((one) => scalars(one.description))) -
+      (most ?? Infinity);
+    return over > 0 ? words.descriptionTooLong(over) : undefined;
+  });
+  let picker = $state<HTMLInputElement>()!;
+  let letter = $state<HTMLElement>();
+  /** Files are held above the page. */
+  let hovering = $state(false);
+  /** The files that stay out and why */
+  let refused = $state.raw<{ names: string; text: string }[]>([]);
+
+  type Part = "audience" | "warning" | "text" | "files";
   /** What to correct before Fedis is asked */
   let wrong = $state<{ part: Part; text: string }>();
   let error = $state<string>();
@@ -180,6 +211,51 @@
     parts.text?.focus();
   }
 
+  async function attach(added: File[]) {
+    if (!added.length || draft.sending) return;
+    error = undefined;
+    refused = [];
+    if (wrong?.part === "files") wrong = undefined;
+    coming++;
+    try {
+      if (!uploads) throw new Failure("denied");
+      const { statuses, media_attachments: accepted } = await configure();
+      const most = statuses.max_media_attachments;
+      const reasons = accepted
+        ? await files.add(added, accepted, most)
+        : [["storage", added.map(({ name }) => name)] as const];
+      refused = reasons.map(([reason, names]) => ({
+        names: names.join(", "),
+        text: refusal(reason, { ...accepted, most }),
+      }));
+    } catch (reason) {
+      if (!(reason instanceof Failure)) return;
+      const { language } = preferences;
+      error = explain(reason, language, { profile: account.acct, draft: true });
+    } finally {
+      coming--;
+    }
+  }
+
+  function paste(event: ClipboardEvent) {
+    const data = event.clipboardData;
+    // Office programs add a picture of the text they copy.
+    if (!data?.files.length) return;
+    if (data.getData("text/plain") && data.getData("text/html")) return;
+    event.preventDefault();
+    void attach([...data.files]);
+  }
+
+  /** Take files that are dropped anywhere. The browser would open them. */
+  function hover(event: DragEvent) {
+    const data = event.dataTransfer;
+    if (!data?.types.includes("Files") || !letter?.checkVisibility()) return;
+    event.preventDefault();
+    data.dropEffect = "copy";
+    hovering = event.type === "dragover";
+    if (event.type === "drop") void attach([...data.files]);
+  }
+
   async function warn() {
     draft.warned = !draft.warned;
     if (wrong?.part === "warning") wrong = undefined;
@@ -204,12 +280,13 @@
       return { part: "text", text: words.noRecipient };
     }
     if (left < 0) return { part: "text", text: words.tooLong(-left) };
-    return undefined;
+    return stuck ? { part: "files", text: stuck } : undefined;
   }
 
   async function post() {
     if (draft.sending) return;
     error = earlier = undefined;
+    refused = [];
     wrong = check();
     if (wrong || !audience) {
       await tick();
@@ -255,6 +332,7 @@
     // The address may still name a post to answer.
     if (place.address !== entries.write) return location.replace(entries.write);
     wrong = wider = error = earlier = undefined;
+    refused = [];
     await tick();
     parts.text?.focus();
   }
@@ -266,6 +344,13 @@
   {/if}
 {/snippet}
 
+<svelte:window
+  ondragover={hover}
+  ondrop={hover}
+  ondragleave={(event) => {
+    if (!event.relatedTarget) hovering = false;
+  }}
+/>
 <Title
   text={draft.reply
     ? words.replyTo(draft.reply.acct)
@@ -286,7 +371,12 @@
   {/if}
 {/if}
 {#if offered.length}
-  <div class={["letter", { closed }]} aria-busy={draft.sending}>
+  <div
+    class={["letter", { closed, hovering }]}
+    aria-busy={draft.sending}
+    bind:this={letter}
+    onpaste={paste}
+  >
     <div
       class="fields"
       inert={draft.sending}
@@ -397,6 +487,28 @@
         {#if left < 0}{words.over(-left)}{:else if step}{words.fewer(step)}{/if}
       </p>
 
+      <div
+        class={{ none: !files.list.length }}
+        role="group"
+        aria-label={words.files}
+        aria-describedby="{id}-files-error"
+        tabindex="-1"
+        {@attach (node) => {
+          parts.files = node;
+        }}
+      >
+        <Files
+          {files}
+          {configuration}
+          profile={account.acct}
+          language={draft.language}
+          onempty={() => parts.text?.focus()}
+        />
+      </div>
+      {#if wrong?.part === "files" && stuck}
+        <p id="{id}-files-error" class="error" role="alert">{stuck}</p>
+      {/if}
+
       {#if draft.quoted && store.post(draft.quoted.id)}
         <div class="parent quoted">
           <Post id={draft.quoted.id} part="quoting" />
@@ -407,6 +519,21 @@
       {/if}
 
       <div class="options">
+        {#if uploads && limits?.max_media_attachments !== 0}
+          <input
+            type="file"
+            multiple
+            hidden
+            accept="image/*,audio/wav,.wav"
+            bind:this={picker}
+            onchange={() => {
+              void attach([...picker.files!]);
+              // The same file can be chosen again.
+              picker.value = "";
+            }}
+          />
+          <Button onclick={() => picker.click()}>{words.addFiles}</Button>
+        {/if}
         <Button aria-expanded={draft.warned} onclick={warn}>
           {draft.warned ? words.removeWarning : words.addWarning}
         </Button>
@@ -449,6 +576,9 @@
       </div>
     </div>
 
+    {#each refused as { names, text } (text)}
+      <p class="error" role="alert"><bdi>{names}</bdi>: {text}</p>
+    {/each}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
     {#if earlier}
       <p class="unsure" role="alert">
@@ -515,6 +645,11 @@
     background: var(--sheet);
     border: 1px solid var(--edge);
     border-radius: var(--round-frame);
+  }
+
+  .hovering {
+    outline: 3px dashed var(--pine);
+    outline-offset: var(--space-2);
   }
 
   .fields {
@@ -586,7 +721,8 @@
     overflow-wrap: anywhere;
   }
 
-  .named:not(.others) {
+  .named:not(.others),
+  .none {
     margin-block-start: calc(-1 * var(--space-3));
   }
 
