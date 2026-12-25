@@ -10,6 +10,7 @@ import {
   serve,
 } from "../api/testing.ts";
 import { act, comeBack, enter, follow, signOut } from "./acting.ts";
+import { draftOf, hasDrafts, keepDraft } from "./drafts.ts";
 import { notices } from "./notices.svelte.ts";
 
 const KEY = "fedis-profile";
@@ -275,4 +276,45 @@ test("a browser without storage asks in each tab", async () => {
   // Nobody can tell whether it is still signed in, so ask the server.
   comeBack(api, shown(true));
   expect(reload).toHaveBeenCalledOnce();
+});
+
+test("signing out anywhere in this browser removes unsent texts", async () => {
+  const api = new Connection();
+  serve(({ body }) =>
+    body!["action"] === "forget" ? empty(204) : opened("one"),
+  );
+  await enter(api);
+  keepDraft("1", { text: "Rain" });
+  await signOut(api);
+  expect(hasDrafts()).toBe(false);
+
+  await enter(api);
+  keepDraft("1", { text: "Rain" });
+  follow(api, changed(""));
+  expect(hasDrafts()).toBe(false);
+
+  // The sign-in of this tab had already ended by itself.
+  keepDraft("1", { text: "Rain" });
+  follow(api, changed(""));
+  expect(hasDrafts()).toBe(false);
+
+  // This tab was closed in the meantime and has come back.
+  keepDraft("1", { text: "Rain" });
+  browser.set(KEY, "");
+  serve(() => empty(204));
+  await enter(new Connection());
+  expect(hasDrafts()).toBe(false);
+});
+
+test("a text waits for the next sign-in, but not for another person", async () => {
+  keepDraft("1", { text: "Rain" });
+  keepDraft("8", { text: "Sun" });
+  browser.set(KEY, "1");
+  serve(() => empty(204));
+  await enter(new Connection());
+  expect(draftOf("8")).toEqual({ text: "Sun" });
+  serve(() => opened("one"));
+  await enter(new Connection());
+  expect(draftOf("1")).toEqual({ text: "Rain" });
+  expect(draftOf("8")).toBeUndefined();
 });

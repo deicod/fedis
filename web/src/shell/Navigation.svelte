@@ -1,10 +1,12 @@
 <script lang="ts">
   import { MediaQuery } from "svelte/reactivity";
   import type { Profile } from "../api/entities.ts";
+  import Ask from "../parts/Ask.svelte";
   import Icon from "../parts/Icon.svelte";
   import Menu from "../parts/Menu.svelte";
   import { shell } from "../words/shell.ts";
   import { act, signOut } from "./acting.ts";
+  import { hasDrafts } from "./drafts.ts";
   import { entries, orders } from "./entries.ts";
   import { getApi, getLive } from "./places.svelte.ts";
 
@@ -34,6 +36,8 @@
     membership === acting?.membership;
   const words = $derived(shell());
   const id = $props.id();
+  /** Signing out would discard a draft. */
+  let asking = $state(false);
 </script>
 
 <nav aria-label={words.navigation}>
@@ -84,13 +88,25 @@
         </div>
       {/if}
       {#if api.session}
-        <button type="button" onclick={() => signOut(api)}>
+        <button
+          type="button"
+          onclick={() => (hasDrafts() ? (asking = true) : signOut(api))}
+        >
           {words.signOut}
         </button>
       {/if}
     </Menu>
   </div>
 </nav>
+{#if asking}
+  <Ask
+    title={words.leave}
+    text={words.leaveText}
+    yes={words.leaveAnyway}
+    onyes={() => signOut(api)}
+    onclose={() => (asking = false)}
+  />
+{/if}
 
 <style>
   nav > button {

@@ -207,6 +207,33 @@ WIRE = """([address, bearer]) => new Promise((done, failed) => {
     wire.onerror = failed;
 })"""
 # The limit for that in docs/web-client.md#budgets
+# Fedis publishes the next post, but the page never learns of it.
+LOSE = """() => {
+    const real = window.fetch;
+    window.fetch = async (...request) => {
+        const answer = await real(...request);
+        if (request[0] !== "/api/v1/statuses") return answer;
+        window.fetch = real;
+        throw new TypeError("The answer is lost");
+    };
+}"""
+# The next post never leaves the page. Only the client can end the request.
+HANG = """() => {
+    const real = window.fetch;
+    window.fetch = (path, options) => {
+        if (path !== "/api/v1/statuses") return real(path, options);
+        window.fetch = real;
+        const { signal } = options;
+        return new Promise((_, end) =>
+            signal.addEventListener("abort", () => end(signal.reason)));
+    };
+}"""
+# An hour passes for the unanswered attempt of this tab.
+AGE = """() => {
+    const drafts = JSON.parse(sessionStorage.getItem("fedis-drafts"));
+    for (const { sent } of Object.values(drafts)) if (sent) sent.since -= 3600000;
+    sessionStorage.setItem("fedis-drafts", JSON.stringify(drafts));
+}"""
 ANSWER = 200
 STORIES = 500
 # The client drops what no page needs a second after an answer.
@@ -3057,6 +3084,459 @@ def lock_out(world, page, person):
     expect(alert).to_contain_text("This email address and password don't match.")
 
 
+def compose(world, browser):
+    """Write as Alex and read as a follower, a stranger and a visitor."""
+    world.invite("kim", "kim")
+    world.sql("""UPDATE fedis.users SET state='active',handoff_digest=NULL,
+        handoff_expires_at=NULL WHERE email='kim@one.test'""")
+    page = elsewhere(world, browser, "alex")[0]
+    follower = elsewhere(world, browser, "sam")[0]
+    stranger = elsewhere(world, browser, "kim")[0]
+    visitor = new_context(world, browser).new_page()
+    text = page.get_by_role("textbox", name="Text")
+    main = page.get_by_role("main")
+    alert = main.get_by_role("alert")
+    you = page.get_by_role("navigation").get_by_role("button")
+    before = 0
+
+    def button(name, area=main):
+        return area.get_by_role("button", name=name, exact=True)
+
+    def count():
+        """Let Alex write on and count what is published, also by the team."""
+        world.sql("DELETE FROM fedis.abuse_counts")
+        return int(world.sql("SELECT count(*) FROM fedis.posts WHERE local"))
+
+    def begin(value=None):
+        nonlocal before
+        before = count()
+        page.goto(FEDIS + "/publish")
+        at(page, "/publish", "Write")
+        if value is not None:
+            text.fill(value)
+
+    def arrived(notice, posts=1):
+        """Expect the page of the new post and return its number."""
+        expect(page).to_have_url(re.compile(r"/@alex/\d+$"))
+        number = page.url.rpartition("/")[2]
+        at(page, f"/@alex/{number}", "Conversation")
+        expect(notice_of(page)).to_have_text(notice)
+        expect(page.locator(f"#detail [data-id='{number}'] > article")).to_be_focused()
+        assert count() == before + posts, "a post is missing or was published twice"
+        return number
+
+    def choose_audience(now, name):
+        button(now).press("Enter")
+        menu = main.get_by_role("group", name="Who can read this")
+        # Its explanation belongs to the name of each choice.
+        menu.get_by_role("button", name=re.compile(f"^{name}")).press("Enter")
+
+    def act_for(profile):
+        you.press("Enter")
+        menu = page.get_by_role("group", name="Act for")
+        menu.get_by_role("button", name="@" + profile).press("Enter")
+        expect(you).to_have_text("@" + profile)
+
+    # Another page hands over a text. Whoever acts for two profiles chooses first.
+    before = count()
+    parts = {"title": "Rain", "text": "by noon & later", "url": "https://a.test/?b=1#c"}
+    share = f"/share?{urlencode(parts)}"
+    rain = " ".join(parts.values())
+    page.goto(FEDIS + share)
+    at(page, share, "Choose a profile")
+    main.get_by_role("button", name="@alex").press("Enter")
+    at(page, "/publish", "Write")
+    expect(text).to_have_value(rain)
+    page.reload()
+    expect(text).to_have_value(rain)
+    for answer, value in (("Keep draft", rain), ("Replace draft", "Sun")):
+        page.goto(FEDIS + "/share?text=Sun")
+        dialog = page.get_by_role("dialog", name="Replace your draft?")
+        expect(dialog).to_be_visible()
+        if value == rain:
+            inspect(page)
+        press(dialog, answer)
+        at(page, "/publish", "Write")
+        expect(text).to_have_value(value)
+    assert count() == before, "opening an address published something"
+
+    # The other profile never sees this text and offers what its editor may do.
+    act_for("team")
+    at(page, "/publish", "Write")
+    expect(text).to_have_value("")
+    expect(main).to_contain_text("From @team")
+    button("To everyone").press("Enter")
+    offers = main.get_by_role("group", name="Who can read this").get_by_role("button")
+    expect(offers).to_have_count(2)
+    expect(main).not_to_contain_text("Only your followers")
+    page.keyboard.press("Escape")
+    text.fill("The team decides")
+    deny = """INSERT INTO fedis.membership_permissions
+        SELECT id,'publish_public',false FROM fedis.account_memberships WHERE role='editor'"""
+    # Without the trigger that ends all bearers the page does not know yet.
+    world.sql(f"SET session_replication_role=replica; {deny}")
+    press(main, "Post publicly")
+    expect(alert).to_have_text("Your role on @team doesn't allow this. Ask an owner.")
+    expect(button("Post publicly")).to_be_focused()
+    # The next bearer brings the new permissions. The audience of this draft is out
+    # of reach now, and nobody chooses another one for it.
+    world.sql(f"DELETE FROM fedis.membership_permissions; {deny}")
+    expect(button("Choose who can read this")).to_be_visible(timeout=20_000)
+    press(main, "Post")
+    expect(alert).to_have_text("Choose who can read this first.")
+    expect(button("Choose who can read this")).to_be_focused()
+    inspect(page)
+    world.sql("DELETE FROM fedis.membership_permissions")
+    assert count() == before
+    act_for("alex")
+    expect(text).to_have_value("Sun")
+
+    # Alex writes to followers without leaving the keyboard.
+    page.goto(FEDIS + "/home")
+    expect(page.locator("#list article").first).to_be_visible()
+    page.keyboard.press("n")
+    at(page, "/publish", "Write")
+    expect(text).to_be_focused()
+    page.keyboard.press("ControlOrMeta+a")
+    page.keyboard.type("Moving on Friday. ")
+    reach(page, button("To everyone"), "Shift+Tab")
+    page.keyboard.press("Enter")
+    reach(page, main.get_by_role("group").get_by_role("button", name="Followers"))
+    page.keyboard.press("Enter")
+    expect(button("To followers")).to_be_focused()
+    expect(main.get_by_label("Who can quote this")).to_have_count(0)
+    reach(page, button("Add a warning"))
+    page.keyboard.press("Enter")
+    warning = main.get_by_role("textbox", name="Warning")
+    expect(warning).to_be_focused()
+    page.keyboard.press("ControlOrMeta+Enter")
+    assert count() == before, "a key in the warning published the text"
+    reach(page, text)
+    page.keyboard.press("End")
+    page.keyboard.type("Boxes welcome.")
+    page.keyboard.press("ControlOrMeta+Enter")
+    expect(alert).to_contain_text("Say what readers should know")
+    expect(warning).to_be_focused()
+    inspect(page)
+    page.keyboard.type("Heavy things")
+    expect(alert).to_have_count(0)
+    reach(page, main.get_by_role("checkbox", name="Mark media as sensitive"))
+    page.keyboard.press("Space")
+    reach(page, text, "Shift+Tab")
+    page.keyboard.press("ControlOrMeta+Enter")
+    private = arrived("Posted to followers.")
+    article = page.locator("#detail article").first
+    expect(article).to_contain_text("Followers")
+    expect(article).to_contain_text("Heavy things")
+    page.go_back()
+    at(page, "/home", "Home")
+    article = show(follower, private)
+    press(article, "Show post")
+    expect(article).to_contain_text("Moving on Friday. Boxes welcome.")
+    for other in (stranger, visitor):
+        withheld(other, private)
+    status = act(page, membership(act(page), "alex"))["access_token"]
+    status = call(page, "GET", f"/api/v1/statuses/{private}", bearer=status)
+    assert status["sensitive"] and status["language"] == "en"
+
+    # Twice as many clicks publish no more. Everybody can read the result.
+    wider = "Now everyone can read this"
+    for name, audience, label in (
+        ("Quiet public", "Posted quietly.", "Post quietly"),
+        ("Public", "Posted publicly.", "Post publicly"),
+    ):
+        begin(f"To all: {name}")
+        if name != "Public":
+            choose_audience("To everyone", name)
+            main.get_by_label("Who can quote this").select_option("nobody")
+            main.get_by_label("Language").select_option("de")
+            expect(text).to_have_attribute("lang", "de")
+            # A wider audience says who can read the text now.
+            choose_audience("To everyone, quietly", "Public")
+            expect(main).to_contain_text(wider)
+            # The last word counts, also for the empty draft beside the new post.
+            choose_audience("To everyone", "Followers")
+            choose_audience("To followers", name)
+            expect(main).to_contain_text(wider)
+        button(label).dblclick()
+        number = arrived(audience)
+        expect(text).to_have_value("")
+        expect(main).not_to_contain_text(wider)
+        for reader in (follower, stranger, visitor):
+            article = show(reader, number)
+            expect(article).to_contain_text(f"To all: {name}")
+            expect(article.locator(".audience")).to_have_text(name)
+        policy = f"SELECT quote_policy FROM fedis.quote_policies WHERE post_id={number}"
+        assert world.sql(policy) == ("" if name == "Public" else "nobody")
+    local = "/api/v1/timelines/public?local=true"
+    listed = {status["content"] for status in call(visitor, "GET", local)}
+    assert "<p>To all: Public</p>" in listed
+    assert "<p>To all: Quiet public</p>" not in listed
+
+    doubt = "Fedis hasn't confirmed this post."
+    silence = "Fedis isn't answering. Your text is still here."
+
+    # No request arrives. The text stays, also while the page is loaded again.
+    begin("Out of reach")
+    everything = FEDIS + "/api/v1/statuses"
+    page.route(everything, lambda route: route.abort())
+    press(main, "Post publicly")
+    expect(alert).to_have_text(silence)
+    expect(button("Post publicly")).to_be_focused()
+    expect(main).to_contain_text(doubt)
+    inspect(page)
+    page.unroute(everything)
+    assert count() == before
+    page.reload()
+    expect(text).to_have_value("Out of reach")
+    expect(main).to_contain_text(doubt)
+    press(main, "Post publicly")
+    arrived("Posted publicly.")
+
+    # The answer is lost. The second attempt finds the post, even if Fedis has
+    # forgotten the key after an hour.
+    for forgotten in (False, True):
+        begin(f"@Sam is ＃日本 out? https://a.test/x?b=1&c=2#d {forgotten}")
+        page.evaluate(LOSE)
+        press(main, "Post publicly")
+        expect(alert).to_have_text(silence)
+        assert count() == before + 1
+        if forgotten:
+            world.sql("DELETE FROM fedis.publish_keys")
+            page.evaluate(AGE)
+            page.reload()
+        press(main, "Post publicly")
+        arrived("Posted publicly.")
+
+    # The post was deleted elsewhere. Its key must not hold this text back.
+    begin("Deleted elsewhere")
+    page.evaluate(LOSE)
+    press(main, "Post publicly")
+    expect(alert).to_have_text(silence)
+    own = act(page, membership(act(page), "alex"))["access_token"]
+    number = world.sql("SELECT max(id) FROM fedis.posts WHERE local")
+    call(page, "DELETE", f"/api/v1/statuses/{number}", bearer=own)
+    press(main, "Post publicly")
+    expect(alert).to_contain_text("doesn't allow this")
+    press(main, "Post publicly")
+    arrived("Posted publicly.", posts=2)
+
+    # Whoever has changed the text learns that the earlier one is out.
+    begin("Dinner at six")
+    page.evaluate(LOSE)
+    press(main, "Post publicly")
+    expect(alert).to_have_text(silence)
+    text.fill("Dinner at seven")
+    press(main, "Post publicly")
+    expect(alert).to_contain_text("Fedis has already published a version of this.")
+    expect(text).to_have_value("Dinner at seven")
+    assert count() == before + 1
+    inspect(page)
+    link = alert.get_by_role("link")
+    expect(
+        show(visitor, link.get_attribute("href").rpartition("/")[2])
+    ).to_contain_text("Dinner at six")
+    press(main, "Post publicly")
+    arrived("Posted publicly.", posts=2)
+
+    # After an hour a similar post proves nothing. Fedis removes tracking itself.
+    begin("Read https://a.test/?utm_source=x&b=1")
+    page.evaluate(LOSE)
+    press(main, "Post publicly")
+    expect(alert).to_have_text(silence)
+    world.sql("DELETE FROM fedis.publish_keys")
+    page.evaluate(AGE)
+    page.reload()
+    press(main, "Post publicly")
+    expect(alert).to_contain_text("Compare it before you post again.")
+    expect(text).to_have_value("Read https://a.test/?utm_source=x&b=1")
+    assert count() == before + 1
+
+    # Whoever goes on reading learns the result there.
+    begin("Slowly")
+    page.route(
+        everything, lambda route: (page.wait_for_timeout(1000), route.continue_())
+    )
+    press(main, "Post publicly")
+    expect(button("Posting…")).to_be_visible()
+    page.get_by_role("link", name="Home", exact=True).click()
+    at(page, "/home", "Home")
+    expect(notice_of(page)).to_have_text("Posted publicly.")
+    at(page, "/home", "Home")
+    assert count() == before + 1
+
+    # A profile opens beside the composer or covers it. It stays as well.
+    for wide in (True, False):
+        begin(f"On the side, {wide}")
+        press(main, "Post publicly")
+        expect(button("Posting…")).to_be_visible()
+        if not wide:
+            page.set_viewport_size({"width": 390, "height": 844})
+        you.press("Enter")
+        page.get_by_role("link", name="Profile", exact=True).press("Enter")
+        at(page, "/@alex", "@alex", "alex")
+        expect(notice_of(page)).to_have_text("Posted publicly.")
+        at(page, "/@alex", "@alex", "alex")
+        page.go_back()
+        at(page, "/publish", "Write")
+        expect(text).to_have_value("")
+        page.set_viewport_size({"width": 1280, "height": 720})
+        assert count() == before + 1
+
+    # Another profile cancels a request. The text waits for the next attempt.
+    begin("Interrupted")
+    page.evaluate(HANG)
+    press(main, "Post publicly")
+    expect(button("Posting…")).to_be_visible()
+    act_for("team")
+    expect(text).to_have_value("The team decides")
+    act_for("alex")
+    expect(text).to_have_value("Interrupted")
+    expect(main).to_contain_text(doubt)
+    assert count() == before
+
+    # A shared text takes the place of one that is on its way.
+    begin("On its way")
+    press(main, "Post publicly")
+    expect(button("Posting…")).to_be_visible()
+    page.evaluate("() => { location.assign('/share?text=Meanwhile'); }")
+    press(page.get_by_role("dialog", name="Replace your draft?"), "Replace draft")
+    at(page, "/publish", "Write")
+    expect(notice_of(page)).to_have_text("Posted publicly.")
+    expect(text).to_have_value("Meanwhile")
+    expect(button("Post publicly")).to_be_visible()
+    expect(main).not_to_contain_text(doubt)
+    page.unroute(everything)
+    assert count() == before + 1
+
+    # Fedis accepts a language that browsers have no name for.
+    own = act(page, membership(act(page), "alex"))["access_token"]
+    for language in ("zh-cmn", None):
+        defaults = {"source": {"language": language}}
+        path = "/api/v1/accounts/update_credentials"
+        call(page, "PATCH", path, defaults, bearer=own)
+        if language:
+            begin("")
+            press(main, "Post publicly")
+            expect(alert).to_have_text("Write something first.")
+            page.reload()
+            expect(main.get_by_label("Language")).to_have_value(language)
+            own = act(page, membership(act(page), "alex"))["access_token"]
+
+    # Fedis refuses what this page cannot know and too much in one minute.
+    begin()
+    text.evaluate("""node => {
+        node.value = "zero\\0width";
+        node.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    }""")
+    press(main, "Post publicly")
+    expect(alert).to_have_text("Fedis didn't accept this. Check it and try again.")
+    expect(main).not_to_contain_text(doubt)
+    text.fill("Once more")
+    world.sql("DELETE FROM fedis.abuse_counts")
+    own = act(page, membership(act(page), "alex"))["access_token"]
+    call(page, "POST", "/api/v1/statuses", {"status": ""}, status=422, bearer=own)
+    status = {"status": "Ahead", "visibility": "public"}
+    call(page, "POST", "/api/v1/statuses", status, bearer=own)
+    world.sql("UPDATE fedis.abuse_counts SET hits=1000000")
+    press(main, "Post publicly")
+    expect(alert).to_have_text(
+        re.compile(
+            r"^That was a lot in one minute\. Try again in \d+ (second|minute)s?\.$"
+        )
+    )
+    expect(text).to_have_value("Once more")
+    assert count() == before + 1
+
+    # Page and server count alike.
+    link = "https://a.test/" + "b" * 80
+    for sample in ("x", "🦊", "👩‍🚀", "e\u0301", f"{link}\n", "\u3000"):
+        begin()
+        filler = "a" * 4800 + sample
+        text.fill(filler)
+        left = main.locator("p").filter(has_text=re.compile(r"^\d+ characters left$"))
+        rest = int(left.inner_text().split()[0])
+        own = act(page, membership(act(page), "alex"))["access_token"]
+        # A link would swallow what follows it, so the filler comes first.
+        for more, code, words in (
+            (rest + 1, 422, "1 character too many"),
+            (rest, 200, "0 characters left"),
+        ):
+            value = "a" * more + filler
+            text.fill(value)
+            expect(main.locator("p").filter(has_text=words).first).to_be_visible()
+            body = {"status": value, "visibility": "unlisted"}
+            call(page, "POST", "/api/v1/statuses", body, status=code, bearer=own)
+            if code == 422:
+                press(main, "Post publicly")
+                expect(alert).to_have_text("This is too long by 1 character.")
+                expect(text).to_be_focused()
+        press(main, "Post publicly")
+        arrived("Posted publicly.", posts=2)
+
+    # Nobody discards a text without a question.
+    begin("Never mind")
+    press(main, "Discard draft")
+    dialog = page.get_by_role("dialog", name="Discard draft?")
+    press(dialog, "Keep writing")
+    expect(dialog).to_have_count(0)
+    expect(button("Discard draft")).to_be_focused()
+    expect(text).to_have_value("Never mind")
+    press(main, "Discard draft")
+    press(dialog, "Discard draft")
+    expect(text).to_have_value("")
+    expect(text).to_be_focused()
+
+    # The same page in German on a phone
+    begin("Not yet")
+    choose_audience("To everyone", "Followers")
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.evaluate("localStorage.setItem('fedis-language', 'de')")
+    page.reload()
+    at(page, "/publish", "Schreiben")
+    expect(button("An Follower posten")).to_be_visible()
+    press(main, "Warnung hinzufügen")
+    inspect(page)
+    page.evaluate("localStorage.removeItem('fedis-language')")
+    page.set_viewport_size({"width": 1280, "height": 720})
+    page.reload()
+
+    # Without the Navigation API each step loads a page.
+    page.context.add_init_script("delete window.navigation")
+    tab = page.context.new_page()
+    tab.goto(FEDIS + "/share?text=An%20older%20browser")
+    main = tab.get_by_role("main")
+    main.get_by_role("button", name="@alex").or_(
+        main.get_by_role("textbox", name="Text")
+    ).wait_for()
+    if button("Post publicly", main).count() == 0:
+        main.get_by_role("button", name="@alex").press("Enter")
+    at(tab, "/publish", "Write")
+    expect(main.get_by_role("textbox", name="Text")).to_have_value("An older browser")
+    press(main, "Post publicly")
+    expect(tab).to_have_url(re.compile(r"/@alex/\d+$"))
+    expect(main.get_by_role("article").first).to_contain_text("An older browser")
+    tab.close()
+
+    # A sign-out asks first and leaves nothing behind.
+    drafts = "sessionStorage.getItem('fedis-drafts')"
+    main = page.get_by_role("main")
+    assert "Not yet" in page.evaluate(drafts)
+    for answer in ("Cancel", "Sign out and discard"):
+        you.press("Enter")
+        press(page, "Sign out")
+        dialog = page.get_by_role("dialog", name="Discard your draft?")
+        expect(dialog).to_be_visible()
+        press(dialog, answer)
+        expect(dialog).to_have_count(0)
+        if answer == "Cancel":
+            expect(text).to_have_value("Not yet")
+    at(page, "/", "one.test")
+    assert page.evaluate(drafts) is None, "a text outlived the sign-out"
+    for context in {one.context for one in (page, follower, stranger, visitor)}:
+        context.close()
+
+
 def set_scene(world, browser):
     """Let Sam ask everybody something and answer only the followers, like the team."""
     seed_stories(world)
@@ -3452,7 +3932,7 @@ def main():
     for number in admin.STOPS:
         signal.signal(number, signal.default_int_handler)
     # Each part starts with fresh data.
-    parts = {} if options.story else {"rehearsal": rehearse}
+    parts = {} if options.story else {"rehearsal": rehearse, "composer": compose}
     parts |= {
         "story by keyboard": partial(tell, language="en"),
         "story in German": partial(tell, language="de"),

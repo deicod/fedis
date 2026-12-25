@@ -329,6 +329,42 @@ last complete answer next to the last copy and fills the gaps, whichever
 arrived first. An empty image or a `null` card is no gap, because Fedis
 withholds both for restricted authors.
 
+## Unsent texts
+
+[`Composer.svelte`](../web/src/write/Composer.svelte) shows the one draft of a
+profile, and [`draft.svelte.ts`](../web/src/write/draft.svelte.ts) keeps and
+publishes it. A new page that writes shares it through `getDraft`.
+
+- `sessionStorage` holds the drafts of a tab under the
+  [membership](../web/src/shell/drafts.ts) that wrote them. They survive a reload,
+  and no other profile or person sees them. A duplicated tab has its own copy.
+- Signing out removes them in all tabs, because the computer can be shared. The
+  tab somebody uses for it asks first if it holds one. A sign-in that ends by itself
+  keeps them for the same person. Closing a tab asks nothing, because a browser
+  cannot tell that from a reload.
+- The first attempt to publish creates the idempotency key. It stays, together with
+  everything that was sent with it, until Fedis confirms the post or refuses it. This
+  also covers a reload in the middle.
+- The same key returns the first post even if the text has changed since. The client
+  compares both. If the changes are missing in the post, or nobody can tell, they
+  stay in the composer with a link to that post. The next attempt gets a new key.
+- Fedis forgets a key after an hour. The client then first looks for the post among
+  all that the profile has published since. Only the same text counts as published. The
+  [links that Fedis has set](posts.md#links-in-m12-03) tell which text that was. If
+  just the parameters of a link differ, Fedis may have removed them as tracking or
+  it is another post. The text then stays as well.
+- A publication goes on if somebody leaves the page. A notice then tells the result.
+
+For example, Alex posts "Dinner at six" in a tunnel and gets no answer. Alex changes
+it to "Dinner at seven" and posts again. Fedis has the first post, so Alex reads that
+a version of it is out and still has the new text.
+
+[`length.ts`](../web/src/write/length.ts) counts like the
+[server](posts.md#edits-media-and-polls) with the limits from `/api/v2/instance`.
+Without them only the server counts. `/share` joins `title`, `text` and `url` with
+spaces, as in Mastodon v5.0.4, and gives way to `/publish`. A reload or a step back
+thus never brings the text again. If there is a draft, it asks which one to keep.
+
 ## Keeping the place
 
 Reading must not jump. New posts wait behind a control that says how many
@@ -556,10 +592,10 @@ violation, an uncaught error, a request to another origin or a finding of
 [axe](https://github.com/dequelabs/axe-core), which comes with the packages.
 
 The drill visits Chromium, Firefox and WebKit in turn. In each it rehearses
-every part of the client and then tells one story twice, by keyboard alone and
-in German at the width of a phone. A visitor follows a shared link, signs in, reads for the
+every part of the client, writes posts and then tells one story twice, by keyboard
+alone and in German at the width of a phone. A visitor follows a shared link, signs in, reads for the
 team and loses access while reading. Each part begins with an empty database.
-Name one engine after the image to run only that. `--story` skips the rehearsal
+Name one engine after the image to run only that. `--story` skips all but the story
 and takes about a minute and a half per engine instead of six to eight. Virtual
 passkeys exist only in Chromium. The others sign in with a password and an
 authenticator app. All engines run in Playwright's container image, which

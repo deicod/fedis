@@ -521,7 +521,9 @@ poll. Validate the selected choices against the mode and expiry. Changing
 options or single/multiple choice mode [resets votes](https://docs.joinmastodon.org/methods/statuses/#edit).
 
 Instance discovery reports a 5,000-character limit for local status text
-on creation and edit. Count Unicode scalar values, including whitespace
+on creation and edit in `configuration.statuses.max_characters`, the length of
+a link in `characters_reserved_per_url` and that of a warning in the Fedis
+extension `max_spoiler_characters`. Count Unicode scalar values, including whitespace
 and combining marks. A whitespace-delimited token starting with lowercase
 `http://`, `https://` or `xmpp:` counts as at most 23 scalars, including
 any trailing punctuation. Mentions count in full. A warning has its own

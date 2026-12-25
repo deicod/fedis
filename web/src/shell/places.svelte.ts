@@ -21,6 +21,8 @@ const frontDoor: Area = () => import("../read/FrontDoor.svelte");
 const home: Area = () => import("../read/Home.svelte");
 const profile: Area = () => import("../read/Profile.svelte");
 const conversation: Area = () => import("../read/Conversation.svelte");
+const composer: Area = () => import("../write/Composer.svelte");
+const share: Area = () => import("../write/Share.svelte");
 const choice: Area = () => import("../account/Choice.svelte");
 const signIn: Area = () => import("../account/SignIn.svelte");
 
@@ -44,8 +46,8 @@ export const routes: Record<string, Route> = {
   "/follow_requests": { area: unfinished, members: true },
   "/blocks": { area: unfinished, members: true },
   "/mutes": { area: unfinished, members: true },
-  "/publish": { area: unfinished, members: true },
-  "/share": { area: unfinished, members: true },
+  "/publish": { area: composer, members: true },
+  "/share": { area: share, members: true },
   "/authorize_interaction": { area: unfinished, members: true },
   "/settings": { area: () => import("../account/Settings.svelte") },
   "/settings/{*page}": { area: unknown },
