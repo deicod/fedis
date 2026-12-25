@@ -28,11 +28,11 @@ HTTP probes ran against Fedis 0.6.2 (`d749bf9`) with a fresh PostgreSQL 19
 database, two synthetic local accounts and the configured Host. The rows
 on credentials and single posts come from the source. [M11](tasks/m11.md) has
 closed the gaps in addresses, images and sign-in, [M12-01](tasks/m12.md#m12-01) and
-[M12-02](tasks/m12.md#m12-02) those in conversations, so their rows are gone.
+[M12-02](tasks/m12.md#m12-02) those in conversations and [M12-03](tasks/m12.md#m12-03)
+the one in links, so their rows are gone.
 
 | Area | Observation | Task |
 | --- | --- | --- |
-| Links | A web address in a local post is plain text in `content`. | [M12-03](tasks/m12.md#m12-03) |
 | Editing | There is no `source`. Edits accept text, media and polls and return part of the status. | [M12-08](tasks/m12.md#m12-08) |
 | Relationships | Unblocking, muting and lists of followers, follows, blocks and mutes return 404. | [M12-11](tasks/m12.md#m12-11), [M12-12](tasks/m12.md#m12-12) |
 | Credentials | Recovery codes, second factors, invitations and appeals exist only as JSON endpoints without a page. | [M13](tasks/m13.md), [M14-12](tasks/m14.md#m14-12) |

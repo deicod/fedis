@@ -36,7 +36,8 @@ leaves query fields containing one alone.
 Local posts and edits pass input validation before filtering. The cleaned
 text becomes the stored source and supplies the HTML for federation.
 Fedis also filters visible links on status reads, including older posts,
-imported posts, revisions and link previews. Reads leave stored content,
+imported posts, revisions and link previews. A [link](#links-in-m12-03) changes its
+target and its text alike. Reads leave stored content,
 signed inbox messages and object identifiers intact.
 
 Set `FEDIS_STRIP_TRACKING_PARAMS=false` or `0` on each `serve` process and
@@ -81,6 +82,7 @@ Require nonblank plain text and explicit visibility. Preserve the source
 after [link filtering](#tracking-parameters).
 Escape HTML metacharacters in text, convert line breaks to `<br>` and
 wrap in `<p>`. For example, `a < b` renders as `<p>a &lt; b</p>`.
+[Links](#links-in-m12-03) follow since migration 0146.
 Store a plain warning, boolean sensitivity and optional language tag with
 the defaults shown above. Reject rich fields. Use the audience table below,
 mapping local `private` to `followers`. Store explicit recipients separately
@@ -117,6 +119,49 @@ keeps rendering and the calls to the private insert, event and enqueue
 helpers inside one authorized database function. The event also triggers
 [federation expansion](federation.md#sending-a-post) when there are
 potential recipients.
+
+### Links in M12-03
+
+**Decision.** PostgreSQL turns the text of a local post into HTML in one place,
+`fedis.text_html` in [migration 0146](../migrations/0146_post_links.sql). It has the markup
+of Mastodon v5.0.4, so clients and other servers treat it alike. REST, history and
+federated Notes share the stored result. The runtime can still supply text only.
+
+| In the text | Link |
+| --- | --- |
+| `http://` or `https://` and a host | The address as written. Everything stays in the text, but clients hide the scheme and what follows after 30 characters. |
+| A [recognized hashtag](timelines.md#hashtag-feeds-in-m6-07) | `/tags/{name}` with the normalized name |
+| Somebody in [`mentions`](#names-in-m12-01) | Their page, or their actor on another server. Two people with the same name are shown with their server. |
+
+An address ends at a space, quotation mark, angle bracket, backslash or invisible
+character. Punctuation at its end and a closing bracket without its counterpart stay
+outside. The host needs a dot and a last part that does not start with a digit. There is no
+list of valid endings. What looks like a host but is not one stays plain as a whole, so no link leads
+elsewhere than its text says. Examples are `https://one.test@evil.test/`,
+`https://one.test:99999/` and `http://localhost/`. No other scheme becomes a link.
+
+For example, Alice writes `@bob see https://one.test/a?x=1&y (#News)`. The page then
+contains these three links, here without the attributes for new tabs and translation.
+
+```html
+<p><span class="h-card"><a href="https://one.test/@bob" class="u-url mention">@<span>bob</span></a></span>
+see <a href="https://one.test/a?x=1&amp;y"><span class="invisible">https://</span><span class="">one.test/a?x=1&amp;y</span><span class="invisible"></span></a>
+(<a href="https://one.test/tags/news" class="mention hashtag" rel="tag">#<span>News</span></a>)</p>
+```
+
+A post links its first 256 matches and addresses of up to 4,096 characters. This keeps
+the longest post well below the 1 MiB that Fedis sends and Mastodon accepts. The limit of
+5,000 characters, hashtags, mentions and search read the text and never the HTML.
+
+If a handle in a public post is new here, its link appears with the answer of its server,
+in the post and in the first delivery.
+
+The upgrade writes older posts and their versions again in the background, the newest
+first and about 64 versions per batch and author. The `links` jobs keep a cursor in
+`fedis.link_batches` and continue after an interruption. Version, edit time, events and
+deliveries stay. Earlier versions link only people whom the post still mentions, because
+nothing else was recorded. Readers see the links on their next visit, and other servers
+with the next edit.
 
 ### Reading local statuses
 
@@ -276,7 +321,8 @@ names them. Older posts are not read again.
 `mentions` lists people with `id`, `username`, `acct` and the address of their
 page, or of their actor on another server. Somebody elsewhere counts in a private post
 only as a recipient, not as a follower. Reading drops suspended people and everybody who has a block with the author or
-the reader. The text itself stays plain until [M12-03](tasks/m12.md#m12-03).
+the reader. In the text exactly these people become [links](#links-in-m12-03), as far as
+they were mentioned when it was written.
 
 ### Recipients in M12-02
 

@@ -174,6 +174,11 @@ async fn mention_distribution() -> Result<(), sqlx::Error> {
         .fetch_one(&pool)
         .await
     };
+    let person = |name: &str| {
+        format!(
+            r#"<span class="h-card" translate="no"><a href="https://peer.test/users/{name}" class="u-url mention">@<span>{name}</span></a></span>"#
+        )
+    };
     publish("followers", "@bob@peer.test private").await?;
     publish("public", "user@bob@peer.test https://x.test/@bob@peer.test").await?;
     assert_eq!(drain(&pool, "expand").await?, 0);
@@ -190,6 +195,14 @@ async fn mention_distribution() -> Result<(), sqlx::Error> {
         assert_eq!(create["cc"], create["object"]["cc"]);
         assert_eq!(create["cc"][0], PUBLIC);
         assert_eq!(create["object"]["tag"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            create["object"]["content"],
+            format!(
+                "<p>Hello ({0}), {1}! {0}.</p>",
+                person("bob"),
+                person("carol")
+            )
+        );
     }
     recipients.sort();
     assert_eq!(
@@ -219,6 +232,11 @@ async fn mention_distribution() -> Result<(), sqlx::Error> {
         assert_eq!(edit["type"], "Update");
         assert_eq!(edit["object"]["tag"].as_array().unwrap().len(), 1);
         assert_eq!(edit["object"]["tag"][0]["name"], "@carol@peer.test");
+        assert_eq!(
+            edit["object"]["content"],
+            format!("<p>only {}</p>", person("carol"))
+        );
+        assert_eq!(edit["object"]["content"], read().await?["content"]);
     }
     let plain = publish("public", "no recipients").await?;
     sqlx::query("SELECT fedis.edit_status($1,repeat('b',32)::bytea,'hi @bob@peer.test')")
@@ -283,10 +301,17 @@ async fn unknown_mentions() -> Result<(), sqlx::Error> {
     .await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
-    assert_eq!(
-        sent.expect("no delivery after WebFinger")["object"]["tag"][0]["href"],
-        ACTOR
+    let sent = sent.expect("no delivery after WebFinger");
+    assert_eq!(sent["object"]["tag"][0]["href"], ACTOR);
+    // The name became a link here and there, although the post came first.
+    let html = format!(
+        r#"<p>Hello <span class="h-card" translate="no"><a href="{ACTOR}" class="u-url mention">@<span>bob</span></a></span></p>"#
     );
+    assert_eq!(sent["object"]["content"], html);
+    let stored: (String, i64) = sqlx::query_as("SELECT content_html,version FROM fedis.posts")
+        .fetch_one(&mut db)
+        .await?;
+    assert_eq!(stored, (html, 1));
     Ok(())
 }
 async fn receive(pool: &PgPool, doc: Value) -> Result<(), sqlx::Error> {

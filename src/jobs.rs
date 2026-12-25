@@ -125,6 +125,7 @@ pub(crate) async fn process_batch(
         "actor_update" => "SELECT fedis.expand_actor_update($1,$2)",
         "domain_cleanup" => "SELECT fedis.cleanup_domain($1,$2)",
         "search" => "SELECT fedis.search_batch($1,$2)",
+        "links" => "SELECT fedis.link_batch($1,$2)",
         "home" => "SELECT fedis.prepare_home($1,$2)",
         _ => return Ok(None),
     })
@@ -251,6 +252,7 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
         "domain_cleanup",
         "home",
         "search",
+        "links",
         "worker_test",
         "notifications",
         "notification_decision",

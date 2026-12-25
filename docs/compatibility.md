@@ -1266,3 +1266,31 @@ receiver. `src/outbound/tests/incoming/remote_mentions.rs` holds the cases for F
 private mention and a public post of Rob on another server. Both started with
 `@rob@peer.test @carol @dana@third.test`, and the answer named all three. Carol could read
 it. Erin was unknown and stayed out.
+
+### M12-03 Links in local posts
+
+On 2026-12-25 the `TextFormatter` of Mastodon v5.0.4 and `fedis.text_html` turned the same
+113 texts into HTML. Apart from the address of a person on another server, 95 results were
+equal to the byte after normalizing the case of hashtag addresses. They include brackets,
+quotation marks, punctuation, ports, international domains, `javascript:` and markup. The
+other 18 differ as follows. `text_becomes_html` in `src/jobs/tests/links.rs` holds the cases
+for Fedis.
+
+| Text | Mastodon v5.0.4 | Fedis |
+| --- | --- | --- |
+| `https://example.com/a"b`, `/a\b`, backtick or invisible character in an address | Part of the link | The link ends before it |
+| `https://example.com/<b>` | No link | The link ends before `<` |
+| `https://example.com?`, `/a…` | Part of the link | Stays outside |
+| `https://example.com@example.org/`, `https://example.com:x` | Links `https://example.com` | No link |
+| `HTTPS://EXAMPLE.COM/`, `https://xn--fiqs8s.xn--fiqs8s/` | Rewrites the host | As written |
+| `xmpp:` address | Link | No link |
+| `(#tag)` | No link | Link, since Fedis finds the hashtag |
+| `#a·b`, `#हिन्दी` | One hashtag | Up to the first character that Fedis does not count as part of it |
+| `#café` with a combining accent | The address keeps it | The address has the normalized name |
+
+Unlike Mastodon, Fedis has no list of domain endings. `https://one.test/` is a link here
+and plain text there.
+
+`bash docs/experiments/mastodon-pair.sh author` sent a public post with a name, an address and a
+hashtag to an isolated Mastodon v5.0.4. Its API returned the same three links and no other
+element than Fedis.
