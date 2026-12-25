@@ -2,7 +2,8 @@
   import type { PollLimits } from "../api/entities.ts";
   import Field from "../parts/Field.svelte";
   import { preferences } from "../shell/preferences.svelte.ts";
-  import { span } from "../words/time.ts";
+  import { now } from "../shell/clock.ts";
+  import { exact, span } from "../words/time.ts";
   import { writing } from "../words/writing.ts";
   import { scalars } from "./length.ts";
   import { durations, fields, type Question } from "./question.ts";
@@ -70,9 +71,19 @@
         <input {...attributes} type="checkbox" bind:checked={question.hidden} />
       {/snippet}
     </Field>
-    <Field label={words.duration}>
+    <Field
+      label={words.duration}
+      error={wrong?.at === -1 ? wrong.text : undefined}
+    >
       {#snippet control(attributes)}
         <select {...attributes} bind:value={question.duration}>
+          {#if question.ends}
+            <option value={0}>
+              {Date.parse(question.ends) > now()
+                ? words.keepEnd(exact(question.ends, preferences.language))
+                : words.ended(exact(question.ends, preferences.language))}
+            </option>
+          {/if}
           {#each durations(limits) as seconds (seconds)}
             <option value={seconds}>
               {span(seconds, preferences.language)}

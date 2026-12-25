@@ -3,6 +3,7 @@
   import type { Instance } from "../api/entities.ts";
   import { Failure, isFailure } from "../api/failure.ts";
   import { instance, person, post as load } from "../api/reading.ts";
+  import type { Audience } from "../api/writing.ts";
   import Ask from "../parts/Ask.svelte";
   import Button from "../parts/Button.svelte";
   import Empty from "../parts/Empty.svelte";
@@ -12,6 +13,7 @@
   import { postAddress } from "../read/links.ts";
   import Post from "../read/Post.svelte";
   import { entries } from "../shell/entries.ts";
+  import { leave } from "../shell/leaving.ts";
   import { notices } from "../shell/notices.svelte.ts";
   import { getApi, getLive, getPlace } from "../shell/places.svelte.ts";
   import { preferences } from "../shell/preferences.svelte.ts";
@@ -20,12 +22,7 @@
   import { refusal } from "../words/files.ts";
   import { shell } from "../words/shell.ts";
   import { writing } from "../words/writing.ts";
-  import {
-    type Audience,
-    getDraft,
-    isClosed,
-    isWider,
-  } from "./draft.svelte.ts";
+  import { getDraft, isClosed, isWider } from "./draft.svelte.ts";
   import Files from "./Files.svelte";
   import { languages } from "./languages.ts";
   import { blank, remaining, scalars } from "./length.ts";
@@ -72,8 +69,10 @@
   const step = $derived(STEPS.find((count) => left < count));
 
   const { store } = api;
-  /** The post that this one answers or quotes, also after a reload */
-  const parent = $derived((draft.reply ?? draft.quoted)?.id);
+  /** The published post that somebody edits here */
+  const edits = $derived(draft.edits);
+  /** The post that this one answers, quotes or edits, also after a reload */
+  const parent = $derived((edits ?? draft.reply ?? draft.quoted)?.id);
   store.hold(() => ({ posts: parent ? [parent] : [] }), place.signal);
   // svelte-ignore state_referenced_locally
   let sought = $state(!!parent && !!store.post(parent));
@@ -93,6 +92,23 @@
   });
   // Nobody announces the end of a post that never reached the own home.
   getLive()?.follow({ refresh: seek }, place.signal);
+
+  /** The version of the edited post that this page knows. Null is the first. */
+  const latest = $derived(edits && store.post(edits.id)?.edited_at);
+  /** Somebody else has changed the post since it was opened. */
+  const newer = $derived(
+    !!edits &&
+      !edits.sent &&
+      !draft.sending &&
+      latest !== undefined &&
+      latest !== edits.opened.edited_at,
+  );
+  /** The quoted post. An edit keeps it. */
+  const quoted = $derived(
+    draft.quoted?.id ??
+      (edits && store.post(edits.id)?.quote?.quoted_status) ??
+      undefined,
+  );
 
   const recipients = $derived(draft.recipients.map(({ acct }) => acct));
   /** The text once the keys have rested */
@@ -207,8 +223,7 @@
 
   /** Publish it on its own. The names in the text stay. */
   function detach() {
-    draft.reply = draft.quoted = undefined;
-    draft.save();
+    draft.detach();
     wrong = error = undefined;
     if (place.address !== entries.write) return location.replace(entries.write);
     parts.text?.focus();
@@ -287,18 +302,24 @@
     if (draft.unwritten(draft.text)) {
       return { part: "text", text: words.noText };
     }
-    if (audience === "direct" && !recipients.length) {
+    if (audience === "direct" && !recipients.length && !edits) {
       return { part: "text", text: words.noRecipient };
     }
     if (left < 0) return { part: "text", text: words.tooLong(-left) };
-    const found = draft.asked && flaw(draft.question, configuration?.polls);
+    const found =
+      draft.asked &&
+      draft.asksAnew &&
+      flaw(draft.question, configuration?.polls);
     if (found) {
       const { at, reason, over } = found;
       const text =
         reason === "long" ? words.tooLong(over) : words.flaws[reason];
       return { part: "poll", text, at };
     }
-    return stuck ? { part: "files", text: stuck } : undefined;
+    if (stuck) return { part: "files", text: stuck };
+    return edits && draft.empty
+      ? { part: "text", text: words.unchanged }
+      : undefined;
   }
 
   async function post() {
@@ -310,7 +331,10 @@
       await tick();
       const { part, at } = wrong!;
       const node = parts[part];
-      (at === undefined ? node : node?.querySelectorAll("input")[at])?.focus();
+      const fields = [
+        ...(node?.querySelectorAll<HTMLElement>("input, select") ?? []),
+      ];
+      (at === undefined ? node : fields.at(at))?.focus();
       return;
     }
     // The fields rest until Fedis has answered. The button keeps the focus.
@@ -321,6 +345,16 @@
       location.pathname + location.search !== place.address;
     const people = recipients;
     try {
+      if (edits) {
+        const page = postAddress(account.acct, edits.id);
+        const saved = await draft.revise(latest);
+        if (saved && !left()) await leave(page);
+        // The page itself tells of a newer version.
+        if (saved || left()) {
+          notices.show(saved ? writing().saved : writing().newer);
+        }
+        return;
+      }
       const published = await draft.publish(audience);
       const page = postAddress(account.acct, published.id);
       if (published.earlier) {
@@ -341,6 +375,7 @@
         error = explain(reason, preferences.language, situation);
         // The post may have gone in the meantime. Then its place says so.
         if (reason.kind === "refused") void seek();
+        if (reason.kind === "missing" && edits) sought = true;
       }
       // Another profile cancels the request before this page is gone.
       if (left() || !error) notices.fail(reason, situation);
@@ -348,7 +383,9 @@
   }
 
   async function discard() {
+    const page = edits && postAddress(account.acct, edits.id);
     draft.clear();
+    if (page) return leave(page);
     // The address may still name a post to answer.
     if (place.address !== entries.write) return location.replace(entries.write);
     wrong = wider = error = earlier = undefined;
@@ -372,18 +409,26 @@
   }}
 />
 <Title
-  text={draft.reply
-    ? words.replyTo(draft.reply.acct)
-    : draft.quoted
-      ? words.quoteOf(draft.quoted.acct)
-      : shell().write}
+  text={edits
+    ? words.edit
+    : draft.reply
+      ? words.replyTo(draft.reply.acct)
+      : draft.quoted
+        ? words.quoteOf(draft.quoted.acct)
+        : shell().write}
 />
 {#if offered.length}
   {#if gone}
     <p class="unsure" role="status">
-      {draft.reply ? words.parentGone : words.quotedGone}
+      {edits
+        ? words.editedGone
+        : draft.reply
+          ? words.parentGone
+          : words.quotedGone}
     </p>
-    <Button onclick={detach}>{words.detach}</Button>
+    <Button aria-disabled={draft.sending} onclick={detach}>
+      {edits ? words.postAnew : words.detach}
+    </Button>
   {:else if draft.reply && store.post(draft.reply.id)}
     <div class="parent">
       <Post id={draft.reply.id} part="answered" />
@@ -404,39 +449,53 @@
     >
       <div class="head" id="{id}-head">
         <span>{words.from} <bdi>@{account.acct}</bdi></span>
-        <span
-          class="to"
-          {@attach (node) => {
-            parts.audience = node.querySelector("button")!;
-          }}
-        >
-          <Menu label={words.audience}>
-            {#snippet trigger()}
-              <span class={["trigger", { limited: closed }]}>
-                {#if audience}<Icon name={audience} />{/if}
-                {audience ? words.to[audience] : words.choose}
-                <Icon name="more" />
-              </span>
-            {/snippet}
-            {#each offered as one (one)}
-              <button
-                type="button"
-                aria-current={one === audience ? "true" : undefined}
-                onclick={() => address(one)}
-              >
-                <Icon name={one} />
-                <span class="choice">
-                  <strong>{words.names[one]}</strong>
-                  <span>{words.readers[one]}</span>
+        {#if edits && audience}
+          <span class={["trigger", { limited: closed }]}>
+            <Icon name={audience} />{words.to[audience]}
+          </span>
+        {:else}
+          <span
+            class="to"
+            {@attach (node) => {
+              parts.audience = node.querySelector("button")!;
+            }}
+          >
+            <Menu label={words.audience}>
+              {#snippet trigger()}
+                <span class={["trigger", { limited: closed }]}>
+                  {#if audience}<Icon name={audience} />{/if}
+                  {audience ? words.to[audience] : words.choose}
+                  <Icon name="more" />
                 </span>
-              </button>
-            {/each}
-          </Menu>
-        </span>
+              {/snippet}
+              {#each offered as one (one)}
+                <button
+                  type="button"
+                  aria-current={one === audience ? "true" : undefined}
+                  onclick={() => address(one)}
+                >
+                  <Icon name={one} />
+                  <span class="choice">
+                    <strong>{words.names[one]}</strong>
+                    <span>{words.readers[one]}</span>
+                  </span>
+                </button>
+              {/each}
+            </Menu>
+          </span>
+        {/if}
       </div>
+      {#if edits}<p class="hint">{words.audienceStays}</p>{/if}
       {@render problem("audience")}
       <p class="wider" role="status">{readers.join(" ")}</p>
-      {#if closed && (audience === "direct" || recipients.length)}
+      {#if edits}
+        {#if audience === "direct" && recipients.length}
+          <div class="people" id="{id}-people">
+            <span>{words.recipients.direct}</span>
+            {#each recipients as acct (acct)}<bdi>@{acct}</bdi>{/each}
+          </div>
+        {/if}
+      {:else if closed && (audience === "direct" || recipients.length)}
         <div class="people" id="{id}-people">
           <span>
             {words.recipients[kind]}
@@ -491,9 +550,13 @@
           {others.length ? words.onlyNamed[kind] : ""}
         </p>
         {#each others as name (name)}
-          <Button aria-disabled={!!adding} onclick={() => add(name)}>
-            {adding === name ? words.adding(name) : words.add(name)}
-          </Button>
+          {#if edits}
+            <bdi class="hint">@{name}</bdi>
+          {:else}
+            <Button aria-disabled={!!adding} onclick={() => add(name)}>
+              {adding === name ? words.adding(name) : words.add(name)}
+            </Button>
+          {/if}
         {/each}
       </div>
       <p id="{id}-left" class={{ left: true, error: left < 0 }}>
@@ -546,11 +609,16 @@
         </div>
       {/if}
 
-      {#if draft.quoted && store.post(draft.quoted.id)}
+      <!-- It stands here as well if the poll was removed. -->
+      <p class="wider" role="status">
+        {draft.losesVotes ? words.losesVotes : ""}
+      </p>
+
+      {#if quoted && store.post(quoted)}
         <div class="parent quoted">
-          <Post id={draft.quoted.id} part="quoting" />
+          <Post id={quoted} part="quoting" />
         </div>
-        {#if draft.quoted.decides}
+        {#if draft.quoted?.decides}
           <p class="hint">{words.decides(draft.quoted.acct)}</p>
         {/if}
       {/if}
@@ -605,6 +673,9 @@
         <Field label={words.language}>
           {#snippet control(attributes)}
             <select {...attributes} bind:value={draft.language}>
+              {#if edits && !edits.opened.language}
+                <option value="">{words.noLanguage}</option>
+              {/if}
               <optgroup label={words.yours}>
                 {#each tongues.yours as { tag, name } (tag)}
                   <option value={tag}>{name}</option>
@@ -618,7 +689,7 @@
             </select>
           {/snippet}
         </Field>
-        {#if !closed}
+        {#if !closed && !edits}
           <Field label={words.quotes}>
             {#snippet control(attributes)}
               <select {...attributes} bind:value={draft.quotes}>
@@ -641,12 +712,23 @@
         {words.earlier}
         <a href={earlier}>{words.showEarlier}</a>
       </p>
-    {:else if draft.sent && !draft.sending}
-      <p class="unsure" role="status">{words.unsure}</p>
+    {:else if newer && edits}
+      <p class="unsure" role="alert">
+        {words.newer}
+        <a href={postAddress(account.acct, edits.id)}>{words.showNewer}</a>
+      </p>
+    {:else if (draft.sent ?? edits?.sent) && !draft.sending}
+      <p class="unsure" role="status">
+        {edits ? words.unsaved : words.unsure}
+      </p>
     {/if}
     <div class="end">
-      {#if !draft.empty && !draft.sending}
-        <Button onclick={() => (asking = true)}>{words.discard}</Button>
+      {#if edits && draft.empty}
+        <Button onclick={discard}>{words.leaveEdit}</Button>
+      {:else if !draft.empty && !draft.sending}
+        <Button onclick={() => (asking = true)}>
+          {edits ? words.discardEdit : words.discard}
+        </Button>
       {/if}
       <span
         {@attach (node) => {
@@ -655,7 +737,9 @@
       >
         <Button main aria-disabled={draft.sending} onclick={post}>
           {#if draft.sending}
-            {words.posting}
+            {edits ? words.saving : words.posting}
+          {:else if edits}
+            {newer ? words.saveAnyway : words.save}
           {:else}
             {audience === "direct"
               ? words.send(recipients)
@@ -676,9 +760,9 @@
 {/if}
 {#if asking}
   <Ask
-    title={`${words.discard}?`}
-    text={words.discardText}
-    yes={words.discard}
+    title={`${edits ? words.discardEdit : words.discard}?`}
+    text={edits ? words.discardEditText : words.discardText}
+    yes={edits ? words.discardEdit : words.discard}
     no={words.keep}
     onyes={discard}
     onclose={() => (asking = false)}

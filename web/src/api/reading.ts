@@ -112,6 +112,15 @@ export async function context(
   );
 }
 
+/** What the author has written. Only members who may edit the post see it. */
+export interface Source {
+  text: string;
+  spoiler_text: string;
+}
+
+export const source = (api: Connection, id: string, options: Options = {}) =>
+  api.read<Source, Source>(`${postPath(id)}/source`, options, body);
+
 export const history = (api: Connection, id: string, options: Options = {}) =>
   api.read<Revision[], Revision[]>(`${postPath(id)}/history`, options, body);
 

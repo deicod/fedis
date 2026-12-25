@@ -16,6 +16,14 @@ export const files = catalog({
     /** Names the controls of one file */
     file: (at: number, count: number, name: string) =>
       `File ${at} of ${count}: ${name}`,
+    /** Names a file of a published post */
+    kinds: {
+      image: "Image",
+      gifv: "Animation",
+      audio: "Sound",
+      video: "Video",
+      unknown: "File",
+    },
     describe: "Description",
     seen: "What does it show? For people who can't see it.",
     heard: "What is there to hear? For people who can't hear it.",
@@ -51,6 +59,13 @@ export const files = catalog({
   de: {
     file: (at: number, count: number, name: string) =>
       `Datei ${at} von ${count}: ${name}`,
+    kinds: {
+      image: "Bild",
+      gifv: "Animation",
+      audio: "Ton",
+      video: "Video",
+      unknown: "Datei",
+    },
     describe: "Beschreibung",
     seen: "Was ist zu sehen? Für alle, die es nicht sehen können.",
     heard: "Was ist zu hören? Für alle, die es nicht hören können.",

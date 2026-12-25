@@ -12,9 +12,9 @@ import {
   serve,
   status,
 } from "../api/testing.ts";
-import type { Letter } from "../api/writing.ts";
+import { audiences, type Letter } from "../api/writing.ts";
 import { dropDrafts, hasDrafts } from "../shell/drafts.ts";
-import { audiences, type Draft, getDraft, likeness } from "./draft.svelte.ts";
+import { type Draft, getDraft, likeness } from "./draft.svelte.ts";
 import type { KeptFile } from "./files.svelte.ts";
 
 let stored: Map<string, string>;
@@ -99,6 +99,29 @@ test("a role and its exceptions decide which audiences are on offer", () => {
   expect(offered("editor", "read_direct")).toEqual([]);
   expect(offered("editor", "send_direct", "read_direct")).toEqual(["direct"]);
   expect(offered("owner")).toEqual([]);
+});
+
+test("other permissions decide which posts a member may change", () => {
+  const changeable = (role: string, ...permissions: string[]) =>
+    audiences(
+      {
+        session: {
+          acting: { membership: "1" },
+          profiles: [{ membership: "1", role, permissions }],
+        },
+      } as unknown as Connection,
+      "edit",
+    );
+  expect(changeable("owner", "publish_public", "publish_unlisted")).toEqual([]);
+  expect(changeable("editor", "edit_public")).toEqual(["public"]);
+  expect(changeable("editor", "edit_unlisted", "read_followers_only")).toEqual([
+    "unlisted",
+  ]);
+  expect(changeable("manager", "read_followers_only")).toEqual(["private"]);
+  expect(changeable("editor", "send_direct")).toEqual([]);
+  expect(changeable("editor", "send_direct", "read_direct")).toEqual([
+    "direct",
+  ]);
 });
 
 test("a draft begins with what the member has saved for the profile", async () => {

@@ -77,6 +77,9 @@ profiles then notice the wrong sender before they publish.
 - The options stand below the text. A post for followers has no choice about
   quotes, because nobody else can quote it.
 - The new post opens in place of the composer. `Ctrl+Enter` publishes as well.
+- An edit opens the same letter with the button "Save changes". Its readers stand there as
+  words without a menu. Say so if the post has changed since or if saving deletes votes.
+  "Cancel" and "Save changes" both lead back to where the edit began.
 
 ## Layout
 
@@ -142,6 +145,10 @@ and handle, time and audience, then text, media, quote and actions.
 - Offer Reply, Boost, Like, Save and one menu for everything else, but only to
   members. A post that is part of another or of a reply has no actions. Explain
   why an action is unavailable instead of letting it fail.
+- "Edited" stands next to the audience and opens the earlier versions. In a post that is
+  part of another it is only a word.
+- "More" stands behind the other actions and only if it has something to offer. For an own
+  post that is "Edit post" and "Delete post".
 - New posts wait behind a button next to the title of a list. It stays in view,
   covers no title and takes no space.
 - Counts appear only in the opened conversation. A list says only whether
@@ -254,6 +261,10 @@ first only before a deletion or a staff decision and name the effect.
 | Post you answer is gone | The post you answer is gone or not visible to you. |
 | Post without an answer | Fedis hasn't confirmed this post. Try again. It won't appear twice. |
 | Another version found | Fedis has already published a version of this. Compare it before you post again. |
+| Edit without an answer | Fedis hasn't confirmed your changes. Try again. |
+| Post changed since it was opened | This post has changed since you opened it. If you save anyway, only what you changed here replaces the newer version. |
+| Post you edit is gone | The post you edit is gone or not visible to you. Your text is still here. |
+| Before a deletion | It will be gone here for good, together with its boosts, likes and votes. Copies on other servers can remain. |
 | Another profile chosen | You now act for @project. |
 | Access to the profile lost | You can no longer use this profile. Choose another one. |
 | No live connection for 15 seconds | There is no live connection. New posts can take longer to appear. |

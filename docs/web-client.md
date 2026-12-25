@@ -137,7 +137,7 @@ keep working.
 | `/@alex/with_replies`, `/@alex/media` | The other parts of a profile |
 | `/home`, `/notifications`, `/search`, `/tags/{tag}`, `/public`, `/public/local` | Reading |
 | `/bookmarks`, `/favourites`, `/lists`, `/lists/{id}`, `/follow_requests`, `/blocks`, `/mutes` | Your own collections |
-| `/publish`, `/publish?reply=42`, `/share?text=…` | Composer, alone, with a post to answer or with a text. Opening it never publishes. |
+| `/publish`, `/publish?reply=42`, `/publish?edit=42`, `/share?text=…` | Composer, alone, with a post to answer or to edit or with a text. Opening it never publishes. |
 | `/authorize_interaction?uri=…` | Open a person or post another server handed over |
 | `/settings`, `/settings/…`, `/recover`, `/appeal`, `/about` | Your account and this instance |
 | `/admin`, `/admin/…` | [Staff workspace](staff-workspace.md) |
@@ -405,6 +405,42 @@ Any other draft stays until its author agrees to replace it.
 Suggestions come from `/api/v1/accounts/search` and `/api/v2/search`, 0.2 seconds after
 the last key and from two characters on. The next key cancels the request. A search that
 fails suggests nothing and reports nothing.
+
+## Editing and deleting
+
+The author's members find "Edit post" and "Delete post" under "More" wherever a post itself
+appears. [`audiences`](../web/src/api/writing.ts) knows which role may change which posts.
+Whoever may edit one may delete it as well.
+
+`/publish?edit=42` reads the post and its [source](posts.md#complete-edits-in-m12-08) anew and
+hands both to `Draft.edit`. An edit is a [draft](#unsent-texts) like any other, so it survives
+a reload and another draft never disappears without a question.
+[`version.ts`](../web/src/write/version.ts) compares what is there now with what was opened.
+
+- Only what has changed is sent. If one member changes the text and another the warning, both
+  changes count. The quoted post, the readers and the quote policy stay and cannot be chosen.
+- Fedis takes the last edit without a question. The client therefore reads the post again
+  before it saves. If it has another version than the one on screen, nothing is sent, the page
+  says so and links to it, and the button becomes "Save anyway". An edit that arrives between
+  these two requests goes unnoticed. The earlier versions still have it.
+- After a lost answer the post itself tells whether the edit has arrived. Then all that it
+  changed is there. Until the next attempt has found out, the page doesn't call it a change
+  by somebody else. Links can lack parameters that Fedis has removed as tracking. The client
+  then sends the text once more, which changes nothing, so no correction can get lost.
+- A poll that nobody touches is not sent, because Fedis counts it as a change every time.
+  With a new answer or another mode [all votes go](posts.md#edits-media-and-polls), and the page
+  says so before. The poll keeps its end unless somebody chooses a new duration. A poll that
+  has ended needs one. Fedis only takes a number of seconds, so a wrong clock moves the end.
+- Files of the post stay with Fedis when somebody removes them, because its history needs them.
+- If the post is deleted in the meantime, the text can become a new post. The files are gone.
+- After saving, the reader returns to the page the edit began on, where the list or the
+  conversation [finds its place](#keeping-the-place). If the tab has loaded the composer anew
+  from its address, the post takes its place.
+
+A deletion asks once and waits for Fedis. A post that was gone already counts as deleted, so a
+second attempt after a lost answer succeeds. The next post takes the focus, and the post above a
+deleted reply is read again because of its count. If the page was
+about the deleted post, the reader returns to the page before or else sees the profile.
 
 ## Quotes and decisions
 
@@ -719,11 +755,12 @@ violation, an uncaught error, a request to another origin or a finding of
 [axe](https://github.com/dequelabs/axe-core), which comes with the packages.
 
 The drill visits Chromium, Firefox and WebKit in turn. In each it rehearses
-every part of the client, writes posts, votes, adds files, answers others and then tells one
-story twice, by keyboard alone and in German at the width of a phone. A visitor follows a
+every part of the client, writes, edits and deletes posts, votes, adds files,
+answers others and then tells one story twice, by keyboard alone and in German at
+the width of a phone. A visitor follows a
 shared link, signs in, reads for the team and loses access while reading. Each part begins with an empty database.
 Name one engine after the image to run only that. `--story` skips all but the story
-and takes about a minute and a half per engine instead of seven to nine. Virtual
+and takes about a minute and a half per engine instead of nine to eleven. Virtual
 passkeys exist only in Chromium. The others sign in with a password and an
 authenticator app. All engines run in Playwright's container image, which
 the first run downloads (2.5 GB). The container has no network. A gateway

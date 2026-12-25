@@ -35,6 +35,8 @@
   let moved = $state("");
   let node: HTMLElement;
 
+  /** Fedis does not know what a published file was called. */
+  const nameOf = ({ name, kind }: Attached) => name || words.kinds[kind];
   const tooLong = ({ description }: Attached) =>
     limits ? scalars(description) - limits.description_limit : 0;
 
@@ -69,7 +71,10 @@
 <ul bind:this={node}>
   {#each list as one, at (one.key)}
     <li>
-      <div role="group" aria-label={words.file(at + 1, list.length, one.name)}>
+      <div
+        role="group"
+        aria-label={words.file(at + 1, list.length, nameOf(one))}
+      >
         <div class="picture">
           {#if one.kind === "audio"}
             <Icon name="sound" />
@@ -82,7 +87,7 @@
           {/if}
         </div>
         <div class="about">
-          <p class="name"><bdi>{one.name}</bdi></p>
+          <p class="name"><bdi>{nameOf(one)}</bdi></p>
           {#if one.step === "failed"}
             <p class="error" role="alert">
               {trouble(one, one.reason!, limits, profile)}

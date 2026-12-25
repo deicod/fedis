@@ -44,16 +44,25 @@ export const words = catalog({
     answered: "The post you answer",
     reply: "Reply",
     quoteThis: "Quote",
+    more: "More",
+    edit: "Edit post",
+    delete: "Delete post",
+    deleted: "Post deleted.",
+    /** Marks a post in a list. It opens the earlier versions. */
+    changed: "Edited",
     wantsToQuote: (name: string) =>
       `@${name} would like to quote your post. Nobody else sees which one until you allow it.`,
     approve: "Allow quote",
     deny: "Refuse quote",
     revoke: "Withdraw quote",
     ask: {
+      delete: "Delete this post?",
       deny: "Refuse this quote?",
       revoke: "Withdraw this quote?",
     },
     final: {
+      delete:
+        "It will be gone here for good, together with its boosts, likes and votes. Copies on other servers can remain.",
       deny: "Your post won't appear there. You can't change this later.",
       revoke: "Your post will disappear there. You can't change this later.",
     },
@@ -131,16 +140,24 @@ export const words = catalog({
     answered: "Der Beitrag, auf den du antwortest",
     reply: "Antworten",
     quoteThis: "Zitieren",
+    more: "Mehr",
+    edit: "Beitrag bearbeiten",
+    delete: "Beitrag löschen",
+    deleted: "Beitrag gelöscht.",
+    changed: "Bearbeitet",
     wantsToQuote: (name: string) =>
       `@${name} möchte deinen Beitrag zitieren. Niemand sonst sieht, welcher es ist, bis du es erlaubst.`,
     approve: "Zitat erlauben",
     deny: "Zitat ablehnen",
     revoke: "Zitat zurückziehen",
     ask: {
+      delete: "Diesen Beitrag löschen?",
       deny: "Dieses Zitat ablehnen?",
       revoke: "Dieses Zitat zurückziehen?",
     },
     final: {
+      delete:
+        "Hier ist er dann endgültig weg, samt allen Boosts, Likes und Stimmen. Kopien auf anderen Servern können bleiben.",
       deny: "Dein Beitrag erscheint dort nicht. Das lässt sich später nicht ändern.",
       revoke:
         "Dein Beitrag verschwindet dort. Das lässt sich später nicht ändern.",

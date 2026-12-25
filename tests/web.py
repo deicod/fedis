@@ -4478,6 +4478,425 @@ def poll(world, browser):
     inspect(page)
 
 
+def begin_with_posts(world, browser):
+    """Sign Alex in twice and Sam once. Return the steps that both parts share."""
+    page, caller = elsewhere(world, browser, "alex")
+    alex = caller("alex")
+    reader, others = elsewhere(world, browser, "sam")
+    sam = others("sam")
+    main = page.get_by_role("main")
+    page.goto(FEDIS + "/settings")
+    choice = act(page)
+
+    def publish(words, write=alex, **more):
+        world.sql("DELETE FROM fedis.abuse_counts")
+        body = {"status": words, "visibility": "public"} | more
+        return write("POST", "/statuses", body)["id"]
+
+    def row(tab, number):
+        """The post itself on any page"""
+        return tab.locator(f"[data-id='{number}'] > article")
+
+    def choose(article, name):
+        """Use the menu of a post by keyboard."""
+        press(article, "More")
+        role = "link" if name == "Edit post" else "button"
+        article.get_by_role(role, name=name).press("Enter")
+
+    def erase(article):
+        choose(article, "Delete post")
+        dialog = article.get_by_role("dialog", name="Delete this post?")
+        expect(dialog).to_contain_text("Copies on other servers can remain.")
+        press(dialog, "Delete post")
+
+    def edit(number, tab=page, name="alex"):
+        """Open the composer from the conversation."""
+        world.sql("DELETE FROM fedis.abuse_counts")
+        tab.goto(FEDIS + f"/@{name}/{number}")
+        at(tab, f"/@{name}/{number}", "Conversation")
+        choose(row(tab, number), "Edit post")
+        at(tab, f"/publish?edit={number}", "Edit post")
+
+    def save(number, tab=page, name="alex", label="Save changes"):
+        """Return to the conversation, where the edit began."""
+        press(tab.get_by_role("main"), label)
+        expect(notice_of(tab)).to_have_text("Changes saved.")
+        at(tab, f"/@{name}/{number}", "Conversation")
+        expect(row(tab, number)).to_be_focused()
+
+    def act_for(profile):
+        page.evaluate(
+            """(own) => {
+                sessionStorage.setItem('fedis-profile', own);
+                localStorage.setItem('fedis-profile', own);
+            }""",
+            membership(choice, profile),
+        )
+
+    act_for("alex")
+    return SimpleNamespace(
+        page=page,
+        main=main,
+        reader=reader,
+        text=page.get_by_role("textbox", name="Text"),
+        alert=main.get_by_role("alert"),
+        caller=caller,
+        alex=alex,
+        sam=sam,
+        publish=publish,
+        row=row,
+        choose=choose,
+        erase=erase,
+        edit=edit,
+        save=save,
+        act_for=act_for,
+        history=lambda number: sam("GET", f"/statuses/{number}/history"),
+    )
+
+
+def amend(world, browser):
+    """Edit posts as Alex, while Sam reads them."""
+    it = begin_with_posts(world, browser)
+    page, main, reader, text, alert = it.page, it.main, it.reader, it.text, it.alert
+    publish, row, edit, save = it.publish, it.row, it.edit, it.save
+    choose, history = it.choose, it.history
+    files = main.get_by_role("group", name="Files", exact=True)
+
+    # From the middle of a list to the composer and back to the same place
+    numbers = [publish(f"Number {n}. " + "Rain by noon. " * 20) for n in range(12)]
+    page.set_viewport_size({"width": 800, "height": 700})
+    visit_home(page)
+    begin(page)
+    for number in reversed(numbers[5:11]):
+        tap(page, "j", number)
+    chosen = numbers[5]
+    article = row(page, chosen)
+    expect(article.get_by_role("button", name="Edited")).to_have_count(0)
+    page.wait_for_timeout(200)
+    place = page.evaluate(PLACE, "#list")
+    choose(article, "Edit post")
+    at(page, f"/publish?edit={chosen}", "Edit post")
+    expect(text).to_be_focused()
+    expect(text).to_have_value(re.compile(r"^Number 5\. Rain by noon"))
+    # Nobody can choose other readers.
+    expect(main).to_contain_text("To everyone")
+    expect(main).to_contain_text("An edit doesn't change who can read the post.")
+    expect(main.get_by_role("button", name="To everyone")).to_have_count(0)
+    expect(main.get_by_label("Who can quote this")).to_have_count(0)
+    inspect(page)
+    press(main, "Save changes")
+    expect(alert).to_have_text("You haven't changed anything yet.")
+    press(main, "Cancel")
+    stays(page, place, "leaving the composer")
+    expect(row(page, chosen)).to_be_focused()
+    choose(article, "Edit post")
+    text.fill("Number 5 with better words. " + "Rain by noon. " * 20)
+    page.keyboard.press("ControlOrMeta+Enter")
+    expect(notice_of(page)).to_have_text("Changes saved.")
+    at(page, "/home", "Home")
+    expect(article).to_contain_text("Number 5 with better words.")
+    expect(article).to_be_focused()
+    stays(page, place, "saving an edit")
+    # The mark leads to the earlier versions.
+    press(article, "Edited")
+    dialog = page.get_by_role("dialog", name="Earlier versions")
+    expect(dialog).to_contain_text("Number 5. Rain by noon.")
+    inspect(page)
+    page.keyboard.press("Escape")
+    expect(article.get_by_role("button", name="Edited")).to_be_focused()
+
+    # Delete there as well. The next post takes the place and the focus.
+    choose(article, "Delete post")
+    press(page.get_by_role("dialog"), "Cancel")
+    expect(article.get_by_role("button", name="More")).to_be_focused()
+    page.route("**/api/v1/statuses/*", lambda route: route.abort())
+    it.erase(article)
+    expect(notice_of(page)).to_have_text("Fedis isn't answering.")
+    expect(article).to_be_visible()
+    page.unroute("**/api/v1/statuses/*")
+    it.erase(article)
+    expect(notice_of(page)).to_have_text("Post deleted.")
+    expect(article).to_have_count(0)
+    expect(row(page, numbers[4])).to_be_focused()
+    at(page, "/home", "Home")
+    page.set_viewport_size({"width": 1280, "height": 720})
+
+    # Text, warning, files and poll one after the other
+    bearer = act(page, membership(act(page), "alex"))["access_token"]
+    picture = png(64, 48, (90, 120, 160))
+    first, second = (
+        upload(page, bearer, picture, "image/png", words) for words in ("Clouds", None)
+    )
+    number = publish(
+        "Rain by noon.\nTake the early train.",
+        spoiler_text="Weather",
+        media_ids=[first, second],
+        language="de",
+    )
+    reader.goto(FEDIS + f"/@alex/{number}")
+    seen = row(reader, number)
+    expect(seen).to_contain_text("Weather")
+    edit(number)
+    expect(text).to_have_value("Rain by noon.\nTake the early train.")
+    expect(main.get_by_role("textbox", name="Warning")).to_have_value("Weather")
+    expect(main.get_by_label("Language")).to_have_value("de")
+    rows = files.get_by_role("group")
+    expect(rows).to_have_count(2)
+    expect(rows.nth(0)).to_have_accessible_name("File 1 of 2: Image")
+    expect(rows.nth(0).get_by_role("textbox")).to_have_value("Clouds")
+    assert loaded(rows.nth(0).locator("img")).startswith("blob:")
+    inspect(page)
+    press(main, "Remove the warning")
+    save(number)
+    expect(row(page, number)).to_contain_text("Edited on")
+    expect(seen).not_to_contain_text("Weather")
+    expect(seen).to_contain_text("Edited on")
+    edit(number)
+    rows.nth(1).get_by_role("textbox").fill("Sunrise")
+    press(rows.nth(1), "Move up")
+    save(number)
+    expect(seen.get_by_role("img", name="Sunrise")).to_be_visible()
+    edit(number)
+    press(rows.nth(0), "Remove file")
+    with page.expect_file_chooser() as chooser:
+        press(main, "Add images or sound")
+    chooser.value.set_files(
+        [{"name": "new.png", "mimeType": "image/png", "buffer": picture}]
+    )
+    expect(files.get_by_role("status")).to_contain_text("All 2 files are ready.")
+    rows.nth(1).get_by_role("textbox").fill("Station")
+    text.fill("Rain by one.\nTake the late train.")
+    save(number)
+    expect(seen).to_contain_text("Rain by one.")
+    found = [
+        (
+            one["spoiler_text"],
+            one["content"].count("noon"),
+            [file["description"] for file in one["media_attachments"]],
+        )
+        for one in history(number)
+    ]
+    assert found == [
+        ("Weather", 1, ["Clouds", None]),
+        ("", 1, ["Clouds", None]),
+        ("", 1, ["Sunrise", "Clouds"]),
+        ("", 0, ["Clouds", "Station"]),
+    ], found
+
+    # The votes stay until the answers change.
+    question = {"options": ["Tea", "Coffee"], "expires_in": 86400}
+    number = publish("What to drink?", poll=question)
+    reader.goto(FEDIS + f"/@alex/{number}")
+    vote = row(reader, number).get_by_role("group", name="Poll")
+    vote.get_by_role("radio", name="Tea").check()
+    vote.get_by_role("button", name="Vote").press("Enter")
+    expect(notice_of(reader)).to_have_text("Voted.")
+
+    def ballots():
+        return world.sql(f"""SELECT count(*) FROM fedis.ballots b
+            JOIN fedis.polls p ON p.id=b.poll_id WHERE p.post_id={number}""")
+
+    ends = f"SELECT extract(epoch FROM expires_at)::bigint FROM fedis.polls WHERE post_id={number}"
+    end = int(world.sql(ends))
+    edit(number)
+    asked = main.get_by_role("group", name="Poll")
+    expect(asked.get_by_label("Answer 2")).to_have_value("Coffee")
+    expect(asked.get_by_label("Open for")).to_have_value("0")
+    text.fill("What would you like to drink?")
+    save(number)
+    assert (ballots(), int(world.sql(ends))) == ("1", end)
+    edit(number)
+    lost = main.get_by_text("If you save this, all votes so far will be gone.")
+    asked.get_by_label("Hide the result until the end").check()
+    expect(lost).to_have_count(0)
+    asked.get_by_label("Answer 2").fill("Milk")
+    expect(lost).to_be_visible()
+    inspect(page)
+    save(number)
+    assert ballots() == "0"
+    assert abs(int(world.sql(ends)) - end) <= 2, "the end has moved"
+    expect(vote.get_by_role("radio", name="Milk")).to_be_visible()
+    # A poll that has ended needs a new duration, unless it stays as it is.
+    world.sql(f"UPDATE fedis.polls SET expires_at=now() WHERE post_id={number}")
+    edit(number)
+    asked.get_by_label("Answer 2").fill("Water")
+    press(main, "Save changes")
+    expect(alert).to_have_text("This poll has ended. Choose how long it opens again.")
+    expect(asked.get_by_label("Open for")).to_be_focused()
+    press(main, "Remove the poll")
+    expect(lost).to_be_visible()
+    save(number)
+    expect(vote).to_have_count(0)
+    polls = [
+        one["poll"] and [o["title"] for o in one["poll"]["options"]]
+        for one in history(number)
+    ]
+    assert polls == [["Tea", "Coffee"]] * 2 + [["Tea", "Milk"], None], polls
+
+    # The answer gets lost. The next attempt finds the edit instead of a conflict.
+    number = publish("Dinner at six")
+
+    def lose(route):
+        if route.request.method == "PUT":
+            route.fetch()
+            return route.abort()
+        route.continue_()
+
+    edit(number)
+    text.fill("Dinner at seven")
+    page.route("**/api/v1/statuses/*", lose)
+    press(main, "Save changes")
+    unsaved = main.get_by_text("Fedis hasn't confirmed your changes. Try again.")
+    expect(unsaved).to_be_visible()
+    expect(alert).to_have_text("Fedis isn't answering. Your text is still here.")
+    page.unroute("**/api/v1/statuses/*")
+    # A reload in between changes nothing about it.
+    page.wait_for_timeout(200)
+    page.reload()
+    at(page, f"/publish?edit={number}", "Edit post")
+    expect(unsaved).to_be_visible()
+    expect(text).to_have_value("Dinner at seven")
+    save(number)
+    expect(row(page, number)).to_contain_text("Dinner at seven")
+    assert len(history(number)) == 2
+
+
+def withdraw(world, browser):
+    """Edit posts of the team as two people and delete some, while Sam reads them."""
+    it = begin_with_posts(world, browser)
+    page, main, reader, text, alert = it.page, it.main, it.reader, it.text, it.alert
+    publish, row, edit, save = it.publish, it.row, it.edit, it.save
+    erase, act_for = it.erase, it.act_for
+    both = it.caller("team")
+    colleague, caller = elsewhere(world, browser, "jo")
+    jo = caller("team")
+
+    # Two members of the team edit the same post. Neither loses anything unnoticed.
+    act_for("team")
+    number = publish("Meeting on Monday", jo)
+    edit(number, name="team")
+    edit(number, colleague, "team")
+    theirs = colleague.get_by_role("main")
+    theirs.get_by_role("textbox", name="Text").fill("Meeting on Tuesday")
+    save(number, colleague, "team")
+    expect(alert).to_contain_text("This post has changed since you opened it.")
+    expect(alert.get_by_role("link")).to_have_attribute("href", f"/@team/{number}")
+    inspect(page)
+    press(main, "Add a warning")
+    main.get_by_role("textbox", name="Warning").fill("Dates")
+    press(main, "Save anyway")
+    expect(notice_of(page)).to_have_text("Changes saved.")
+    article = row(page, number)
+    expect(article).to_contain_text("Dates")
+    press(article, "Show post")
+    expect(article).to_contain_text("Meeting on Tuesday")
+    # No event reaches this page before it saves. Then it stops first.
+    edit(number, name="team")
+    text.fill("Meeting on Friday")
+    world.sql(f"""UPDATE fedis.posts SET edited_at=clock_timestamp(),source_text='Never',
+        content_html='<p>Never</p>' WHERE id={number}""")
+    press(main, "Save changes")
+    expect(alert).to_contain_text("This post has changed since you opened it.")
+    expect(main.get_by_role("button", name="Save anyway")).to_be_focused()
+    # It is gone while somebody edits it. The text is not.
+    jo("DELETE", f"/statuses/{number}")
+    expect(main.get_by_role("status").first).to_contain_text(
+        "The post you edit is gone"
+    )
+    press(main, "Write a new post with it")
+    at(page, "/publish", "Write")
+    expect(text).to_have_value("Meeting on Friday")
+    # Another post does not take its place without a question.
+    number = publish("Second try", both)
+    page.goto(FEDIS + f"/publish?edit={number}")
+    dialog = page.get_by_role("dialog", name="Replace your draft?")
+    expect(dialog).to_contain_text("The post you want to edit would take its place.")
+    press(dialog, "Replace draft")
+    expect(text).to_have_value("Second try")
+
+    # A role without the right to edit sees neither action.
+    page.goto(FEDIS + f"/@team/{number}")
+    article = row(page, number)
+    expect(article.get_by_role("button", name="More")).to_be_visible()
+    world.sql("""INSERT INTO fedis.membership_permissions
+        SELECT m.id,'edit_public',false FROM fedis.account_memberships m
+            JOIN fedis.accounts a ON a.id=m.account_id JOIN fedis.users u ON u.id=m.user_id
+            WHERE a.username='team' AND u.email='alex@one.test'""")
+    page.reload()
+    expect(article.get_by_role("link", name="Reply")).to_be_visible()
+    expect(article.get_by_role("button", name="More")).to_have_count(0)
+    page.goto(FEDIS + f"/publish?edit={number}")
+    expect(main).to_contain_text("Your role on @team doesn't allow this. Ask an owner.")
+    world.sql("DELETE FROM fedis.membership_permissions")
+    act_for("alex")
+    # Nobody else's post offers them either.
+    page.goto(FEDIS + f"/@team/{number}")
+    expect(article.get_by_role("link", name="Reply")).to_be_visible()
+    expect(article.get_by_role("button", name="More")).to_have_count(0)
+
+    # A deletion reaches boosts, replies, quotes and pages that are open.
+    number = publish("Boat at nine", quote_policy="public")
+    answer = publish("I'll be there", in_reply_to_id=number)
+    boost = it.sam("POST", f"/statuses/{number}/reblog")["id"]
+    quoting = publish("Come along", it.sam, quoted_status_id=number)
+    visit_home(reader)
+    quotes = row(reader, quoting)
+    expect(quotes).to_contain_text("Boat at nine")
+    page.goto(FEDIS + "/home")
+    row(page, number).locator("time").first.click()
+    at(page, f"/@alex/{number}", "Conversation")
+    detail = page.locator("#detail")
+    # First the reply, which leaves the conversation in place
+    erase(detail.locator(f"[data-id='{answer}'] > article"))
+    expect(notice_of(page)).to_have_text("Post deleted.")
+    expect(detail.locator(f"[data-id='{answer}']")).to_have_count(0)
+    at(page, f"/@alex/{number}", "Conversation")
+    # Its count follows at once, although no event tells of it.
+    chosen = detail.locator(f"[data-id='{number}'] > article")
+    expect(chosen).to_contain_text("1 boost")
+    expect(chosen).not_to_contain_text("1 reply")
+    # Then the post itself. The list next to it goes on.
+    erase(chosen)
+    expect(notice_of(page)).to_have_text("Post deleted.")
+    at(page, "/home", "Home")
+    expect(detail).to_have_count(0)
+    assert page.evaluate("document.activeElement.closest('#list') !== null")
+    expect(quotes).to_contain_text("The quoted post is gone or not visible to you.")
+    for gone in (number, boost):
+        expect(reader.locator(f"[data-id='{gone}']")).to_have_count(0)
+
+    # A direct link has no page to return to. The profile takes its place.
+    number = publish("Straight to the point")
+    tab = page.context.new_page()
+    tab.goto(FEDIS + f"/@alex/{number}")
+    erase(row(tab, number))
+    expect(tab).to_have_url(FEDIS + "/@alex")
+    expect(notice_of(tab)).to_have_text("Post deleted.")
+    expect(tab.locator(f"[data-id='{number}']")).to_have_count(0)
+    tab.close()
+
+    # A private mention in German, on a phone, in the dark
+    other = world.sql("SELECT id FROM fedis.accounts WHERE username='sam'")
+    number = publish("Nur für dich", visibility="direct", recipient_ids=[other])
+    page.evaluate("localStorage.setItem('fedis-language', 'de')")
+    page.set_viewport_size({"width": 320, "height": 640})
+    page.emulate_media(color_scheme="dark")
+    page.goto(FEDIS + f"/publish?edit={number}")
+    at(page, f"/publish?edit={number}", "Beitrag bearbeiten")
+    expect(main).to_contain_text("An @sam")
+    page.get_by_role("textbox", name="Text").fill("Nur für dich, @carol@peer.test")
+    expect(main).to_contain_text("Diese Personen sind nur genannt")
+    inspect(page)
+    press(main, "Änderungen speichern")
+    expect(notice_of(page)).to_have_text("Änderungen gespeichert.")
+    page.goto(FEDIS + f"/@alex/{number}")
+    press(row(page, number), "Mehr")
+    inspect(page)
+    row(page, number).get_by_role("button", name="Beitrag löschen").press("Enter")
+    expect(page.get_by_role("dialog")).to_contain_text("Kopien auf anderen Servern")
+    inspect(page)
+
+
 def photo(page):
     """Take a landscape photo with 48 megapixels that a phone has turned upright."""
     data = bytearray(base64.b64decode(page.evaluate(PHOTO)))
@@ -5085,7 +5504,8 @@ def prove_answers(page):
     page.evaluate(DAWDLE)
     page.keyboard.press("x")
     for _ in range(50):
-        if page.evaluate("slowest") >= 300:
+        # A browser rounds this to steps of 8 ms, so 300 can arrive as 296.
+        if page.evaluate("slowest") > ANSWER:
             return page.evaluate("() => { window.slowest = 0; }")
         page.wait_for_timeout(100)
     raise AssertionError("nobody measures how long an answer takes")
@@ -5424,7 +5844,8 @@ def main():
     # Each part starts with fresh data.
     parts = {"rehearsal": rehearse, "composer": compose, "replies": reply}
     parts |= {"quotes": quote, "polls": poll, "files": attach}
-    parts |= {"stray files": stray}
+    parts |= {"stray files": stray, "edits": amend}
+    parts |= {"deletions": withdraw}
     if options.story:
         parts = {}
     parts |= {

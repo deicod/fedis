@@ -365,3 +365,32 @@ test("a poll keeps files out, also one that comes while they are read", async ()
   await settle();
   expect(seen()).toContain("POST /api/v2/media");
 });
+
+test("published files stay with Fedis, and sound or video stays alone", async () => {
+  const { files, seen } = await start(obliging());
+  const published = (type: "image" | "audio" | "video") =>
+    files.open([
+      {
+        ...{ id: "5", type, url: "", preview_url: "/small" },
+        ...{ description: null, meta: {} },
+      },
+    ]);
+  for (const type of ["audio", "video"] as const) {
+    published(type);
+    expect(await files.add([gif("a")], accept())).toEqual([["alone", ["a"]]]);
+  }
+  published("image");
+  expect(await files.add([wav("b")], accept())).toEqual([["alone", ["b"]]]);
+  expect(files.kept).toEqual([
+    {
+      ...{ id: "5", name: "", kind: "image", description: "" },
+      ...{ published: true, preview: "/small" },
+    },
+  ]);
+  await files.check();
+  files.remove(files.list[0]!);
+  published("image");
+  files.clear(false);
+  await settle();
+  expect(seen()).toEqual([]);
+});

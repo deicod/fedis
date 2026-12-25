@@ -47,6 +47,29 @@ export const writing = catalog({
       `@${name} decides whether the post appears here. Until then, readers see only your text.`,
     noQuote: (name: string) => `@${name} doesn't allow quotes of this post.`,
     detach: "Post without it",
+    edit: "Edit post",
+    audienceStays: "An edit doesn't change who can read the post.",
+    save: "Save changes",
+    saveAnyway: "Save anyway",
+    saving: "Saving…",
+    saved: "Changes saved.",
+    unchanged: "You haven't changed anything yet.",
+    /** The post has another version than the one that was opened. */
+    newer:
+      "This post has changed since you opened it. If you save anyway, only what you changed here replaces the newer version.",
+    showNewer: "Show the current version",
+    unsaved: "Fedis hasn't confirmed your changes. Try again.",
+    editedGone:
+      "The post you edit is gone or not visible to you. Your text is still here.",
+    postAnew: "Write a new post with it",
+    losesVotes: "If you save this, all votes so far will be gone.",
+    /** The end of the poll of a published post */
+    keepEnd: (when: string) => `As before, until ${when}`,
+    ended: (when: string) => `Ended ${when}`,
+    leaveEdit: "Cancel",
+    discardEdit: "Discard changes",
+    discardEditText: "The post stays as it is.",
+    noLanguage: "Not specified",
     suggestions: "Suggestions",
     suggested: (count: number) =>
       count === 1
@@ -112,6 +135,7 @@ export const writing = catalog({
     flaws: {
       few: "Write at least two answers.",
       twice: "This answer is already there.",
+      ended: "This poll has ended. Choose how long it opens again.",
     },
     pending: "Your files haven't arrived yet. Wait until they are ready.",
     failed: "Remove the file that didn't work, or try it again.",
@@ -134,6 +158,8 @@ export const writing = catalog({
       "You have an unsent text here. The reply would take its place.",
     replaceWithQuote:
       "You have an unsent text here. The quote would take its place.",
+    replaceWithEdit:
+      "You have an unsent text here. The post you want to edit would take its place.",
     useShared: "Replace draft",
     keepDraft: "Keep draft",
   },
@@ -184,6 +210,28 @@ export const writing = catalog({
       `@${name} entscheidet, ob der Beitrag hier erscheint. Bis dahin sehen alle nur deinen Text.`,
     noQuote: (name: string) => `@${name} erlaubt keine Zitate dieses Beitrags.`,
     detach: "Ohne ihn posten",
+    edit: "Beitrag bearbeiten",
+    audienceStays: "Wer den Beitrag lesen kann, ändert sich dadurch nicht.",
+    save: "Änderungen speichern",
+    saveAnyway: "Trotzdem speichern",
+    saving: "Wird gespeichert …",
+    saved: "Änderungen gespeichert.",
+    unchanged: "Du hast noch nichts geändert.",
+    newer:
+      "Dieser Beitrag hat sich geändert, seit du ihn geöffnet hast. Wenn du trotzdem speicherst, ersetzt nur das die neuere Fassung, was du hier geändert hast.",
+    showNewer: "Aktuelle Fassung zeigen",
+    unsaved:
+      "Fedis hat deine Änderungen nicht bestätigt. Versuch es noch einmal.",
+    editedGone:
+      "Der Beitrag, den du bearbeitest, ist weg oder für dich nicht sichtbar. Dein Text ist noch da.",
+    postAnew: "Damit einen neuen Beitrag schreiben",
+    losesVotes: "Wenn du das speicherst, sind alle bisherigen Stimmen weg.",
+    keepEnd: (when: string) => `Wie bisher, bis ${when}`,
+    ended: (when: string) => `Beendet am ${when}`,
+    leaveEdit: "Abbrechen",
+    discardEdit: "Änderungen verwerfen",
+    discardEditText: "Der Beitrag bleibt, wie er ist.",
+    noLanguage: "Nicht angegeben",
     suggestions: "Vorschläge",
     suggested: (count: number) =>
       count === 1
@@ -249,6 +297,7 @@ export const writing = catalog({
     flaws: {
       few: "Schreib mindestens zwei Antworten.",
       twice: "Diese Antwort gibt es schon.",
+      ended: "Diese Umfrage ist beendet. Wähl, wie lange sie wieder läuft.",
     },
     pending: "Deine Dateien sind noch unterwegs. Warte, bis sie bereit sind.",
     failed:
@@ -271,6 +320,8 @@ export const writing = catalog({
       "Hier steht noch ein ungesendeter Text. Die Antwort würde ihn ersetzen.",
     replaceWithQuote:
       "Hier steht noch ein ungesendeter Text. Das Zitat würde ihn ersetzen.",
+    replaceWithEdit:
+      "Hier steht noch ein ungesendeter Text. Der Beitrag, den du bearbeiten willst, würde ihn ersetzen.",
     useShared: "Entwurf ersetzen",
     keepDraft: "Entwurf behalten",
   },

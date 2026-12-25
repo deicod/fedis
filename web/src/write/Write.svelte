@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { Failure } from "../api/failure.ts";
-  import { post, relationships } from "../api/reading.ts";
+  import { post, relationships, source } from "../api/reading.ts";
   import Ask from "../parts/Ask.svelte";
   import Empty from "../parts/Empty.svelte";
   import Loading from "../parts/Loading.svelte";
@@ -16,8 +16,8 @@
   import { getDraft } from "./draft.svelte.ts";
 
   /**
-   * The address says which post to answer or to quote. Another draft stays until somebody
-   * gives it up.
+   * The address says which post to answer, to quote or to edit. Another draft stays until
+   * somebody gives it up.
    */
   const api = getApi();
   const { store } = api;
@@ -25,18 +25,24 @@
   const { address, signal } = place;
   const draft = getDraft(api);
   const { searchParams } = new URL(address, location.origin);
-  const quoting = !searchParams.has("reply");
-  const target = searchParams.get(quoting ? "quote" : "reply");
+  const act =
+    (["reply", "edit"] as const).find((name) => searchParams.has(name)) ??
+    "quote";
+  const target = searchParams.get(act);
   let step = $state<"loading" | "asking" | "writing">("loading");
   let error = $state<string>();
 
   // Until somebody writes, the address alone decides.
   if (!target) {
-    if (draft.empty && (draft.reply || draft.quoted)) draft.clear();
+    if (draft.empty && (draft.reply || draft.quoted || draft.edits)) {
+      draft.clear();
+    }
     step = "writing";
   } else {
     store.hold(() => ({ posts: [target] }), signal);
-    const begun = quoting ? draft.quoted : draft.reply;
+    const begun = {
+      ...{ reply: draft.reply, quote: draft.quoted, edit: draft.edits },
+    }[act];
     if (draft.empty) void begin(target);
     else step = begun?.id === target ? "writing" : "asking";
   }
@@ -44,11 +50,16 @@
   async function begin(id: string) {
     step = "loading";
     try {
-      if (!store.post(id)) await post(api, id, { signal });
+      // An edit begins with the latest version.
+      if (act === "edit" || !store.post(id)) await post(api, id, { signal });
       const found = store.post(id)!;
       const original = found.reblog ? store.post(found.reblog)! : found;
       const { account, visibility } = original;
-      if (quoting) {
+      if (act === "edit") {
+        // A version that arrives after this one counts as newer.
+        const text = await source(api, original.id, { signal });
+        draft.edit(original, text);
+      } else if (act === "quote") {
         if (signal.aborted) return;
         if (original.quote_approval.current_user === "denied") {
           error = writing().noQuote(store.account(account)!.acct);
@@ -71,7 +82,8 @@
       if (!signal.aborted) {
         const failure =
           reason instanceof Failure ? reason : new Failure("unreachable");
-        error = explain(failure, preferences.language);
+        const { acct } = api.session!.acting!.account;
+        error = explain(failure, preferences.language, { profile: acct });
       }
     }
   }
@@ -88,7 +100,15 @@
   {:else}
     <Ask
       title={writing().replace}
-      text={quoting ? writing().replaceWithQuote : writing().replaceWithReply}
+      text={writing()[
+        (
+          {
+            reply: "replaceWithReply",
+            quote: "replaceWithQuote",
+            edit: "replaceWithEdit",
+          } as const
+        )[act]
+      ]}
       yes={writing().useShared}
       no={writing().keepDraft}
       onyes={() => begin(target!)}
