@@ -543,12 +543,13 @@ its list. For members without this right Fedis sends an empty one, and the page 
   group, a new entry waits and then replaces the old one. A group can return on an older page.
   The list shows only the latest entry, as long as that is among the 400 it keeps.
 - An entry disappears together with its post. If its latest event is withdrawn, the next look
-  corrects it.
+  corrects it. That also reads the entries that wait, because nothing announces a withdrawal.
 - The unread number counts entries, up to 100. It stands in the navigation and in front of
   the title of the window. Beyond 99 both say "99+".
 - [Markers](notifications.md#reading-and-grouping) are shared by all devices of a member. As
   soon as an entry is on screen, the marker moves there and everything below counts as read, as
-  in the reference. An entry that waits behind the button stays unread.
+  in the reference. An entry that waits behind the button stays unread. A hidden tab reports
+  nothing until somebody looks at it.
 - The client sends the version it knows with each move. After a conflict it reads the marker
   again and goes on only if it has seen something later. So no tab moves it back.
 - Whoever looks only at mentions has not seen the rest. `/notifications/mentions` leaves the

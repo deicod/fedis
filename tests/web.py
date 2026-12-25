@@ -5404,9 +5404,18 @@ def receive(world, browser):
     expect(new).to_have_count(1)
     page.wait_for_timeout(500)
     counted("Inbox", "1")
+    # The page appears in a tab that nobody looks at. It reports once somebody does.
+    hide_tab = """hidden => {
+        Object.defineProperty(document, "hidden", {configurable: true, get: () => hidden});
+        document.dispatchEvent(new Event("visibilitychange"));
+    }"""
+    page.evaluate(hide_tab, True)
     main.get_by_role("link", name="Everything").click()
     at(page, "/notifications", "Inbox")
     told("sam mentioned you", grown, *sentences)
+    page.wait_for_timeout(1000)
+    counted("Inbox", "1")
+    page.evaluate(hide_tab, False)
     counted("Inbox")
 
     # A decision about a quote changes the sentence, and a post takes its entry along.
@@ -5536,12 +5545,18 @@ def sift(world, browser):
     expect(entry(wants)).to_have_count(0)
     assert state() == ""
 
+    # Withdrawn while it waits. The next look takes the offer back.
+    sam("POST", follow)
+    offer = page.get_by_role("button", name="Show 1 new entry")
+    expect(offer).to_be_visible()
+    sam("POST", unfollow)
+    expect(offer).to_have_count(0, timeout=75_000)
+
     # Replaced. Only the entry of the new request approves it.
     sam("POST", follow)
     show("Show 1 new entry")
     sam("POST", unfollow)
     sam("POST", follow)
-    offer = page.get_by_role("button", name="Show 1 new entry")
     expect(offer).to_be_visible()
     press(entry(wants), "Approve")
     expect(notice_of(page)).to_have_text(gone)

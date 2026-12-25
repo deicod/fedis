@@ -195,6 +195,30 @@ test("a group that grows waits and then replaces its old entry", async () => {
   expect(inbox.get("31")!.count).toBe(2);
 });
 
+test("an entry that waits can end before anybody has seen it", async () => {
+  events = [single(1)];
+  const { feed } = open();
+  await feed.older();
+  // A follow request, and somebody likes a post twice.
+  events = [liked(4), liked(3), single(2), single(1)];
+  await feed.check();
+  expect(feed.fresh).toEqual(["4", "2"]);
+  // The request is withdrawn and one of the likes taken back.
+  events = [liked(3), single(1)];
+  await feed.refresh(() => feed.ids, false);
+  expect(feed.fresh).toEqual(["3"]);
+  events = [single(1)];
+  await feed.refresh(() => feed.ids, false);
+  expect(feed.fresh).toEqual([]);
+  expect(feed.ids).toEqual(["1"]);
+  // The next event tells as well, before the minute is over.
+  events = [single(5), single(1)];
+  await feed.check();
+  events = [single(6), single(1)];
+  await feed.check();
+  expect(feed.fresh).toEqual(["6"]);
+});
+
 test("an entry goes with its post", async () => {
   events = [single(3, 8), liked(2), single(1)];
   const { api, feed } = open();

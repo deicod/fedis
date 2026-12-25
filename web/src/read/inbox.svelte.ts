@@ -26,6 +26,8 @@ const TRIES = 5;
  * like any other and replaces this one as soon as somebody asks for it.
  */
 export class Inbox implements Kind {
+  /** Somebody can withdraw a request or take a like back. */
+  readonly fleeting = true;
   /** What had been read before. Later entries are new. */
   #since = $state<string>();
   readonly #api: Connection;

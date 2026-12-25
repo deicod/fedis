@@ -28,6 +28,8 @@ export interface Kind {
   existing(api: Connection, ids: string[]): string[];
   /** What these need from the store. The list forgets all others. */
   keep(ids: string[]): Needs;
+  /** What waits can end without an event, so each look reads all of it again. */
+  fleeting?: boolean;
   /** Whether it is news to the reader */
   news?(api: Connection, id: string): boolean;
 }
@@ -156,22 +158,26 @@ export class Feed {
   async check(anew = false): Promise<void> {
     if (!this.pages.length && !this.below.reached) return;
     const [before, known] = [this.#head, this.#waiting];
-    const counted = anew ? [] : known;
-    await this.#collect(async (found) => {
+    const counted = anew || this.#kind.fleeting ? [] : known;
+    const done = await this.#collect(async (found) => {
       let more = true;
       while (found.length < LOOKS && size([...found, ...counted]) < COUNTED) {
         const newest = found[0] ?? counted[0];
         const next = await this.#ask(newest?.newer ?? before?.newer);
-        if (before !== this.#head || known !== this.#waiting) return;
+        if (before !== this.#head || known !== this.#waiting) return false;
         if (!next.newer) {
           more = false;
           break;
         }
         found.unshift(next);
       }
-      if (anew || found.length) this.#waiting = join([...found, ...counted]);
+      const waiting = join([...found, ...counted]);
+      if (!same(waiting, known)) this.#waiting = waiting;
       this.uncounted = more;
+      return true;
     });
+    // Another look was faster. It can have missed what this one was about.
+    if (!done) await this.check(anew);
   }
 
   /** Show the newer posts. Without `reload` those that were counted suffice. */
@@ -306,7 +312,7 @@ export class Feed {
         under--;
       }
     }
-    if (JSON.stringify(result) !== JSON.stringify(before)) this.pages = result;
+    if (!same(result, before)) this.pages = result;
     return true;
   }
 
@@ -469,6 +475,8 @@ function trim(pages: Page[], far: "shift" | "pop"): Page[] {
   while (size(pages) > LIMIT) pages[far]();
   return pages;
 }
+
+const same = (a: Page[], b: Page[]) => JSON.stringify(a) === JSON.stringify(b);
 
 const size = (pages: Page[]) =>
   pages.reduce((sum, { ids }) => sum + ids.length, 0);

@@ -21,19 +21,29 @@
   const mentions = place.address.startsWith(parts.mentions);
   const inbox = new Inbox(api, getLive(), place.signal, mentions);
 
+  let shown: HTMLElement[] = [];
   /**
    * The marker covers everything below an entry. Somebody who looks only at
-   * mentions has not seen the rest, so that page leaves it alone. A hidden tab
-   * reports nothing.
+   * mentions has not seen the rest, so that page leaves it alone. In a hidden
+   * tab nobody has seen anything yet.
    */
-  const watcher = new IntersectionObserver((rows) => {
-    const seen = rows.filter(({ isIntersecting }) => isIntersecting);
-    inbox.see(seen.map(({ target }) => (target as HTMLElement).dataset["at"]!));
+  function report() {
+    if (!document.hidden) inbox.see(shown.map(({ dataset }) => dataset["at"]!));
+  }
+  const watcher = new IntersectionObserver((changes) => {
+    for (const { isIntersecting, target } of changes) {
+      shown = shown.filter((row) => row !== target);
+      if (isIntersecting) shown.push(target as HTMLElement);
+    }
+    report();
   });
   const watch: Attachment<HTMLElement> = (row) => {
     if (mentions) return undefined;
     watcher.observe(row);
-    return () => watcher.unobserve(row);
+    return () => {
+      watcher.unobserve(row);
+      shown = shown.filter((one) => one !== row);
+    };
   };
 
   let asking = $state(false);
@@ -47,6 +57,8 @@
     if (!place.signal.aborted) place.keeper?.restart?.();
   }
 </script>
+
+<svelte:document onvisibilitychange={report} />
 
 <Posts
   first={inbox.first}
