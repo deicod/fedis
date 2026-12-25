@@ -30,6 +30,8 @@
     { name: "open", keys: ["o", "Enter"], run: moving.openPost },
     { name: "reply", keys: ["r"], run: moving.act },
     { name: "quote", keys: ["q"], run: moving.act },
+    { name: "boost", keys: ["b"], run: moving.act },
+    { name: "like", keys: ["f"], run: moving.act },
     { ...go("home"), keys: ["g h"] },
     { ...go("search"), keys: ["s", "/"] },
     { ...go("inbox"), keys: ["g n"] },

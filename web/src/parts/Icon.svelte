@@ -15,6 +15,8 @@
     reply: "M9.5 6L4.5 11l5 5M4.5 11H14a5.5 5.5 0 0 1 5.5 5.5V18",
     quote:
       "M10 8H6a1 1 0 0 0-1 1v4a1 1 0 0 0 1 1h4zM10 8v6a4 4 0 0 1-4 4M19 8h-4a1 1 0 0 0-1 1v4a1 1 0 0 0 1 1h4zM19 8v6a4 4 0 0 1-4 4",
+    like: "M12 20C7 16.5 4 13.4 4 9.8A4.3 4.3 0 0 1 12 7.6a4.3 4.3 0 0 1 8 2.2c0 3.6-3 6.7-8 10.2z",
+    save: "M7 4.5h10a1 1 0 0 1 1 1V20l-6-4.5L6 20V5.5a1 1 0 0 1 1-1z",
     up: "M12 19V5M6 11l6-6 6 6",
     down: "M12 5v14M6 13l6 6 6-6",
     sound:
@@ -45,7 +47,7 @@
     flex: none;
     inline-size: var(--icon, 1.5rem);
     block-size: var(--icon, 1.5rem);
-    fill: none;
+    fill: var(--icon-fill, none);
     stroke: currentColor;
     stroke-width: 1.75;
     stroke-linecap: round;

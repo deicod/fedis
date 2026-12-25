@@ -511,3 +511,149 @@ test("a vote in a replaced poll changes nothing", () => {
   store.keepPoll("1", poll(voted));
   expect(store.post("1")!.poll).toBeNull();
 });
+
+/** Post 7 with one like, as the server reports it */
+const likes = (count: number, favourited = false) =>
+  status("7", { favourites_count: count, favourited });
+const like = (store: Store) => {
+  const { favourited, favourites_count } = store.post("7")!;
+  return [favourited, favourites_count];
+};
+
+test("a wish stands above every answer until the server knows it", () => {
+  const { store, load } = reading("7");
+  const early = store.begin();
+  load(likes(1));
+  store.wish("7", "favourited", true);
+  expect(store.waits("7", "favourited")).toBe(true);
+  expect(store.waits("7", "bookmarked")).toBe(false);
+  expect(like(store)).toEqual([true, 2]);
+  // Others go on. Each answer has its own count, with or without the wish.
+  load(likes(5));
+  expect(like(store)).toEqual([true, 6]);
+  load(likes(6, true));
+  expect(like(store)).toEqual([true, 6]);
+  const during = store.begin();
+  store.grant("7", "favourited");
+  expect(store.waits("7", "favourited")).toBe(false);
+  store.keepPost(likes(5), during);
+  expect(like(store)).toEqual([true, 6]);
+  // Not even an edit takes it back, if the request is older.
+  store.keepPost({ ...likes(5), edited_at: at(12), content: "New" }, early);
+  expect(like(store)).toEqual([true, 6]);
+  expect(store.post("7")).toMatchObject({ content: "New" });
+  // Another tab has undone it. Only a later request can tell.
+  load({ ...likes(4), edited_at: at(12) });
+  expect(like(store)).toEqual([false, 4]);
+});
+
+test("an event can be older than its arrival", () => {
+  const { store, load } = reading("7");
+  load(likes(1));
+  store.wish("7", "favourited", true);
+  store.grant("7", "favourited");
+  const edit = { ...likes(1), edited_at: at(12) };
+  store.keepPost(edit, tick(), { event: true });
+  store.keepPost(quoting("9", likes(1)), tick(), { event: true });
+  expect(like(store)).toEqual([true, 2]);
+  expect(store.post("7")).toMatchObject({ edited_at: at(12) });
+  load(edit);
+  expect(like(store)).toEqual([false, 1]);
+});
+
+test("a copy without reactions takes none back", () => {
+  const { store, load } = reading("7", "9");
+  load(likes(1));
+  store.wish("7", "favourited", true);
+  store.grant("7", "favourited");
+  const copy = likes(1);
+  delete copy.favourited;
+  load(quoting("9", copy));
+  expect(like(store)).toEqual([true, 2]);
+  load(quoting("9", likes(3)));
+  expect(like(store)).toEqual([false, 3]);
+});
+
+test("without the wish the last answer counts again", () => {
+  const { store, load } = reading("7");
+  load(likes(1));
+  store.wish("7", "favourited", true);
+  store.wish("7", "bookmarked", true);
+  store.wish("7", "favourited");
+  expect(like(store)).toEqual([false, 1]);
+  expect(store.post("7")!.bookmarked).toBe(true);
+  // Nobody can wish for a post that is not there.
+  store.wish("8", "favourited", true);
+  store.grant("8", "favourited");
+  store.grant("7", "favourited");
+  expect(store.post("8")).toBeUndefined();
+  expect(like(store)).toEqual([false, 1]);
+});
+
+test("a wish keeps its post until no older answer can come", () => {
+  const { store, page, load, held } = reading("7");
+  load(likes(1));
+  const early = store.begin();
+  store.wish("7", "favourited", true);
+  page.posts = [];
+  load();
+  expect(held("7")).toEqual(["7"]);
+  store.grant("7", "favourited");
+  load();
+  expect(held("7")).toEqual(["7"]);
+  store.keepPost(likes(1), early);
+  expect(like(store)).toEqual([true, 2]);
+  store.end(early);
+  vi.runAllTimers();
+  expect(held("7")).toEqual([]);
+});
+
+test("a wish without an open request keeps its post as well", () => {
+  const { store, page, load, held } = reading("7");
+  load(likes(1));
+  store.wish("7", "favourited", true);
+  page.posts = [];
+  load();
+  expect(held("7")).toEqual(["7"]);
+});
+
+test("a vote leaves a wish alone", () => {
+  const { store, load } = reading("7");
+  const poll: Poll = {
+    id: "7",
+    multiple: false,
+    expires_at: at(20),
+    expired: false,
+    votes_count: 0,
+    voters_count: null,
+    options: [{ title: "Tea", votes_count: 0 }],
+    voted: false,
+    own_votes: [],
+  };
+  load({ ...likes(1), poll });
+  store.wish("7", "favourited", true);
+  store.keepPoll("7", { ...poll, voted: true, own_votes: [0] });
+  expect(like(store)).toEqual([true, 2]);
+  expect(store.waits("7", "favourited")).toBe(true);
+  expect(store.post("7")!.poll!.voted).toBe(true);
+});
+
+test("a removed post takes its wishes along", () => {
+  const { store, load } = reading("7");
+  load(likes(1));
+  store.wish("7", "favourited", true);
+  store.removePost("7");
+  expect(store.waits("7", "favourited")).toBe(false);
+  load(likes(1));
+  expect(like(store)).toEqual([false, 1]);
+});
+
+test("the boosts of a post by one person", () => {
+  const { store, load } = reading("20", "21", "22");
+  load(
+    status("20", { ...by("2"), reblog: status("7") }),
+    status("21", { ...by("3"), reblog: status("7") }),
+    status("22", { ...by("2"), reblog: status("8") }),
+  );
+  expect(store.boosts("7", "2")).toEqual(["20"]);
+});

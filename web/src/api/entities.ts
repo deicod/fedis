@@ -154,6 +154,9 @@ interface StatusCore {
   };
 }
 
+/** What a profile can do with a post again and again */
+export type Reaction = "favourited" | "reblogged" | "bookmarked";
+
 type QuoteState =
   "pending" | "accepted" | "rejected" | "revoked" | "unauthorized";
 export type Decision = "approve" | "deny" | "revoke";

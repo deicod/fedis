@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { tick } from "svelte";
   import type { Post } from "../api/entities.ts";
   import { post as load } from "../api/reading.ts";
   import { erase } from "../api/writing.ts";
@@ -7,7 +6,7 @@
   import Icon from "../parts/Icon.svelte";
   import Menu from "../parts/Menu.svelte";
   import { leave } from "../shell/leaving.ts";
-  import { bookmark } from "../shell/moving.ts";
+  import { keepFocus } from "../shell/moving.ts";
   import { notices } from "../shell/notices.svelte.ts";
   import { getApi } from "../shell/places.svelte.ts";
   import { words } from "../words/post.ts";
@@ -30,8 +29,7 @@
     if (deleting) return;
     deleting = true;
     // This component goes with its post, perhaps before Fedis has answered.
-    const next = bookmark(trigger);
-    const title = trigger.closest("section")?.querySelector("h1");
+    const refocus = keepFocus(trigger);
     const { href } = location;
     const own = chosen;
     const { in_reply_to_id: parent } = post;
@@ -45,15 +43,7 @@
     if (parent && api.store.post(parent)) load(api, parent).catch(() => {});
     // Whoever has gone on reading in the meantime stays there.
     if (own && location.href === href) await leave(personAddress(account.acct));
-    else {
-      await tick();
-      if (document.activeElement === document.body) {
-        const target = next() ?? title;
-        if (target instanceof HTMLElement) {
-          target.focus({ preventScroll: true });
-        }
-      }
-    }
+    else await refocus();
     notices.show(words().deleted);
   }
 </script>
@@ -61,7 +51,9 @@
 <div bind:this={trigger}>
   <Menu label={words().more}>
     {#snippet trigger()}
-      <span class="action"><Icon name="dots" />{words().more}</span>
+      <span class="action">
+        <Icon name="dots" /><span>{words().more}</span>
+      </span>
     {/snippet}
     <a href={editAddress(post.id)}>{words().edit}</a>
     <button type="button" onclick={() => (asking = true)}>

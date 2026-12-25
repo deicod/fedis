@@ -493,6 +493,41 @@ because another member was faster.
 - Another server counts the votes of its polls. The page says so to those who have voted,
   because their vote can be missing in the result for a while.
 
+## Likes, boosts and saved posts
+
+"Boost", "Like" and "Save" stand below every post itself.
+[`Reactions.svelte`](../web/src/read/Reactions.svelte) shows them and
+[`react`](../web/src/api/reacting.ts) sends them. They always apply to the original, so a
+list, a boost and a conversation agree.
+
+- The [store](../web/src/api/store.ts) keeps a reaction as a wish above the last answer, and
+  each count follows. The wish stands until Fedis has answered a request that was sent
+  after it. A slower answer, an edit or an [event](#live-updates) from before cannot take it back.
+- For each post and kind only one request is on its way. Whoever taps again meanwhile changes
+  the wish, and the next request sends the last one. Five quick taps cost two requests at most.
+- After a failure the post itself tells within five seconds what counts. If the reaction has
+  arrived after all, nobody hears of the failure. Otherwise it is taken back and the page says why.
+  If the post is gone, it leaves the page and its neighbor takes the focus.
+- Another tab learns of it within a minute, or with the next answer about this post. Repeating
+  what is already so changes nothing in Fedis.
+- After a boost a notice says who sees it and offers "Undo". The undo removes the own boost from
+  every list. The page at its address goes on showing the original.
+- An own boost is no news, so home does not offer it as a new post. It appears with the next ones.
+- Only public and quiet public posts [can be boosted](posts.md#boosts-in-m7-03). That needs the
+  permission to publish for the same audience as well. An unavailable button stays, and pressing
+  it tells the reason.
+
+`/bookmarks` and `/favourites` show what was saved and liked, the last addition first. Both are
+in the menu behind "You". They belong to the profile, so everybody who may react for a team sees
+its list. For members without this right Fedis sends an empty one, and the page says why.
+
+- Whatever somebody takes off such a list stays in its place, so the same button puts it back.
+  It is gone after the page was left or the live connection was interrupted. Once a minute the
+  page reads the posts on screen one by one instead of the list.
+- A post saved again counts as new and stands at the top the next time.
+- A post out of reach is missing without a word, and the list goes on below it. Its entry
+  remains and returns with the access.
+
 ## Keeping the place
 
 Reading must not jump. New posts wait behind a control that says how many
@@ -755,8 +790,8 @@ violation, an uncaught error, a request to another origin or a finding of
 [axe](https://github.com/dequelabs/axe-core), which comes with the packages.
 
 The drill visits Chromium, Firefox and WebKit in turn. In each it rehearses
-every part of the client, writes, edits and deletes posts, votes, adds files,
-answers others and then tells one story twice, by keyboard alone and in German at
+every part of the client, writes, edits and deletes posts, votes, likes, boosts
+and saves, adds files, answers others and then tells one story twice, by keyboard alone and in German at
 the width of a phone. A visitor follows a
 shared link, signs in, reads for the team and loses access while reading. Each part begins with an empty database.
 Name one engine after the image to run only that. `--story` skips all but the story

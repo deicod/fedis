@@ -1,7 +1,15 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { Connection } from "../api/connection.svelte.ts";
 import { home } from "../api/reading.ts";
-import { type Call, empty, json, serve, status } from "../api/testing.ts";
+import {
+  type Call,
+  empty,
+  json,
+  opened,
+  person,
+  serve,
+  status,
+} from "../api/testing.ts";
 import type { Position } from "../shell/memory.ts";
 import { Feed } from "./feed.svelte.ts";
 
@@ -610,4 +618,60 @@ test("posts stay while the request after them is slow", async () => {
   await vi.advanceTimersByTimeAsync(6000);
   await looked;
   expect(feed.ids).toContain("990.5");
+});
+
+test("a review reads single posts and keeps the list as it is", async () => {
+  const { api, feed } = open();
+  await down(feed, 2);
+  expect(feed.ids).toEqual(ids(1000, 961));
+  // The first two are off the list by now, and one of them is gone.
+  posts = posts.filter((id) => id < 999);
+  posts.unshift(1001);
+  edits[998] = "Edited";
+  calls = serve((call) => {
+    const id = call.path.match(/\/statuses\/(\d+)$/)?.[1];
+    if (!id) return answer(call);
+    if (id === "999") return empty(404);
+    const content = edits[Number(id)];
+    return json(status(id, content ? { content } : {}));
+  });
+  await feed.review(["1000", "999", "998"]);
+  expect(feed.ids).toEqual(["1000", ...ids(998, 961)]);
+  expect(feed.fresh).toEqual(["1001"]);
+  expect(api.store.post("998")!.content).toBe("Edited");
+  const single = calls.filter(({ path }) => path.includes("/statuses/"));
+  expect(single).toHaveLength(3);
+});
+
+test("an own boost is no news, but it arrives with the others", async () => {
+  const { api, feed } = open();
+  serve(({ path }) => (path === "/browser" ? opened("t1") : answer({ path })));
+  await api.open("1");
+  await down(feed, 2);
+  const boost = (id: string, by: string) => {
+    const reblog = status("500", { account: person("2") });
+    return status(id, { account: person(by), reblog });
+  };
+  const extra: Record<string, ReturnType<typeof status>> = {
+    "1001": boost("1001", "1"),
+    "1002": boost("1002", "2"),
+    "1003": status("1003"),
+  };
+  serve(async (call) => {
+    const body = (await answer(call).json()) as { id: string }[];
+    const { headers } = answer(call);
+    return json(
+      body.map((one) => extra[one.id] ?? one),
+      200,
+      { Link: headers.get("Link") ?? "" },
+    );
+  });
+  posts.unshift(1001);
+  await feed.check();
+  expect(feed.fresh).toEqual([]);
+  posts.unshift(1003, 1002);
+  await feed.check();
+  expect(feed.fresh).toEqual(["1003", "1002"]);
+  await feed.restart();
+  expect(feed.ids.slice(0, 4)).toEqual(["1003", "1002", "1001", "1000"]);
 });

@@ -1,6 +1,6 @@
 import type { Connection, Options } from "../api/connection.svelte.ts";
 import { Failure, isFailure } from "../api/failure.ts";
-import { type Page, page } from "../api/reading.ts";
+import { type Page, page, post } from "../api/reading.ts";
 import type { Position } from "../shell/memory.ts";
 
 /** Whole pages leave at the far end of the list beyond this many posts. */
@@ -57,10 +57,15 @@ export class Feed {
 
   /** All posts in the list that still exist */
   readonly ids = $derived.by(() => this.#existing(this.pages));
-  /** Newer posts that the reader has not asked for */
-  readonly fresh = $derived.by(() =>
-    this.#existing(this.#waiting).filter((id) => !this.ids.includes(id)),
-  );
+  /** Newer posts that the reader has not asked for. An own boost is no news. */
+  readonly fresh = $derived.by(() => {
+    const { store, session } = this.#api;
+    const me = session?.acting?.account.id;
+    return this.#existing(this.#waiting).filter((id) => {
+      const { reblog, account } = store.post(id)!;
+      return !this.ids.includes(id) && !(reblog && account === me);
+    });
+  });
   /** There may be more newer posts than counted. */
   uncounted = $state(false);
 
@@ -190,6 +195,16 @@ export class Feed {
       }
       throw error;
     }
+  }
+
+  /**
+   * Read these posts again without asking whether they still belong here.
+   * Those that are gone leave, all others keep their place.
+   */
+  async review(ids: string[]): Promise<void> {
+    await this.check();
+    const options = { signal: this.#signal };
+    await Promise.allSettled(ids.map((id) => post(this.#api, id, options)));
   }
 
   /** False if the list has changed in the meantime */

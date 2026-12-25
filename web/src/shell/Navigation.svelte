@@ -68,6 +68,8 @@
       {/snippet}
       {#if acting}
         <a href="/@{acting.account.acct}">{words.profile}</a>
+        <a href={entries.saved}>{words.saved}</a>
+        <a href={entries.liked}>{words.liked}</a>
         {#if !wide.current}<a href={entries.lists}>{words.lists}</a>{/if}
       {/if}
       <a href="/settings">{words.settings}</a>

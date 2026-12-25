@@ -1515,6 +1515,13 @@ def stories(page):
     return count
 
 
+def order(page):
+    """The posts of the list from the top down"""
+    return page.locator("#list [data-id]").evaluate_all(
+        "rows => rows.map((row) => row.dataset.id)"
+    )
+
+
 def leap(page, key, end):
     """Hold a key until this end of the list is there."""
     # Firefox scrolls smoothly and needs a few for each page.
@@ -4897,6 +4904,314 @@ def withdraw(world, browser):
     inspect(page)
 
 
+def respond(world, browser):
+    """Like, boost and save posts as Sam, while Alex and the team write them."""
+    it = begin_with_posts(world, browser)
+    page, publish, row = it.reader, it.publish, it.row
+    colleague, caller = elsewhere(world, browser, "jo")
+    team = caller("team")
+    detail = page.locator("#detail")
+
+    def button(article, name):
+        return article.get_by_role("button", name=name, exact=True)
+
+    def pressed(article, *names):
+        for name in ("Boost", "Like", "Save"):
+            on = "true" if name in names else "false"
+            expect(button(article, name)).to_have_attribute("aria-pressed", on)
+
+    def known(number, *names, who="sam"):
+        """Wait for what the server knows. The page keeps its bearer."""
+        of = f"account_id=(SELECT id FROM fedis.accounts WHERE username='{who}')"
+        found = f"""SELECT concat_ws(' ',
+            (SELECT 'Boost' FROM fedis.posts WHERE boost_of_id={number}
+                AND deleted_at IS NULL AND {of.replace("account_id", "author_id")}),
+            (SELECT 'Like' FROM fedis.interactions
+                WHERE post_id={number} AND kind='favourite' AND {of}),
+            (SELECT 'Save' FROM fedis.interactions
+                WHERE post_id={number} AND kind='bookmark' AND {of}))"""
+        admin.wait_for(lambda: world.sql(found) == " ".join(names))
+
+    # One post stands in a list, in a boost and in its conversation.
+    number = publish("Boat at nine", quote_policy="public")
+    boost = team("POST", f"/statuses/{number}/reblog")["id"]
+    visit_home(page)
+    listed, boosted = (
+        page.locator(f"#list [data-id='{one}'] > article") for one in (number, boost)
+    )
+    chosen = detail.locator(f"[data-id='{number}'] > article")
+    boosted.locator("time").first.click()
+    at(page, f"/@alex/{number}", "Conversation")
+    views = (listed, boosted, chosen)
+    for view in views:
+        pressed(view)
+    expect(chosen).to_contain_text("1 boost")
+    done = []
+    for view, name in zip(views, ("Like", "Save", "Boost"), strict=True):
+        button(view, name).click()
+        done.append(name)
+        for each in views:
+            pressed(each, *done)
+        known(number, *(one for one in ("Boost", "Like", "Save") if one in done))
+    expect(notice_of(page)).to_have_text(
+        "Boosted. Your followers see it in Home and everyone on your profile."
+    )
+    expect(chosen).to_contain_text("2 boosts")
+    expect(chosen).to_contain_text("1 like")
+    inspect(page)
+    # The own boost arrives in home, but it is no news.
+    page.wait_for_timeout(2000)
+    expect(page.get_by_role("button", name="new post")).to_have_count(0)
+    page.locator("main ~ div").get_by_role("button", name="Undo").press("Enter")
+    expect(notice_of(page)).to_have_text("Boost undone.")
+    # The button that had the focus is gone. The post still has it.
+    expect(button(chosen, "Boost")).to_be_focused()
+    for each in views:
+        pressed(each, "Like", "Save")
+    expect(chosen).to_contain_text("1 boost")
+    known(number, "Like", "Save")
+
+    # The keys, and an undo after a reload
+    page.goto(FEDIS + f"/@alex/{number}")
+    article = row(page, number)
+    expect(article).to_be_focused()
+    page.keyboard.press("b")
+    pressed(article, "Boost", "Like", "Save")
+    expect(notice_of(page)).to_contain_text("Boosted.")
+    page.keyboard.press("u")
+    expect(notice_of(page)).to_have_text("Boost undone.")
+    page.keyboard.press("f")
+    known(number, "Save")
+    page.reload()
+    pressed(article, "Save")
+    expect(article).not_to_contain_text("1 like")
+    button(article, "Save").press("Enter")
+    pressed(article)
+    known(number)
+
+    # Quick taps never overtake each other. The last one counts.
+    waiting, sent = [], []
+
+    def wait(route):
+        sent.append(route.request.url.rpartition("/")[2])
+        waiting.append(route)
+
+    page.route("**/statuses/*/*favourite", wait)
+    for _ in range(5):
+        button(article, "Like").click()
+    pressed(article, "Like")
+    expect(article).to_contain_text("1 like")
+    admin.wait_for(lambda: len(waiting) == 1)
+    button(article, "Like").click()
+    waiting.pop().continue_()
+    admin.wait_for(lambda: page.wait_for_timeout(50) or len(waiting) == 1)
+    pressed(article)
+    waiting.pop().continue_()
+    known(number)
+    pressed(article)
+    assert sent == ["favourite", "unfavourite"], f"the page sent {sent}"
+    page.unroute_all()
+
+    # A lost connection takes it back. A lost answer does not.
+    page.route("**/api/v1/statuses/**", lambda route: route.abort())
+    button(article, "Like").click()
+    pressed(article, "Like")
+    expect(notice_of(page)).to_have_text("Fedis isn't answering.")
+    pressed(article)
+    page.unroute_all()
+
+    def lose(route):
+        route.fetch()
+        route.abort()
+
+    page.route("**/favourite", lose)
+    button(article, "Like").click()
+    known(number, "Like")
+    page.wait_for_timeout(500)
+    pressed(article, "Like")
+    page.unroute_all()
+
+    # Two tabs. The second one still shows what counted before the first one acted.
+    tab = page.context.new_page()
+    tab.goto(FEDIS + f"/@alex/{number}")
+    other = row(tab, number)
+    pressed(other, "Like")
+    button(article, "Like").click()
+    known(number)
+    pressed(other, "Like")
+    button(other, "Like").click()
+    pressed(other)
+    known(number)
+    button(article, "Boost").click()
+    known(number, "Boost")
+    pressed(other)
+    button(other, "Boost").click()
+    expect(notice_of(tab)).to_contain_text("Boosted.")
+    pressed(other, "Boost")
+    known(number, "Boost")
+    assert (
+        world.sql(f"SELECT count(*) FROM fedis.posts WHERE boost_of_id={number}") == "4"
+    ), "a second tab boosted the post again"
+    # Back on the first, which boosted it. The undo also ends the own boost.
+    tab.goto(FEDIS + "/@sam")
+    own = tab.locator("[data-id] > article").filter(has_text="Boat at nine")
+    expect(own).to_contain_text("sam @sam boosted this")
+    button(own, "Boost").press("Enter")
+    expect(notice_of(tab)).to_have_text("Boost undone.")
+    expect(own).to_have_count(0)
+    assert tab.evaluate("document.activeElement !== document.body")
+    known(number)
+    # The address of an own boost stays with the original.
+    ten = publish("Boat at ten", it.sam)
+    tab.goto(FEDIS + f"/@sam/{ten}")
+    button(row(tab, ten), "Boost").press("Enter")
+    expect(notice_of(tab)).to_contain_text("Boosted.")
+    again = world.sql("SELECT max(id) FROM fedis.posts WHERE boost_of_id IS NOT NULL")
+    tab.goto(FEDIS + f"/@sam/{again}")
+    own = tab.get_by_role("main").get_by_role("article")
+    button(own, "Boost").press("Enter")
+    expect(notice_of(tab)).to_have_text("Boost undone.")
+    pressed(own)
+    expect(own).to_contain_text("Boat at ten")
+    tab.close()
+
+    # Deleted meanwhile, and no event has told this page.
+    below = publish("Boat at eleven")
+    gone = publish("No boat")
+    page.goto(FEDIS + "/@alex")
+    article = row(page, gone)
+    expect(article).to_be_visible()
+    delete(world, gone)
+    button(article, "Like").press("Enter")
+    expect(notice_of(page)).to_have_text("This post is gone or not visible to you.")
+    expect(article).to_have_count(0)
+    expect(row(page, below)).to_be_focused()
+
+    # Not everyone can read this one, so nobody can boost it. The rest works.
+    article = row(page, publish("Boat for friends", visibility="private"))
+    page.goto(FEDIS + "/settings")
+    page.goto(FEDIS + "/@alex")
+    boosting = button(article, "Boost")
+    expect(boosting).to_have_attribute("aria-disabled", "true")
+    reason = "Only a post that everyone can read can be boosted."
+    expect(boosting).to_have_accessible_description(reason)
+    boosting.press("Enter")
+    expect(notice_of(page)).to_have_text(reason)
+    button(article, "Save").press("Enter")
+    pressed(article, "Save")
+    inspect(page)
+
+    # An editor may not react for the team, also if that changes while reading.
+    page = it.page
+    it.act_for("team")
+    denied = "Your role on @team doesn't allow this. Ask an owner."
+    page.goto(FEDIS + f"/@alex/{number}")
+    article = row(page, number)
+    for name in ("Boost", "Like", "Save"):
+        expect(button(article, name)).to_have_attribute("aria-disabled", "true")
+        button(article, name).press("Enter")
+        expect(notice_of(page)).to_have_text(denied)
+        press(page.locator("main ~ div"), "Close")
+    page.goto(FEDIS + "/bookmarks")
+    expect(page.get_by_role("main")).to_contain_text(denied)
+    role = """UPDATE fedis.account_memberships SET role='{}' WHERE role='{}'
+        AND user_id=(SELECT id FROM fedis.users WHERE email='alex@one.test')
+        AND account_id=(SELECT id FROM fedis.accounts WHERE username='team')"""
+    world.sql(role.format("manager", "editor"))
+    page.goto(FEDIS + f"/@alex/{number}")
+    button(article, "Like").press("Enter")
+    known(number, "Boost", "Like", who="team")
+    world.sql(role.format("editor", "manager"))
+    button(article, "Save").press("Enter")
+    expect(notice_of(page)).to_have_text(re.compile("That didn't go through|Your role"))
+    expect(button(article, "Save")).to_have_attribute("aria-disabled", "true")
+    expect(button(article, "Save")).to_have_attribute("aria-pressed", "false")
+    known(number, "Boost", "Like", who="team")
+    colleague.close()
+
+
+def collect(world, browser):
+    """Read what Sam has saved and liked, whatever happens to the posts."""
+    page = elsewhere(world, browser, "sam")[0]
+    main = page.get_by_role("main")
+    seed_stories(world, 1, 100)
+
+    def keep(kind, numbers):
+        """The last one was added last."""
+        order = ",".join(map(story, numbers))
+        world.sql(f"""INSERT INTO fedis.interactions(account_id,post_id,kind)
+            SELECT a.id,n.id,'{kind}' FROM fedis.accounts a,
+                unnest(ARRAY[{order}]) WITH ORDINALITY n(id,at)
+            WHERE a.username='sam' ORDER BY n.at""")
+
+    def saving(number):
+        return page.locator(f"[data-id='{story(number)}']").get_by_role(
+            "button", name="Save", exact=True
+        )
+
+    page.goto(FEDIS + "/bookmarks")
+    at(page, "/bookmarks", "Saved posts")
+    expect(main).to_contain_text(
+        "Posts you save appear here. Only people who act for @sam see them."
+    )
+    inspect(page)
+    # They follow the order in which Sam saved them, not their own.
+    added = [1 + 37 * n % 100 for n in range(100)]
+    keep("bookmark", added)
+    page.reload()
+    newest = [story(n) for n in reversed(added)]
+    expect(page.locator("#list [data-id]")).to_have_count(40)
+    assert order(page) == newest[:40], "saved posts have another order"
+    # The last one on the page and all of the next page become unreadable.
+    delete(world, *newest[39:60])
+    end = main.get_by_text("No older posts")
+    leap(page, "End", end)
+    assert order(page) == newest[:40] + newest[60:], "saved posts are missing"
+
+    # One minute later the page reads what is on screen again. The time jumps ahead.
+    page.clock.install()
+    page.goto(FEDIS + "/settings")
+    page.goto(FEDIS + "/bookmarks")
+    first, second, third = (int(one) - 100000 for one in newest[:3])
+    expect(saving(first)).to_have_attribute("aria-pressed", "true")
+    with page.expect_response(f"**/{story(first)}/unbookmark") as answer:
+        saving(first).press("Enter")
+    answer.value.finished()
+    saving(second).press("Enter")
+    expect(saving(second)).to_have_attribute("aria-pressed", "false")
+    # The jump must not end a request that is still on its way.
+    with page.expect_response(f"**/{story(second)}/bookmark") as answer:
+        saving(second).press("Enter")
+    answer.value.finished()
+    delete(world, story(third))
+    before = order(page)
+    page.clock.run_for(75_000)
+    expect(page.locator(f"[data-id='{story(third)}']")).to_have_count(0)
+    # Whatever Sam takes off the list stays there and can return.
+    assert order(page)[:2] == before[:2], "a post has left its place"
+    expect(saving(first)).to_have_attribute("aria-pressed", "false")
+    expect(saving(second)).to_have_attribute("aria-pressed", "true")
+    expect(page.get_by_role("button", name="new post")).to_have_count(0)
+    page.reload()
+    expect(saving(second)).to_be_visible()
+    expect(saving(first)).to_have_count(0)
+    assert order(page)[0] == story(second), "a post saved again is not the newest"
+
+    # Liked posts, through the menu. German, on a phone.
+    liked = newest[-3:]
+    keep("favourite", [int(one) - 100000 for one in liked])
+    page.set_viewport_size({"width": 320, "height": 640})
+    page.evaluate("localStorage.setItem('fedis-language', 'de')")
+    page.goto(FEDIS + "/home")
+    at(page, "/home", "Start")
+    press(page.get_by_role("navigation"), "@sam")
+    page.get_by_role("link", name="Gelikte Beiträge").press("Enter")
+    at(page, "/favourites", "Gelikte Beiträge")
+    expect(page.locator("#list [data-id]")).to_have_count(3)
+    assert order(page) == liked[::-1], "liked posts are out of order"
+    inspect(page)
+
+
 def photo(page):
     """Take a landscape photo with 48 megapixels that a phone has turned upright."""
     data = bytearray(base64.b64decode(page.evaluate(PHOTO)))
@@ -5845,7 +6160,7 @@ def main():
     parts = {"rehearsal": rehearse, "composer": compose, "replies": reply}
     parts |= {"quotes": quote, "polls": poll, "files": attach}
     parts |= {"stray files": stray, "edits": amend}
-    parts |= {"deletions": withdraw}
+    parts |= {"deletions": withdraw, "reactions": respond, "saved posts": collect}
     if options.story:
         parts = {}
     parts |= {

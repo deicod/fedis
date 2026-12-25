@@ -23,6 +23,7 @@
   import Poll from "./Poll.svelte";
   import Preview from "./Preview.svelte";
   import Quote from "./Quote.svelte";
+  import Reactions from "./Reactions.svelte";
   import Versions from "./Versions.svelte";
 
   interface Props {
@@ -151,13 +152,14 @@
     {#if !part && session?.acting}
       <footer>
         <a class="action" data-key="r" href={replyAddress(post.id)}>
-          <Icon name="reply" />{words().reply}
+          <Icon name="reply" /><span>{words().reply}</span>
         </a>
         {#if post.quote_approval.current_user !== "denied"}
           <a class="action" data-key="q" href={quoteAddress(post.id)}>
-            <Icon name="quote" />{words().quoteThis}
+            <Icon name="quote" /><span>{words().quoteThis}</span>
           </a>
         {/if}
+        <Reactions {post} />
         {#if changeable}<More {post} chosen={!!details} />{/if}
       </footer>
     {/if}
@@ -288,10 +290,10 @@
   }
 
   footer {
+    container-type: inline-size;
     display: flex;
     flex-wrap: wrap;
-    gap: 0 var(--space-3);
-    margin-block: calc(-1 * var(--space-2));
+    margin: calc(-1 * var(--space-2));
   }
 
   footer :global(.action) {
@@ -299,10 +301,28 @@
     display: flex;
     align-items: center;
     gap: var(--space-2);
+    box-sizing: border-box;
     min-inline-size: 2.75rem;
     min-block-size: 2.75rem;
+    padding-inline: var(--space-2);
     color: var(--quiet);
     font-size: var(--text-hint);
     text-decoration: none;
+  }
+
+  /* All of them fit into one line on a phone. The words remain for a reader. */
+  @container (width < 34rem) {
+    footer :global(.action) {
+      justify-content: center;
+      padding-inline: 0;
+    }
+
+    footer :global(.action > span) {
+      position: absolute;
+      inline-size: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
   }
 </style>
