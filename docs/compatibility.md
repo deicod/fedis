@@ -1151,6 +1151,14 @@ signed read. Without expiry the peer served the previous poll after the edit
 and Fedis rejected the mismatched refresh. The pair verifies the messages
 and resulting views. Scheduling and delivery latency remain unmeasured.
 
+### M12-07 Votes of the author
+
+In Mastodon v5.0.4 authors cannot vote in their own polls. The
+[validator](https://github.com/mastodon/mastodon/blob/v5.0.4/app/validators/vote_validator.rb)
+refuses it, and `Poll#voted?` reports them as having voted. Fedis reports `voted: false`
+and accepts such a vote. The web client offers none, other clients can. This
+comes from the source of both, no HTTP comparison ran.
+
 ### M11-13 Web addresses
 
 With `bash docs/experiments/mastodon-pair.sh author`, Mastodon v5.0.4 stored

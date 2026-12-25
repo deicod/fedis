@@ -100,6 +100,19 @@ export const writing = catalog({
     noAudience: "Choose who can read this first.",
     files: "Files",
     addFiles: "Add images or sound",
+    poll: "Poll",
+    addPoll: "Add a poll",
+    removePoll: "Remove the poll",
+    either: "A post can have files or a poll, but not both.",
+    answer: (at: number) => `Answer ${at}`,
+    answersHint: "Answers you leave empty won't appear.",
+    several: "People can choose several answers",
+    hideTotals: "Hide the result until the end",
+    duration: "Open for",
+    flaws: {
+      few: "Write at least two answers.",
+      twice: "This answer is already there.",
+    },
     pending: "Your files haven't arrived yet. Wait until they are ready.",
     failed: "Remove the file that didn't work, or try it again.",
     descriptionTooLong: (count: number) =>
@@ -112,7 +125,7 @@ export const writing = catalog({
       "Fedis has already published a version of this. Compare it before you post again.",
     showEarlier: "Show the published post",
     discard: "Discard draft",
-    discardText: "Your text and files will be gone for good.",
+    discardText: "Everything in it will be gone for good.",
     keep: "Keep writing",
     replace: "Replace your draft?",
     replaceText:
@@ -223,6 +236,20 @@ export const writing = catalog({
     noAudience: "Wähl zuerst, wer das lesen kann.",
     files: "Dateien",
     addFiles: "Bilder oder Ton hinzufügen",
+    poll: "Umfrage",
+    addPoll: "Umfrage hinzufügen",
+    removePoll: "Umfrage entfernen",
+    either:
+      "Ein Beitrag kann Dateien oder eine Umfrage haben, aber nicht beides.",
+    answer: (at: number) => `Antwort ${at}`,
+    answersHint: "Leere Antworten erscheinen nicht.",
+    several: "Mehrere Antworten erlauben",
+    hideTotals: "Ergebnis erst am Ende zeigen",
+    duration: "Dauer",
+    flaws: {
+      few: "Schreib mindestens zwei Antworten.",
+      twice: "Diese Antwort gibt es schon.",
+    },
     pending: "Deine Dateien sind noch unterwegs. Warte, bis sie bereit sind.",
     failed:
       "Entfern die Datei, die nicht geklappt hat, oder versuch es noch einmal.",
@@ -235,7 +262,7 @@ export const writing = catalog({
       "Fedis hat davon schon eine Fassung veröffentlicht. Vergleich sie, bevor du noch einmal postest.",
     showEarlier: "Veröffentlichten Beitrag zeigen",
     discard: "Entwurf verwerfen",
-    discardText: "Text und Dateien sind dann endgültig weg.",
+    discardText: "Alles darin ist dann endgültig weg.",
     keep: "Weiterschreiben",
     replace: "Entwurf ersetzen?",
     replaceText:

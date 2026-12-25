@@ -1,5 +1,5 @@
 import { SvelteMap } from "svelte/reactivity";
-import type { Account, Post, Relationship, Status } from "./entities.ts";
+import type { Account, Poll, Post, Relationship, Status } from "./entities.ts";
 
 /** Wait this many milliseconds, so the next page can take over from the last. */
 const REST = 1000;
@@ -115,6 +115,7 @@ export class Store {
 
     const value: Post = {
       ...core,
+      poll: withVote(core.poll, this.post(status.id)?.poll),
       account: account.id,
       reblog: reblog?.id ?? null,
       ...(quote && {
@@ -132,6 +133,26 @@ export class Store {
       }),
     );
     return true;
+  }
+
+  /**
+   * Keep the poll with an own vote. This counts from its arrival, because no
+   * request sent before knows the vote.
+   */
+  keepPoll(id: string, poll: Poll): void {
+    const kept = this.#posts.get(id);
+    if (kept?.value.poll?.id !== poll.id) return;
+    const asOf = tick();
+    const next = ({ value }: Dated<Post>) => ({
+      ...{ value: { ...value, poll }, asOf },
+    });
+    const { whole, copy } = kept;
+    this.#posts.set(id, {
+      ...next(kept),
+      whole: whole && next(whole),
+      copy: copy && next(copy),
+      arrived: asOf,
+    });
   }
 
   /**
@@ -303,6 +324,12 @@ function combine<T>(
   const asOf = Math.max(kept?.asOf ?? 0, next.asOf);
   return { ...both, value, asOf, arrived: ticks };
 }
+
+/** A vote is final. Only an answer from before it says anything else. */
+const withVote = (next: Poll | null, known?: Poll | null): Poll | null =>
+  next && known?.voted && next.id === known.id && !next.voted
+    ? { ...next, voted: true, own_votes: known.own_votes ?? [] }
+    : next;
 
 function withoutQuote(post: Post): Post {
   const rest = { ...post };

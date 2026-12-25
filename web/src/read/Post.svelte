@@ -111,7 +111,7 @@
     {/if}
     {#if open || !post.spoiler_text}
       <Content {post} />
-      {#if post.poll}<Poll poll={post.poll} />{/if}
+      {#if post.poll}<Poll {post} part={!!part} />{/if}
       {#if post.media_attachments.length}
         <!-- Whoever opened the warning has already decided. -->
         <Media

@@ -1,5 +1,5 @@
 import type { Connection, Options } from "./connection.svelte.ts";
-import type { Attachment, Decision, Status } from "./entities.ts";
+import type { Attachment, Decision, Poll, Status } from "./entities.ts";
 
 /** What this client sends to publish a text */
 export interface Letter {
@@ -16,6 +16,13 @@ export interface Letter {
   /** Uploaded files in their order */
   media_ids?: string[];
   media_attributes?: { id: string; description: string }[];
+  poll?: {
+    options: string[];
+    /** Seconds from the publication on */
+    expires_in: number;
+    multiple: boolean;
+    hide_totals: boolean;
+  };
 }
 
 /** Anybody may quote the post, only with the consent of its author or nobody. */
@@ -68,6 +75,22 @@ export const retire = (api: Connection, id: string) =>
     `/api/v1/media/${id}`,
     { method: "DELETE" },
     () => {},
+  );
+
+/**
+ * Vote in the poll of a post. A vote is final. Fedis refuses another one and
+ * any after the end.
+ */
+export const vote = (
+  api: Connection,
+  post: string,
+  poll: string,
+  choices: number[],
+) =>
+  api.write<Poll, void>(
+    `/api/v1/polls/${encodeURIComponent(poll)}/votes`,
+    { method: "POST", body: { choices } },
+    ({ body, store }) => store.keepPoll(post, body),
   );
 
 /** Decide about a quote of an own post. A refusal and a withdrawal are final. */

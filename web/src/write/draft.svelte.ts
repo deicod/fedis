@@ -9,6 +9,13 @@ import { Files, type KeptFile } from "./files.svelte.ts";
 import { spoken } from "./languages.ts";
 import { blank } from "./length.ts";
 import { namesIn, sameName } from "./names.ts";
+import {
+  isBegun,
+  newQuestion,
+  posed,
+  type Question,
+  samePoll,
+} from "./question.ts";
 
 /** From the narrowest to the widest */
 export const AUDIENCES = ["direct", "private", "unlisted", "public"] as const;
@@ -61,6 +68,9 @@ interface Kept {
   /** Who can read it next to followers or alone. Names in the text do not. */
   recipients: Person[];
   files: KeptFile[];
+  /** Whether the post has a poll. A post with files cannot have one. */
+  asked: boolean;
+  question: Question;
   sent: Sent | undefined;
 }
 
@@ -106,6 +116,8 @@ export class Draft implements Omit<Kept, "files"> {
   reply = $state.raw<Answered>();
   quoted = $state.raw<Quoted>();
   recipients = $state.raw<Person[]>([]);
+  asked = $state(false);
+  question = $state(newQuestion());
   sent = $state.raw<Sent>();
   sending = $state(false);
   readonly files: Files;
@@ -121,7 +133,11 @@ export class Draft implements Omit<Kept, "files"> {
     this.#store = api.store;
     this.#membership = membership;
     this.#home = new URL(account.uri).host;
-    this.files = new Files(api, () => this.save());
+    this.files = new Files(
+      api,
+      () => this.save(),
+      () => this.asked,
+    );
     this.#fill(draftOf(this.#membership) as Partial<Kept> | undefined);
   }
 
@@ -137,11 +153,12 @@ export class Draft implements Omit<Kept, "files"> {
 
   /** Whether nobody has added anything. A reply begins with some names. */
   get empty(): boolean {
-    const { text, warning, reply, files } = this;
+    const { text, warning, reply, files, asked, question } = this;
     return (
       this.unwritten(text) &&
       (blank(warning) || warning === reply?.warning) &&
-      !files.list.length
+      !files.list.length &&
+      !(asked && isBegun(question))
     );
   }
 
@@ -221,6 +238,11 @@ export class Draft implements Omit<Kept, "files"> {
     );
   }
 
+  /** Add a poll or take it away. A post with files gets none. */
+  ask(): void {
+    this.asked = !this.asked && !this.files.any;
+  }
+
   /** Begin again with what this member has chosen for new posts. */
   clear(): void {
     this.#fill();
@@ -231,11 +253,11 @@ export class Draft implements Omit<Kept, "files"> {
   save(): void {
     if (this.#api.store !== this.#store) return;
     const { text, warning, warned, audience, language, sensitive } = this;
-    const { quotes, reply, quoted, recipients, sent } = this;
+    const { quotes, reply, quoted, recipients, asked, question, sent } = this;
     const { kept: files } = this.files;
     const kept: Kept = {
       ...{ text, warning, warned, audience, language, sensitive },
-      ...{ quotes, reply, quoted, recipients, files, sent },
+      ...{ quotes, reply, quoted, recipients, files, asked, question, sent },
     };
     keepDraft(this.#membership, this.empty ? undefined : kept);
   }
@@ -262,6 +284,7 @@ export class Draft implements Omit<Kept, "files"> {
         media_ids: files.map(({ id }) => id),
         media_attributes: files,
       }),
+      ...(this.asked && { poll: posed(this.question) }),
     };
   }
 
@@ -361,6 +384,8 @@ export class Draft implements Omit<Kept, "files"> {
     this.reply = kept.reply;
     this.quoted = kept.quoted;
     this.recipients = kept.recipients ?? [];
+    this.asked = kept.asked ?? false;
+    this.question = kept.question ?? newQuestion();
     this.sent = kept.sent;
     this.files.restore(kept.files ?? [], kept.sent !== undefined);
   }
@@ -401,7 +426,8 @@ const SAME = 2;
  * Whether Fedis has made this post from the letter. 1 means that it could be.
  * Fedis removes some parameters of links, and they could be all that differs.
  * A post also stops naming its parent or a recipient who is gone. It names the
- * post that it quotes only after an approval.
+ * post that it quotes only after an approval. A poll that has ended does not say
+ * whether its votes were hidden.
  */
 export function likeness(post: Status | Post, letter: Letter): number {
   const { in_reply_to_id: parent = null, recipient_ids = [] } = letter;
@@ -418,8 +444,7 @@ export function likeness(post: Status | Post, letter: Letter): number {
     seen.some((id) => id !== author && !recipient_ids.includes(id)) ||
     !post.quote !== !quoted_status_id ||
     (quoted && quoted !== quoted_status_id) ||
-    // This client does not write polls yet.
-    post.poll ||
+    !samePoll(post, letter.poll) ||
     !sameFiles(post.media_attachments, letter.media_attributes) ||
     post.visibility !== letter.visibility ||
     post.spoiler_text !== letter.spoiler_text ||
@@ -432,6 +457,7 @@ export function likeness(post: Status | Post, letter: Letter): number {
   const whole =
     post.in_reply_to_id === parent &&
     quoted === quoted_status_id &&
+    !post.poll?.expired &&
     (letter.visibility !== "direct" ||
       recipient_ids.every((id) => seen.includes(id)));
   if (whole && source(post).test(status)) return SAME;

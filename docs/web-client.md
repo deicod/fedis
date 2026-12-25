@@ -423,6 +423,37 @@ fails suggests nothing and reports nothing.
 itself. After each decision it loads the post again, also if the decision came too late
 because another member was faster.
 
+## Polls
+
+[`Question.svelte`](../web/src/write/Question.svelte) asks and
+[`Poll.svelte`](../web/src/read/Poll.svelte) shows a poll and takes the vote.
+[`question.ts`](../web/src/write/question.ts) checks the answers with the limits that
+`/api/v2/instance` publishes under `polls`.
+
+- An empty field waits below the answers until the last one is in use. Empty answers and
+  the spaces around the others are not sent.
+- A post has files or a poll. `Draft.ask` adds none to a draft with files, and `Files`
+  refuses a file while there is a poll, however it arrives. Removing a poll keeps its
+  answers until the draft is gone.
+- After a lost answer the client recognizes its poll by the answers, the mode, the
+  duration and whether the result is hidden. Nobody can tell the latter after the end.
+  A text found later on the profile then stays in the composer next to a link to that post.
+- Everybody sees the result at once, unless its author hides it until the end. That
+  choice exists for authors who don't want to influence anybody, so there is no button to
+  show it.
+- Members vote on every page that shows the post itself, but not in a quoted or answered one
+  and not in an own poll. Fedis would accept an own vote, which Mastodon
+  [refuses](compatibility.md#m12-07-votes-of-the-author). Whoever may not vote for a profile reads why.
+- The answer to a vote goes into the store right away. A request from before cannot take it
+  back, not even if it brings an edit of the text. After a refusal or a lost answer the
+  client reads the post again and says what counts, for example that the profile has voted
+  in another tab.
+- A minute before the end the page sets a timer. Up to three seconds after the end it reads the
+  post again, at random, so that not everybody asks at once. Only Fedis decides whether
+  the poll has ended. If a clock is wrong or nobody answers, the page asks again every 30 seconds.
+- Another server counts the votes of its polls. The page says so to those who have voted,
+  because their vote can be missing in the result for a while.
+
 ## Keeping the place
 
 Reading must not jump. New posts wait behind a control that says how many
@@ -685,7 +716,7 @@ violation, an uncaught error, a request to another origin or a finding of
 [axe](https://github.com/dequelabs/axe-core), which comes with the packages.
 
 The drill visits Chromium, Firefox and WebKit in turn. In each it rehearses
-every part of the client, writes posts, adds files, answers others and then tells one
+every part of the client, writes posts, votes, adds files, answers others and then tells one
 story twice, by keyboard alone and in German at the width of a phone. A visitor follows a
 shared link, signs in, reads for the team and loses access while reading. Each part begins with an empty database.
 Name one engine after the image to run only that. `--story` skips all but the story

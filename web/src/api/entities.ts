@@ -85,14 +85,25 @@ export interface FileLimits {
   video_frame_limit: number;
 }
 
+/** What Fedis accepts as a poll. Durations are seconds. */
+export interface PollLimits {
+  max_options: number;
+  max_characters_per_option: number;
+  min_expiration: number;
+  max_expiration: number;
+}
+
 export interface Poll {
   id: string;
+  /** People can choose several answers. */
   multiple: boolean;
   expires_at: string;
   expired: boolean;
   votes_count: number;
   voters_count: number | null;
+  /** The author can hide the votes of each answer until the end. */
   options: { title: string; votes_count: number | null }[];
+  /** Only for the signed-in reader */
   voted?: boolean;
   own_votes?: number[];
 }
@@ -197,6 +208,7 @@ export interface Instance {
     };
     /** Absent on a server that stores no files */
     media_attachments?: FileLimits;
+    polls: PollLimits;
     urls: { streaming: string };
   };
 }

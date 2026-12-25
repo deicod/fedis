@@ -23,7 +23,7 @@ export type Reason =
   | "interrupted";
 
 /** Why files were not added */
-export type Rule = Obstacle | "many" | "alone" | "storage";
+export type Rule = Obstacle | "many" | "alone" | "storage" | "poll";
 
 /** What the server takes. One that stores no files has no limits. */
 export interface Accepted {
@@ -98,15 +98,23 @@ export class Files {
   readonly #api: Connection;
   readonly #store: Connection["store"];
   readonly #save: () => void;
+  /** Whether the post has a poll. Then it cannot have files. */
+  readonly #asked: () => boolean;
   // Four decoded photos do not fit into the memory of a phone.
   readonly #converting = queue();
   // Fedis accepts four files at once from all its members.
   readonly #sending = queue();
 
-  constructor(api: Connection, save: () => void) {
+  constructor(api: Connection, save: () => void, asked = () => false) {
     this.#api = api;
     this.#store = api.store;
     this.#save = save;
+    this.#asked = asked;
+  }
+
+  /** Whether there are files or some on their way into the list */
+  get any(): boolean {
+    return this.list.length > 0 || this.adding > 0;
   }
 
   get kept(): KeptFile[] {
@@ -149,6 +157,10 @@ export class Files {
     for (const file of files) {
       if (!limits) {
         refuse("storage", file);
+        continue;
+      }
+      if (this.#asked()) {
+        refuse("poll", file);
         continue;
       }
       try {

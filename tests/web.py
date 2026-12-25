@@ -4020,9 +4020,13 @@ def quote(world, browser):
     expect(chosen.get_by_role("button", name="Allow quote")).to_have_count(0)
     assert author.evaluate("document.activeElement.className").startswith("quote")
     for tab in (page, reader, visitor):
-        expect(target_of(show_post(tab, "sam", asked))).to_contain_text("The tide is in")
+        expect(target_of(show_post(tab, "sam", asked))).to_contain_text(
+            "The tide is in"
+        )
     question.get_by_role("button", name="Allow quote").press("Enter")
-    expect(notice_of(late)).to_have_text("Somebody has already decided about this quote.")
+    expect(notice_of(late)).to_have_text(
+        "Somebody has already decided about this quote."
+    )
     late.close()
     assert alerts() == "1", "an approval alerted again"
 
@@ -4118,7 +4122,9 @@ def quote(world, browser):
     main.get_by_role("button", name=re.compile("^To followers")).press("Enter")
     menu = main.get_by_role("group", name="Who can read this")
     menu.get_by_role("button", name=re.compile("^Public")).press("Enter")
-    expect(main).to_contain_text("Not everyone who reads this can see the post you quote.")
+    expect(main).to_contain_text(
+        "Not everyone who reads this can see the post you quote."
+    )
     author.keyboard.press("Escape")
 
     # Carol's server decides for Sam, and it can only read public quotes.
@@ -4142,6 +4148,334 @@ def quote(world, browser):
     assert world.sql(requests + number) == "1", "Carol's server gets no request"
     for context in {one.context for one in (page, author, reader, visitor)}:
         context.close()
+
+
+def poll(world, browser):
+    """Ask as Alex and vote as Sam, while Kim, a visitor and the team look on."""
+    world.invite("kim", "kim")
+    world.sql("""UPDATE fedis.users SET state='active',handoff_digest=NULL,
+        handoff_expires_at=NULL WHERE email='kim@one.test'""")
+    author, caller = elsewhere(world, browser, "alex")
+    alex = caller("alex")
+    page, caller = elsewhere(world, browser, "sam")
+    sam = caller("sam")
+    main = author.get_by_role("main")
+    text = author.get_by_role("textbox", name="Text")
+    asked = main.get_by_role("group", name="Poll")
+    add_files = main.get_by_role("button", name="Add images or sound")
+    either = "A post can have files or a poll, but not both."
+    alert = main.get_by_role("alert")
+
+    def answers(*texts):
+        for at_, answer in enumerate(texts, 1):
+            asked.get_by_role("textbox", name=f"Answer {at_}").fill(answer)
+
+    def publish(words, options, **more):
+        world.sql("DELETE FROM fedis.abuse_counts")
+        question = {"options": options, "expires_in": 86400} | more.pop("poll", {})
+        body = {"status": words, "visibility": "public", "poll": question} | more
+        return alex("POST", "/statuses", body)["id"]
+
+    def group(tab, number, name="alex"):
+        """Open a post and return its poll."""
+        path = f"/@{name}/{number}"
+        tab.goto(FEDIS + path)
+        at(tab, path, "Conversation")
+        article = tab.locator(f"[data-id='{number}'] > article")
+        # A quoted post can have one of its own.
+        found = article.get_by_role("group", name="Poll").first
+        expect(found).to_be_visible()
+        return found
+
+    def cannot_vote(found):
+        expect(found.get_by_role("listitem").first).to_be_visible()
+        expect(found.locator("input")).to_have_count(0)
+        expect(found.get_by_role("button")).to_have_count(0)
+
+    def votes(number):
+        return world.sql(f"""SELECT coalesce(string_agg(a.username||':'||
+            array_to_string(b.choices,','),' ' ORDER BY a.username),'')
+            FROM fedis.ballots b JOIN fedis.polls q ON q.id=b.poll_id
+            JOIN fedis.accounts a ON a.id=b.voter WHERE q.post_id={number}""")
+
+    author.goto(FEDIS + "/publish")
+    main.get_by_role("button", name="@alex").press("Enter")
+    at(author, "/publish", "Write")
+
+    # A poll needs two different answers of the right length.
+    text.fill("Tea or coffee?")
+    add_files.focus()
+    author.keyboard.press("Tab")
+    expect(main.get_by_role("button", name="Add a poll")).to_be_focused()
+    author.keyboard.press("Enter")
+    first = asked.get_by_role("textbox", name="Answer 1")
+    expect(first).to_be_focused()
+    expect(asked.get_by_role("textbox")).to_have_count(2)
+    press(main, "Post publicly")
+    expect(alert).to_have_text("Write at least two answers.")
+    expect(first).to_be_focused()
+    author.keyboard.type("Tea")
+    expect(alert).to_have_count(0)
+    author.keyboard.press("Tab")
+    author.keyboard.type(" Tea ")
+    expect(asked.get_by_role("textbox")).to_have_count(3)
+    author.keyboard.press("ControlOrMeta+Enter")
+    press(main, "Post publicly")
+    expect(alert).to_have_text("This answer is already there.")
+    second = asked.get_by_role("textbox", name="Answer 2")
+    expect(second).to_be_focused()
+    expect(second).to_have_attribute("aria-invalid", "true")
+    second.fill("\U0001f98a" * 101)
+    expect(alert).to_have_text("This is too long by 1 character.")
+    inspect(author)
+    press(main, "Post publicly")
+    expect(second).to_be_focused()
+    answers("Tea", "Coffee", "Juice", "Water")
+    expect(asked.get_by_role("textbox")).to_have_count(4)
+    answers("Tea", "Coffee", "", "")
+    expect(asked.get_by_role("textbox")).to_have_count(3)
+    expect(asked.get_by_label("Open for")).to_have_value("86400")
+    expect(asked.get_by_label("Open for").locator("option")).to_have_text(
+        ["5 minutes", "30 minutes", "1 hour", "6 hours"]
+        + ["1 day", "3 days", "7 days", "30 days"]
+    )
+
+    # Files and a poll exclude each other, whichever came first.
+    dot = {"name": "dot.png", "mimeType": "image/png", "buffer": png(8, 8, (1, 2, 3))}
+    files = main.locator("input[type=file]")
+    expect(add_files).to_have_attribute("aria-disabled", "true")
+    expect(add_files).to_have_accessible_description(either)
+    add_files.press("Enter")
+    files.set_input_files([dot])
+    expect(alert).to_have_text(
+        "dot.png: A post can have files or a poll. Remove the poll first."
+    )
+    inspect(author)
+    press(main, "Remove the poll")
+    expect(alert).to_have_count(0)
+    expect(asked).to_have_count(0)
+    files.set_input_files([dot])
+    expect(main.get_by_role("status").filter(has_text="is ready")).to_be_attached()
+    add = main.get_by_role("button", name="Add a poll")
+    expect(add).to_have_attribute("aria-disabled", "true")
+    expect(add).to_have_accessible_description(either)
+    add.press("Enter")
+    expect(asked).to_have_count(0)
+    press(main, "Remove file")
+    add.press("Enter")
+
+    # A reload keeps the poll. A changed one is recognized after a lost connection.
+    author.reload()
+    expect(second).to_have_value("Coffee")
+    author.set_viewport_size({"width": 320, "height": 640})
+    inspect(author)
+    author.set_viewport_size({"width": 1280, "height": 720})
+    author.route("**/api/v1/statuses", lambda route: route.abort())
+    press(main, "Post publicly")
+    expect(alert).to_contain_text("Fedis isn't answering.")
+    author.unroute("**/api/v1/statuses")
+    asked.get_by_label("Open for").select_option("3 days")
+    asked.get_by_label("Hide the result until the end").check()
+    press(main, "Post publicly")
+    expect(author).to_have_url(re.compile(r"/@alex/\d+$"))
+    expect(notice_of(author)).to_have_text("Posted publicly.")
+    number = author.url.rpartition("/")[2]
+    saved = world.sql(f"""SELECT array_to_string(options,','),hidden,multiple,
+        round(extract(epoch FROM expires_at-started_at)/86400)
+        FROM fedis.polls WHERE post_id={number}""")
+    assert saved == "Tea,Coffee|t|f|3", saved
+
+    # Authors see their poll like everybody else but do not vote. Nor does a visitor.
+    own = author.locator(f"[data-id='{number}']").get_by_role("group", name="Poll")
+    cannot_vote(own)
+    expect(own).to_contain_text("0 votes")
+    expect(own).to_contain_text("The result appears when the poll ends.")
+    expect(own.locator("strong")).to_have_count(0)
+    visitor = new_context(world, browser).new_page()
+    cannot_vote(group(visitor, number))
+    inspect(visitor)
+
+    # Sam votes in home by keyboard. Another tab still offers it.
+    other = page.context.new_page()
+    late = group(other, number)
+    late.get_by_role("radio", name="Tea").check()
+    visit_home(page)
+    found = page.locator(f"#list [data-id='{number}']").get_by_role(
+        "group", name="Poll"
+    )
+    vote = found.get_by_role("button", name="Vote")
+    expect(vote).to_have_accessible_description("You can't change your vote later.")
+    inspect(page)
+    vote.press("Enter")
+    expect(found.get_by_role("alert")).to_have_text("Choose an answer first.")
+    expect(found.get_by_role("radio", name="Tea")).to_be_focused()
+    page.keyboard.press("ArrowDown")
+    expect(found.get_by_role("radio", name="Coffee")).to_be_checked()
+    expect(found.get_by_role("radio", name="Tea")).not_to_be_checked()
+    expect(found.get_by_role("alert")).to_have_count(0)
+    page.route("**/votes", lambda route: route.abort())
+    vote.press("Enter")
+    expect(notice_of(page)).to_contain_text("Fedis isn't answering.")
+    expect(found.get_by_role("radio", name="Coffee")).to_be_checked()
+    expect(vote).to_be_focused()
+    page.unroute("**/votes")
+    vote.press("Enter")
+    expect(notice_of(page)).to_have_text("Voted.")
+    expect(found).to_be_focused()
+    cannot_vote(found)
+    expect(found.get_by_role("listitem").nth(1)).to_contain_text("Your vote")
+    expect(found.locator("strong")).to_have_count(0)
+    expect(found).to_contain_text("1 vote")
+    inspect(page)
+    late.get_by_role("button", name="Vote").press("Enter")
+    expect(notice_of(other)).to_have_text("@sam has already voted in this poll.")
+    cannot_vote(late)
+    expect(late.get_by_role("listitem").nth(1)).to_contain_text("Your vote")
+    assert votes(number) == "sam:1", votes(number)
+
+    # The poll ends while pages show it. Then the hidden result appears.
+    world.sql(f"""UPDATE fedis.polls SET expires_at=now()+interval '12 seconds'
+        WHERE post_id={number}""")
+    tabs = [group(tab, number) for tab in (author, page, visitor)]
+    for found in tabs:
+        expect(found).to_contain_text("Ends now")
+        expect(found).to_contain_text("The result appears when the poll ends.")
+    for found in tabs:
+        expect(found).to_contain_text("Final result", timeout=20_000)
+        expect(found.locator("strong")).to_have_text(["0%", "100%"])
+        expect(found).not_to_contain_text("The result appears")
+
+    # A clock that is fast asks early. Fedis says no, and nobody asks at once again.
+    number = publish("Over yet?", ["Yes", "No"])
+    hasty = visitor.context.new_page()
+    hasty.add_init_script("""{
+        const now = Date.now;
+        Date.now = () => now() + 2 * 86400_000;
+    }""")
+    found = group(hasty, number)
+    expect(found).to_contain_text("Ends now")
+    asked_again = []
+    hasty.on(
+        "request",
+        lambda one: one.url.endswith(f"/statuses/{number}") and asked_again.append(one),
+    )
+    hasty.wait_for_timeout(10_000)
+    # The clock of the page ticks every 30 seconds and can do so in between.
+    assert len(asked_again) in (1, 2), f"{len(asked_again)} requests in ten seconds"
+    hasty.close()
+
+    # Several answers. The answer to the vote is lost, but not the vote.
+    number = publish(
+        "Which days?", ["Friday", "Saturday", "Sunday"], poll={"multiple": True}
+    )
+    found = group(page, number)
+    vote = found.get_by_role("button", name="Vote")
+    expect(vote).to_have_accessible_description(
+        "You can choose several answers. You can't change your vote later."
+    )
+    boxes = found.get_by_role("checkbox")
+    expect(boxes).to_have_count(3)
+    expect(found.locator("strong")).to_have_text(["0%", "0%", "0%"])
+    for index in (2, 1, 0):
+        boxes.nth(index).press("Space")
+    boxes.nth(1).press("Space")
+    inspect(page)
+
+    def lose(route):
+        route.fetch()
+        route.abort()
+
+    page.route("**/votes", lose)
+    vote.press("Enter")
+    expect(notice_of(page)).to_have_text("Voted.")
+    page.unroute("**/votes")
+    assert votes(number) == "sam:0,2", votes(number)
+    expect(found.locator("strong")).to_have_text(["100%", "0%", "100%"])
+    expect(found.get_by_text("Your vote")).to_have_count(2)
+    expect(found).to_contain_text("1 person")
+
+    # Somebody votes too late or in a poll that has changed since. No event says so.
+    for change, words, gone in (
+        ("expires_at=now()", "This poll has ended.", True),
+        ("id=DEFAULT", "The author has changed this poll.", False),
+    ):
+        number = publish("Too late?", ["Yes", "No"])
+        found = group(page, number)
+        found.get_by_role("radio", name="No").check()
+        world.sql(f"UPDATE fedis.polls SET {change} WHERE post_id={number}")
+        found.get_by_role("button", name="Vote").press("Enter")
+        expect(notice_of(page)).to_have_text(words)
+        if gone:
+            cannot_vote(found)
+        else:
+            expect(found.get_by_role("radio", name="No")).not_to_be_checked()
+        assert votes(number) == "", votes(number)
+
+    # Followers vote in a poll for followers. Strangers do not even see it.
+    number = publish("Just us?", ["Yes", "No"], visibility="private")
+    stranger, caller = elsewhere(world, browser, "kim")
+    path = f"/@alex/{number}"
+    stranger.goto(FEDIS + path)
+    expect(stranger.get_by_role("main")).to_contain_text("gone or not visible to you")
+    found = group(page, number)
+    found.get_by_role("radio", name="Yes").check()
+    found.get_by_role("button", name="Vote").press("Enter")
+    expect(notice_of(page)).to_have_text("Voted.")
+    expect(found.locator("strong")).to_have_text(["100%", "0%"])
+
+    # A poll inside another post has no buttons.
+    number = publish("Boat or train?", ["Boat", "Train"], quote_policy="public")
+    quoting = sam(
+        "POST",
+        "/statuses",
+        {"status": "Good one", "visibility": "public", "quoted_status_id": number},
+    )["id"]
+    cannot_vote(group(page, quoting, "sam"))
+
+    # The team has a role that may not vote. Fedis says who can change that.
+    author.goto(FEDIS + "/settings")
+    choice = act(author)
+    team = membership(choice, "team")
+    author.evaluate(
+        """(own) => {
+            sessionStorage.setItem('fedis-profile', own);
+            localStorage.setItem('fedis-profile', own);
+        }""",
+        team,
+    )
+    number = sam(
+        "POST",
+        "/statuses",
+        {
+            "status": "Who comes?",
+            "visibility": "public",
+            "poll": {"options": ["I do", "Not me"], "expires_in": 600},
+            "quoted_status_id": number,
+        },
+    )["id"]
+    found = group(author, number, "sam")
+    cannot_vote(found)
+    expect(found).to_contain_text(
+        "Your role on @team doesn't allow this. Ask an owner."
+    )
+
+    # Another server counts the votes of its polls. German, on a phone, in the dark.
+    world.sql("""INSERT INTO fedis.polls(post_id,options,multiple,hidden,expires_at,counts)
+        VALUES (65536,ARRAY['Tee','Kaffee'],false,false,now()+interval '1 day',ARRAY[3,1]);
+        UPDATE fedis.polls SET votes=4,voters=4 WHERE post_id=65536""")
+    page.evaluate("localStorage.setItem('fedis-language', 'de')")
+    page.set_viewport_size({"width": 320, "height": 640})
+    page.emulate_media(color_scheme="dark")
+    page.goto(FEDIS + "/@carol@peer.test/65536")
+    found = page.get_by_role("main").get_by_role("group", name="Umfrage")
+    found.get_by_role("radio", name="Kaffee").check()
+    inspect(page)
+    found.get_by_role("button", name="Abstimmen").press("Enter")
+    expect(notice_of(page)).to_have_text("Abgestimmt.")
+    expect(found).to_contain_text("peer.test zählt die Stimmen.")
+    expect(found.get_by_role("listitem").nth(1)).to_contain_text("Deine Stimme")
+    expect(found.locator("strong")).to_have_text([re.compile("^75"), re.compile("^25")])
+    inspect(page)
 
 
 def photo(page):
@@ -5089,7 +5423,8 @@ def main():
         signal.signal(number, signal.default_int_handler)
     # Each part starts with fresh data.
     parts = {"rehearsal": rehearse, "composer": compose, "replies": reply}
-    parts |= {"quotes": quote, "files": attach, "stray files": stray}
+    parts |= {"quotes": quote, "polls": poll, "files": attach}
+    parts |= {"stray files": stray}
     if options.story:
         parts = {}
     parts |= {

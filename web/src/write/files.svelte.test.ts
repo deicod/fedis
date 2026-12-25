@@ -53,7 +53,7 @@ const ready = (id: string) =>
   json({ id, preview_url: `https://fedis.test/media/${id}/1/preview` });
 
 type Answer = (call: Call) => Response | Promise<Response>;
-async function start(answer: Answer) {
+async function start(answer: Answer, asked?: () => boolean) {
   const calls = serve((call) =>
     call.path === "/browser"
       ? opened("b", call.body!["membership"] as string | undefined)
@@ -62,7 +62,7 @@ async function start(answer: Answer) {
   const api = new Connection();
   await api.open("1");
   const save = vi.fn();
-  const files = new Files(api, save);
+  const files = new Files(api, save, asked);
   const seen = () =>
     calls
       .filter(({ path }) => path !== "/browser")
@@ -348,4 +348,20 @@ test("only silence ends an upload, not a slow connection", async () => {
   await settle(2000);
   expect(files.list[0]!.reason).toMatchObject({ kind: "unreachable" });
   expect(calls[1]!.aborted).toBe(true);
+});
+
+test("a poll keeps files out, also one that comes while they are read", async () => {
+  let asked = false;
+  const { files, seen } = await start(obliging(), () => asked);
+  expect(files.any).toBe(false);
+  const adding = files.add([gif("a.gif")], accept());
+  expect(files.any).toBe(true);
+  asked = true;
+  expect(await adding).toEqual([["poll", ["a.gif"]]]);
+  expect(files.any).toBe(false);
+  asked = false;
+  expect(await files.add([gif("a.gif")], accept())).toEqual([]);
+  expect(files.any).toBe(true);
+  await settle();
+  expect(seen()).toContain("POST /api/v2/media");
 });
