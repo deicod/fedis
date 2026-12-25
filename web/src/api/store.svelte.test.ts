@@ -441,6 +441,8 @@ test("a vote appears wherever the post does", async () => {
   store.hold(() => ({ posts: ["1", "2"] }));
   store.keepPost(status("1", { poll: poll() }), asOf);
   store.keepPost(quoting("2", status("1", { poll: poll() })), asOf);
+  store.keepPost(status("1", { poll: poll() }), tick());
+  expect(store.post("1")!.poll).toEqual(poll());
   await vote(api, "1", "5", [1]);
   expect(calls.at(-1)).toMatchObject({
     ...{ method: "POST", path: "/api/v1/polls/5/votes" },
@@ -465,7 +467,28 @@ test("an answer from before the vote does not take it back", () => {
   // An edit from that time still counts.
   const edited = { edited_at: at(12), poll: poll({ id: "6" }) };
   store.keepPost(status("1", edited), slow);
-  expect(store.post("1")!.poll!.id).toBe("6");
+  expect(store.post("1")!.poll).toEqual(edited.poll);
+});
+
+test("an edit from before the vote brings its text but not the vote back", () => {
+  const { store } = reading("1");
+  store.keepPost(status("1", { poll: poll() }), tick());
+  const slow = store.begin();
+  store.keepPoll("1", poll(voted));
+  const edit = {
+    edited_at: at(12),
+    content: "<p>Better</p>",
+    poll: poll({ expires_at: at(22) }),
+  };
+  store.keepPost(status("1", edit), slow);
+  expect(store.post("1")).toMatchObject({
+    content: "<p>Better</p>",
+    poll: { expires_at: at(22), voted: true, own_votes: [1] },
+  });
+  // The next answer knows the vote and counts as it is.
+  const later = poll({ ...voted, votes_count: 4 });
+  store.keepPost(status("1", { ...edit, poll: later }), tick());
+  expect(store.post("1")!.poll).toEqual(later);
 });
 
 test("a vote counts even before the whole post has arrived", () => {

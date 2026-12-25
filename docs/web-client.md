@@ -445,8 +445,9 @@ because another member was faster.
   and not in an own poll. Fedis would accept an own vote, which Mastodon
   [refuses](compatibility.md#m12-07-votes-of-the-author). Whoever may not vote for a profile reads why.
 - The answer to a vote goes into the store right away. A request from before cannot take it
-  back. After a refusal or a lost answer the client reads the post again and says what
-  counts, for example that the profile has voted in another tab.
+  back, not even if it brings an edit of the text. After a refusal or a lost answer the
+  client reads the post again and says what counts, for example that the profile has voted
+  in another tab.
 - A minute before the end the page sets a timer. Up to three seconds after the end it reads the
   post again, at random, so that not everybody asks at once. Only Fedis decides whether
   the poll has ended. If a clock is wrong or nobody answers, the page asks again every 30 seconds.
