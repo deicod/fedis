@@ -122,6 +122,10 @@ after three seconds writing. Disconnect on queue overflow or failed access
 checks. An invisible post is skipped. Refresh REST views on reconnect. These
 limits are initial bounds pending load tests.
 
+[Mutes](timelines.md#mutes-in-m12-12) count at both checks, too. The stream of somebody whose mute
+runs out simply carries the next post. Muting sends nothing. A client removes what it shows
+itself.
+
 ### Deletions in M11-14a
 
 Clients load most posts over REST, so a deletion does not depend on what a
@@ -137,7 +141,8 @@ slow write it asks every second, and an ID that is no longer due is not sent.
 
 The former audience must have included the reader. Followers-only and direct
 posts also need the member's [permission](accounts.md#individual-permissions).
-A block in either direction and a suspended author suppress the event. The end
+A block in either direction and a suspended author suppress the event. A mute does not, because
+the post can still be open. The end
 of a boost needs the same of both the person who shared the post and its author.
 When an original goes, its own ID comes first if the reader is due it, then one
 event for each boost by the reader or by an author this stream shows. The

@@ -74,7 +74,7 @@ separate decision. These defaults define permissions as features arrive.
 | Role | Default permissions |
 | --- | --- |
 | Editor | Upload media and publish or edit public and unlisted posts |
-| Manager | Editor actions plus profile changes, follows, blocks, local reports (`submit_reports`), notification policies and requests (`manage_notifications`), boosts, favourites and bookmarks (`manage_interactions`), reading followers-only posts and reading or sending private correspondence |
+| Manager | Editor actions plus profile changes, follows, blocks and mutes, local reports (`submit_reports`), notification policies and requests (`manage_notifications`), boosts, favourites and bookmarks (`manage_interactions`), reading followers-only posts and reading or sending private correspondence |
 | Owner | Manager actions plus invitations, membership changes, ownership transfer and account deletion |
 
 ## Individual permissions
@@ -137,11 +137,24 @@ acting profile. Both follows stay ended, and an old request ID remains stale.
 All operations serialize on the unordered account pair before checking
 current relationships at PostgreSQL read committed isolation.
 
-Each command returns the complete relationship as `GET /api/v1/accounts/relationships` does,
-plus `request_id` and `requested_by_id`. `fedis.relationship` in
+Each command returns the complete relationship as `GET /api/v1/accounts/relationships` does.
+All but `mute` and `unmute` add `request_id` and `requested_by_id`. `fedis.relationship` in
 [migration 0149](../migrations/0149_relationships.sql) builds it for both. Repeating `unblock`
 or `remove_from_followers` changes nothing and returns 200. Both also work for a suspended
 profile, because they only take back an own decision.
+
+`POST /api/v1/accounts/:id/mute` and `/unmute` need `manage_blocks` and a user token with
+`write:mutes`, `write` or `follow`. A mute hides somebody from the whole team without telling
+them. [Timelines](timelines.md#mutes-in-m12-12) and [alerts](notifications.md#mutes-in-m12-12)
+say what that covers. Profiles and single posts stay readable, and follows stay as they are.
+
+- `duration` is the time in seconds. Zero or none at all means until `/unmute`.
+- `notifications=false` hides the posts and lets the alerts through. Otherwise both go.
+- Both come in the query, a form or JSON. A new command replaces both choices.
+
+`fedis.mutes` in [migration 0151](../migrations/0151_mutes.sql) holds one row per pair. Everything
+reads the view `active_mutes`, which leaves out what has run out. A mute therefore ends without a
+job or a request, also on an open stream. The next command of the same profile deletes the old rows.
 
 For example, Jo can edit the project profile while Sam can manage follows
 without reading direct messages.
@@ -176,6 +189,7 @@ before the owner confirms it.
 | --- | --- | --- |
 | `GET /api/v1/accounts/:id/followers`, `/following` | `manage_follows` | `read:accounts`, `read` |
 | `GET /api/v1/blocks` | `manage_blocks` | `read:blocks`, `read`, `follow` |
+| `GET /api/v1/mutes` | `manage_blocks` | `read:mutes`, `read`, `follow` |
 
 Followers and following belong to the profile of the token. For every other profile the answer
 is an empty list, also for visitors, just as Mastodon answers for a profile that hides both.
@@ -185,7 +199,8 @@ A member without the permission gets 403.
 The newest entry comes first, with the pages of `GET /api/v1/follow_requests`. A follower counts
 from the approval, not from the request. The page key belongs to the entry and not to the
 person, so a cursor still works after its entry is gone. The entries are public profiles.
-Suspended people are missing, and they return with the end of the suspension.
+Suspended people are missing, and they return with the end of the suspension. Mutes add
+`mute_expires_at` to each profile. A changed mute keeps its place in the list.
 
 ## Ownership and access changes
 

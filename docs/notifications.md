@@ -120,9 +120,7 @@ A decision requires access to every pending item from that sender.
 Patch the six `for_*` fields with action strings or supply `filter_*`
 booleans. Sender age uses the local account ID timestamp (first observation
 for remote actors). Existing follows start the three-day window at upgrade.
-Bot and limited flags and sender and thread mutes have database inputs only.
-Mute a thread by its root post. Reply traversal follows up to 101 known
-ancestors. These rules cover the event types emitted by M8-07.
+Bot and limited flags have database inputs only. These rules cover the event types emitted by M8-07.
 
 Requests are derived from pending rows, grouped by sender, in pages of 64
 after a sender ID. The latest ID identifies a visible mention or quote.
@@ -135,6 +133,33 @@ ID ranges in pages of 64, rechecking access and retaining suppression keys
 for retries. Completion records a timestamp and wakes listeners with an
 empty `notifications_merged` signal. M8-11 owns client stream delivery.
 Suppression keys and decision history currently have no expiry.
+
+### Mutes in M12-12
+
+A [muted person](accounts.md#individual-permissions) causes no alerts, unless the mute lets them
+through. `fedis.alert_visible` checks that on every read, so older alerts of that person leave
+the inbox, the counts, open streams and the queue for devices at once. They return with the end
+of the mute. What happens during the mute never becomes an alert.
+
+`fedis.muted_alert` decides once, when an alert would begin. It stops
+
+- a mention in a post that also names a muted person or answers one, if the mute covers alerts
+- the alert about a new post that [home](timelines.md#mutes-in-m12-12) leaves out
+- everything about a post in a muted conversation, except for quotes, which begin their own
+
+An alert that was there before stays in the inbox. A device that has not heard of it yet does not
+ring any more.
+
+`POST /api/v1/statuses/:id/mute` and `/unmute` change a conversation for the whole profile. They
+need `manage_blocks`, `write:mutes` or `write`, and `read:statuses` or `read` for the answer. Any
+post of the conversation will do. Posts carry the state as `muted`. Pages, streams and threads
+show them as before.
+
+A muted conversation is the first post that Fedis knows of it and everything below, up to 101
+answers deep. [Deleting a post](posts.md#reply-context-in-m7-01) cuts the link to its parent, so
+`clear_reply` gives every mute to the tombstone as well. Both parts share the number in
+`thread_mutes.conversation` and end together. If the beginning arrives later from another server,
+the mute covers only what it covered before. Muting again includes the rest.
 
 ## Reading and grouping
 

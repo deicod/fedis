@@ -453,6 +453,7 @@ Status reads, including boosts and live events, return `quote.state` and
 `quote.quoted_status` for a quoting post. Embed one level of current
 content only when accepted and readable. Otherwise the embedded value
 is null and an inaccessible accepted target appears as `unauthorized`.
+A quoted post by a [muted](timelines.md#mutes-in-m12-12) person comes along with the state `muted_account`.
 Only [whoever decides](#requests-and-decisions-in-m12-05a) sees the target earlier.
 History applies the same decision to every revision. No preview is saved
 with an edit. On history, `exclude_quotes=true` suppresses the quote field's
@@ -589,7 +590,9 @@ root and returns oldest ancestor first and descendants breadth first. Each
 direction stops at 16 levels. Descendants have a total budget of 64
 candidates, including hidden posts. Traversal stops at inaccessible nodes
 and excludes duplicates and the root. A visible child still has its own
-status and context after parent deletion.
+status and context after parent deletion. Answers by [muted](timelines.md#mutes-in-m12-12)
+people are missing, but the traversal continues below them. `fedis.thread` marks them as
+`muted`, so that `lookup` in `src/statuses.rs` can put the rest in its place.
 
 ## Edits, media and polls
 

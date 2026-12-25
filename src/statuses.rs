@@ -753,19 +753,21 @@ async fn lookup(
         let mut ancestors = vec![];
         // SQL bounds the search breadth first. Return each visible branch
         // together so a flat client sees replies next to their parent.
-        let mut children = std::collections::HashMap::<String, Vec<Value>>::new();
+        let mut children = std::collections::HashMap::<String, Vec<(bool, Value)>>::new();
         for row in rows {
             let Some(status) = render(&row, digest.is_some(), false)? else {
                 return Ok(None);
             };
-            match row.try_get::<&str, _>("direction")? {
+            let direction = row.try_get::<&str, _>("direction")?;
+            match direction {
                 "root" => root = true,
                 "ancestors" => ancestors.push(status),
-                "descendants" => {
+                "descendants" | "muted" => {
                     let Some(parent) = status["in_reply_to_id"].as_str() else {
                         return Ok(None);
                     };
-                    children.entry(parent.to_owned()).or_default().push(status);
+                    let branch = children.entry(parent.to_owned()).or_default();
+                    branch.push((direction == "descendants", status));
                 }
                 _ => return Ok(None),
             }
@@ -773,11 +775,14 @@ async fn lookup(
         let mut descendants = vec![];
         let mut stack = children.remove(&id.to_string()).unwrap_or_default();
         stack.reverse();
-        while let Some(status) = stack.pop() {
+        while let Some((shown, status)) = stack.pop() {
             if let Some(branch) = status["id"].as_str().and_then(|key| children.remove(key)) {
                 stack.extend(branch.into_iter().rev());
             }
-            descendants.push(status);
+            // The answers to a muted person stay in the place of their parent.
+            if shown {
+                descendants.push(status);
+            }
         }
         return Ok(root.then(|| json!({"ancestors":ancestors,"descendants":descendants})));
     }
@@ -882,12 +887,23 @@ pub(super) async fn blocks(
     people(instance, profile, query, "blocks".into(), People::Blocked).await
 }
 
+pub(super) async fn mutes(
+    State(instance): State<Instance>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let profile =
+        verification::profile(&instance, headers, &["read", "read:mutes", "follow"]).await?;
+    people(instance, profile, query, "mutes".into(), People::Muted).await
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum People {
     Requesting,
     Followers,
     Following,
     Blocked,
+    Muted,
 }
 
 impl People {
@@ -897,6 +913,7 @@ impl People {
             Self::Followers => "SELECT * FROM fedis.related_people($1,$2,$3,$4,$5,'followers')",
             Self::Following => "SELECT * FROM fedis.related_people($1,$2,$3,$4,$5,'following')",
             Self::Blocked => "SELECT * FROM fedis.related_people($1,$2,$3,$4,$5,'blocks')",
+            Self::Muted => "SELECT * FROM fedis.related_people($1,$2,$3,$4,$5,'mutes')",
         }
     }
 }

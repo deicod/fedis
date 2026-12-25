@@ -961,14 +961,15 @@ async fn remote_identity() {
         .set("peer.test", None)
         .unwrap();
     sqlx::query(
-        "INSERT INTO fedis.search_mutes SELECT id,$1 FROM fedis.accounts WHERE username='alice'",
+        "INSERT INTO fedis.mutes(muter,muted) SELECT id,$1 FROM fedis.accounts WHERE username='alice'",
     )
     .bind(old)
     .execute(&mut admin)
     .await
     .unwrap();
-    assert!(search(post).await.unwrap().is_none());
-    assert!(search(first).await.unwrap().is_none());
+    // Whoever knows the address still gets there.
+    assert!(search(post).await.unwrap().is_some());
+    assert!(search(first).await.unwrap().is_some());
     sqlx::query("UPDATE fedis.posts SET audience='direct' WHERE id=65536")
         .execute(&mut admin)
         .await
