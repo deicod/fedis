@@ -1,5 +1,5 @@
-//! Serve the web client that `build.rs` embeds. Without a built client the
-//! addresses below do not exist.
+//! Serve the web client that `build.rs` embeds if the instance asks for it.
+//! Otherwise, and without a built client, the addresses below do not exist.
 use axum::{
     Router,
     body::Bytes,
@@ -68,8 +68,10 @@ struct File {
 
 const EMBEDDED: &[File] = include!(concat!(env!("OUT_DIR"), "/web.rs"));
 
+/// Members cannot do everything in the client yet, so it is off by default.
 pub(super) fn routes() -> Router {
-    build(EMBEDDED)
+    let wanted = std::env::var_os("FEDIS_WEB_CLIENT").is_some_and(|value| value == "1");
+    build(if wanted { EMBEDDED } else { &[] })
 }
 
 fn build(files: &[File]) -> Router {

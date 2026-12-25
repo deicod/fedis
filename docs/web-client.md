@@ -85,6 +85,10 @@ experimental and `typescript-eslint` accepts versions below 6.1.
 [`src/web.rs`](../src/web.rs) serves it. One file still serves one instance
 and the client always matches its server.
 
+- The client is off until [M12-18](tasks/m12.md#m12-18). `serve` offers it only
+  with `FEDIS_WEB_CLIENT=1`. Otherwise its addresses return 404, as in a build
+  without the client. This includes the pages that posts, profiles and hashtags
+  link to. Apps and other servers do not need them.
 - `cargo build` works without Node. Without a built client, its addresses
   return 404 as before. The [release image](../README.md#container-image)
   builds the client in a pinned Node stage and fails without it.

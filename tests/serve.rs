@@ -3288,8 +3288,11 @@ async fn actor_fetch_policy() {
                 .filter_map(|line| line.strip_prefix("vary: "))
                 .any(|value| value == "Accept");
             assert!(varies, "{path} {headers}");
-            let lines = headers.lines().filter(|line| !line.starts_with("date: "));
-            (lines.collect::<Vec<_>>().join("\n"), body.to_owned())
+            // Axum and Hyper add their headers in either order.
+            let (status, rest) = headers.split_once("\r\n").unwrap();
+            let mut lines: Vec<_> = rest.lines().filter(|l| !l.starts_with("date: ")).collect();
+            lines.sort_unstable();
+            (format!("{status}\n{}", lines.join("\n")), body.to_owned())
         };
         // Present, hidden, suspended and missing targets
         let targets = [

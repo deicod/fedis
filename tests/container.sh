@@ -41,16 +41,29 @@ export FEDIS_DOMAIN=one.test
 export DATABASE_URL="postgres://fedis_migrator:$migration_password@db/postgres"
 docker run --rm --network "$network" -e FEDIS_DOMAIN -e DATABASE_URL "$image" migrate
 export DATABASE_URL="postgres://fedis_runtime:$runtime_password@db/postgres"
-server=$(docker run -d --network "$network" -e FEDIS_DOMAIN -e DATABASE_URL \
-    -p 127.0.0.1::8080 "$image")
-address=$(docker port "$server" 8080/tcp)
-for path in health ready; do
-    curl --noproxy '*' -fsS --retry 8 --retry-all-errors --retry-delay 1 \
-        --max-time 2 "http://$address/$path" >/dev/null
+# The web client stays off unless the instance asks for it.
+for client in "" FEDIS_WEB_CLIENT=1; do
+    server=$(docker run -d --network "$network" -e FEDIS_DOMAIN -e DATABASE_URL \
+        ${client:+-e "$client"} -p 127.0.0.1::8080 "$image")
+    address=$(docker port "$server" 8080/tcp)
+    for path in health ready; do
+        curl --noproxy '*' -fsS --retry 8 --retry-all-errors --retry-delay 1 \
+            --max-time 2 "http://$address/$path" >/dev/null
+    done
+    if [[ -z $client ]]; then
+        for path in / /home /@alex; do
+            status=$(curl --noproxy '*' -sS --max-time 2 -o /dev/null -w '%{http_code}' \
+                "http://$address$path")
+            test "$status" = 404
+        done
+    else
+        # The page and its hashed script must come from the embedded client.
+        page=$(curl --noproxy '*' -fsS --max-time 2 "http://$address/")
+        script=$(grep -om1 '/assets/[^"]*\.js' <<< "$page")
+        curl --noproxy '*' -fsS --max-time 2 "http://$address$script" >/dev/null
+    fi
+    docker stop "$server" >/dev/null
+    test "$(docker wait "$server")" = 0
+    docker rm -v "$server" >/dev/null
+    server=
 done
-# The page and its hashed script must come from the embedded client.
-page=$(curl --noproxy '*' -fsS --max-time 2 "http://$address/")
-script=$(grep -om1 '/assets/[^"]*\.js' <<< "$page")
-curl --noproxy '*' -fsS --max-time 2 "http://$address$script" >/dev/null
-docker stop "$server" >/dev/null
-test "$(docker wait "$server")" = 0
