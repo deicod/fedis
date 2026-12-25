@@ -55,18 +55,20 @@
   let voting = $state(false);
   let place: HTMLElement;
 
-  // Fedis decides when the poll has ended and only then tells hidden votes.
+  // Fedis decides when the poll has ended and only then tells hidden votes. Only
+  // the clock and a new end count here. Another answer must not ask again.
+  const id = $derived(post.id);
+  const { expires_at, expired } = $derived(poll);
   $effect(() => {
-    const rest = Date.parse(poll.expires_at) - now();
-    if (poll.expired || rest > SOON) return;
-    const { id } = post;
+    const rest = Date.parse(expires_at) - now();
+    if (expired || rest > SOON) return;
     const timer = setTimeout(
       () => load(api, id).catch(() => {}),
       Math.max(rest, 0) + Math.random() * WHILE,
     );
     return () => clearTimeout(timer);
   });
-  const end = $derived(Math.max(Date.parse(poll.expires_at), now()));
+  const end = $derived(Math.max(Date.parse(expires_at), now()));
 
   function pick(at: number, on: boolean) {
     const others = multiple ? chosen.filter((one) => one !== at) : [];
@@ -83,16 +85,15 @@
       return;
     }
     voting = true;
-    const { id } = post;
-    const [{ id: asked }, choices] = [poll, chosen];
+    const [post, asked, choices] = [id, poll.id, chosen];
     try {
-      await send(api, id, asked, choices);
+      await send(api, post, asked, choices);
       notices.show(words().voted);
     } catch (reason) {
       // The post tells what counts now, also after a lost answer.
       // Another profile that acts by now must not ask for it.
-      if (api.store === store) await load(api, id).catch(() => {});
-      explainRefusal(reason, id, asked, choices);
+      if (api.store === store) await load(api, post).catch(() => {});
+      explainRefusal(reason, post, asked, choices);
     }
     voting = false;
     await tick();

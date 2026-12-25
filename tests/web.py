@@ -4345,6 +4345,25 @@ def poll(world, browser):
         expect(found.locator("strong")).to_have_text(["0%", "100%"])
         expect(found).not_to_contain_text("The result appears")
 
+    # A clock that is fast asks early. Fedis says no, and nobody asks at once again.
+    number = publish("Over yet?", ["Yes", "No"])
+    hasty = visitor.context.new_page()
+    hasty.add_init_script("""{
+        const now = Date.now;
+        Date.now = () => now() + 2 * 86400_000;
+    }""")
+    found = group(hasty, number)
+    expect(found).to_contain_text("Ends now")
+    asked_again = []
+    hasty.on(
+        "request",
+        lambda one: one.url.endswith(f"/statuses/{number}") and asked_again.append(one),
+    )
+    hasty.wait_for_timeout(10_000)
+    # The clock of the page ticks every 30 seconds and can do so in between.
+    assert len(asked_again) in (1, 2), f"{len(asked_again)} requests in ten seconds"
+    hasty.close()
+
     # Several answers. The answer to the vote is lost, but not the vote.
     number = publish(
         "Which days?", ["Friday", "Saturday", "Sunday"], poll={"multiple": True}
