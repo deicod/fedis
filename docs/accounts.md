@@ -101,10 +101,15 @@ with `write:follows`, `write` or `follow`.
 - `POST /api/v1/accounts/:id/follow` creates a pending row for a locked
   profile and an active row otherwise. Profiles default to unlocked.
   Readers must require `local_follows.active` for follower access.
+  `notify=true` asks for [alerts](notifications.md#account-inbox-in-m8-07) about new posts and
+  `notify=false` ends them, in the query, a form or JSON. Without it the earlier choice stays.
+  A pending request keeps it until the approval.
 - `POST /api/v1/accounts/:id/unfollow` cancels a pending request or removes
   an active follow. It leaves the reverse direction alone.
 - `POST /api/v1/follow_requests/:id/authorize` activates a pending request
   from that account. The corresponding `/reject` removes only a pending request.
+- `POST /api/v1/accounts/:id/remove_from_followers` ends an active follow by that
+  account. It leaves a pending request to `/reject`.
 
 `GET /api/v1/follow_requests` requires `manage_follows` and a user
 token with `read:follows`, `read` or `follow`. [Migration 0112](../migrations/0112_follow_requests.sql)
@@ -127,8 +132,16 @@ clients using only the account ID cannot decide replacement requests.
 token with `write:blocks`, `write` or `follow`. It records the directional
 block in `local_blocks` and clears both directions of pending and active
 follows. A block in either direction prevents following and approval.
+`POST /api/v1/accounts/:id/unblock` needs the same rights and removes only the block of the
+acting profile. Both follows stay ended, and an old request ID remains stale.
 All operations serialize on the unordered account pair before checking
 current relationships at PostgreSQL read committed isolation.
+
+Each command returns the complete relationship as `GET /api/v1/accounts/relationships` does,
+plus `request_id` and `requested_by_id`. `fedis.relationship` in
+[migration 0149](../migrations/0149_relationships.sql) builds it for both. Repeating `unblock`
+or `remove_from_followers` changes nothing and returns 200. Both also work for a suspended
+profile, because they only take back an own decision.
 
 For example, Jo can edit the project profile while Sam can manage follows
 without reading direct messages.
@@ -156,6 +169,23 @@ Treat reading direct messages separately from reading followers-only posts.
 Enforce the same rules on API responses, search, [notifications](notifications.md),
 streaming and push previews. Show whether a change grants access to prior correspondence
 before the owner confirms it.
+
+### Lists of people
+
+| Address | Permission | Scopes |
+| --- | --- | --- |
+| `GET /api/v1/accounts/:id/followers`, `/following` | `manage_follows` | `read:accounts`, `read` |
+| `GET /api/v1/blocks` | `manage_blocks` | `read:blocks`, `read`, `follow` |
+
+Followers and following belong to the profile of the token. For every other profile the answer
+is an empty list, also for visitors, just as Mastodon answers for a profile that hides both.
+An unknown profile, or one with a block in either direction, returns 404 like the profile itself.
+A member without the permission gets 403.
+
+The newest entry comes first, with the pages of `GET /api/v1/follow_requests`. A follower counts
+from the approval, not from the request. The page key belongs to the entry and not to the
+person, so a cursor still works after its entry is gone. The entries are public profiles.
+Suspended people are missing, and they return with the end of the suspension.
 
 ## Ownership and access changes
 

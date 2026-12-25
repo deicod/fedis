@@ -55,7 +55,8 @@ with up to 64 candidates. A late mention replaces an opted-in status alert in pl
 inbox ID. Retries cannot downgrade it.
 Post alerts exclude replies, boosts and direct or limited audiences. The
 worker checks current follows and opt-ins against a snapshot taken at enqueue.
-`local_follows.notify` defaults to false and currently has no client setter.
+`local_follows.notify` defaults to false. Clients set it with [`notify` on
+follow](accounts.md#individual-permissions).
 Existing jobs without a snapshot can still deliver mentions. Deletion jobs
 remove rows in batches. The recipient account row serializes ID allocation.
 

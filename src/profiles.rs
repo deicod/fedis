@@ -5,7 +5,7 @@ use crate::{
     incoming::Service,
     outbound::{Transport, discovery},
     search::directory::complete_account,
-    statuses::{error, status_id},
+    statuses::{People, error, people, status_id},
     verification,
 };
 use axum::{
@@ -13,6 +13,7 @@ use axum::{
     extract::{Path, RawQuery, State},
     http::{HeaderMap, StatusCode as Status, header},
     response::{IntoResponse, Response},
+    routing::{MethodRouter, get},
 };
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -124,6 +125,37 @@ pub(super) async fn familiar(
         .map(|row| json!({"id":row["id"],"accounts":[]}))
         .collect();
     Ok((CACHE, Json(result)).into_response())
+}
+
+/// Only the acting profile sees whom it follows and who follows it. For
+/// everybody else a profile looks as if it had chosen to hide both.
+pub(super) fn connections(list: People) -> MethodRouter<Instance> {
+    get(
+        async move |State(instance): State<Instance>,
+                    Path(raw): Path<String>,
+                    RawQuery(query): RawQuery,
+                    headers: HeaderMap|
+                    -> Result<Response, Response> {
+            let id = status_id(&raw).ok_or_else(|| error(MISSING))?;
+            let scope = "read:accounts";
+            let mut digest = None;
+            if headers.contains_key(header::AUTHORIZATION) {
+                let user = verification::profile(&instance, headers, &["read", scope]).await?;
+                if user.id == id {
+                    let part = match list {
+                        People::Followers => "followers",
+                        _ => "following",
+                    };
+                    let path = format!("accounts/{id}/{part}");
+                    return people(instance, user, query, path, list).await;
+                }
+                digest = Some(user.digest);
+            }
+            let digest = digest.as_ref().map(|d| d.as_slice());
+            card(&instance, id, digest, scope).await.map_err(error)?;
+            Ok((CACHE, Json(json!([]))).into_response())
+        },
+    )
 }
 
 pub(super) async fn relationships(

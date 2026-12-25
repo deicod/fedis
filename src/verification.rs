@@ -1,6 +1,7 @@
 use crate::{Instance, database};
 use axum::{
     Json,
+    body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
@@ -13,6 +14,7 @@ mod update;
 pub(super) use update::update;
 
 pub(super) struct Profile {
+    pub(super) id: i64,
     pub(super) digest: [u8; 32],
     username: String,
     actor_uri: String,
@@ -75,7 +77,8 @@ async fn authenticate(
         Ok(Ok(Some((id, name, website, account, username, actor_uri, scopes, details)))) => {
             let account: Option<i64> = account;
             let profile = match (account, username, actor_uri, scopes) {
-                (Some(_), Some(username), Some(actor_uri), Some(scopes)) => Some(Profile {
+                (Some(id), Some(username), Some(actor_uri), Some(scopes)) => Some(Profile {
+                    id,
                     digest,
                     username,
                     actor_uri,
@@ -247,11 +250,59 @@ pub(super) fn relationship(op: &'static str) -> axum::routing::MethodRouter<Inst
         move |State(instance): State<Instance>,
               Path(id): Path<String>,
               axum::extract::RawQuery(query): axum::extract::RawQuery,
-              headers: HeaderMap| { change_relationship(instance, headers, id, op, query) };
+              headers: HeaderMap,
+              body: Bytes| { change_relationship(instance, headers, id, op, query, body) };
     if op == "pending" {
         axum::routing::get(handler)
     } else {
         axum::routing::post(handler)
+    }
+}
+
+/// Whether to be told about new posts. Nothing is chosen if the parameter is
+/// missing. Everything else in the request is ignored, as Fedis does not
+/// support it.
+fn alerts(headers: &HeaderMap, query: &[u8], body: &[u8]) -> Result<Option<bool>, ()> {
+    #[derive(serde::Deserialize)]
+    struct Options {
+        #[serde(default)]
+        notify: Value,
+    }
+    let media = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .unwrap_or_default()
+        .trim();
+    let mut found = Vec::new();
+    let mut form = query.to_vec();
+    if media.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+        form.push(b'&');
+        form.extend_from_slice(body);
+    } else if media.eq_ignore_ascii_case("application/json") && !body.is_empty() {
+        match serde_json::from_slice::<Options>(body)
+            .map_err(|_| ())?
+            .notify
+        {
+            Value::Null => (),
+            Value::Bool(choice) => found.push(choice.to_string()),
+            Value::String(choice) => found.push(choice),
+            _ => return Err(()),
+        }
+    }
+    found.extend(
+        url::form_urlencoded::parse(&form)
+            .filter(|(name, _)| name == "notify")
+            .map(|(_, choice)| choice.into_owned()),
+    );
+    match found.as_slice() {
+        [] => Ok(None),
+        [choice] => match choice.as_str() {
+            "true" | "1" => Ok(Some(true)),
+            "false" | "0" => Ok(Some(false)),
+            _ => Err(()),
+        },
+        _ => Err(()),
     }
 }
 
@@ -261,6 +312,7 @@ async fn change_relationship(
     id: String,
     op: &str,
     query: Option<String>,
+    body: Bytes,
 ) -> Result<Response, Response> {
     let cache = [(header::CACHE_CONTROL, "no-store")];
     let error = |status, message: &str| {
@@ -268,12 +320,19 @@ async fn change_relationship(
     };
     let missing = || error(StatusCode::NOT_FOUND, "Record not found");
     let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE, "server_error");
-    let scope = if op == "block" {
+    let scope = if matches!(op, "block" | "unblock") {
         "write:blocks"
     } else {
         "write:follows"
     };
+    let query = query.unwrap_or_default();
+    let choice = if op == "follow" {
+        alerts(&headers, query.as_bytes(), &body)
+    } else {
+        Ok(None)
+    };
     let actor = profile(&instance, headers, &["write", scope, "follow"]).await?;
+    let choice = choice.map_err(|_| error(StatusCode::BAD_REQUEST, "Invalid notify"))?;
     if op == "follow" {
         crate::abuse::Attempt::new("follow")
             .local(&instance, &actor.digest)
@@ -281,9 +340,7 @@ async fn change_relationship(
     }
     let peer = id.parse::<i64>().map_err(|_| missing())?;
     let mut expected = None;
-    for (name, value) in
-        url::form_urlencoded::parse(query.as_deref().unwrap_or_default().as_bytes())
-    {
+    for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
         if name == "request_id" {
             if expected.is_some() {
                 return Err(error(StatusCode::BAD_REQUEST, "Duplicate request_id"));
@@ -300,48 +357,26 @@ async fn change_relationship(
         database::check_session(&mut conn, &instance.domain)
             .await
             .map_err(|_| unavailable())?;
-        sqlx::query_as::<
-            _,
-            (
-                Option<bool>,
-                Option<bool>,
-                bool,
-                bool,
-                Option<i64>,
-                Option<i64>,
-            ),
-        >("SELECT * FROM fedis.local_relationship($1,$2,$3,$4)")
-        .bind(actor.digest.as_slice())
-        .bind(peer)
-        .bind(op)
-        .bind(expected)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(|e| {
-            if e.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501") {
-                error(StatusCode::FORBIDDEN, "This action is not allowed")
-            } else {
-                unavailable()
-            }
-        })
-    };
-    let (outgoing, incoming, blocking, blocked_by, outgoing_id, incoming_id) =
-        tokio::time::timeout(Duration::from_secs(3), change)
+        sqlx::query_scalar::<_, Option<String>>("SELECT fedis.local_relationship($1,$2,$3,$4,$5)")
+            .bind(actor.digest.as_slice())
+            .bind(peer)
+            .bind(op)
+            .bind(expected)
+            .bind(choice)
+            .fetch_one(&mut *conn)
             .await
-            .map_err(|_| unavailable())??
-            .ok_or_else(missing)?;
-    Ok((
-        cache,
-        Json(json!({
-            "id": peer.to_string(), "following": outgoing == Some(true),
-            "requested": outgoing == Some(false), "showing_reblogs": outgoing.is_some(),
-            "followed_by": incoming == Some(true), "requested_by": incoming == Some(false),
-            "notifying":false,"languages":null,"blocking":blocking,"blocked_by":blocked_by,
-            "request_id":outgoing_id.filter(|_| outgoing == Some(false)).map(|n| n.to_string()),
-            "requested_by_id":incoming_id.filter(|_| incoming == Some(false)).map(|n| n.to_string()),
-            "muting":false,"muting_notifications":false,"muting_expires_at":null,
-            "domain_blocking":false,"endorsed":false,"note":""
-        })),
-    )
-        .into_response())
+            .map_err(|e| {
+                if e.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501") {
+                    error(StatusCode::FORBIDDEN, "This action is not allowed")
+                } else {
+                    unavailable()
+                }
+            })
+    };
+    let relationship = tokio::time::timeout(Duration::from_secs(3), change)
+        .await
+        .map_err(|_| unavailable())??
+        .ok_or_else(missing)?;
+    let relationship: Value = serde_json::from_str(&relationship).map_err(|_| unavailable())?;
+    Ok((cache, Json(relationship)).into_response())
 }

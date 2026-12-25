@@ -857,18 +857,57 @@ pub(super) async fn follow_requests(
     axum::extract::RawQuery(query): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    use crate::pagination::{Cursor, Request};
-
     let profile =
         verification::profile(&instance, headers, &["read", "read:follows", "follow"]).await?;
+    let path = "follow_requests".into();
+    people(instance, profile, query, path, People::Requesting).await
+}
+
+pub(super) async fn blocks(
+    State(instance): State<Instance>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let profile =
+        verification::profile(&instance, headers, &["read", "read:blocks", "follow"]).await?;
+    people(instance, profile, query, "blocks".into(), People::Blocked).await
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum People {
+    Requesting,
+    Followers,
+    Following,
+    Blocked,
+}
+
+impl People {
+    fn query(self) -> &'static str {
+        match self {
+            Self::Requesting => "SELECT * FROM fedis.follow_requests($1,$2,$3,$4,$5)",
+            Self::Followers => "SELECT * FROM fedis.related_people($1,$2,$3,$4,$5,'followers')",
+            Self::Following => "SELECT * FROM fedis.related_people($1,$2,$3,$4,$5,'following')",
+            Self::Blocked => "SELECT * FROM fedis.related_people($1,$2,$3,$4,$5,'blocks')",
+        }
+    }
+}
+
+/// Pages through people who have something to do with the acting profile. The
+/// cursor is the age of that connection and says nothing about the person.
+pub(crate) async fn people(
+    instance: Instance,
+    profile: verification::Profile,
+    query: Option<String>,
+    path: String,
+    list: People,
+) -> Result<Response, Response> {
+    use crate::pagination::{Cursor, Request};
+
     let request = Request::parse(query.as_deref().unwrap_or_default())
         .ok_or_else(|| error(StatusCode::BAD_REQUEST))?;
     let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
-    let endpoint = url::Url::parse(&format!(
-        "https://{}/api/v1/follow_requests",
-        instance.domain
-    ))
-    .map_err(|_| unavailable())?;
+    let endpoint = url::Url::parse(&format!("https://{}/api/v1/{path}", instance.domain))
+        .map_err(|_| unavailable())?;
     let load = async {
         let mut conn = instance
             .pool
@@ -880,22 +919,20 @@ pub(super) async fn follow_requests(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let mut page = request
             .page(async move |scan| {
-                let rows = sqlx::query_as::<_, (i64, Option<String>)>(
-                    "SELECT * FROM fedis.follow_requests($1,$2,$3,$4,$5)",
-                )
-                .bind(profile.digest.as_slice())
-                .bind(scan.above.map_or(0, Cursor::get))
-                .bind(scan.below.map(Cursor::get))
-                .bind(scan.ascending)
-                .bind(scan.limit as i32)
-                .fetch_all(&mut *conn)
-                .await
-                .map_err(|err| {
-                    match err.as_database_error().and_then(|e| e.code()).as_deref() {
-                        Some("42501") => StatusCode::FORBIDDEN,
-                        _ => StatusCode::SERVICE_UNAVAILABLE,
-                    }
-                })?;
+                let rows = sqlx::query_as::<_, (i64, Option<String>)>(list.query())
+                    .bind(profile.digest.as_slice())
+                    .bind(scan.above.map_or(0, Cursor::get))
+                    .bind(scan.below.map(Cursor::get))
+                    .bind(scan.ascending)
+                    .bind(scan.limit as i32)
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(|err| {
+                        match err.as_database_error().and_then(|e| e.code()).as_deref() {
+                            Some("42501") => StatusCode::FORBIDDEN,
+                            _ => StatusCode::SERVICE_UNAVAILABLE,
+                        }
+                    })?;
                 rows.into_iter()
                     .map(|(id, body)| {
                         let failed = StatusCode::SERVICE_UNAVAILABLE;

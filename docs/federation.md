@@ -432,6 +432,12 @@ embedding the original Follow ID, actor and target. The delivery worker signs
 each HTTP attempt as the local actor and checks the current generation,
 relationship, blocks and personal inbox before sending.
 
+[Removing a follower](accounts.md#individual-permissions) and blocking somebody send a
+`Reject` with the original Follow, even if an `Accept` went out earlier. It is a second row in
+`fedis.deliveries` for the same follow, marked with `removal` (migration 0149). An `Accept`
+that is still waiting is dropped then. A newer follow by the same person cancels a late
+`Reject`. Fedis sends neither `Block` nor its `Undo`.
+
 An Undo can identify the Follow by URI or embed its matching fields. It
 withdraws only the sender's matching generation. An early Undo records the
 sender and reference without claiming the Follow URI. A personal inbox or
