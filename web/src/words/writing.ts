@@ -68,7 +68,7 @@ export const writing = catalog({
     unsure:
       "Fedis hasn't confirmed this post. Try again. It won't appear twice.",
     earlier:
-      "Fedis had already published an earlier version. Your changes are still here.",
+      "Fedis has already published a version of this. Compare it before you post again.",
     showEarlier: "Show the published post",
     discard: "Discard draft",
     discardText: "Your text will be gone for good.",
@@ -145,7 +145,7 @@ export const writing = catalog({
     unsure:
       "Fedis hat diesen Beitrag nicht bestätigt. Versuch es noch einmal. Er erscheint nicht doppelt.",
     earlier:
-      "Fedis hatte schon eine frühere Fassung veröffentlicht. Deine Änderungen sind noch hier.",
+      "Fedis hat davon schon eine Fassung veröffentlicht. Vergleich sie, bevor du noch einmal postest.",
     showEarlier: "Veröffentlichten Beitrag zeigen",
     discard: "Entwurf verwerfen",
     discardText: "Dein Text ist dann endgültig weg.",

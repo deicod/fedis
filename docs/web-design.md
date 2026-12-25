@@ -224,7 +224,7 @@ first only before a deletion or a staff decision and name the effect.
 | Password refused, whatever the reason | This email address and password don't match. Check both. |
 | Code refused | This code doesn't work. Each one works only once, so wait for the next. |
 | Post without an answer | Fedis hasn't confirmed this post. Try again. It won't appear twice. |
-| Earlier version found | Fedis had already published an earlier version. Your changes are still here. |
+| Another version found | Fedis has already published a version of this. Compare it before you post again. |
 | Another profile chosen | You now act for @project. |
 | Access to the profile lost | You can no longer use this profile. Choose another one. |
 | No live connection for 15 seconds | There is no live connection. New posts can take longer to appear. |

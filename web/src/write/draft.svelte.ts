@@ -1,7 +1,7 @@
 import type { Connection } from "../api/connection.svelte.ts";
 import type { Post, Status } from "../api/entities.ts";
 import { isFailure } from "../api/failure.ts";
-import { profilePosts } from "../api/reading.ts";
+import { page, profilePosts } from "../api/reading.ts";
 import type { Store } from "../api/store.ts";
 import { type Letter, publish, type QuotePolicy } from "../api/writing.ts";
 import { draftOf, keepDraft } from "../shell/drafts.ts";
@@ -35,12 +35,14 @@ interface Kept {
 export interface Published {
   id: string;
   audience: Status["visibility"];
-  /** Fedis had already published an earlier version. The changes are still here. */
+  /** Fedis already has a version of it, perhaps not this one. The text is still here. */
   earlier: boolean;
 }
 
 /** The clocks of the device and the server may differ by this much. */
 const SKEW = 5 * 60_000;
+/** Fedis remembers a key for an hour. */
+const KEPT = 55 * 60_000;
 
 /** The audiences this member may use. Fedis checks each post again. */
 export function audiences({ session }: Connection): Audience[] {
@@ -113,8 +115,8 @@ export class Draft implements Kept {
   }
 
   /**
-   * Publish this text at most once. The key stays until Fedis has answered,
-   * and whatever it may have published without an answer is looked up first.
+   * Publish this text at most once. The key stays until Fedis has answered. The
+   * next attempt then leads to the same post.
    */
   async publish(audience: Audience): Promise<Published> {
     const api = this.#api;
@@ -125,24 +127,32 @@ export class Draft implements Kept {
       since: Date.now(),
       letters: [],
     };
+    const sent: Sent = { key, since, letters: [...letters, letter] };
     this.sending = true;
-    this.sent = { key, since, letters: [...letters, letter] };
+    this.sent = sent;
     this.save();
+    /** What becomes of the key, unless a shared text has replaced this one */
+    const settle = (next: Sent | undefined) => {
+      if (this.sent === sent) this.sent = next;
+    };
     try {
-      const post =
-        (before && (await this.#find(before))) ??
-        (await publish(api, key, letter));
-      const earlier = !isLatest(post, letter, letters);
-      if (earlier) this.sent = undefined;
-      else this.#fill();
+      const forgotten = before && Date.now() - since > KEPT;
+      const found = forgotten ? await this.#find(before) : undefined;
+      const post = found ?? (await publish(api, key, letter));
+      // A key leads to its own post. One that was found has to be the same.
+      const earlier =
+        !isLatest(post, letter, letters) ||
+        (found !== undefined && likeness(found, letter) < SAME);
+      if (!earlier && this.sent === sent) this.#fill();
+      settle(undefined);
       return { id: post.id, audience: post.visibility, earlier };
     } catch (error) {
       // With these answers Fedis has not published this attempt.
       if (isFailure(error, "refused", "limited", "expired", "missing")) {
-        this.sent = before;
+        settle(before);
       } else if (isFailure(error, "denied")) {
         // The key can also belong to a post that has been deleted since.
-        this.sent = undefined;
+        settle(undefined);
       }
       throw error;
     } finally {
@@ -151,23 +161,29 @@ export class Draft implements Kept {
     }
   }
 
-  /** Fedis forgets a key after an hour. The profile shows what became of it. */
+  /** Look for the post among all that the profile has published since. */
   async #find({ since, letters }: Sent): Promise<Post | undefined> {
     const { store, session } = this.#api;
-    const { ids } = await profilePosts(
+    let similar: Post | undefined;
+    let next = await profilePosts(
       this.#api,
       session!.acting!.account.id,
       "replies",
     );
-    return ids
-      .map((id) => store.post(id))
-      .find(
-        (post) =>
-          post &&
-          !post.reblog &&
-          Date.parse(post.created_at) > since - SKEW &&
-          letters.some((letter) => matches(post, letter)),
+    for (;;) {
+      const posts = next.ids.flatMap((id) => store.post(id) ?? []);
+      const recent = posts.filter(
+        ({ created_at }) => Date.parse(created_at) > since - SKEW,
       );
+      for (const post of recent) {
+        if (post.reblog) continue;
+        const best = Math.max(...letters.map((one) => likeness(post, one)));
+        if (best === SAME) return post;
+        if (best > 0) similar ??= post;
+      }
+      if (!next.older || recent.length < posts.length) return similar;
+      next = await page(this.#api, next.older);
+    }
   }
 
   #fill(kept: Partial<Kept> = {}): void {
@@ -207,21 +223,32 @@ function isLatest(
 ): boolean {
   const same = JSON.stringify(latest);
   const others = letters.filter((letter) => JSON.stringify(letter) !== same);
+  const rank = likeness(post, latest);
   return (
     !others.length ||
-    (matches(post, latest) && !others.some((letter) => matches(post, letter)))
+    (rank > 0 && others.every((letter) => likeness(post, letter) < rank))
   );
 }
 
-/** Whether Fedis has made this post from the letter, as far as one can see */
-export function matches(post: Status | Post, letter: Letter): boolean {
-  return (
-    post.visibility === letter.visibility &&
-    post.spoiler_text === letter.spoiler_text &&
-    post.sensitive === letter.sensitive &&
-    post.language === letter.language &&
-    rough(plain(post.content)) === rough(letter.status)
-  );
+const SAME = 2;
+
+/**
+ * Whether Fedis has made this post from the letter. 1 means that only the
+ * parameters of links differ. Fedis removes some of them, which could be all.
+ */
+export function likeness(post: Status | Post, letter: Letter): number {
+  if (
+    post.visibility !== letter.visibility ||
+    post.spoiler_text !== letter.spoiler_text ||
+    post.sensitive !== letter.sensitive ||
+    post.language !== letter.language
+  ) {
+    return 0;
+  }
+  const texts = [plain(post.content), letter.status.replace(/\r\n?/g, "\n")];
+  const [made, meant] = texts.map((text) => named(text, post));
+  if (made === meant) return SAME;
+  return bare(made!) === bare(meant!) ? 1 : 0;
 }
 
 const ENTITIES: Record<string, string> = {
@@ -239,11 +266,19 @@ const plain = (html: string) =>
     .replace(/<[^>]*>/g, "")
     .replace(/&(?:amp|lt|gt|quot|#39);/g, (entity) => ENTITIES[entity]!);
 
-/** Fedis removes tracking from links and can add a server to a name. */
-const rough = (text: string) =>
-  text
-    .replace(/\r\n?/g, "\n")
-    .replace(/https?:\/\/\S+/gi, "…")
-    .replace(/@([\w.-]+)(?:@[\w.-]+)?/g, (_, name: string) =>
-      name.toLowerCase().replace(/[.-]+$/, ""),
+/** Write everybody whom the post mentions with their server and in one way. */
+const named = (text: string, { mentions, uri }: Status | Post) =>
+  mentions.reduce((rest, { acct }) => {
+    const [name, server = URL.parse(uri)?.host ?? ""] = acct.split("@");
+    const [who, where] = [name!, server].map((part) =>
+      part.replace(/\W/g, "\\$&"),
     );
+    return rest.replace(
+      new RegExp(`@${who}(?:@${where})?(?![\\w@])`, "gi"),
+      `@${name}@${server}`.toLowerCase(),
+    );
+  }, text);
+
+/** Without the parameters of its links */
+const bare = (text: string) =>
+  text.replace(/(https?:\/\/[^\s?#]*)\?[^\s#]*/gi, "$1");

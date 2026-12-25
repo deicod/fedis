@@ -24,15 +24,20 @@ export function languages(
     type: "language",
     fallback: "none",
   });
-  const choice = (tag: string): Choice => ({
-    tag,
-    name: names.of(tag) ?? tag,
-  });
+  const name = (tag: string) => {
+    try {
+      return names.of(tag);
+    } catch {
+      // Fedis accepts more tags than a browser, such as zh-cmn.
+      return undefined;
+    }
+  };
+  const choice = (tag: string): Choice => ({ tag, name: name(tag) ?? tag });
   const own = navigator.languages.flatMap((tag) => base(tag) ?? []);
   const yours = [...new Set([...known, ...own])].map(choice);
   // Some codes share a name, such as those of Akan and Twi.
   const named = new Set(yours.map(({ name }) => name));
-  const others = CODES.filter((tag) => names.of(tag))
+  const others = CODES.filter(name)
     .map(choice)
     .filter(({ name }) => !named.has(name) && named.add(name))
     .sort((a, b) => a.name.localeCompare(b.name, shown));

@@ -24,6 +24,12 @@ test("the languages of the reader come first and none appears twice", () => {
   expect(near).toEqual(["Färöisch", "Finnisch"]);
 });
 
+test("a tag that the browser refuses stays on offer", () => {
+  expect(languages("en", ["zh-cmn"]).yours[0]).toEqual({
+    ...{ tag: "zh-cmn", name: "zh-cmn" },
+  });
+});
+
 test("a new draft begins with the language of the browser", () => {
   expect(spoken()).toBe("pt");
   vi.stubGlobal("navigator", { language: "not a tag" });

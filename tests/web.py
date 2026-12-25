@@ -217,6 +217,12 @@ LOSE = """() => {
         throw new TypeError("The answer is lost");
     };
 }"""
+# An hour passes for the unanswered attempt of this tab.
+AGE = """() => {
+    const drafts = JSON.parse(sessionStorage.getItem("fedis-drafts"));
+    for (const { sent } of Object.values(drafts)) if (sent) sent.since -= 3600000;
+    sessionStorage.setItem("fedis-drafts", JSON.stringify(drafts));
+}"""
 ANSWER = 200
 STORIES = 500
 # The client drops what no page needs a second after an answer.
@@ -3277,15 +3283,16 @@ def compose(world, browser):
     arrived("Posted publicly.")
 
     # The answer is lost. The second attempt finds the post, even if Fedis has
-    # forgotten the key in the meantime.
+    # forgotten the key after an hour.
     for forgotten in (False, True):
-        begin(f"Published in silence, {forgotten}")
+        begin(f"@Sam is it out? https://a.test/x?b=1&c=2#d {forgotten}")
         page.evaluate(LOSE)
         press(main, "Post publicly")
         expect(alert).to_have_text(silence)
         assert count() == before + 1
         if forgotten:
             world.sql("DELETE FROM fedis.publish_keys")
+            page.evaluate(AGE)
             page.reload()
         press(main, "Post publicly")
         arrived("Posted publicly.")
@@ -3310,7 +3317,7 @@ def compose(world, browser):
     expect(alert).to_have_text(silence)
     text.fill("Dinner at seven")
     press(main, "Post publicly")
-    expect(alert).to_contain_text("Fedis had already published an earlier version.")
+    expect(alert).to_contain_text("Fedis has already published a version of this.")
     expect(text).to_have_value("Dinner at seven")
     assert count() == before + 1
     inspect(page)
@@ -3320,6 +3327,19 @@ def compose(world, browser):
     ).to_contain_text("Dinner at six")
     press(main, "Post publicly")
     arrived("Posted publicly.", posts=2)
+
+    # After an hour a similar post proves nothing. Fedis removes tracking itself.
+    begin("Read https://a.test/?utm_source=x&b=1")
+    page.evaluate(LOSE)
+    press(main, "Post publicly")
+    expect(alert).to_have_text(silence)
+    world.sql("DELETE FROM fedis.publish_keys")
+    page.evaluate(AGE)
+    page.reload()
+    press(main, "Post publicly")
+    expect(alert).to_contain_text("Compare it before you post again.")
+    expect(text).to_have_value("Read https://a.test/?utm_source=x&b=1")
+    assert count() == before + 1
 
     # Whoever goes on reading learns the result there.
     begin("Slowly")
@@ -3332,8 +3352,35 @@ def compose(world, browser):
     at(page, "/home", "Home")
     expect(notice_of(page)).to_have_text("Posted publicly.")
     at(page, "/home", "Home")
+    assert count() == before + 1
+
+    # A shared text takes the place of one that is on its way.
+    begin("On its way")
+    press(main, "Post publicly")
+    expect(button("Posting…")).to_be_visible()
+    page.evaluate("() => { location.assign('/share?text=Meanwhile'); }")
+    press(page.get_by_role("dialog", name="Replace your draft?"), "Replace draft")
+    at(page, "/publish", "Write")
+    expect(notice_of(page)).to_have_text("Posted publicly.")
+    expect(text).to_have_value("Meanwhile")
+    expect(button("Post publicly")).to_be_visible()
+    expect(main).not_to_contain_text(doubt)
     page.unroute(everything)
     assert count() == before + 1
+
+    # Fedis accepts a language that browsers have no name for.
+    own = act(page, membership(act(page), "alex"))["access_token"]
+    for language in ("zh-cmn", None):
+        defaults = {"source": {"language": language}}
+        path = "/api/v1/accounts/update_credentials"
+        call(page, "PATCH", path, defaults, bearer=own)
+        if language:
+            begin("")
+            press(main, "Post publicly")
+            expect(alert).to_have_text("Write something first.")
+            page.reload()
+            expect(main.get_by_label("Language")).to_have_value(language)
+            own = act(page, membership(act(page), "alex"))["access_token"]
 
     # Fedis refuses what this page cannot know and too much in one minute.
     begin()

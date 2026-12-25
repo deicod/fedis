@@ -13,7 +13,7 @@ import {
 } from "../api/testing.ts";
 import type { Letter } from "../api/writing.ts";
 import { dropDrafts, hasDrafts } from "../shell/drafts.ts";
-import { audiences, type Draft, getDraft, matches } from "./draft.svelte.ts";
+import { audiences, type Draft, getDraft, likeness } from "./draft.svelte.ts";
 
 let stored: Map<string, string>;
 
@@ -25,7 +25,10 @@ beforeEach(() => {
     removeItem: (key: string) => stored.delete(key),
   });
   vi.stubGlobal("navigator", { language: "fr-CA", languages: ["fr-CA"] });
-  return () => vi.unstubAllGlobals();
+  return () => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  };
 });
 
 const now = () => new Date().toISOString();
@@ -44,7 +47,11 @@ const keys = (calls: Call[]) =>
     .filter(({ path }) => path === "/api/v1/statuses")
     .map(({ headers }) => headers.get("Idempotency-Key"));
 
-/** Answer publications in turn. `posts` are on the profile. */
+/** Let time pass, for example until Fedis has forgotten a key. */
+const wait = (minutes: number) =>
+  vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + minutes * 60_000 });
+
+/** Answer publications in turn. `posts` are on the profile, two per page. */
 type Answer = (letter: Letter) => Response | Promise<Response>;
 async function write(answers: Answer[], posts: () => Status[] = () => []) {
   const calls = serve((call) => {
@@ -54,7 +61,13 @@ async function write(answers: Answer[], posts: () => Status[] = () => []) {
         : opened("b", call.body!["membership"] as string | undefined);
     }
     if (call.path.startsWith("/api/v1/accounts/1/statuses")) {
-      return json(posts());
+      const from = Number(call.path.split("from=")[1] ?? 0);
+      const link = `<https://fedis.test/api/v1/accounts/1/statuses?from=${from + 2}>; rel="next"`;
+      return json(
+        posts().slice(from, from + 2),
+        200,
+        from + 2 < posts().length ? { Link: link } : {},
+      );
     }
     return answers.shift()!(letterOf(call));
   });
@@ -178,27 +191,78 @@ test("a lost answer keeps the key, also after a reload", async () => {
   expect(new Set(keys(calls)).size).toBe(1);
 });
 
-test("a post that is already on the profile is not sent again", async () => {
+const searches = (calls: Call[]) =>
+  calls.filter(({ path }) => path.includes("/accounts/")).length;
+
+test("the profile is asked once Fedis has forgotten the key", async () => {
   let posts: Status[] = [];
-  const { draft, calls } = await write([lost, lost], () => posts);
+  const { draft, calls } = await write([lost, lost, lost], () => posts);
   await expect(draft.publish("public")).rejects.toThrow("unreachable");
   const letter = draft.letter("public");
+  const published = made("7", letter);
   // The same words from last week are another post.
-  posts = [made("5", letter, { created_at: "2026-01-01T00:00:00.000Z" })];
+  const old = made("5", letter, { created_at: "2026-01-01T00:00:00.000Z" });
+  posts = [old, old, old, old, old];
+  // Until then the key alone decides.
+  wait(50);
   await expect(draft.publish("public")).rejects.toThrow("unreachable");
-  expect(keys(calls)).toHaveLength(2);
-  posts = [made("7", letter), ...posts];
+  expect(searches(calls)).toBe(0);
+  wait(10);
+  await expect(draft.publish("public")).rejects.toThrow("unreachable");
+  expect(searches(calls)).toBe(1);
+  expect(keys(calls)).toHaveLength(3);
+  // Whatever has been published since does not hide the post.
+  const others = ["12", "11", "10", "9"].map((id) =>
+    made(id, letter, { content: "<p>Something else</p>" }),
+  );
+  posts = [...others, published, ...posts];
   expect(await draft.publish("public")).toMatchObject({
     ...{ id: "7", earlier: false },
   });
-  expect(keys(calls)).toHaveLength(2);
+  expect(searches(calls)).toBe(4);
+  expect(keys(calls)).toHaveLength(3);
   expect(draft.text).toBe("");
 });
 
+test("a similar post is no proof that this one is published", async () => {
+  let posts: Status[] = [];
+  const { draft, calls } = await write(
+    [lost, (letter) => json(made("8", letter))],
+    () => posts,
+  );
+  const text = "Read https://news.test/a?id=2";
+  draft.text = text;
+  await expect(draft.publish("public")).rejects.toThrow("unreachable");
+  const other = (id: string, content: string) =>
+    made(id, draft.letter("public"), { content: `<p>Read ${content}</p>` });
+  posts = [
+    other("7", "https://news.test/a?id=1"),
+    other("6", "https://news.test/b?id=2"),
+  ];
+  wait(60);
+  // Fedis could have removed a parameter, so somebody has to look.
+  expect(await draft.publish("public")).toMatchObject({
+    ...{ id: "7", earlier: true },
+  });
+  expect(draft).toMatchObject({ text, sent: undefined });
+  expect(await draft.publish("public")).toMatchObject({
+    ...{ id: "8", earlier: false },
+  });
+  // Another address is another post.
+  draft.text = text;
+  draft.sent = {
+    ...{ key: "k", since: Date.now(), letters: [draft.letter("public")] },
+  };
+  posts = posts.slice(1);
+  wait(60);
+  await expect(draft.publish("public")).rejects.toThrow();
+  expect(keys(calls).at(-1)).toBe("k");
+});
+
 test.for([
-  ["Fedis answers with", false],
-  ["the profile has", true],
-] as const)("changes stay if %s an earlier version", async ([, listed]) => {
+  ["Fedis answers with", 0],
+  ["the profile has", 60],
+] as const)("changes stay if %s an earlier version", async ([, minutes]) => {
   const old: Letter[] = [];
   const answers: Answer[] = [
     (letter) => {
@@ -209,11 +273,12 @@ test.for([
     (letter) => json(made("8", letter)),
   ];
   const { draft, calls } = await write(
-    answers.filter((_, turn) => !listed || turn !== 1),
-    () => (listed ? old.map((letter) => made("7", letter)) : []),
+    answers.filter((_, turn) => !minutes || turn !== 1),
+    () => old.map((letter) => made("7", letter)),
   );
   await expect(draft.publish("public")).rejects.toThrow("unreachable");
   draft.text = "Rain by one.";
+  wait(minutes);
   expect(await draft.publish("public")).toMatchObject({
     ...{ id: "7", earlier: true },
   });
@@ -223,6 +288,36 @@ test.for([
   const used = keys(calls);
   expect(used.at(-1)).not.toBe(used[0]);
 });
+
+test.for([200, 422, 503])(
+  "a text that takes the place of a sent one stays after %d",
+  async (code) => {
+    const { reply, release } = held();
+    const { draft, calls } = await write([
+      lost,
+      () => reply,
+      (letter) => json(made("8", letter)),
+    ]);
+    const letter = draft.letter("public");
+    await expect(draft.publish("public")).rejects.toThrow("unreachable");
+    const sending = draft.publish("public");
+    await vi.waitFor(() => expect(keys(calls)).toHaveLength(2));
+    // Like the page that takes a shared text
+    draft.clear();
+    draft.text = "Shared";
+    draft.save();
+    release(code === 200 ? json(made("7", letter)) : empty(code));
+    if (code === 200) {
+      expect(await sending).toMatchObject({ id: "7", earlier: false });
+    } else await expect(sending).rejects.toThrow();
+    expect(draft).toMatchObject({
+      ...{ text: "Shared", sending: false, sent: undefined },
+    });
+    expect([...stored.values()].join()).toContain("Shared");
+    await draft.publish("public");
+    expect(new Set(keys(calls)).size).toBe(2);
+  },
+);
 
 test("the changes count as published only if nothing else fits", async () => {
   const { draft } = await write([
@@ -269,24 +364,35 @@ test("a sign-out during the publication leaves no text behind", async () => {
 
 test("a post is recognized by what Fedis makes from a text", () => {
   const letter: Letter = {
-    status: `<b> "it's" & @Bob@peer.test.\nhttps://a.test/?utm_source=x&b=1) #News`,
+    status: `<b> "it's" & @Bob@peer.test. @Eve @kim@fedis.test @carol\r\nhttps://a.test/x?utm_source=x&b=1#c) #News`,
     ...{ visibility: "public", spoiler_text: "Hm", sensitive: true },
     ...{ language: "en", quote_policy: "manual" },
   };
-  const post = made("7", letter, {
-    ...{ spoiler_text: "Hm", sensitive: true },
-    content: `<p>&lt;b&gt; &quot;it&#39;s&quot; &amp; <span class="h-card" translate="no"><a href="https://peer.test/@bob" class="u-url mention">@<span>bob</span></a></span>.<br><a href="https://a.test/?b=1"><span class="invisible">https://</span><span class="">a.test/?b=1</span><span class="invisible"></span></a>) <a href="https://one.test/tags/news" class="mention hashtag" rel="tag">#<span>News</span></a></p>`,
-  });
-  expect(matches(post, letter)).toBe(true);
+  const people = ["bob@peer.test", "eve", "kim", "eve@peer.test"];
+  const post = (query: string) =>
+    made("7", letter, {
+      ...{ spoiler_text: "Hm", sensitive: true },
+      mentions: people.map((acct, id) => ({
+        ...{ id: String(id), username: acct.split("@")[0]!, acct, url: "" },
+      })),
+      content: `<p>&lt;b&gt; &quot;it&#39;s&quot; &amp; <span class="h-card" translate="no"><a href="https://peer.test/@bob" class="u-url mention">@<span>bob</span></a></span>. @<span>eve</span> @kim @carol<br><a href="https://a.test/x?${query}#c"><span class="invisible">https://</span><span class="">a.test/x?${query}#c</span><span class="invisible"></span></a>) <a href="https://fedis.test/tags/news" class="mention hashtag" rel="tag">#<span>News</span></a></p>`,
+    });
+  const same = post("utm_source=x&amp;b=1");
+  expect(likeness(same, letter)).toBe(2);
+  // Fedis removes tracking, but the other text could be about something else.
+  expect(likeness(post("b=1"), letter)).toBe(1);
   for (const change of [
     { status: letter.status.replace("News", "Old") },
     { status: letter.status.replace("Bob", "Eve") },
+    { status: letter.status.replace("Bob@peer", "bob@pear") },
+    { status: letter.status.replace("a.test/x", "a.test/y") },
+    { status: letter.status.replace("#c)", "#d)") },
     { visibility: "unlisted" },
     { spoiler_text: "" },
     { sensitive: false },
     { language: "de" },
   ] satisfies Partial<Letter>[]) {
-    expect(matches(post, { ...letter, ...change })).toBe(false);
+    expect(likeness(same, { ...letter, ...change })).toBe(0);
   }
 });
 
