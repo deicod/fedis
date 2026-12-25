@@ -5,6 +5,7 @@ use crate::{
 };
 
 mod home_locks;
+mod links;
 
 async fn setup() -> Result<(Cluster, sqlx::PgConnection, PgPool), sqlx::Error> {
     let cluster = Cluster::start(19);

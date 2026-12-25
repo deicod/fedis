@@ -372,10 +372,23 @@ unless FEDIS_READER
   end
 
   post = api(ALICE, 'statuses', :Post, { visibility: 'public', quote_approval_policy: 'public',
-                                         status: "Hello @bob@reader.test #{SecureRandom.hex}" })
+                                         status: "Hello @bob@reader.test, https://example.org/a?b=1&c=\"2\" " \
+                                                 "#Rain <b> #{SecureRandom.hex}" })
   post = api(ALICE, "statuses/#{post.fetch('id')}")
   remote = observe('Create', post.fetch('uri')).last
-  raise unless api(BOB, "statuses/#{remote}").fetch('mentions').any? { |m| m.fetch('username') == 'bob' }
+  shown = api(BOB, "statuses/#{remote}")
+  raise unless shown.fetch('mentions').any? { |m| m.fetch('username') == 'bob' }
+  links = [post, shown].map do |status|
+    html = Nokogiri::HTML5.fragment(status.fetch('content'))
+    raise 'Unexpected element' unless (html.css('*').map(&:name) - %w[p a span]).empty?
+    html.css('a').map { |a| [a['href'], a['class'], a.text] }
+  end
+  raise "Unexpected links #{links}" unless links.uniq == [[
+    [ActivityPub::TagManager.instance.uri_for(Account.find_local('bob')), 'u-url mention', '@bob'],
+    ['https://example.org/a?b=1&c=', nil, 'https://example.org/a?b=1&c='],
+    ['https://author.test/tags/rain', 'mention hashtag', '#Rain']
+  ]]
+  puts 'Mastodon shows the links of a post as Fedis wrote them'
   quote = api(BOB, 'statuses', :Post, { visibility: 'public', status: SecureRandom.hex, quoted_status_id: remote })
   path = "statuses/#{quote.fetch('id')}"
   measure('Fedis quote approval', limit: 60) { -> { api(BOB, path).dig('quote', 'state') == 'accepted' } }

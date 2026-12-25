@@ -2308,11 +2308,12 @@ async fn tracking_params() {
     let id = post("default");
     assert_eq!(
         read(&id, 0, 200)["content"],
-        "<p>https://youtu.be/v?t=42</p>"
+        format!("<p>{}</p>", link("https://youtu.be/v?t=42"))
     );
     let edit = r#"{"status":"https://news.test/a?id=1&at_medium=social#text"}"#;
     let updated = mutate("PUT", &id, 1, edit, &[200]);
-    assert_eq!(updated["content"], "<p>https://news.test/a?id=1#text</p>");
+    let clean = format!("<p>{}</p>", link("https://news.test/a?id=1#text"));
+    assert_eq!(updated["content"], clean);
     let sources: (String,String) = sqlx::query_as(
         "SELECT r.source_text,p.source_text FROM fedis.posts p JOIN fedis.post_revisions r ON p.id=r.post_id WHERE p.id=$1")
         .bind(id.parse::<i64>().unwrap()).fetch_one(&mut admin).await.unwrap();
@@ -2329,21 +2330,213 @@ async fn tracking_params() {
     let id = post("disabled");
     assert_eq!(
         read(&id, 0, 200)["content"],
-        "<p>https://youtu.be/v?si=x&amp;t=42</p>"
+        format!("<p>{}</p>", link("https://youtu.be/v?si=x&t=42"))
     );
     let updated = mutate("PUT", &id, 1, edit, &[200]);
     assert_eq!(
         updated["content"],
-        "<p>https://news.test/a?id=1&amp;at_medium=social#text</p>"
+        format!(
+            "<p>{}</p>",
+            link("https://news.test/a?id=1&at_medium=social#text")
+        )
     );
     drop(server);
     let _server = serving(&cluster.address(5432), "one.test");
     let history = read(&format!("{id}/history"), 0, 200);
-    assert_eq!(history[0]["content"], "<p>https://youtu.be/v?t=42</p>");
+    // Reading cleans the target of a link and what it shows alike.
     assert_eq!(
-        history[1]["content"],
-        "<p>https://news.test/a?id=1#text</p>"
+        history[0]["content"],
+        format!("<p>{}</p>", link("https://youtu.be/v?t=42"))
     );
+    assert_eq!(history[1]["content"], clean);
+}
+
+/// How Fedis writes a web address
+fn link(url: &str) -> String {
+    let start = url.find("//").unwrap() + 2;
+    let (scheme, rest) = url.split_at(start);
+    let cut = if rest.len() > 31 { 30 } else { rest.len() };
+    let class = if rest.len() > 31 { "ellipsis" } else { "" };
+    let [url, shown, hidden] =
+        [url, &rest[..cut], &rest[cut..]].map(|part| part.replace('&', "&amp;"));
+    format!(
+        r#"<a href="{url}" target="_blank" rel="nofollow noopener" translate="no"><span class="invisible">{scheme}</span><span class="{class}">{shown}</span><span class="invisible">{hidden}</span></a>"#
+    )
+}
+
+/// Every reader gets the same links. Everything that comes from the text, such
+/// as hashtags, search and limits, stays as it was.
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn post_links() -> Result<(), sqlx::Error> {
+    use serde_json::{Value, json};
+    use status_http::{mutate, read};
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, [alice, bob, carol]) = local_accounts().await;
+    for (account, key) in [(alice, 1), (bob, 2), (carol, 3)] {
+        grant(&mut db, account, key, "write").await;
+    }
+    sqlx::query("UPDATE fedis.user_tokens SET scopes=ARRAY['read','write']")
+        .execute(&mut db)
+        .await?;
+    let post = |text: &str, visibility: &str, extra: Value| -> (u16, Value) {
+        let mut body = json!({"status":text,"visibility":visibility});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let response = post_with_headers(
+            "/api/v1/statuses",
+            "application/json",
+            &body.to_string(),
+            &format!("Authorization: Bearer {:064x}\r\n", 1),
+        );
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        let code = head[9..12].parse().unwrap();
+        (code, serde_json::from_str(body).unwrap_or_default())
+    };
+    let person = |name: &str| {
+        format!(
+            r#"<span class="h-card" translate="no"><a href="https://one.test/@{name}" class="u-url mention">@<span>{name}</span></a></span>"#
+        )
+    };
+    let tag = |shown: &str, name: &str| {
+        format!(
+            r#"<a href="https://one.test/tags/{name}" class="mention hashtag" rel="tag">#<span>{shown}</span></a>"#
+        )
+    };
+    let id = |post: &Value| post["id"].as_str().unwrap().to_owned();
+
+    let text =
+        "@Bob (https://a.test/?x=1&y=2), #Straße <img src=x onerror=\"y\"> javascript:z @nobody";
+    let first = format!(
+        "<p>{} ({}), {} &lt;img src=x onerror=&quot;y&quot;&gt; javascript:z @nobody</p>",
+        person("bob"),
+        link("https://a.test/?x=1&y=2"),
+        tag("Straße", "strasse"),
+    );
+    let (code, status) = post(
+        text,
+        "public",
+        json!({"spoiler_text":"https://c.test/ #cw"}),
+    );
+    assert_eq!((code, &status["content"]), (200, &json!(first)));
+    assert_eq!(status["spoiler_text"], "https://c.test/ #cw");
+    assert_eq!(status["tags"][0]["name"], "strasse");
+    assert_eq!(status["tags"].as_array().unwrap().len(), 1);
+    let post_id = id(&status);
+    let note = async |db: &mut sqlx::PgConnection, id: &str| -> Result<[Value; 2], sqlx::Error> {
+        let (read, sent): (String, String) = sqlx::query_as(
+            "SELECT fedis.read_note(p.object_uri,NULL),c.payload::text FROM fedis.posts p
+             JOIN fedis.post_events e ON (e.post_id,e.version)=(p.id,p.version)
+             JOIN fedis.outbound_creates c ON c.event=e.id WHERE p.id=$1",
+        )
+        .bind(id.parse::<i64>().unwrap())
+        .fetch_one(db)
+        .await?;
+        let [read, sent]: [Value; 2] = [read, sent].map(|doc| serde_json::from_str(&doc).unwrap());
+        assert_eq!(read, sent["object"]);
+        Ok([read["content"].clone(), sent["type"].clone()])
+    };
+    assert_eq!(
+        note(&mut db, &post_id).await?,
+        [json!(first), json!("Create")]
+    );
+
+    let second = format!(
+        "<p>{} and {}<br>{}</p>",
+        tag("New", "new"),
+        person("carol"),
+        link("http://b.test/a_(b)")
+    );
+    let edited = mutate(
+        "PUT",
+        &post_id,
+        1,
+        &json!({"status":"#New and @carol@one.test\nhttp://b.test/a_(b)"}).to_string(),
+        &[200],
+    );
+    assert_eq!(edited["content"], second);
+    assert_eq!(read(&post_id, 0, 200)["content"], second);
+    assert_eq!(
+        note(&mut db, &post_id).await?,
+        [json!(second), json!("Update")]
+    );
+    let history = read(&format!("{post_id}/history"), 0, 200);
+    assert_eq!(history.as_array().unwrap().len(), 2);
+    assert_eq!(
+        (&history[0]["content"], &history[1]["content"]),
+        (&json!(first), &json!(second))
+    );
+
+    // Hashtags and search know the text only, not the markup around it.
+    let found = |tag: &str| feed(&format!("/api/v1/timelines/tag/{tag}"), 0, 200).1;
+    assert_eq!(found("new")[0]["id"], post_id);
+    assert_eq!(found("stra%C3%9Fe"), json!([]));
+    let (tags, searched): (Vec<String>, bool) = sqlx::query_as(
+        "SELECT ARRAY(SELECT tag FROM fedis.post_tags WHERE post_id=p.id),
+            s.terms=to_tsvector('simple',p.spoiler_text||' '||p.source_text)
+         FROM fedis.posts p JOIN fedis.post_search s ON s.post_id=p.id WHERE p.id=$1",
+    )
+    .bind(post_id.parse::<i64>().unwrap())
+    .fetch_one(&mut db)
+    .await?;
+    assert_eq!((tags, searched), (vec!["new".to_owned()], true));
+
+    // Only people who are mentioned get a link.
+    let (_, private) = post("@bob https://a.test/", "private", json!({}));
+    assert_eq!(private["mentions"], json!([]));
+    assert_eq!(
+        private["content"],
+        format!("<p>@bob {}</p>", link("https://a.test/"))
+    );
+    let (_, direct) = post("@bob hi", "direct", json!({}));
+    assert_eq!(direct["content"], format!("<p>{} hi</p>", person("bob")));
+    let (_, silent) = post(
+        "@bob @carol hi",
+        "direct",
+        json!({"recipient_ids":[carol.to_string()]}),
+    );
+    assert_eq!(
+        silent["content"],
+        format!("<p>@bob {} hi</p>", person("carol"))
+    );
+
+    // Two people with the same name can be told apart.
+    let other = "https://peer.test/users/bob";
+    sqlx::query(
+        "SELECT fedis.cache_actor($1,'bob','peer.test',$1||'#key','pem',$1||'/inbox',$1||'/inbox')",
+    )
+    .bind(other)
+    .execute(&mut db)
+    .await?;
+    let (_, both) = post("@bob@peer.test @bob @carol", "public", json!({}));
+    let remote = person("bob")
+        .replace("https://one.test/@bob", other)
+        .replace("<span>bob<", "<span>bob@peer.test<");
+    assert_eq!(
+        both["content"],
+        format!("<p>{remote} {} {}</p>", person("bob"), person("carol"))
+    );
+
+    // Links leave the limit of a post alone. It counts the text.
+    for (text, code) in [
+        ("#a ".repeat(1666) + "ab", 200),
+        ("#a ".repeat(1666) + "abc", 422),
+        ("https://a.test/ ".repeat(312) + &"x".repeat(8), 200),
+        (
+            format!("https://a.test/{} {}", "é".repeat(4000), "x".repeat(4976)),
+            200,
+        ),
+    ] {
+        let (status, body) = post(&text, "public", json!({}));
+        assert_eq!(status, code, "{}", &text[..20]);
+        if code == 200 {
+            let sent = note(&mut db, &id(&body)).await?;
+            assert!(sent[0].as_str().unwrap().len() < 256 * 1024);
+            assert!(sent[0].as_str().unwrap().contains("<a href="));
+        }
+    }
+    Ok(())
 }
 
 mod status_http {
@@ -2464,7 +2657,10 @@ async fn android_status_response() {
     assert_eq!(post["visibility"], "public");
     assert_eq!(
         post["content"],
-        "<p>Hello &amp; welcome<br>https://one.test/</p>"
+        format!(
+            "<p>Hello &amp; welcome<br>{}</p>",
+            link("https://one.test/")
+        )
     );
     assert_eq!(post["spoiler_text"], "");
     for key in ["media_attachments", "mentions", "tags", "emojis"] {

@@ -358,6 +358,7 @@ the sanitized remote Note body. Apply Unicode NFKC, case folding and NFC
 to both text and queries. A tag has 1–100 alphanumeric characters or
 underscores and includes a letter. Repeated forms share one row. This
 text subset does not parse ActivityPub tag metadata or decode HTML entities.
+Local posts [link](posts.md#links-in-m12-03) the hashtags found here.
 Full-text search is separate.
 
 POST to `/api/v1/tags/{name}/follow` or `/api/v1/tags/{name}/unfollow`

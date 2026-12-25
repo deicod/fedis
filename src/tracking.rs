@@ -60,11 +60,58 @@ pub(crate) fn filter(value: &mut Value) {
     }
 }
 
+// What fedis.short_link writes around the address of a link. Text from an
+// author or another server never contains it, because < and > are escaped.
+const BEFORE: &str = "<a href=\"";
+const AFTER: &str = "\" target=\"_blank\" rel=\"nofollow noopener\" translate=\"no\">";
+const END: &str = "</a>";
+
+/// Write a link like fedis.short_link does.
+pub(crate) fn short_link(url: &str) -> String {
+    let rest = ["https://", "http://"]
+        .iter()
+        .find_map(|scheme| url.strip_prefix(scheme))
+        .map_or(url, |rest| rest.strip_prefix("www.").unwrap_or(rest));
+    let lead = &url[..url.len() - rest.len()];
+    let mut places = rest.char_indices().map(|(i, _)| i).skip(30);
+    let (shown, hidden) = match (places.next(), places.next()) {
+        (Some(cut), Some(_)) => rest.split_at(cut),
+        _ => (rest, ""),
+    };
+    let class = if hidden.is_empty() { "" } else { "ellipsis" };
+    let [url, shown, hidden] = [url, shown, hidden].map(|part| {
+        ENTITIES
+            .iter()
+            .fold(part.to_owned(), |text, (raw, name)| text.replace(raw, name))
+    });
+    format!(
+        r#"{BEFORE}{url}{AFTER}<span class="invisible">{lead}</span><span class="{class}">{shown}</span><span class="invisible">{hidden}</span>{END}"#
+    )
+}
+
+/// Escape in this order and undo it in reverse.
+const ENTITIES: [(&str, &str); 5] = [
+    ("&", "&amp;"),
+    ("<", "&lt;"),
+    (">", "&gt;"),
+    ("\"", "&quot;"),
+    ("'", "&#39;"),
+];
+
 // Keep byte offsets into the original text so boundaries such as &gt;
 // end a link without rewriting the surrounding HTML or decoding markup.
 fn link_text(text: &str, html: bool) -> std::borrow::Cow<'_, str> {
     let mut view = std::borrow::Cow::Borrowed(text);
     if html {
+        // A link repeats its address in pieces. Leave only the target.
+        let mut from = 0;
+        while let Some(start) = view[from..].find(AFTER).map(|i| from + i)
+            && let Some(end) = view[start..].find(END).map(|i| start + i + END.len())
+        {
+            view.to_mut()
+                .replace_range(start..end, &" ".repeat(end - start));
+            from = end;
+        }
         for entity in ["&gt;", "&lt;", "&quot;", "&#39;", "&apos;"] {
             if view.contains(entity) {
                 view = view.replace(entity, &" ".repeat(entity.len())).into();
@@ -87,6 +134,9 @@ fn clean_text(text: &mut String, html: bool) {
     let mut line = 0;
     let mut code = None;
     for link in finder.links(&view) {
+        if link.start() < scanned {
+            continue;
+        }
         // Keep indented lines, inline code and fenced examples intact.
         let mut gap = &text[scanned..link.start()];
         if let Some(i) = gap.rfind(['\r', '\n']) {
@@ -110,14 +160,43 @@ fn clean_text(text: &mut String, html: bool) {
                 code = Some(fence);
             }
         }
+        // The target reaches to the next quote. Leave other links alone, since
+        // people and hashtags are known by their whole address.
         scanned = link.end();
+        let written = html && text[..link.start()].ends_with(BEFORE);
+        let (start, end, target) = if written {
+            let rest = &text[link.start()..];
+            let target = rest.split('"').next().unwrap_or(rest);
+            if !rest[target.len()..].starts_with(AFTER) {
+                continue;
+            }
+            let Some(size) = rest.find(END) else {
+                continue;
+            };
+            let end = link.start() + size + END.len();
+            (link.start() - BEFORE.len(), end, target)
+        } else {
+            (link.start(), link.end(), link.as_str())
+        };
+        scanned = end;
         if code.is_some() || text[line..].starts_with("    ") || text[line..].starts_with('\t') {
             continue;
         }
-        if let Some(clean) = strip_url(link.as_str(), html) {
-            result.push_str(&text[copied..link.start()]);
+        let clean = if written {
+            let target = ENTITIES
+                .iter()
+                .rev()
+                .fold(target.to_owned(), |text, (raw, name)| {
+                    text.replace(name, raw)
+                });
+            strip_url(&target, false).map(|url| short_link(&url))
+        } else {
+            strip_url(target, html)
+        };
+        if let Some(clean) = clean {
+            result.push_str(&text[copied..start]);
             result.push_str(&clean);
-            copied = link.end();
+            copied = end;
         }
     }
     if copied != 0 {
@@ -283,6 +362,46 @@ mod tests {
             text,
             "<p>&lt;https://youtu.be/v?t=1&gt; &quot;https://example.org/&quot;<br>    curl https://example.org/?utm_source=example</p>"
         );
+    }
+
+    #[test]
+    fn written_links_keep_target_and_text_alike() {
+        let long = "https://www.example.org/a/rather/long/way?id=1&utm_source=x&b=it's#c";
+        let after = "https://www.example.org/a/rather/long/way?id=1&b=it's#c";
+        let short = short_link("https://youtu.be/v?si=x");
+        let named =
+            r#"<a href="https://one.test/@b?utm_x=1" class="u-url mention">@<span>b</span></a>"#;
+        let mut text = format!(
+            "<p>{}, ` {named} https://youtu.be/v?si=y` {short}<br>`{short}` &quot;{}&quot; {named}</p>",
+            short_link(long),
+            short_link("http://a.test/")
+        );
+        clean_text(&mut text, true);
+        assert_eq!(
+            text,
+            format!(
+                "<p>{}, ` {named} https://youtu.be/v?si=y` {}<br>`{short}` &quot;{}&quot; {named}</p>",
+                short_link(after),
+                short_link("https://youtu.be/v"),
+                short_link("http://a.test/")
+            )
+        );
+        for (url, expected) in [
+            (
+                "https://www.example.org/a?b=1&c='2",
+                r#"<a href="https://www.example.org/a?b=1&amp;c=&#39;2" target="_blank" rel="nofollow noopener" translate="no"><span class="invisible">https://www.</span><span class="">example.org/a?b=1&amp;c=&#39;2</span><span class="invisible"></span></a>"#,
+            ),
+            (
+                "HTTP://ä.test/23456789012345678901234",
+                r#"<a href="HTTP://ä.test/23456789012345678901234" target="_blank" rel="nofollow noopener" translate="no"><span class="invisible"></span><span class="ellipsis">HTTP://ä.test/2345678901234567</span><span class="invisible">8901234</span></a>"#,
+            ),
+        ] {
+            assert_eq!(short_link(url), expected);
+        }
+        for length in [30, 31, 32] {
+            let url = format!("https://{}", "é".repeat(length));
+            assert_eq!(short_link(&url).contains("ellipsis"), length > 31);
+        }
     }
 
     #[test]

@@ -1075,6 +1075,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             )),
             false,
         ),
+        Migration::new(
+            146,
+            "post links".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0146_post_links.sql")),
+            false,
+        ),
     ]
 }
 
@@ -1347,7 +1354,7 @@ mod tests {
         }
         let changed: i64 = sqlx::query_scalar(
             "SELECT (SELECT count(*) FROM (TABLE old_search EXCEPT TABLE fedis.post_search) x)
-                  + (SELECT count(*) FROM (TABLE fedis.jobs EXCEPT TABLE old_jobs) x)",
+                  + (SELECT count(*) FROM (SELECT * FROM fedis.jobs WHERE kind<>'links' EXCEPT TABLE old_jobs) x)",
         )
         .fetch_one(&mut conn)
         .await?;
@@ -1481,6 +1488,222 @@ mod tests {
         Ok(())
     }
 
+    /// Older posts get their links in batches that survive an interruption.
+    #[tokio::test]
+    #[ignore = "requires local Docker with postgres:19"]
+    async fn upgrade_post_links() -> Result<(), sqlx::Error> {
+        let cluster = Cluster::start(19);
+        let mut admin = setup(&cluster).await;
+        sqlx::query("CREATE ROLE fedis_runtime LOGIN")
+            .execute(&mut admin)
+            .await?;
+        let mut conn = connect(&cluster.primary().username("fedis_migrator"))
+            .await
+            .unwrap();
+        let prior = super::migrations()
+            .into_iter()
+            .take(145)
+            .collect::<Vec<_>>();
+        let mut runner = sqlx::migrate::Migrator::with_migrations(prior);
+        runner.dangerous_set_table_name("fedis._sqlx_migrations");
+        runner.run(&mut conn).await.unwrap();
+        // Carol has only a deleted post, and Dave on another server wrote markup.
+        sqlx::raw_sql(
+            "INSERT INTO fedis.instance(domain) VALUES ('one.test');
+             INSERT INTO fedis.account_ids SELECT 70000+n,'https://one.test/users/'||name
+                FROM unnest(ARRAY['alice','bob','carol']) WITH ORDINALITY u(name,n);
+             INSERT INTO fedis.accounts(id,kind,username) SELECT 70000+n,'local',name
+                FROM unnest(ARRAY['alice','bob','carol']) WITH ORDINALITY u(name,n);
+             INSERT INTO fedis.users(email,state) VALUES('all@one.test','active');
+             INSERT INTO fedis.account_memberships(account_id,user_id,role) SELECT id,1,'owner' FROM fedis.accounts;
+             INSERT INTO fedis.oauth_applications(client_id,secret_digest,name,callbacks,scopes)
+                VALUES('app',sha256('app'),'app','{urn:ietf:wg:oauth:2.0:oob}','{read,write}');
+             INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,
+                    grant_generation,callback,scopes)
+                SELECT sha256(p.username::bytea),sha256(('code'||p.username)::bytea),m.id,a.id,
+                    a.grant_generation,a.callbacks[1],a.scopes
+                FROM fedis.account_memberships m JOIN fedis.accounts p ON p.id=m.account_id
+                JOIN fedis.oauth_applications a ON a.client_id='app';
+             SELECT fedis.cache_actor('https://peer.test/users/dave','dave','peer.test','https://peer.test/users/dave#key',
+                'pem','https://peer.test/users/dave/inbox','https://peer.test/inbox');
+             INSERT INTO fedis.local_follows(follower,followed,active)
+                SELECT account_id,70001,true FROM fedis.remote_actors;",
+        )
+        .execute(&mut admin)
+        .await?;
+        let publish = "SELECT fedis.publish(sha256($1::bytea),NULL,$2,'',false,NULL,'public','{}')";
+        let mut posts = vec![];
+        for n in 0..70 {
+            let text = format!("@bob @carol@one.test {n} https://a.test/?n={n}&b #News <i>");
+            let id: i64 = sqlx::query_scalar(publish)
+                .bind("alice")
+                .bind(text)
+                .fetch_one(&mut admin)
+                .await?;
+            posts.push(id);
+        }
+        // As many versions as a post can have, near the newest
+        for version in 1..64 {
+            sqlx::query("SELECT fedis.edit_status($1,sha256('alice'),$2)")
+                .bind(posts[68])
+                .bind(format!("@bob #v{version} https://a.test/{version}"))
+                .execute(&mut admin)
+                .await?;
+        }
+        for who in ["bob", "carol"] {
+            sqlx::query(publish)
+                .bind(who)
+                .bind("https://b.test/")
+                .execute(&mut admin)
+                .await?;
+        }
+        sqlx::raw_sql(
+            "SELECT fedis.delete_text_status(p.id,sha256('carol')) FROM fedis.posts p WHERE author_id=70003;
+             INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,content_html,audience)
+                SELECT 70000,account_id,'https://peer.test/1','https://peer.test/1',now(),now(),'<p>https://c.test/ #x</p>','public'
+                FROM fedis.remote_actors;",
+        )
+        .execute(&mut admin)
+        .await?;
+        // Everything but the HTML has to stay, even the stored rows of tags and search.
+        let facts = "SELECT ARRAY[
+            (SELECT md5(string_agg((id,version,edited_at,source_text,url)::text,'' ORDER BY id)) FROM fedis.posts),
+            (SELECT md5(string_agg((post_id,version,started_at,source_text)::text,'' ORDER BY post_id,version)) FROM fedis.post_revisions),
+            (SELECT md5(string_agg((e,e.xmin)::text,'' ORDER BY id)) FROM fedis.post_events e),
+            (SELECT md5(string_agg((c,c.xmin)::text,'' ORDER BY event)) FROM fedis.outbound_creates c),
+            (SELECT md5(string_agg((c,c.xmin)::text,'' ORDER BY c::text)) FROM fedis.live_changes c),
+            (SELECT md5(string_agg((r,r.xmin)::text,'' ORDER BY post_id,account_id)) FROM fedis.post_recipients r),
+            (SELECT md5(string_agg((t,t.xmin)::text,'' ORDER BY post_id,tag)) FROM fedis.post_tags t),
+            (SELECT md5(string_agg((s,s.xmin)::text,'' ORDER BY post_id)) FROM fedis.post_search s),
+            (SELECT md5(string_agg((j,j.xmin)::text,'' ORDER BY id)) FROM fedis.jobs j WHERE kind<>'links')]";
+        let before: Vec<String> = sqlx::query_scalar(facts).fetch_one(&mut admin).await?;
+        migrate(&mut conn, "one.test").await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT author FROM fedis.link_batches ORDER BY 1")
+                .fetch_all(&mut admin)
+                .await?,
+            [70001, 70002]
+        );
+        let pool = sqlx::PgPool::connect_with(cluster.primary().username("fedis_runtime")).await?;
+        let linked =
+            "SELECT count(*) FROM fedis.posts WHERE local AND content_html LIKE '%<a href=%'";
+        let run = async |job: &crate::jobs::Lease| {
+            job.finish(&pool, "one.test", async |tx| {
+                crate::jobs::process_batch("links", job, tx).await
+            })
+            .await
+        };
+        let mut jobs = crate::jobs::claim(&pool, "one.test", "links", 8).await?;
+        assert_eq!(jobs.len(), 2);
+        jobs.sort_by_key(|job| job.work_id);
+        assert!(run(&jobs[1]).await?);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(linked)
+                .fetch_one(&mut admin)
+                .await?,
+            1
+        );
+        // The process ends before the first batch of Alice commits. Nobody
+        // else can have the job until its lease ends.
+        assert!(
+            jobs[0]
+                .finish(&pool, "one.test", async |tx| {
+                    crate::jobs::process_batch("links", &jobs[0], tx).await?;
+                    Err(sqlx::Error::WorkerCrashed)
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(linked)
+                .fetch_one(&mut admin)
+                .await?,
+            1
+        );
+        assert!(
+            crate::jobs::claim(&pool, "one.test", "links", 8)
+                .await?
+                .is_empty()
+        );
+        let mut steps = vec![];
+        while steps.len() < 9 {
+            sqlx::query("UPDATE fedis.jobs SET lease_until=now() WHERE lease_until IS NOT NULL")
+                .execute(&mut admin)
+                .await?;
+            let Some(job) = crate::jobs::claim(&pool, "one.test", "links", 8)
+                .await?
+                .pop()
+            else {
+                break;
+            };
+            assert!(!run(&jobs[0]).await?);
+            assert!(run(&job).await?);
+            steps.push(
+                sqlx::query_scalar::<_, i64>(linked)
+                    .fetch_one(&mut admin)
+                    .await?
+                    - 1,
+            );
+        }
+        // The second newest post fills the first batch with its versions.
+        assert_eq!(steps, [2, 66, 70]);
+        let after: Vec<String> = sqlx::query_scalar(facts).fetch_one(&mut admin).await?;
+        assert_eq!(before, after);
+        let person = |name: &str| {
+            format!(
+                r#"<span class="h-card" translate="no"><a href="https://one.test/@{name}" class="u-url mention">@<span>{name}</span></a></span>"#
+            )
+        };
+        let tag = |name: &str, shown: &str| {
+            format!(
+                r#"<a href="https://one.test/tags/{name}" class="mention hashtag" rel="tag">#<span>{shown}</span></a>"#
+            )
+        };
+        let html: Vec<String> = sqlx::query_scalar(
+            "SELECT content_html FROM fedis.posts WHERE author_id=70001 ORDER BY id",
+        )
+        .fetch_all(&mut admin)
+        .await?;
+        for (n, html) in html.iter().enumerate().filter(|(n, _)| *n != 68) {
+            assert_eq!(
+                *html,
+                format!(
+                    "<p>{} {} {n} {} {} &lt;i&gt;</p>",
+                    person("bob"),
+                    person("carol"),
+                    crate::tracking::short_link(&format!("https://a.test/?n={n}&b")),
+                    tag("news", "News"),
+                )
+            );
+        }
+        let versions: Vec<String> =
+            sqlx::query_scalar("SELECT content_html FROM fedis.post_revisions ORDER BY version")
+                .fetch_all(&mut admin)
+                .await?;
+        assert_eq!(versions.len(), 63);
+        // The last version does not mention Carol, so an earlier one no longer links her.
+        assert!(versions[0].starts_with(&format!("<p>{} @carol@one.test 68 ", person("bob"))));
+        for (version, html) in (1..).zip(versions[1..].iter().chain([&html[68]])) {
+            assert_eq!(
+                *html,
+                format!(
+                    "<p>{} {} {}</p>",
+                    person("bob"),
+                    tag(&format!("v{version}"), &format!("v{version}")),
+                    crate::tracking::short_link(&format!("https://a.test/{version}")),
+                )
+            );
+        }
+        let (rest, foreign): (i64, String) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM fedis.link_batches)+(SELECT count(*) FROM fedis.jobs WHERE kind='links'),
+                (SELECT content_html FROM fedis.posts WHERE id=70000)",
+        )
+        .fetch_one(&mut admin)
+        .await?;
+        assert_eq!((rest, &*foreign), (0, "<p>https://c.test/ #x</p>"));
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires local Docker with postgres:19"]
     async fn upgrade_pending_inbox() -> Result<(), sqlx::Error> {
@@ -1603,6 +1826,7 @@ mod tests {
                 ("issued_tokens".into(), "fedis_migrator".into()),
                 ("jobs".into(), "fedis_migrator".into()),
                 ("like_messages".into(), "fedis_migrator".into()),
+                ("link_batches".into(), "fedis_migrator".into()),
                 ("list_members".into(), "fedis_migrator".into()),
                 ("lists".into(), "fedis_migrator".into()),
                 ("live_batches".into(), "fedis_migrator".into()),
@@ -1831,7 +2055,8 @@ mod tests {
                 (142, true),
                 (143, true),
                 (144, true),
-                (145, true)
+                (145, true),
+                (146, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
