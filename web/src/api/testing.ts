@@ -10,11 +10,16 @@ export interface Call {
   headers: Headers;
   credentials: string | undefined;
   body: Record<string, unknown> | undefined;
+  /** An upload */
+  form?: FormData;
+  /** Let the last part of an upload leave. Otherwise half of it has left. */
+  sent?: () => void;
+  aborted?: boolean;
 }
 
 type Reply = Response | Promise<Response>;
 
-/** Replace fetch and return the list of calls it received. */
+/** Replace both ways to send a request and return the list of calls. */
 export function serve(handle: (call: Call, index: number) => Reply): Call[] {
   const calls: Call[] = [];
   vi.stubGlobal("fetch", (path: string, init: RequestInit) => {
@@ -36,6 +41,59 @@ export function serve(handle: (call: Call, index: number) => Reply): Call[] {
       }).then(resolve, reject);
     });
   });
+  vi.stubGlobal(
+    "XMLHttpRequest",
+    class {
+      readonly upload: Partial<XMLHttpRequestUpload> = {};
+      status = 0;
+      responseText = "";
+      onload?: () => void;
+      onerror?: () => void;
+      onloadend?: () => void;
+      #call!: Call;
+      #answer!: Response;
+      open(method: string, path: string) {
+        const [headers, body] = [new Headers(), undefined];
+        const credentials = "same-origin";
+        this.#call = {
+          ...{ method, path, headers, body, credentials, bearer: undefined },
+        };
+      }
+      setRequestHeader(name: string, value: string) {
+        this.#call.headers.set(name, value);
+        if (name === "Authorization") {
+          this.#call.bearer = value.replace("Bearer ", "");
+        }
+      }
+      getResponseHeader(name: string) {
+        return this.#answer.headers.get(name);
+      }
+      abort() {
+        this.#call.aborted = true;
+        this.onloadend?.();
+      }
+      send(form: FormData) {
+        const call = this.#call;
+        const events = this.upload as unknown as {
+          onprogress: (event: { loaded: number; total: number }) => void;
+          onload: () => void;
+        };
+        Object.assign(call, { form, sent: () => events.onload() });
+        calls.push(call);
+        events.onprogress({ loaded: 1, total: 2 });
+        void Promise.resolve(handle(call, calls.length - 1))
+          .then(async (answer) => {
+            if (call.aborted) return;
+            this.#answer = answer;
+            this.responseText = await answer.text();
+            this.status = answer.status;
+            this.onload?.();
+          })
+          .catch(() => call.aborted || this.onerror?.())
+          .finally(() => call.aborted || this.onloadend?.());
+      }
+    },
+  );
   return calls;
 }
 
@@ -43,7 +101,11 @@ export const json = (
   body: unknown,
   status = 200,
   headers: Record<string, string> = {},
-) => new Response(JSON.stringify(body), { status, headers });
+) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json", ...headers },
+  });
 
 export const empty = (status: number, headers: Record<string, string> = {}) =>
   new Response(null, { status, headers });

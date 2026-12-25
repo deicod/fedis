@@ -15,6 +15,7 @@ import {
 import type { Letter } from "../api/writing.ts";
 import { dropDrafts, hasDrafts } from "../shell/drafts.ts";
 import { audiences, type Draft, getDraft, likeness } from "./draft.svelte.ts";
+import type { KeptFile } from "./files.svelte.ts";
 
 let stored: Map<string, string>;
 
@@ -449,7 +450,7 @@ test("a post is recognized by what Fedis makes from a text", () => {
     { in_reply_to_id: "3" },
     { quote: { state: "accepted", quoted_status: null } },
     { poll: {} as Status["poll"] },
-    { media_attachments: [{} as Status["media_attachments"][0]] },
+    { media_attachments: [file("5")] },
   ] satisfies Partial<Status>[]) {
     expect(likeness({ ...same, ...more }, letter)).toBe(0);
   }
@@ -645,6 +646,134 @@ test("a lost answer about other recipients leaves the text here", async () => {
   expect(await draft.publish("direct")).toMatchObject({ earlier: true });
   expect(getDraft(api).text).toBe("Dinner?");
   expect(new Set(keys(calls)).size).toBe(1);
+});
+
+const file = (id: string, description: string | null = null) =>
+  ({ id, description }) as Status["media_attachments"][0];
+
+test("a post is recognized by its files", () => {
+  const letter = (...files: [string, string][]): Letter => ({
+    ...{ status: "Rain", visibility: "public", spoiler_text: "" },
+    ...{ sensitive: false, language: "fr", quote_policy: "manual" },
+    media_ids: files.map(([id]) => id),
+    media_attributes: files.map(([id, description]) => ({ id, description })),
+  });
+  const sent = letter(["5", "Sun"], ["6", ""]);
+  const rank = (...media_attachments: Status["media_attachments"]) =>
+    likeness(made("1", sent, { media_attachments }), sent);
+  expect(rank(file("5", "Sun"), file("6"))).toBe(2);
+  expect(rank(file("5", "Sun"), file("6", ""))).toBe(2);
+  // Another order, description or number is another version.
+  expect(rank(file("6"), file("5", "Sun"))).toBe(0);
+  expect(rank(file("5", "Moon"), file("6"))).toBe(0);
+  expect(rank(file("7", "Sun"), file("6"))).toBe(0);
+  expect(rank(file("5", "Sun"))).toBe(0);
+  expect(rank(file("5", "Sun"), file("6"), file("7"))).toBe(0);
+  expect(rank()).toBe(0);
+});
+
+test("files stay with the draft until a post has them", async () => {
+  const requests: string[] = [];
+  const answers: Answer[] = [];
+  serve((call) => {
+    const { path, method } = call;
+    if (path === "/browser") return opened("b");
+    requests.push(`${method} ${path}`);
+    if (path === "/api/v1/statuses") return answers.shift()!(letterOf(call));
+    if (method === "DELETE") return json({});
+    return json({ id: path.split("/").pop(), preview_url: null });
+  });
+  const api = new Connection();
+  await api.open();
+  const kept: KeptFile[] = [
+    { name: "a.jpg", kind: "image", description: "Sun", id: "5" },
+  ];
+  const begin = () => {
+    const draft = getDraft(api);
+    draft.files.restore(kept, false);
+    return draft;
+  };
+  const draft = begin();
+  // A file alone is worth keeping, also through a reload.
+  expect(draft.empty).toBe(false);
+  draft.text = "Rain";
+  draft.save();
+  await vi.waitFor(() => expect(draft.files.list[0]!.step).toBe("ready"));
+  await api.open();
+  expect(getDraft(api)).not.toBe(draft);
+  expect(getDraft(api).files.kept).toEqual(kept);
+
+  // The published post keeps the file.
+  const media_attachments = [file("5", "Sun")];
+  answers.push((letter) => {
+    expect(letter.media_ids).toEqual(["5"]);
+    return json(made("9", letter, { media_attachments }));
+  });
+  let next = getDraft(api);
+  expect((await next.publish("public")).earlier).toBe(false);
+  expect(next.files.list).toEqual([]);
+  expect(next.empty).toBe(true);
+  expect(requests.filter((one) => one.startsWith("DELETE"))).toEqual([]);
+
+  // An earlier version keeps it as well, and nobody has a copy after a reload.
+  next = begin();
+  next.text = "Rain";
+  answers.push(lost, (letter) =>
+    json(made("9", { ...letter, status: "Rain" }, { media_attachments })),
+  );
+  await expect(next.publish("public")).rejects.toThrow();
+  next.text = "Snow";
+  expect((await next.publish("public")).earlier).toBe(true);
+  expect(next.files.list[0]!.reason).toBe("gone");
+
+  // Whoever gives up the draft gives up the file.
+  begin().clear();
+  await vi.waitFor(() => expect(requests).toContain("DELETE /api/v1/media/5"));
+
+  // A shared text can replace a draft that is on its way with its file.
+  next = begin();
+  next.text = "Rain";
+  requests.length = 0;
+  answers.push((letter) => json(made("9", letter, { media_attachments })));
+  const published = next.publish("public");
+  next.clear();
+  await published;
+  expect(requests).toEqual(["POST /api/v1/statuses"]);
+});
+
+test("after a lost answer a file can belong to the post already", async () => {
+  serve(({ path }) =>
+    path === "/browser"
+      ? opened("b")
+      : path === "/api/v1/statuses"
+        ? lost()
+        : empty(404),
+  );
+  const api = new Connection();
+  await api.open();
+  const draft = getDraft(api);
+  draft.text = "Rain";
+  draft.files.restore(
+    [{ name: "a.jpg", kind: "image", description: "", id: "5" }],
+    true,
+  );
+  await expect(draft.publish("public")).rejects.toThrow();
+  await api.open();
+  const [one] = getDraft(api).files.list;
+  await vi.waitFor(() => expect(one!.step).toBe("ready"));
+});
+
+test("a refused post asks for its files", async () => {
+  for (const [status, times] of [
+    [422, 1],
+    [403, 1],
+    [429, 0],
+  ] as const) {
+    const { draft } = await write([() => empty(status)]);
+    const check = vi.spyOn(draft.files, "check").mockResolvedValue();
+    await expect(draft.publish("public")).rejects.toThrow();
+    expect(check).toHaveBeenCalledTimes(times);
+  }
 });
 
 test("two pages share one draft", async () => {

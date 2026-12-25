@@ -7,6 +7,8 @@ export type Kind =
   | "missing"
   | "denied"
   | "refused"
+  /** There is no space for another file. */
+  | "full"
   /** The bearer ended early. The next request obtains a new one. */
   | "expired"
   | "signed-out"
@@ -53,6 +55,8 @@ function kind(status: number, bearer: boolean): Kind {
       return "unreachable";
     case 429:
       return "limited";
+    case 507:
+      return "full";
     default:
       return status >= 500 ? "unreachable" : "refused";
   }

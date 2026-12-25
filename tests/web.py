@@ -15,6 +15,7 @@ import secrets
 import signal
 import socket
 import socketserver
+import struct
 import subprocess
 import sys
 import tempfile
@@ -23,7 +24,7 @@ import time
 import traceback
 import wave
 import zlib
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -241,6 +242,99 @@ AGE = """() => {
     for (const { sent } of Object.values(drafts)) if (sent) sent.since -= 3600000;
     sessionStorage.setItem("fedis-drafts", JSON.stringify(drafts));
 }"""
+UPLOADS = "**/api/v2/media"
+# A photo, red on the left and blue on the right
+PHOTO = """async () => {
+    const canvas = document.createElement("canvas");
+    [canvas.width, canvas.height] = [8000, 6000];
+    const context = canvas.getContext("2d");
+    context.fillStyle = "#d02020";
+    context.fillRect(0, 0, 4000, 6000);
+    context.fillStyle = "#2020d0";
+    context.fillRect(4000, 0, 4000, 6000);
+    context.fillStyle = "#ffffff20";
+    for (let n = 0; n < 3000; n++)
+        context.fillRect((n * 1237) % 8000, (n * 733) % 6000, 90, 40);
+    const blob = await new Promise(done => canvas.toBlob(done, "image/jpeg", 0.9));
+    canvas.width = 0;
+    return new Uint8Array(await blob.arrayBuffer()).toBase64();
+}"""
+WEBP = "UklGRkYAAABXRUJQVlA4IDoAAABwAwCdASpAADAAPxGIvlisKKajoqgBgCIJaQDR+Ad7tTT4QQAA/uLgvGE0k6O14bEXN2OypJh7oAAA"
+AVIF = (
+    "AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUIAAADrbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAA"
+    "cGljdAAAAAAAAAAAAAAAAAAAAAAOcGl0bQAAAAAAAQAAAB5pbG9jAAAAAEQAAAEAAQAAAAEAAAETAAAA"
+    "JgAAAChpaW5mAAAAAAABAAAAGmluZmUCAAAAAAEAAGF2MDFDb2xvcgAAAABqaXBycAAAAEtpcGNvAAAA"
+    "FGlzcGUAAAAAAAAAQAAAADAAAAAQcGl4aQAAAAADCAgIAAAADGF2MUOBAAwAAAAAE2NvbHJuY2x4AAEA"
+    "DQAGgAAAABdpcG1hAAAAAAAAAAEAAQQBAoMEAAAALm1kYXQSAAoJGBV/vbICGg0IMhccR4eF3cAALAAA"
+    "AJe/PZDqx6eRh3n26w=="
+)
+# Keep whatever the page uploads and what somebody has chosen last.
+RECORD = """
+    window.uploads = [];
+    addEventListener("change", ({target}) => {
+        if (target.files?.length) window.chosen = target.files[0];
+    }, true);
+    const send = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.send = function (body) {
+        const file = body instanceof FormData && body.get("file");
+        if (file) window.uploads.push(file);
+        return send.call(this, body);
+    };
+"""
+AGAIN = """() => {
+    const input = document.querySelector("main input[type=file]");
+    const files = new DataTransfer();
+    for (let n = 0; n < 4; n++)
+        files.items.add(new File([chosen], `IMG ${n}.jpg`, {type: chosen.type}));
+    input.files = files.files;
+    input.dispatchEvent(new Event("change", {bubbles: true}));
+}"""
+UPLOADED = """() => Promise.all(uploads.map(async file => {
+    const data = new Uint8Array(await file.arrayBuffer()).toBase64();
+    const {width = 0, height = 0} = await createImageBitmap(file).catch(() => ({}));
+    return [file.name, file.type, data, width, height];
+}))"""
+# The color near the upper edge, near the lower one and in the first corner
+PIXELS = """async ([path, bearer]) => {
+    const headers = {Authorization: `Bearer ${bearer}`};
+    const image = await createImageBitmap(await (await fetch(path, {headers})).blob());
+    const {width, height} = image;
+    const canvas = document.createElement("canvas");
+    [canvas.width, canvas.height] = [width, height];
+    const context = canvas.getContext("2d");
+    context.drawImage(image, 0, 0);
+    return [[width / 2, height * 0.02], [width / 2, height * 0.98], [0, 0]].map(
+        ([x, y]) => [...context.getImageData(x, y, 1, 1).data]);
+}"""
+PICTURE = """async () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 9;
+    canvas.getContext("2d").fillRect(0, 0, 9, 9);
+    return new Promise(done => canvas.toBlob(done));
+}"""
+# The next click copies a picture. Browsers allow that only after a click.
+COPY = f"""() => new Promise((done, fail) => document.addEventListener("click", () =>
+    navigator.clipboard.write([new ClipboardItem({{"image/png": ({PICTURE})()}})])
+        .then(done, fail), {{once: true}}))"""
+# Hand over a picture like another program does. Firefox ignores the content that
+# a script gives to a paste.
+HAND = f"""async kind => {{
+    const data = new DataTransfer();
+    const image = await ({PICTURE})();
+    data.items.add(new File([image], "a.png", {{type: "image/png"}}));
+    const options = {{bubbles: true, cancelable: true}};
+    if (kind === "paste") {{
+        data.setData("text/plain", "Cell");
+        data.setData("text/html", "<b>Cell</b>");
+        const event = new ClipboardEvent("paste", options);
+        Object.defineProperty(event, "clipboardData", {{value: data}});
+        document.querySelector("main textarea").dispatchEvent(event);
+    }} else for (const type of ["dragover", "drop"])
+        document.querySelector("main h1").dispatchEvent(
+            new DragEvent(type, {{...options, dataTransfer: data}}));
+}}"""
+# What a browser may need beyond an open page while it prepares photos, in MiB
+MEMORY = 450
 ANSWER = 200
 STORIES = 500
 # The client drops what no page needs a second after an answer.
@@ -4050,6 +4144,555 @@ def quote(world, browser):
         context.close()
 
 
+def photo(page):
+    """Take a landscape photo with 48 megapixels that a phone has turned upright."""
+    data = bytearray(base64.b64decode(page.evaluate(PHOTO)))
+
+    def entry(tag, kind, count, value):
+        return struct.pack("<HHI", tag, kind, count) + value.ljust(4, b"\0")
+
+    # The camera, the rotation and where it was. The offsets count from the header.
+    camera = b"SecretCam\0"
+    first = 8 + 2 + 3 * 12 + 4
+    place = first + len(camera)
+    tiff = b"II*\0" + struct.pack("<IH", 8, 3)
+    tiff += entry(0x010F, 2, len(camera), struct.pack("<I", first))
+    tiff += entry(0x0112, 3, 1, struct.pack("<H", 6))
+    tiff += entry(0x8825, 4, 1, struct.pack("<I", place)) + bytes(4) + camera
+    tiff += struct.pack("<H", 2) + entry(1, 2, 2, b"N\0")
+    tiff += entry(2, 5, 3, struct.pack("<I", place + 2 + 2 * 12 + 4)) + bytes(4)
+    tiff += struct.pack("<6I", 48, 1, 12, 1, 30, 1)
+    exif = b"Exif\0\0" + tiff
+    data[2:2] = b"\xff\xe1" + (len(exif) + 2).to_bytes(2) + exif
+    return bytes(data)
+
+
+def transparent():
+    """Draw a red square in the middle of nothing."""
+    rows = b"".join(
+        b"\0"
+        + b"".join(
+            bytes((200, 40, 40, 255 if 20 <= x < 60 and 20 <= y < 60 else 0))
+            for x in range(80)
+        )
+        for y in range(80)
+    )
+    data = png(80, 80, (0, 0, 0))
+    head = data[:25] + b"\x06" + data[26:29]
+    check = zlib.crc32(head[12:29]).to_bytes(4)
+    image = zlib.compress(rows)
+    body = len(image).to_bytes(4) + b"IDAT" + image
+    body += zlib.crc32(b"IDAT" + image).to_bytes(4)
+    return head + check + body + data[-12:]
+
+
+@contextmanager
+def weigh(world):
+    """Watch how much memory all processes of the browsers need meanwhile."""
+    command = """while :; do awk '/^(anon|shmem) /{s+=$2} END{print s}' \
+        /sys/fs/cgroup/memory.stat; sleep 0.02; done"""
+    watcher = subprocess.Popen(
+        ["docker", "exec", world.browsers, "sh", "-c", command],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    first = int(watcher.stdout.readline())
+    result = SimpleNamespace(peak=0)
+    seen = [first]
+    reader = threading.Thread(target=lambda: seen.extend(map(int, watcher.stdout)))
+    reader.start()
+    try:
+        yield result
+    finally:
+        watcher.kill()
+        watcher.wait()
+        reader.join()
+        result.peak = (max(seen) - first) / 2**20
+
+
+def begin_with_files(world, browser):
+    """Open the composer as Alex. Return the steps that both parts share."""
+    page, caller = elsewhere(world, browser, "alex")
+    page.context.add_init_script(RECORD)
+    main = page.get_by_role("main")
+    text = page.get_by_role("textbox", name="Text")
+    box = main.get_by_role("group", name="Files", exact=True)
+    rows = box.get_by_role("group")
+    # What the reading parts have left
+    others = world.sql("SELECT max(id) FROM fedis.media")
+    drafts = f"""SELECT count(*) FROM fedis.media WHERE state<>'retired'
+        AND post_id IS NULL AND id>{others}"""
+
+    def choose(*files):
+        with page.expect_file_chooser() as chooser:
+            press(main, "Add images or sound")
+        chooser.value.set_files(
+            [
+                {"name": name, "mimeType": kind, "buffer": data}
+                for name, kind, data in files
+            ]
+        )
+
+    def paste():
+        if browser.browser_type.name == "chromium":
+            page.context.grant_permissions(["clipboard-write"], origin=FEDIS)
+        page.evaluate(f"() => {{ window.copied = ({COPY})(); }}")
+        text.click()
+        page.evaluate("copied")
+        page.keyboard.press("ControlOrMeta+v")
+
+    def begin(value):
+        world.sql("DELETE FROM fedis.abuse_counts")
+        page.goto(FEDIS + "/publish")
+        at(page, "/publish", "Write")
+        text.fill(value)
+
+    def arrives(count=1):
+        words = "The file is ready." if count == 1 else f"All {count} files are ready."
+        expect(box.get_by_role("status")).to_contain_text(words, timeout=30_000)
+
+    def left(count):
+        admin.wait_for(lambda: world.sql(drafts) == str(count))
+
+    def publish(label="Post publicly"):
+        press(main, label)
+        expect(page).to_have_url(re.compile(r"/@alex/\d+$"))
+        assert world.sql(drafts) == "0", "a file is left over"
+        return caller("alex")("GET", f"/statuses/{page.url.rpartition('/')[2]}")
+
+    def discard():
+        press(main, "Discard draft")
+        press(page.get_by_role("dialog", name="Discard draft?"), "Discard draft")
+        expect(rows).to_have_count(0)
+        left(0)
+
+    page.goto(FEDIS + "/publish")
+    at(page, "/publish", "Choose a profile")
+    main.get_by_role("button", name="@alex").press("Enter")
+    at(page, "/publish", "Write")
+    return SimpleNamespace(
+        page=page,
+        main=main,
+        alert=main.get_by_role("alert"),
+        text=text,
+        box=box,
+        rows=rows,
+        choose=choose,
+        paste=paste,
+        begin=begin,
+        arrives=arrives,
+        left=left,
+        publish=publish,
+        discard=discard,
+    )
+
+
+def attach(world, browser):
+    """Add files as Alex and look at them as a follower, a stranger and a visitor."""
+    world.invite("kim", "kim")
+    world.sql("""UPDATE fedis.users SET state='active',handoff_digest=NULL,
+        handoff_expires_at=NULL WHERE email='kim@one.test'""")
+    readers = [elsewhere(world, browser, name) for name in ("sam", "kim")]
+    follower, stranger = (tab for tab, _ in readers)
+    visitor = new_context(world, browser).new_page()
+    visitor.goto(FEDIS)
+    it = begin_with_files(world, browser)
+    page, main, text, box, rows = it.page, it.main, it.text, it.box, it.rows
+    alert, choose, begin, arrives = it.alert, it.choose, it.begin, it.arrives
+    large = photo(page)
+    still = {
+        "IMG 1.jpg": ("image/jpeg", large),
+        "logo.png": ("image/png", transparent()),
+        "tea.webp": ("image/webp", base64.b64decode(WEBP)),
+        "sky.avif": ("image/avif", base64.b64decode(AVIF)),
+    }
+
+    def names():
+        labels = [row.get_attribute("aria-label") for row in rows.all()]
+        return [label.partition(": ")[2] for label in labels]
+
+    # Four files arrive as JPEG or PNG. None tells where or how it was taken.
+    begin("Four pictures")
+    choose(*((name, *rest) for name, rest in still.items()))
+    expect(rows).to_have_count(4)
+    arrives(4)
+    assert names() == list(still)
+    inspect(page)
+    sent = page.evaluate(UPLOADED)
+    kinds = [kind for _, kind, *_ in sent]
+    assert kinds == ["image/jpeg", "image/png", "image/jpeg", "image/jpeg"], kinds
+    for name, _, data, *_ in sent:
+        data = base64.b64decode(data)
+        assert name == "file" and len(data) < 8 * 2**20
+        for secret in (b"Exif", b"SecretCam", b"http://ns.adobe.com"):
+            assert secret not in data, "a photo tells too much"
+    width, height = sent[0][3:]
+    assert (width, height) == (1773, 2364), "the photo is not upright or too large"
+    assert sent[1][3:] == [80, 80]
+
+    # The rules apply before anything is sent.
+    choose(("fifth.png", "image/png", png(8, 8, (1, 2, 3))))
+    expect(alert).to_have_text("fifth.png: A post can have up to 4 files.")
+    expect(rows).to_have_count(4)
+
+    # Everybody can describe and order files with the keyboard.
+    for row, words in zip(rows.all(), ("Two colors", "Red", "", "Blue sky")):
+        row.get_by_role("textbox", name="Description").fill(words)
+    last = rows.nth(3).get_by_role("button", name="Move up")
+    last.focus()
+    for place in (3, 2, 1):
+        page.keyboard.press("Enter")
+        expect(box.get_by_role("status")).to_contain_text(f"Now file {place} of 4")
+        expect(
+            rows.nth(place - 1).get_by_role("button", name="Move up")
+        ).to_be_focused()
+    # At the top nothing happens any more.
+    page.keyboard.press("Enter")
+    rows.nth(2).get_by_role("button", name="Move down").press("Enter")
+    order = ["sky.avif", "IMG 1.jpg", "tea.webp", "logo.png"]
+    assert names() == order
+
+    # A reload keeps the files, their order and their descriptions.
+    page.reload()
+    arrives(4)
+    assert names() == order
+    expect(rows.first.get_by_role("textbox")).to_have_value("Blue sky")
+    for row in rows.all():
+        expect(row.locator("img")).to_be_visible()
+        assert loaded(row.locator("img"))
+    press(main, "To everyone")
+    menu = main.get_by_role("group", name="Who can read this")
+    menu.get_by_role("button", name=re.compile("^Followers")).press("Enter")
+    status = it.publish("Post to followers")
+    files = status["media_attachments"]
+    assert [one["description"] or "" for one in files] == [
+        *("Blue sky", "Two colors", "", "Red")
+    ]
+    size = files[1]["meta"]["original"]
+    assert (size["width"], size["height"]) == (1773, 2364)
+    article = show(follower, status["id"])
+    image = article.get_by_role("img", name="Two colors")
+    expect(image).to_be_visible()
+
+    # Nobody else gets the files, not even with their address.
+    world.sql("DELETE FROM fedis.abuse_counts")
+    for one in files:
+        for address in (one["url"], one["preview_url"]):
+            path = urlsplit(address).path
+            for (tab, other), name in zip(readers, ("sam", "kim")):
+                bearer = act(tab, membership(act(tab), name))["access_token"]
+                expected = 200 if name == "sam" else 404
+                call(tab, "GET", path, bearer=bearer, status=expected)
+            call(visitor, "GET", path, status=404)
+    bearer = act(follower)["access_token"]
+    colors = [
+        follower.evaluate(PIXELS, [urlsplit(one["url"]).path, bearer]) for one in files
+    ]
+    top, bottom, _ = colors[1]
+    assert top[0] > 150 > bottom[0] and bottom[2] > 150 > top[2], "turned wrongly"
+    assert colors[3][2][3] == 0, "the transparent corner is gone"
+
+    # Animations and sound stay as they are. Sound goes alone.
+    begin("Moving")
+    loop = ("loop.gif", "image/gif", gif())
+    choose(loop, ("still.png", "image/png", png(40, 30, (9, 99, 9))))
+    arrives(2)
+    bell = ("bell.wav", "audio/wav", wav())
+    choose(bell)
+    expect(alert).to_have_text("bell.wav: Sound needs a post of its own.")
+    data = page.evaluate(UPLOADED)[0][2]
+    assert base64.b64decode(data) == loop[2], "the animation has changed"
+    kinds = [one["type"] for one in it.publish()["media_attachments"]]
+    assert kinds == ["gifv", "image"], kinds
+    begin("Ringing")
+    choose(bell)
+    arrives()
+    inspect(page)
+    choose(loop)
+    expect(alert).to_have_text("loop.gif: Sound needs a post of its own.")
+    assert base64.b64decode(page.evaluate(UPLOADED)[0][2]) == bell[2]
+    assert it.publish()["media_attachments"][0]["type"] == "audio"
+
+    # Whatever Fedis cannot take stays here and one sentence says why.
+    begin("Refused")
+    clip = b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom"
+    partial_frame, slow, broken = bytearray(gif()), bytearray(gif()), bytearray(gif())
+    last = partial_frame.rindex(b"\x2c" + bytes(4))
+    partial_frame[last + 5] = 8
+    slow[slow.rindex(b"\x21\xf9") + 4 : slow.rindex(b"\x21\xf9") + 6] = b"\xb7\x03"
+    # The colors of the last frame make no sense.
+    broken[last + 12 : last + 12 + 193] = bytes(193)
+    long = bytearray(wav())
+    long[28:32] = (100).to_bytes(4, "little")
+    choose(
+        ("walk.mp4", "video/mp4", clip),
+        ("song.mp3", "audio/mpeg", b"ID3\x04" + bytes(40)),
+        ("long.wav", "audio/wav", bytes(long)),
+        ("wide.gif", "image/gif", gif()[:6] + b"\x01\x02\x01\x02" + gif()[10:]),
+        ("partial.gif", "image/gif", bytes(partial_frame)),
+        ("slow.gif", "image/gif", bytes(slow)),
+    )
+    expect(alert).to_have_text(
+        [
+            "walk.mp4: Fedis can't play videos yet.",
+            (
+                "song.mp3, long.wav: Sound has to be a WAV file with 16 bits, "
+                "up to 60 seconds and 8 MB."
+            ),
+            (
+                "wide.gif, partial.gif, slow.gif: An animated GIF can have 60 full "
+                "frames, 25 per second, 10 seconds and an area of 512 × 512 pixels "
+                "at most."
+            ),
+        ]
+    )
+    expect(rows).to_have_count(0)
+    inspect(page)
+    choose(("notes.txt", "text/plain", b"Not an image"))
+    expect(alert).to_have_text("This browser can't open it as an image.")
+    expect(rows.get_by_role("button", name="Try again")).to_have_count(0)
+    press(main, "Post publicly")
+    expect(alert.last).to_have_text(
+        "Remove the file that didn't work, or try it again."
+    )
+    expect(box).to_be_focused()
+    inspect(page)
+    assert not page.evaluate(UPLOADED), "a refused file was sent"
+    press(rows.first, "Remove file")
+    expect(text).to_be_focused()
+
+    # Fedis takes an animation and finds out later that it cannot use it.
+    choose(("broken.gif", "image/gif", bytes(broken)))
+    expect(alert).to_have_text("Fedis can't process this file.", timeout=20_000)
+    press(rows.first, "Remove file")
+    it.left(0)
+
+    # A paste with text beside the picture is about the text.
+    page.evaluate(HAND, "paste")
+    expect(rows).to_have_count(0)
+    it.paste()
+    expect(rows).to_have_count(1)
+    page.evaluate(HAND, "drop")
+    expect(rows).to_have_count(2)
+    arrives(2)
+    it.discard()
+
+    # Four photos of 48 megapixels on a phone, one after the other, in German. The
+    # page has the photo already, so nobody measures how it got there.
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.evaluate("localStorage.setItem('fedis-language', 'de')")
+    page.reload()
+    at(page, "/publish", "Schreiben")
+    main.locator("input[type=file]").set_input_files(
+        [{"name": "IMG.jpg", "mimeType": "image/jpeg", "buffer": large}]
+    )
+    ready = main.get_by_role("status").filter(has_text=re.compile("bereit"))
+    expect(ready).to_contain_text("Die Datei ist bereit.", timeout=30_000)
+    press(main, "Datei entfernen")
+    page.wait_for_timeout(2000)
+    with weigh(world) as memory:
+        page.evaluate(AGAIN)
+        expect(ready).to_contain_text("Alle 4 Dateien sind bereit.", timeout=60_000)
+    inspect(page)
+    say(f"four photos needed {memory.peak:.0f} MiB at once")
+    assert memory.peak < MEMORY, "four photos need too much memory"
+    for context in {one.context for one in (page, follower, stranger, visitor)}:
+        context.close()
+
+
+def stray(world, browser):
+    """Lose files on their way, take them back and find them again."""
+    it = begin_with_files(world, browser)
+    page, main, text, box, rows = it.page, it.main, it.text, it.box, it.rows
+    alert, choose, begin, arrives = it.alert, it.choose, it.begin, it.arrives
+    small = ("dot.png", "image/png", png(8, 8, (1, 2, 3)))
+
+    # A busy server, a full one and a lost connection leave another chance.
+    begin("Again")
+    silent = "Fedis isn't answering."
+    for answer in (
+        lambda route: route.fulfill(status=503),
+        lambda route: route.abort(),
+    ):
+        page.route(UPLOADS, answer)
+        choose(small)
+        expect(alert).to_have_text(silent)
+        page.unroute(UPLOADS)
+        press(rows.first, "Try again")
+        arrives()
+        it.discard()
+    full = """INSERT INTO fedis.media_reservations(account_id,uploader)
+        SELECT account_id,id FROM fedis.account_memberships m, generate_series(1,8)
+        WHERE account_id=(SELECT id FROM fedis.accounts WHERE username='alex')"""
+    world.sql(full)
+    choose(small)
+    expect(alert).to_have_text("Fedis has no room left for this file.")
+    inspect(page)
+    world.sql("DELETE FROM fedis.media_reservations")
+    press(rows.first, "Try again")
+    arrives()
+    it.discard()
+
+    # Before Fedis has told its limits, nobody posts without a file by mistake. A file
+    # of a discarded draft does not come back either.
+    limits = []
+    for discarded in (False, True):
+        page.route("**/api/v2/instance", limits.append)
+        begin("Too early")
+        choose(small)
+        press(main, "Post publicly")
+        expect(alert).to_contain_text("Your files haven't arrived yet.")
+        expect(rows).to_have_count(0)
+        if discarded:
+            it.discard()
+        while limits:
+            limits.pop().continue_()
+        page.unroute("**/api/v2/instance")
+        if discarded:
+            page.wait_for_timeout(1000)
+            expect(rows).to_have_count(0)
+            assert not page.evaluate(UPLOADED), "a discarded file was sent"
+        else:
+            arrives()
+            expect(alert).to_have_count(0)
+            it.discard()
+
+    # Whoever removes a file also takes it off the server.
+    text.fill("Changed my mind")
+    waiting = []
+    page.route(UPLOADS, waiting.append)
+    choose(small)
+    expect(rows.first).to_contain_text(re.compile(r"Uploading, \d+"))
+    press(main, "Post publicly")
+    expect(alert).to_have_text(
+        "Your files haven't arrived yet. Wait until they are ready."
+    )
+    expect(box).to_be_focused()
+    waiting.pop().continue_()
+    page.unroute(UPLOADS)
+    arrives()
+    expect(alert).to_have_count(0)
+    later = "ALTER TABLE fedis.jobs ALTER run_at SET DEFAULT clock_timestamp()"
+    world.sql(later + " + interval '1 hour'")
+    choose(small)
+    expect(rows.nth(1)).to_contain_text("Fedis is processing it…")
+    it.left(2)
+    inspect(page)
+    # A reload goes on waiting for a file that has arrived.
+    page.reload()
+    expect(rows.nth(1)).to_contain_text("Fedis is processing it…")
+    press(rows.nth(1), "Remove file")
+    expect(rows.first.get_by_role("button", name="Remove file")).to_be_focused()
+    it.left(1)
+    world.sql(later)
+
+    # A file that was still on its way is lost with the page, but not its words.
+    page.route(UPLOADS, lambda route: None)
+    choose(small)
+    expect(rows.nth(1)).to_contain_text("Uploading")
+    rows.nth(1).get_by_role("textbox").fill("A dot")
+    page.reload()
+    expect(alert).to_contain_text("The page was left before this file had arrived.")
+    expect(rows.nth(1).get_by_role("textbox")).to_have_value("A dot")
+    page.unroute(UPLOADS)
+    press(rows.nth(1), "Remove file")
+    # Fedis deletes files that nobody has published after a day.
+    world.sql("UPDATE fedis.media SET state='retired' WHERE post_id IS NULL")
+    press(main, "Post publicly")
+    expect(alert.last).to_contain_text("Fedis didn't accept this.")
+    expect(alert.first).to_contain_text("no longer on the server")
+    press(rows.first, "Remove file")
+
+    # The answer is lost. The next attempt finds the same post with its file.
+    for forgotten in (False, True):
+        begin(f"Only once, {forgotten}")
+        choose(small)
+        arrives()
+        rows.first.get_by_role("textbox").fill("A dot")
+        page.evaluate(LOSE)
+        press(main, "Post publicly")
+        expect(alert).to_contain_text(silent)
+        count = world.sql("SELECT count(*) FROM fedis.posts WHERE local")
+        if forgotten:
+            world.sql("DELETE FROM fedis.publish_keys")
+            page.evaluate(AGE)
+        page.reload()
+        arrives()
+        status = it.publish()
+        assert status["media_attachments"][0]["description"] == "A dot"
+        assert world.sql("SELECT count(*) FROM fedis.posts WHERE local") == count
+
+    # An earlier version keeps its file. This one needs a copy.
+    begin("Dinner at six")
+    choose(small)
+    arrives()
+    page.evaluate(LOSE)
+    press(main, "Post publicly")
+    expect(alert).to_contain_text(silent)
+    text.fill("Dinner at seven")
+    press(main, "Post publicly")
+    expect(alert).to_contain_text("already published a version")
+    arrives()
+    first = world.sql("SELECT max(id) FROM fedis.media")
+    assert it.publish()["media_attachments"][0]["id"] == first
+    assert len(page.evaluate(UPLOADED)) == 2
+
+    # Another profile cannot take over a file. It is lost like after a reload.
+    begin("Mine")
+    page.route(UPLOADS, lambda route: None)
+    choose(small)
+    expect(rows.first).to_contain_text("Uploading")
+    you = page.get_by_role("navigation").get_by_role("button")
+    for profile in ("team", "alex"):
+        you.press("Enter")
+        group = page.get_by_role("group", name="Act for")
+        group.get_by_role("button", name="@" + profile).press("Enter")
+        expect(you).to_have_text("@" + profile)
+        expect(rows).to_have_count(0 if profile == "team" else 1)
+        page.unroute(UPLOADS)
+    expect(alert).to_contain_text("The page was left before")
+    it.left(0)
+    it.discard()
+
+    # Some servers store no files, and some members may not add any.
+    def without(route):
+        answer = route.fetch()
+        instance = answer.json()
+        instance["configuration"]["statuses"]["max_media_attachments"] = 0
+        del instance["configuration"]["media_attachments"]
+        route.fulfill(response=answer, json=instance)
+
+    page.route("**/api/v2/instance", without)
+    begin("Words only")
+    expect(main.get_by_role("button", name="Add images")).to_have_count(0)
+    page.evaluate(HAND, "drop")
+    expect(alert).to_have_text("a.png: This server doesn't store files.")
+    page.unroute("**/api/v2/instance")
+    world.sql("""INSERT INTO fedis.membership_permissions SELECT m.id,'upload_media',false
+        FROM fedis.account_memberships m JOIN fedis.accounts a ON a.id=m.account_id
+        WHERE a.username='alex'""")
+    begin("Not allowed")
+    expect(main.get_by_role("button", name="Add images")).to_have_count(0)
+    it.paste()
+    expect(alert).to_have_text("Your role on @alex doesn't allow this. Ask an owner.")
+    world.sql("DELETE FROM fedis.membership_permissions")
+
+    # Browsers that hide images from pages would send noise.
+    begin("Noise")
+    page.evaluate("""() => {
+        const real = CanvasRenderingContext2D.prototype.getImageData;
+        CanvasRenderingContext2D.prototype.getImageData = function (...area) {
+            const image = real.apply(this, area);
+            return new ImageData(image.data.fill(255), image.width, image.height);
+        };
+    }""")
+    choose(small)
+    expect(alert).to_contain_text("Your browser keeps pages from reading images.")
+    press(rows.first, "Remove file")
+
+    page.context.close()
+
+
 def set_scene(world, browser):
     """Let Sam ask everybody something and answer only the followers, like the team."""
     seed_stories(world)
@@ -4446,7 +5089,7 @@ def main():
         signal.signal(number, signal.default_int_handler)
     # Each part starts with fresh data.
     parts = {"rehearsal": rehearse, "composer": compose, "replies": reply}
-    parts |= {"quotes": quote}
+    parts |= {"quotes": quote, "files": attach, "stray files": stray}
     if options.story:
         parts = {}
     parts |= {

@@ -15,6 +15,7 @@ test.for<[string, Kind, Situation?, number?]>([
   ["Rate limit", "limited", {}, 40],
   ["Server unreachable", "unreachable", { draft: true }],
   ["Request refused", "refused"],
+  ["No room for a file", "full"],
   ["Access renewed during a change", "expired"],
   ["Signed out elsewhere", "signed-out"],
   ["Access to the profile lost", "removed"],

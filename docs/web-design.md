@@ -66,6 +66,11 @@ profiles then notice the wrong sender before they publish.
 - If the post you answer or quote is gone, say so and offer to post without it.
 - If the saved audience is not on offer, choose none. The button then says "Post"
   and asks for one. An editor of a profile that writes to followers sees this.
+- Files stand between the text and the options, one below the other. Each has a small
+  picture, a field for its description and buttons to move or remove it. The field says
+  whom the description is for, but nobody has to fill it in.
+- Say in one sentence why a file stays out, and name the file. If another attempt can
+  help, offer it beside the file. A post waits until all of its files are ready.
 - The options stand below the text. A post for followers has no choice about
   quotes, because nobody else can quote it.
 - The new post opens in place of the composer. `Ctrl+Enter` publishes as well.
@@ -234,6 +239,7 @@ first only before a deletion or a staff decision and name the effect.
 | Rate limit | That was a lot in one minute. Try again in 40 seconds. |
 | Server unreachable | Fedis isn't answering. Your text is still here. |
 | Request refused | Fedis didn't accept this. Check it and try again. |
+| No room for a file | Fedis has no room left for this file. |
 | Access renewed during a change | That didn't go through. Try again. |
 | Signed out elsewhere | You're signed out. Sign in to continue. |
 | Passkey cancelled or missing | No passkey was used. Try again or use a password. |

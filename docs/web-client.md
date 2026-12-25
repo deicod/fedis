@@ -304,6 +304,7 @@ Routes are plain functions that take it, so each area loads only its own.
 | Read without a usable answer | Three attempts with full jitter of up to one and two seconds. Broken JSON and 20 seconds of silence count as no answer. |
 | `Retry-After` | A read waits up to five seconds and then repeats. Anything longer fails at once with the number of seconds. So does 429 without the header, with no number. |
 | Write | Sent once, whatever happens. After a 401 the person repeats it with a new bearer. |
+| Upload | A write that reports its progress. Only 20 seconds without any end it. It uses `XMLHttpRequest`, because `fetch` cannot tell what has left. The browser then adds the cookies, but the API still reads only the bearer. |
 | Page left | Its signal cancels its requests and pauses. A shared renewal continues for the others. |
 | Profile changed or signed out | Requests, bearer and store go at once. A late answer finds no store. |
 | Grant ended | The same, and waiting requests report that the person is signed out |
@@ -342,6 +343,8 @@ publishes it. A new page that writes shares it through `getDraft`.
   tab somebody uses for it asks first if it holds one. A sign-in that ends by itself
   keeps them for the same person. Closing a tab asks nothing, because a browser
   cannot tell that from a reload.
+- The [files](#attachments) of a draft belong to it. Whoever discards or replaces it
+  retires them as well.
 - The first attempt to publish creates the idempotency key. It stays, together with
   everything that was sent with it, until Fedis confirms the post or refuses it. This
   also covers a reload in the middle.
@@ -597,9 +600,44 @@ GIF and WAV files through unchanged. Refuse other video with an
 explanation, because Fedis stores only [short raw clips](media.md#video-and-animation-processing)
 that browsers cannot play.
 
-In the prototype a rotated JPEG with 48 megapixels and 10 MB became an
-upright one with 4.2 megapixels, less than 2 MB and no metadata in all
-three engines.
+[`convert.ts`](../web/src/write/convert.ts) decides from the content what a file is
+and converts it. [`files.svelte.ts`](../web/src/write/files.svelte.ts) takes it to Fedis
+as part of the [draft](#unsent-texts).
+
+- Files come from the picker, the clipboard or a drop anywhere on the page. If the
+  clipboard also holds formatted text, the text counts, because office programs add a
+  picture of whatever they copy.
+- Check number, combination, size and length before anything is sent, for an animation
+  also its frames. Only Fedis decodes animations and sound, so it can still refuse one.
+- Whoever adds a file before the limits have arrived cannot post without it. If the draft
+  is discarded or replaced in the meantime, the file goes with it.
+- Convert one photo after the other, and upload one file after the other. Fedis accepts
+  [four transfers](media.md#initial-v2-upload-limits) at once from all of its members.
+- Uploads go on if somebody leaves the page, but never as another profile. Removing a
+  file retires its draft. Once everything has left, the client waits for the answer
+  first, because only that names the draft.
+- A reload keeps the files that have arrived, with their order and descriptions. All
+  others stay in the list by name and have to be added again.
+- Descriptions go with the post as `media_attributes`. A published file belongs to its
+  post for good. If Fedis has published an earlier version of a draft, the client
+  uploads the copies that it still has once more.
+- A browser with strict protection against tracking returns noise instead of an image.
+  The client notices that with one known color and refuses the image. It never sends
+  the original instead, which could contain the location.
+
+An image shrinks in two steps, because all three engines skip pixels otherwise. The table
+shows the memory at its peak, in MiB beyond an open page, while four rotated photos with 48
+megapixels are converted. The client uses a bitmap everywhere except in WebKit and closes it
+at once. In WebKit it waits half a second between two images.
+
+| Engine | Four images of elements | Four bitmaps | In the client |
+| --- | --- | --- | --- |
+| Chromium 161 | 552 | 348 | 312 |
+| Firefox 162 | 972 | 337 | 342 |
+| WebKit 27.2 | 501, or 365 with the pause | 924 | 272 |
+
+Each photo keeps the page busy for about 0.5 to 0.8 seconds on a desktop computer. Take a
+worker for that if it turns out to disturb people who are writing.
 
 ## Budgets
 
@@ -647,11 +685,11 @@ violation, an uncaught error, a request to another origin or a finding of
 [axe](https://github.com/dequelabs/axe-core), which comes with the packages.
 
 The drill visits Chromium, Firefox and WebKit in turn. In each it rehearses
-every part of the client, writes posts, answers others and then tells one story twice, by keyboard
-alone and in German at the width of a phone. A visitor follows a shared link, signs in, reads for the
-team and loses access while reading. Each part begins with an empty database.
+every part of the client, writes posts, adds files, answers others and then tells one
+story twice, by keyboard alone and in German at the width of a phone. A visitor follows a
+shared link, signs in, reads for the team and loses access while reading. Each part begins with an empty database.
 Name one engine after the image to run only that. `--story` skips all but the story
-and takes about a minute and a half per engine instead of six to eight. Virtual
+and takes about a minute and a half per engine instead of seven to nine. Virtual
 passkeys exist only in Chromium. The others sign in with a password and an
 authenticator app. All engines run in Playwright's container image, which
 the first run downloads (2.5 GB). The container has no network. A gateway

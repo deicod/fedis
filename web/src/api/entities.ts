@@ -63,6 +63,28 @@ export interface Attachment {
   };
 }
 
+/** What Fedis accepts as a file. Sizes are bytes, durations are seconds. */
+export interface FileLimits {
+  /** The length of a description */
+  description_limit: number;
+  image_size_limit: number;
+  /** Pixels of an image */
+  image_matrix_limit: number;
+  /** Fedis extension: pixels of its longer side */
+  image_max_dimension: number;
+  audio_size_limit: number;
+  /** Fedis extension */
+  audio_duration_limit: number;
+  /** Pixels of one frame. All limits for video hold for animations as well. */
+  video_matrix_limit: number;
+  /** Frames per second */
+  video_frame_rate_limit: number;
+  /** Fedis extension */
+  video_duration_limit: number;
+  /** Fedis extension */
+  video_frame_limit: number;
+}
+
 export interface Poll {
   id: string;
   multiple: boolean;
@@ -170,8 +192,11 @@ export interface Instance {
       characters_reserved_per_url: number;
       /** Fedis extension: the length of a warning */
       max_spoiler_characters: number;
+      /** 0 on a server that stores no files */
       max_media_attachments: number;
     };
+    /** Absent on a server that stores no files */
+    media_attachments?: FileLimits;
     urls: { streaming: string };
   };
 }
