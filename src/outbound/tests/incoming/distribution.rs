@@ -454,23 +454,34 @@ async fn quote_copy_updates() -> Result<(), sqlx::Error> {
     let (_cluster, mut db, pool) = local_database().await;
     owner(&mut db).await?;
     follow(&mut db).await?;
+    // Alice quotes Carol, because her own posts need no approval.
+    sqlx::raw_sql(
+        "SELECT fedis.provision_owner('carol@local.test','carol',repeat('y',32)::bytea);
+         UPDATE fedis.users SET state='active',handoff_digest=NULL,handoff_expires_at=NULL;
+         INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,
+             grant_generation,callback,scopes)
+         SELECT repeat('d',32)::bytea,repeat('e',32)::bytea,m.id,a.id,a.grant_generation,
+             a.callbacks[1],a.scopes FROM fedis.oauth_applications a
+         CROSS JOIN fedis.account_memberships m JOIN fedis.accounts c ON c.id=m.account_id
+         WHERE c.username='carol' AND a.id>0",
+    )
+    .execute(&mut db)
+    .await?;
     let post: i64 = sqlx::query_scalar(
-        "SELECT fedis.publish(repeat('b',32)::bytea,NULL,'base','',false,'en','public','{}')",
+        "SELECT fedis.publish(repeat('d',32)::bytea,NULL,'base','',false,'en','public','{}')",
     )
     .fetch_one(&pool)
     .await?;
     let comment:i64=sqlx::query_scalar("SELECT fedis.publish(repeat('b',32)::bytea,NULL,'comment','',false,'en','public','{}',NULL,$1)")
         .bind(post).fetch_one(&pool).await?;
     drain(&pool, "expand").await?;
-    for _ in 0..2 {
-        let (_, create) = take(&pool).await?.unwrap();
-        assert_eq!(create["type"], "Create");
-        assert!(create["object"].get("quoteAuthorization").is_none());
-    }
+    let (_, create) = take(&pool).await?.unwrap();
+    assert_eq!(create["type"], "Create");
+    assert!(create["object"].get("quoteAuthorization").is_none());
     let mut stamp = Value::Null;
     for state in ["accepted", "revoked"] {
         assert!(
-            sqlx::query_scalar::<_, bool>("SELECT fedis.decide_quote(repeat('b',32)::bytea,$1,$2)")
+            sqlx::query_scalar::<_, bool>("SELECT fedis.decide_quote(repeat('d',32)::bytea,$1,$2)")
                 .bind(comment)
                 .bind(state)
                 .fetch_one(&pool)
@@ -495,7 +506,10 @@ async fn quote_copy_updates() -> Result<(), sqlx::Error> {
         if state == "accepted" {
             stamp = note["quoteAuthorization"].clone();
             assert!(stamp.is_string());
-            assert_eq!(note["quote"], format!("{ALICE}/statuses/{post}"));
+            assert_eq!(
+                note["quote"],
+                format!("https://local.test/users/carol/statuses/{post}")
+            );
         } else {
             assert!(note.get("quoteAuthorization").is_none());
             drain(&pool, "quote_revoke").await?;

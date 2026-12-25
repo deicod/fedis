@@ -90,6 +90,24 @@ test("a slow answer never undoes a later change", () => {
   expect(store.post("7")?.account).toBe("1");
 });
 
+test("a request keeps what its reader can decide", () => {
+  const store = new Store();
+  const quote = {
+    ...{ state: "pending", quoted_status: status("5") },
+    decisions: ["approve", "deny"],
+  } satisfies Status["quote"];
+  store.keepPost(status("6", { quote }), tick());
+  expect(store.post("6")?.quote).toEqual({ ...quote, quoted_status: "5" });
+  expect(store.post("5")?.content).toBe("<p>Post 5</p>");
+  store.keepPost(
+    status("6", { quote: { state: "rejected", quoted_status: null } }),
+    tick(),
+  );
+  expect(store.post("6")?.quote).toEqual({
+    ...{ state: "rejected", quoted_status: null },
+  });
+});
+
 test("a quoted copy keeps the quote and card of the post", () => {
   const store = new Store();
   const card = { url: "https://peer.test/" } as never;

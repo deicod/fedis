@@ -40,6 +40,12 @@ export const writing = catalog({
     replyTo: (name: string) => `Reply to @${name}`,
     widerThanParent: "More people can read this than the post you answer.",
     parentGone: "The post you answer is gone or not visible to you.",
+    quoteOf: (name: string) => `Quote @${name}`,
+    quotedGone: "The post you quote is gone or not visible to you.",
+    widerThanQuoted: "Not everyone who reads this can see the post you quote.",
+    decides: (name: string) =>
+      `@${name} decides whether the post appears here. Until then, readers see only your text.`,
+    noQuote: (name: string) => `@${name} doesn't allow quotes of this post.`,
     detach: "Post without it",
     suggestions: "Suggestions",
     suggested: (count: number) =>
@@ -107,6 +113,8 @@ export const writing = catalog({
       "You have an unsent text here. The shared text would take its place.",
     replaceWithReply:
       "You have an unsent text here. The reply would take its place.",
+    replaceWithQuote:
+      "You have an unsent text here. The quote would take its place.",
     useShared: "Replace draft",
     keepDraft: "Keep draft",
   },
@@ -148,6 +156,14 @@ export const writing = catalog({
       "Das können mehr Leute lesen als den Beitrag, auf den du antwortest.",
     parentGone:
       "Der Beitrag, auf den du antwortest, ist weg oder für dich nicht sichtbar.",
+    quoteOf: (name: string) => `Zitat von @${name}`,
+    quotedGone:
+      "Der Beitrag, den du zitierst, ist weg oder für dich nicht sichtbar.",
+    widerThanQuoted:
+      "Nicht alle, die das lesen, sehen den Beitrag, den du zitierst.",
+    decides: (name: string) =>
+      `@${name} entscheidet, ob der Beitrag hier erscheint. Bis dahin sehen alle nur deinen Text.`,
+    noQuote: (name: string) => `@${name} erlaubt keine Zitate dieses Beitrags.`,
     detach: "Ohne ihn posten",
     suggestions: "Vorschläge",
     suggested: (count: number) =>
@@ -213,6 +229,8 @@ export const writing = catalog({
       "Hier steht noch ein ungesendeter Text. Der geteilte Text würde ihn ersetzen.",
     replaceWithReply:
       "Hier steht noch ein ungesendeter Text. Die Antwort würde ihn ersetzen.",
+    replaceWithQuote:
+      "Hier steht noch ein ungesendeter Text. Das Zitat würde ihn ersetzen.",
     useShared: "Entwurf ersetzen",
     keepDraft: "Entwurf behalten",
   },

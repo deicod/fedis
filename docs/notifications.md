@@ -43,9 +43,10 @@ during external calls. Measure contention on popular accounts.
 
 Migration 0082 uses the existing local post jobs and captures remote post
 inserts and withdrawals, late remote mentions, favourites, follow requests,
-active follows and accepted quotes. Boosts use the wrapper ID as their
-source and the original as their target. An accepted quote uses the quoting
-post ID and the original in the same way. A follow request and its approval
+active follows and quotes. Boosts use the wrapper ID as their
+source and the original as their target. A pending or accepted quote uses the quoting
+post ID and the original in the same way. [Requests](posts.md#requests-and-decisions-in-m12-05a)
+from this server alert as well since M12-05a. A follow request and its approval
 share an edge ID but have different types. Undo removes the alert. A worker
 must still lock the live source to write, so a delayed retry cannot restore it.
 

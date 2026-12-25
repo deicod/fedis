@@ -6202,14 +6202,20 @@ async fn local_quotes() {
         mutate("POST", &format!("{id}/quote/{action}"), key, "", &[code])
     };
     let denied = quote("deny");
-    assert_eq!(
-        read(&denied, 3, 200)["quote"],
-        serde_json::json!({"state":"pending","quoted_status":null})
-    );
+    // Only the author learns what a pending quote is about.
+    let request = read(&denied, 3, 200)["quote"].take();
+    assert_eq!(request["quoted_status"]["id"], target);
+    assert_eq!(request["decisions"], serde_json::json!(["approve", "deny"]));
+    for key in [0, 1, 2] {
+        assert_eq!(
+            read(&denied, key, 200)["quote"],
+            serde_json::json!({"state":"pending","quoted_status":null})
+        );
+    }
     decide(&denied, "approve", 2, 404);
     decide(&denied, "deny", 3, 200);
     decide(&denied, "approve", 3, 404);
-    assert_eq!(read(&denied, 0, 200)["quote"]["state"], "denied");
+    assert_eq!(read(&denied, 0, 200)["quote"]["state"], "rejected");
     let id = quote("approve");
     assert_eq!(id, quote("approve"));
     mutate("PUT", &id, 2, "status=edited", &[200]);
@@ -6286,6 +6292,233 @@ async fn local_quotes() {
     );
     mutate("DELETE", &automatic, 3, "", &[200]);
     assert_eq!(read(&accepted, 0, 200)["quote"]["state"], "unauthorized");
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn quote_requests() -> Result<(), sqlx::Error> {
+    use serde_json::json;
+    use status_http::{mutate, read, send};
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, [alice, bob, carol]) = local_accounts().await;
+    for (account, key) in [(alice, 1), (bob, 2), (carol, 3)] {
+        grant(&mut db, account, key, "write").await;
+    }
+    sqlx::query("UPDATE fedis.user_tokens SET scopes=ARRAY['read','write']")
+        .execute(&mut db)
+        .await?;
+    // The test publishes more than a person may in a minute.
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.forget() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.hits := 1; RETURN NEW; END';
+         CREATE TRIGGER forget BEFORE INSERT OR UPDATE ON fedis.abuse_counts FOR EACH ROW EXECUTE FUNCTION public.forget()",
+    )
+    .execute(&mut db)
+    .await?;
+    // Key 4 is Bob as an editor of Alice's profile.
+    grant_editor(&mut db, alice, bob).await?;
+    sqlx::query("INSERT INTO fedis.local_follows(follower,followed,active) VALUES($1,$2,true)")
+        .bind(bob)
+        .bind(alice)
+        .execute(&mut db)
+        .await?;
+    let mut n = 0;
+    let mut publish = |key: u8, body: &str| {
+        n += 1;
+        let post = send("/api/v1/statuses", key, body, &format!("post{n}"));
+        post["id"].as_str().unwrap().to_owned()
+    };
+    let refuse = |key: u8, target: &str| {
+        let response = post_with_headers(
+            "/api/v1/statuses",
+            "application/x-www-form-urlencoded",
+            &format!("status=no&visibility=public&quoted_status_id={target}"),
+            &format!("Authorization: Bearer {key:064x}\r\n"),
+        );
+        assert!(response.starts_with("HTTP/1.1 422 "), "{response}");
+    };
+    // The same answers as the reference, for the author, a follower and a visitor.
+    let closed = json!([[], []]);
+    let mut posts = vec![];
+    for (visibility, open) in [
+        ("public", true),
+        ("unlisted", true),
+        ("private", false),
+        ("direct", false),
+    ] {
+        for (policy, groups, answer) in [
+            ("public", json!([["public"], []]), "automatic"),
+            ("manual", json!([[], ["public"]]), "manual"),
+            ("nobody", closed.clone(), "denied"),
+        ] {
+            let to = if open || visibility == "private" {
+                String::new()
+            } else {
+                format!("&recipient_ids[]={bob}")
+            };
+            let id = publish(
+                1,
+                &format!("status=target&visibility={visibility}&quote_policy={policy}{to}"),
+            );
+            let author = if visibility == "direct" {
+                "denied"
+            } else {
+                "automatic"
+            };
+            let readers = [
+                (1, author),
+                (2, if open { answer } else { "denied" }),
+                (0, "denied"),
+            ];
+            for (key, expected) in &readers[..if open { 3 } else { 2 }] {
+                let approval = read(&id, *key, 200)["quote_approval"].take();
+                assert_eq!(
+                    approval["current_user"], *expected,
+                    "{visibility} {policy} {key}"
+                );
+                assert_eq!(
+                    json!([approval["automatic"], approval["manual"]]),
+                    if open { groups.clone() } else { closed.clone() }
+                );
+            }
+            if !open || policy == "nobody" {
+                refuse(2, &id);
+            }
+            if visibility == "direct" {
+                refuse(1, &id);
+            } else {
+                // Authors need no approval for a quote of themselves.
+                let own = publish(
+                    1,
+                    &format!("status=own&visibility={visibility}&quoted_status_id={id}"),
+                );
+                let quote = read(&own, 1, 200)["quote"].take();
+                assert_eq!(
+                    (&quote["state"], &quote["quoted_status"]["id"]),
+                    (&json!("accepted"), &json!(id))
+                );
+                assert_eq!(quote["decisions"], json!(["revoke"]));
+            }
+            posts.push(id);
+        }
+    }
+    let boost = mutate("POST", &format!("{}/reblog", posts[1]), 3, "", &[200]);
+    for status in [&boost, &boost["reblog"]] {
+        assert_eq!(status["quote_approval"]["manual"], json!(["public"]));
+        assert_eq!(status["quote_approval"]["current_user"], "manual");
+    }
+
+    let target = &posts[1];
+    let alerts = async |db: &mut sqlx::PgConnection, key: u8| {
+        tokio::time::timeout(LIMIT, async {
+            while sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM fedis.jobs WHERE kind='quote')",
+            )
+            .fetch_one(&mut *db)
+            .await
+            .unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        feed("/api/v1/notifications?types[]=quote", key, 200).1
+    };
+    assert_eq!(alerts(&mut db, 1).await, json!([]));
+    let request = |publish: &mut dyn FnMut(u8, &str) -> String, rest: &str| {
+        publish(
+            3,
+            &format!("status=comment&quoted_status_id={target}&{rest}"),
+        )
+    };
+    // Alice cannot read this comment, so there is nothing to decide.
+    let hidden = request(&mut publish, "visibility=private");
+    assert_eq!(alerts(&mut db, 1).await, json!([]));
+    mutate("POST", &format!("{hidden}/quote/approve"), 1, "", &[404]);
+
+    let id = request(&mut publish, "visibility=public");
+    let alert = alerts(&mut db, 1).await;
+    assert_eq!(alert.as_array().unwrap().len(), 1);
+    assert_eq!(alert[0]["account"]["acct"], "carol");
+    assert_eq!(alert[0]["status"]["id"], id);
+    let quote = &alert[0]["status"]["quote"];
+    assert_eq!(
+        (&quote["state"], &quote["quoted_status"]["id"]),
+        (&json!("pending"), &json!(target))
+    );
+    assert_eq!(quote["decisions"], json!(["approve", "deny"]));
+    let secret = json!({"state":"pending","quoted_status":null});
+    for key in [0, 2, 3] {
+        assert_eq!(read(&id, key, 200)["quote"], secret);
+        assert_eq!(read(&format!("{id}/history"), key, 200)[0]["quote"], secret);
+        // Not even next to the quoted post, which the same page contains.
+        let page = feed("/api/v1/timelines/public", key, 200).1;
+        let on_page = |id: &str| {
+            let mut posts = page.as_array().unwrap().iter();
+            posts.find(|post| post["id"] == id).unwrap()
+        };
+        assert_eq!(on_page(&id)["quote"], secret);
+        assert!(on_page(target).get("quote").is_none());
+    }
+    // An editor may change public posts of the profile unless an owner forbids it.
+    assert!(read(&id, 4, 200)["quote"]["decisions"].is_array());
+    let forbid = "INSERT INTO fedis.membership_permissions
+        SELECT id,'edit_public',false FROM fedis.account_memberships WHERE account_id=$1 AND role='editor'";
+    sqlx::query("SET session_replication_role=replica")
+        .execute(&mut db)
+        .await?;
+    sqlx::query(forbid).bind(alice).execute(&mut db).await?;
+    sqlx::query("SET session_replication_role=origin")
+        .execute(&mut db)
+        .await?;
+    assert_eq!(read(&id, 4, 200)["quote"], secret);
+    assert_eq!(alerts(&mut db, 4).await[0]["status"]["quote"], secret);
+    mutate("POST", &format!("{id}/quote/approve"), 4, "", &[404]);
+
+    // The alert outlives an approval and goes with a refusal.
+    mutate("POST", &format!("{id}/quote/approve"), 1, "", &[200]);
+    let alert_id = alert[0]["id"].clone();
+    let alert = alerts(&mut db, 1).await;
+    assert_eq!(alert.as_array().unwrap().len(), 1);
+    assert_eq!(alert[0]["id"], alert_id);
+    assert_eq!(alert[0]["status"]["quote"]["decisions"], json!(["revoke"]));
+    let shown = read(&id, 4, 200)["quote"].take();
+    assert_eq!(shown["quoted_status"]["id"], *target);
+    assert!(shown.get("decisions").is_none());
+    mutate("POST", &format!("{id}/quote/revoke"), 4, "", &[404]);
+    mutate("POST", &format!("{id}/quote/revoke"), 1, "", &[200]);
+    let id = request(&mut publish, "visibility=public");
+    assert_eq!(alerts(&mut db, 1).await[0]["status"]["id"], id);
+    assert_eq!(
+        mutate("POST", &format!("{id}/quote/deny"), 1, "", &[200]),
+        json!({"state":"rejected"})
+    );
+    for key in [0, 1, 3] {
+        assert_eq!(
+            read(&id, key, 200)["quote"],
+            json!({"state":"rejected","quoted_status":null})
+        );
+    }
+    assert_eq!(alerts(&mut db, 1).await, json!([]));
+
+    // A request ends with either post.
+    let id = request(&mut publish, "visibility=public");
+    assert_eq!(alerts(&mut db, 1).await.as_array().unwrap().len(), 1);
+    // A block hides both posts, and nobody can ask or decide.
+    send(&format!("/api/v1/accounts/{carol}/block"), 1, "", "block");
+    read(target, 3, 404);
+    refuse(3, target);
+    read(&id, 1, 404);
+    mutate("POST", &format!("{id}/quote/approve"), 1, "", &[404]);
+    assert_eq!(alerts(&mut db, 1).await, json!([]));
+    sqlx::query("DELETE FROM fedis.local_blocks")
+        .execute(&mut db)
+        .await?;
+    mutate("DELETE", target, 1, "", &[200]);
+    assert_eq!(read(&id, 1, 200)["quote"], secret);
+    mutate("POST", &format!("{id}/quote/approve"), 1, "", &[404]);
+    assert_eq!(alerts(&mut db, 1).await, json!([]));
+    Ok(())
 }
 
 #[tokio::test]

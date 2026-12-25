@@ -145,7 +145,8 @@ async fn web_addresses() -> Result<(), sqlx::Error> {
 
     let note = |name: &str| {
         json!({"type":"Note","id":format!("{ACTOR}/statuses/{name}"),"attributedTo":ACTOR,
-            "to":[PUBLIC],"content":"text"})
+            "to":[PUBLIC],"content":"text",
+            "interactionPolicy":{"canQuote":{"automaticApproval":PUBLIC}}})
     };
     let mut reply = note("1");
     reply["inReplyTo"] = json!(page);

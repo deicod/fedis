@@ -139,10 +139,12 @@ function reveal(post: Element): void {
   if (top < start !== bottom > end) box.scrollTop += top - start;
 }
 
-/** Answer the post with the focus. */
-export function replyTo(): boolean {
+/** Use an action of the post with the focus. It carries the key of the action. */
+export function act({ key }: KeyboardEvent): boolean {
   const post = document.activeElement?.closest(POST);
-  const link = post?.querySelector<HTMLElement>(":scope > footer [data-key=r]");
+  const link = post?.querySelector<HTMLElement>(
+    `:scope > footer [data-key="${key}"]`,
+  );
   link?.click();
   return !!link;
 }

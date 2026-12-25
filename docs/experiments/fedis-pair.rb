@@ -283,6 +283,18 @@ parent_path = "statuses/#{parent.fetch('id')}"
 end
 
 if FEDIS_READER
+  # Alice changes who may quote her post. Fedis then says the same as Mastodon,
+  # which dates each change to the second.
+  { 'nobody' => 'denied', 'followers' => 'denied', 'public' => 'automatic' }.each do |policy, answer|
+    sleep 1.1
+    api(ALICE, "#{parent_path}/interaction_policy", :Put, { quote_approval_policy: policy })
+    measure("Quote policy #{policy}") do
+      lambda do
+        ours, theirs = [api(CAROL, "statuses/#{parent_id}"), api(ALICE, parent_path)].map { |s| s.fetch('quote_approval') }
+        ours.fetch('current_user') == answer && %w[automatic manual].all? { |key| ours.fetch(key) == theirs.fetch(key) }
+      end
+    end
+  end
   comment = SecureRandom.hex
   quote = api(BOB, 'statuses', :Post, { visibility: 'public', status: comment, quoted_status_id: parent_id })
   path = "statuses/#{quote.fetch('id')}"
@@ -389,12 +401,31 @@ unless FEDIS_READER
     ['https://author.test/tags/rain', 'mention hashtag', '#Rain']
   ]]
   puts 'Mastodon shows the links of a post as Fedis wrote them'
+  approval = api(BOB, "statuses/#{remote}").fetch('quote_approval')
+  raise "Unexpected approval #{approval}" unless approval == { 'automatic' => ['public'], 'manual' => [], 'current_user' => 'automatic' }
   quote = api(BOB, 'statuses', :Post, { visibility: 'public', status: SecureRandom.hex, quoted_status_id: remote })
   path = "statuses/#{quote.fetch('id')}"
   measure('Fedis quote approval', limit: 60) { -> { api(BOB, path).dig('quote', 'state') == 'accepted' } }
   item = scalar('SELECT id FROM fedis.posts WHERE object_uri=$1', quote.fetch('uri'))
   api(ALICE, "statuses/#{item}/quote/revoke", :Post)
   measure('Fedis quote withdrawal', limit: 60) { -> { api(BOB, path).dig('quote', 'state') == 'revoked' } }
+  # Alice decides about quotes of another post. Her alert says which one it is.
+  asked = api(ALICE, 'statuses', :Post, { visibility: 'unlisted', status: SecureRandom.hex })
+  quiet = measure('Quiet post') { -> { Status.uncached { Status.find_by(uri: asked.fetch('uri'))&.id } } }
+  raise unless api(BOB, "statuses/#{quiet}").dig('quote_approval', 'current_user') == 'manual'
+  { 'approve' => 'accepted', 'deny' => 'rejected' }.each do |decision, state|
+    quote = api(BOB, 'statuses', :Post, { visibility: 'public', status: SecureRandom.hex, quoted_status_id: quiet })
+    path = "statuses/#{quote.fetch('id')}"
+    alert = measure('Quote request', limit: 60) do
+      -> { api(ALICE, 'notifications?types[]=quote').find { |item| item.dig('status', 'uri') == quote.fetch('uri') } }
+    end
+    request = alert.dig('status', 'quote')
+    raise "Unexpected request #{request}" unless request.values_at('state', 'decisions') == ['pending', %w[approve deny]] &&
+                                                 request.dig('quoted_status', 'id') == asked.fetch('id')
+    raise unless api(BOB, path).dig('quote', 'state') == 'pending'
+    api(ALICE, "statuses/#{alert.dig('status', 'id')}/quote/#{decision}", :Post)
+    measure("Quote #{state}", limit: 60) { -> { api(BOB, path).dig('quote', 'state') == state } }
+  end
 
   # The addresses of the pages lead Mastodon to the profile and the post. The
   # post keeps its identity, even if Mastodon received it under its old address.

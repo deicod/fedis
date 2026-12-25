@@ -32,6 +32,12 @@ interface Answered {
   warning: string;
 }
 
+/** The post that this one quotes */
+interface Quoted extends Omit<Answered, "warning"> {
+  /** Whether its author decides first */
+  decides: boolean;
+}
+
 /** What Fedis was asked to publish without a usable answer */
 interface Sent {
   key: string;
@@ -50,6 +56,7 @@ interface Kept {
   sensitive: boolean;
   quotes: QuotePolicy;
   reply: Answered | undefined;
+  quoted: Quoted | undefined;
   /** Who can read it next to followers or alone. Names in the text do not. */
   recipients: Person[];
   sent: Sent | undefined;
@@ -95,6 +102,7 @@ export class Draft implements Kept {
   sensitive = $state(false);
   quotes = $state<QuotePolicy>("manual");
   reply = $state.raw<Answered>();
+  quoted = $state.raw<Quoted>();
   recipients = $state.raw<Person[]>([]);
   sent = $state.raw<Sent>();
   sending = $state(false);
@@ -111,6 +119,16 @@ export class Draft implements Kept {
     this.#membership = membership;
     this.#home = new URL(account.uri).host;
     this.#fill(draftOf(this.#membership) as Partial<Kept> | undefined);
+  }
+
+  /**
+   * The audiences on offer. Whoever decides about a quote, or their server, has
+   * to be able to read it.
+   */
+  get offered(): Audience[] {
+    const { quoted } = this;
+    const checked = quoted && (quoted.decides || quoted.acct.includes("@"));
+    return audiences(this.#api).filter((one) => !checked || !isClosed(one));
   }
 
   /** Whether nobody has written anything. A reply begins with some names. */
@@ -158,6 +176,18 @@ export class Draft implements Kept {
     if (this.audience !== "direct") this.#name();
   }
 
+  /** Quote a post in place of what is here. This starts no wider than the post. */
+  quote(post: Post): void {
+    this.#fill();
+    const { acct } = this.#store.account(post.account)!;
+    const { id, visibility: audience, quote_approval } = post;
+    const decides = quote_approval.current_user !== "automatic";
+    this.quoted = { id, acct, audience, decides };
+    if (this.audience && isWider(this.audience, audience)) {
+      this.audience = audience;
+    }
+  }
+
   /**
    * Choose who can read this. Only a private mention alerts its recipients by
    * itself. Everywhere else the text has to name them.
@@ -195,17 +225,17 @@ export class Draft implements Kept {
   save(): void {
     if (this.#api.store !== this.#store) return;
     const { text, warning, warned, audience, language, sensitive } = this;
-    const { quotes, reply, recipients, sent } = this;
+    const { quotes, reply, quoted, recipients, sent } = this;
     const kept: Kept = {
       ...{ text, warning, warned, audience, language, sensitive },
-      ...{ quotes, reply, recipients, sent },
+      ...{ quotes, reply, quoted, recipients, sent },
     };
     keepDraft(this.#membership, this.empty ? undefined : kept);
   }
 
   /** What the button sends. Nobody quotes a post that not everybody can read. */
   letter(audience: Audience): Letter {
-    const { reply, recipients } = this;
+    const { reply, quoted, recipients } = this;
     const closed = isClosed(audience);
     return {
       status: this.text,
@@ -215,6 +245,7 @@ export class Draft implements Kept {
       language: this.language,
       quote_policy: closed ? "nobody" : this.quotes,
       ...(reply && { in_reply_to_id: reply.id }),
+      ...(quoted && { quoted_status_id: quoted.id }),
       ...(closed &&
         recipients.length && { recipient_ids: recipients.map(({ id }) => id) }),
     };
@@ -306,6 +337,7 @@ export class Draft implements Kept {
     this.sensitive = kept.sensitive ?? source.sensitive;
     this.quotes = kept.quotes ?? source.quote_policy ?? "manual";
     this.reply = kept.reply;
+    this.quoted = kept.quoted;
     this.recipients = kept.recipients ?? [];
     this.sent = kept.sent;
   }
@@ -345,10 +377,14 @@ const SAME = 2;
 /**
  * Whether Fedis has made this post from the letter. 1 means that it could be.
  * Fedis removes some parameters of links, and they could be all that differs.
- * A post also stops naming its parent or a recipient who is gone.
+ * A post also stops naming its parent or a recipient who is gone. It names the
+ * post that it quotes only after an approval.
  */
 export function likeness(post: Status | Post, letter: Letter): number {
   const { in_reply_to_id: parent = null, recipient_ids = [] } = letter;
+  const { quoted_status_id } = letter;
+  const target = post.quote?.quoted_status ?? undefined;
+  const quoted = typeof target === "object" ? target.id : target;
   const author =
     typeof post.account === "string" ? post.account : post.account.id;
   // The recipients of a private mention see each other.
@@ -357,8 +393,9 @@ export function likeness(post: Status | Post, letter: Letter): number {
   if (
     (post.in_reply_to_id ?? parent) !== parent ||
     seen.some((id) => id !== author && !recipient_ids.includes(id)) ||
+    !post.quote !== !quoted_status_id ||
+    (quoted && quoted !== quoted_status_id) ||
     // This client does not write any of these yet.
-    post.quote ||
     post.poll ||
     post.media_attachments.length ||
     post.visibility !== letter.visibility ||
@@ -371,6 +408,7 @@ export function likeness(post: Status | Post, letter: Letter): number {
   const status = letter.status.replace(/\r\n?/g, "\n");
   const whole =
     post.in_reply_to_id === parent &&
+    quoted === quoted_status_id &&
     (letter.visibility !== "direct" ||
       recipient_ids.every((id) => seen.includes(id)));
   if (whole && source(post).test(status)) return SAME;
