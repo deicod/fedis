@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 const REMOTE: &str = "https://peer.test/users/sam";
 const LOCAL: &str = "https://one.test/users/alice";
 
-fn act(path: &str, media: &str, body: &str, key: u8) -> (u16, Value) {
+pub(super) fn act(path: &str, media: &str, body: &str, key: u8) -> (u16, Value) {
     let response = post_with_headers(
         path,
         media,
@@ -42,7 +42,7 @@ fn command(peer: i64, op: &str, key: u8, status: u16) -> Value {
     answer
 }
 
-async fn sql(admin: &mut sqlx::PgConnection, script: &str) {
+pub(super) async fn sql(admin: &mut sqlx::PgConnection, script: &str) {
     sqlx::raw_sql(sqlx::AssertSqlSafe(script.to_owned()))
         .execute(admin)
         .await
@@ -50,7 +50,7 @@ async fn sql(admin: &mut sqlx::PgConnection, script: &str) {
 }
 
 /// Give a key both a write and a read scope.
-async fn scopes(admin: &mut sqlx::PgConnection, key: u8, list: &str) {
+pub(super) async fn scopes(admin: &mut sqlx::PgConnection, key: u8, list: &str) {
     sql(
         admin,
         &format!(
@@ -61,7 +61,7 @@ async fn scopes(admin: &mut sqlx::PgConnection, key: u8, list: &str) {
     .await
 }
 
-fn names(page: &Value) -> Vec<&str> {
+pub(super) fn names(page: &Value) -> Vec<&str> {
     page.as_array()
         .unwrap()
         .iter()
@@ -69,7 +69,7 @@ fn names(page: &Value) -> Vec<&str> {
         .collect()
 }
 
-fn link(headers: &str, rel: &str) -> String {
+pub(super) fn link(headers: &str, rel: &str) -> String {
     let line = headers.lines().find(|l| l.starts_with("link: ")).unwrap();
     let end = line.find(&format!(">; rel=\"{rel}\"")).unwrap();
     let start = line[..end].rfind("https://one.test").unwrap();

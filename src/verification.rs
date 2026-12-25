@@ -259,14 +259,15 @@ pub(super) fn relationship(op: &'static str) -> axum::routing::MethodRouter<Inst
     }
 }
 
-/// Whether to be told about new posts. Nothing is chosen if the parameter is
-/// missing. Everything else in the request is ignored, as Fedis does not
-/// support it.
-fn alerts(headers: &HeaderMap, query: &[u8], body: &[u8]) -> Result<Option<bool>, ()> {
-    #[derive(serde::Deserialize)]
+/// One option of a command, or nothing if the request leaves it out.
+/// Everything else in the request is ignored, as Fedis does not support it.
+fn option(headers: &HeaderMap, query: &str, body: &[u8], name: &str) -> Result<Option<String>, ()> {
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default)]
     struct Options {
-        #[serde(default)]
         notify: Value,
+        notifications: Value,
+        duration: Value,
     }
     let media = headers
         .get(header::CONTENT_TYPE)
@@ -275,34 +276,42 @@ fn alerts(headers: &HeaderMap, query: &[u8], body: &[u8]) -> Result<Option<bool>
         .unwrap_or_default()
         .trim();
     let mut found = Vec::new();
-    let mut form = query.to_vec();
+    let mut form = query.as_bytes().to_vec();
     if media.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
         form.push(b'&');
         form.extend_from_slice(body);
     } else if media.eq_ignore_ascii_case("application/json") && !body.is_empty() {
-        match serde_json::from_slice::<Options>(body)
-            .map_err(|_| ())?
-            .notify
-        {
+        let options = serde_json::from_slice::<Options>(body).map_err(|_| ())?;
+        let value = match name {
+            "duration" => options.duration,
+            "notifications" => options.notifications,
+            _ => options.notify,
+        };
+        match value {
             Value::Null => (),
-            Value::Bool(choice) => found.push(choice.to_string()),
-            Value::String(choice) => found.push(choice),
+            Value::String(value) => found.push(value),
+            Value::Bool(value) if name != "duration" => found.push(value.to_string()),
+            Value::Number(value) if name == "duration" => found.push(value.to_string()),
             _ => return Err(()),
         }
     }
     found.extend(
         url::form_urlencoded::parse(&form)
-            .filter(|(name, _)| name == "notify")
-            .map(|(_, choice)| choice.into_owned()),
+            .filter(|(key, _)| key == name)
+            .map(|(_, value)| value.into_owned()),
     );
-    match found.as_slice() {
-        [] => Ok(None),
-        [choice] => match choice.as_str() {
-            "true" | "1" => Ok(Some(true)),
-            "false" | "0" => Ok(Some(false)),
-            _ => Err(()),
-        },
-        _ => Err(()),
+    if found.len() > 1 {
+        return Err(());
+    }
+    Ok(found.pop())
+}
+
+fn flag(value: Option<String>) -> Result<Option<bool>, ()> {
+    match value.as_deref() {
+        None => Ok(None),
+        Some("true" | "1") => Ok(Some(true)),
+        Some("false" | "0") => Ok(Some(false)),
+        Some(_) => Err(()),
     }
 }
 
@@ -320,19 +329,34 @@ async fn change_relationship(
     };
     let missing = || error(StatusCode::NOT_FOUND, "Record not found");
     let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE, "server_error");
-    let scope = if matches!(op, "block" | "unblock") {
-        "write:blocks"
-    } else {
-        "write:follows"
+    let scope = match op {
+        "block" | "unblock" => "write:blocks",
+        "mute" | "unmute" => "write:mutes",
+        _ => "write:follows",
     };
     let query = query.unwrap_or_default();
-    let choice = if op == "follow" {
-        alerts(&headers, query.as_bytes(), &body)
-    } else {
-        Ok(None)
+    let read = |name| option(&headers, &query, &body, name);
+    let choice = match op {
+        "follow" => read("notify").and_then(flag),
+        "mute" => read("notifications").and_then(flag),
+        _ => Ok(None),
+    };
+    // Seconds. Zero is a mute without an end, just as leaving it out.
+    let duration = match op {
+        "mute" => read("duration")
+            .and_then(|value| value.map(|v| v.parse::<u32>().map_err(|_| ())).transpose()),
+        _ => Ok(None),
     };
     let actor = profile(&instance, headers, &["write", scope, "follow"]).await?;
-    let choice = choice.map_err(|_| error(StatusCode::BAD_REQUEST, "Invalid notify"))?;
+    let choice = choice.map_err(|_| {
+        let name = if op == "mute" {
+            "notifications"
+        } else {
+            "notify"
+        };
+        error(StatusCode::BAD_REQUEST, &format!("Invalid {name}"))
+    })?;
+    let duration = duration.map_err(|_| error(StatusCode::BAD_REQUEST, "Invalid duration"))?;
     if op == "follow" {
         crate::abuse::Attempt::new("follow")
             .local(&instance, &actor.digest)
@@ -365,21 +389,28 @@ async fn change_relationship(
         database::check_session(&mut conn, &instance.domain)
             .await
             .map_err(|_| unavailable())?;
-        sqlx::query_scalar::<_, Option<String>>("SELECT fedis.local_relationship($1,$2,$3,$4,$5)")
-            .bind(actor.digest.as_slice())
-            .bind(peer)
-            .bind(op)
-            .bind(expected)
-            .bind(choice)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|e| {
-                if e.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501") {
-                    error(StatusCode::FORBIDDEN, "This action is not allowed")
-                } else {
-                    failed(Some(&e))
-                }
-            })
+        let command = if matches!(op, "mute" | "unmute") {
+            sqlx::query_scalar::<_, Option<String>>("SELECT fedis.mute_person($1,$2,$3,$4,$5)")
+                .bind(actor.digest.as_slice())
+                .bind(peer)
+                .bind(op == "mute")
+                .bind(choice)
+                .bind(duration.map(i64::from))
+        } else {
+            sqlx::query_scalar("SELECT fedis.local_relationship($1,$2,$3,$4,$5)")
+                .bind(actor.digest.as_slice())
+                .bind(peer)
+                .bind(op)
+                .bind(expected)
+                .bind(choice)
+        };
+        command.fetch_one(&mut *conn).await.map_err(|e| {
+            if e.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501") {
+                error(StatusCode::FORBIDDEN, "This action is not allowed")
+            } else {
+                failed(Some(&e))
+            }
+        })
     };
     let relationship = tokio::time::timeout(Duration::from_secs(3), change)
         .await

@@ -426,7 +426,8 @@ when Host and forwarding headers disagree.
 Advertise code responses via query, S256, the `login` prompt and both
 token grants with Basic and form authentication. Advertise `read`,
 `read:accounts` and `profile` for identity and `write:follows`, `write` and
-`follow` for local follow commands. Blocking accepts `write:blocks`, `write` or `follow`.
+`follow` for local follow commands. Blocking accepts `write:blocks`, `write` or `follow`,
+muting `write:mutes`, `write` or `follow`.
 Profile edits accept `write:accounts` or `write`.
 Publishing accepts `write:statuses` or `write`. Authenticated status lookup
 accepts `read:statuses` or `read`. Clients can
@@ -611,8 +612,8 @@ is compared byte for byte at authorization and exchange. It does not
 identify a trusted application. Fragments and user information are rejected.
 The optional `website` accepts HTTP or HTTPS.
 
-The space-separated scope list accepts `read` (the default), `read:accounts`, `read:blocks`, `read:filters`, `read:statuses`,
-`write`, `write:accounts`, `write:statuses`, `write:follows`, `write:blocks`, `follow`, `push` and `profile`. Registration records requested
+The space-separated scope list accepts `read` (the default), `read:accounts`, `read:blocks`, `read:mutes`, `read:filters`, `read:statuses`,
+`write`, `write:accounts`, `write:statuses`, `write:follows`, `write:blocks`, `write:mutes`, `follow`, `push` and `profile`. Registration records requested
 scopes without granting access. The server admits ten validated attempts
 per rolling minute across the process, including failed database attempts.
 The limit resets on restart. The creation response alone includes the

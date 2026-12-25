@@ -27,7 +27,7 @@ addressing. Following alone never adds a post to the library. A
 can read a post without being [actively mentioned](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/status.rb#L101-L107).
 
 Apply [membership permissions](accounts.md#individual-permissions), account
-restrictions, blocks, domain policy, mutes and deletions before pagination.
+restrictions, blocks, domain policy, [mutes](#explicit-resolution-in-m8-05) and deletions before pagination.
 Two team members searching as the same account can see different results.
 Require direct-message access for `limited` and `direct`, even when the team
 authored the post. Check access again when loading results if that happens
@@ -163,8 +163,9 @@ Only return an existing local copy through `status_batch`, even outside the
 index. Fetching never imports content or confers recipient rights. Unknown
 posts, collections and pages without an ActivityPub answer are unsupported. Migration 0081 allows `read:search` for resolved status reads.
 Migration 0080 checks the active user and scopes again after network I/O.
-Administrators can insert reader and subject IDs into `fedis.search_mutes`
-to suppress directory and resolved hits, including accepted quotes.
+Since M12-12 a [mute](accounts.md#individual-permissions) hides posts and the hashtags that only
+muted people use. As in Mastodon v5.0.4 it hides neither the person nor a post that quotes them.
+Whoever enters an address gets there.
 
 ### Combined search in M8-06
 

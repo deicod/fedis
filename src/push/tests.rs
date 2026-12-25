@@ -395,7 +395,10 @@ async fn private_alert() -> Result<(), sqlx::Error> {
         );
     }
     for change in [
-        "INSERT INTO fedis.notification_dismissals SELECT id,1 FROM fedis.account_memberships WHERE role='editor'",
+        "INSERT INTO fedis.mutes(muter,muted) SELECT recipient_id,sender_id FROM fedis.notifications",
+        "UPDATE fedis.mutes SET hide_alerts=false;
+         INSERT INTO fedis.thread_mutes SELECT recipient_id,post_id,post_id FROM fedis.notifications",
+        "DELETE FROM fedis.thread_mutes; INSERT INTO fedis.notification_dismissals SELECT id,1 FROM fedis.account_memberships WHERE role='editor'",
         "DELETE FROM fedis.notification_dismissals; UPDATE fedis.push_subscriptions SET preferences='{\"policy\":\"follower\",\"alerts\":{\"mention\":true}}'",
         "UPDATE fedis.push_subscriptions SET preferences='{\"policy\":\"all\",\"alerts\":{\"mention\":false}}'",
     ] {

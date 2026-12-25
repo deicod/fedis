@@ -1228,6 +1228,29 @@ followers and following. These answers differ.
 An isolated Mastodon v5.0.4 also received the `Reject` in the form of Fedis. It ended a follow
 that had been accepted and one that was still waiting.
 
+### M12-12 Mutes
+
+On 2026-12-25 five people wrote the same 66 posts on Mastodon v5.0.4 and Fedis before, during and
+after a mute, with boosts, quotes, answers, edits and deletions. The reference ran its jobs
+at once. Its Redis channels were compared with open streams of Fedis. 177 of 214 results were
+equal. They cover all fields of the relationship, the list with its order and pages, home, lists,
+public, hashtag and profile pages, contexts, numbers, quotes, alerts and unread numbers, live
+events, a mute that ran out during an open stream, muted conversations and five scopes.
+Of the rest, some are known differences without a mute, such as boosts that Mastodon leaves out of
+home while the original is near. The others are these.
+
+| Case | Mastodon v5.0.4 | Fedis |
+| --- | --- | --- |
+| Alerts from before the mute | Deleted for good | Hidden until it ends or lets alerts through |
+| Other people's posts that name the muted person, and boosts of their posts, after the mute | Stay missing from home and lists | Return |
+| Own posts that name the muted person | Older ones leave home, new ones stay | Stay |
+| Open streams at the start of a mute | One `delete` for each post that leaves a feed | Nothing |
+| Deletion of a post by a muted person | Not announced | `delete`, as a client can still show the post |
+| `duration` or `notifications` with an unknown value | Read as zero or true. A negative time ends at once | 400 |
+| Muting oneself | 200 without an effect | 403 |
+| Muting a conversation with `write:mutes` alone | 200 | 403, the answer needs `read` or `read:statuses` |
+| `limit` of the list above 40 | Up to 80 | 400 |
+
 ### M12-01 Local mentions
 
 On 2026-12-24 four synthetic people wrote to each other through the services of an

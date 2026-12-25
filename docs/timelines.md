@@ -348,6 +348,31 @@ a readable parent by a list member or an active follow respectively.
 Live home and list events use the same default filters. Individual status
 reads remain independent of timeline policy.
 
+### Mutes in M12-12
+
+`fedis.muted_posts` names the posts that a reader does not see because of a
+[mute](accounts.md#individual-permissions). Pages, live events and threads all ask it.
+One's own posts always stay.
+
+| Place | Missing |
+| --- | --- |
+| Home and lists, also live | Posts and boosts by a muted person, boosts of their posts and everything that names them |
+| Public and hashtag pages | Posts and boosts by a muted person and boosts of their posts |
+| Profiles | Boosts of their posts. Their own profile shows everything |
+| Context of a post | Their answers, but not what others wrote below |
+
+A post that quotes a muted person stays. Its `quote.state` is `muted_account`, with the
+quoted post, so that a client can fold it. Numbers on posts count everybody. If the first boost
+of a post is missing, the next one takes its place.
+
+`home_page`, `home_original_page` and `list_page` skip muted authors before they fill a
+[window](#windows-in-m11-12d), so a page is full however much such a person writes. On public
+pages they take up places in the window like blocked people.
+
+On PostgreSQL 19 with 800 posts and 100 followed authors a page of 20 posts takes about 4 %
+longer than before. It makes no difference whether the reader has no mutes or 1,000 of
+them and 50 muted conversations.
+
 ### Hashtag feeds in M6-07
 
 Use `GET /api/v1/timelines/tag/{name}` without the leading hash. The

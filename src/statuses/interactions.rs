@@ -16,7 +16,11 @@ pub(crate) fn change(kind: &'static str, adding: bool) -> MethodRouter<Instance>
             if kind == "reblog" && (!body.is_empty() || query.is_some_and(|q| !q.is_empty())) {
                 return Err(error(StatusCode::UNPROCESSABLE_ENTITY));
             }
-            let profile = verification::profile(&instance, headers, &["write"]).await?;
+            let granted: &[&str] = match kind {
+                "mute" => &["write", "write:mutes"],
+                _ => &["write"],
+            };
+            let profile = verification::profile(&instance, headers, granted).await?;
             let forbidden = || error(StatusCode::FORBIDDEN);
             if !profile
                 .scopes
@@ -59,16 +63,21 @@ pub(crate) fn change(kind: &'static str, adding: bool) -> MethodRouter<Instance>
                         Some(result) => result,
                     }
                 } else {
-                    match sqlx::query_scalar::<_, Option<bool>>(
-                        "SELECT fedis.change_interaction($1,$2,$3,$4)",
-                    )
-                    .bind(digest)
-                    .bind(id)
-                    .bind(kind)
-                    .bind(adding)
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(failed)?
+                    let command = if kind == "mute" {
+                        sqlx::query_scalar::<_, Option<bool>>("SELECT fedis.mute_thread($1,$2,$3)")
+                            .bind(digest)
+                            .bind(id)
+                    } else {
+                        sqlx::query_scalar("SELECT fedis.change_interaction($1,$2,$3,$4)")
+                            .bind(digest)
+                            .bind(id)
+                            .bind(kind)
+                    };
+                    match command
+                        .bind(adding)
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(failed)?
                     {
                         None => return Err(forbidden()),
                         Some(false) => return Err(missing()),

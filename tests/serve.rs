@@ -923,7 +923,7 @@ fn metadata() -> serde_json::Value {
             "token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"],
             "code_challenge_methods_supported":["S256"],
             "prompt_values_supported":["login"],
-            "scopes_supported":["read","read:accounts","read:follows","read:blocks","read:statuses","read:search","read:filters","read:notifications","write:notifications","profile","write:accounts","write:statuses","write:follows","write:blocks","write:media","write:reports","write","follow"]
+            "scopes_supported":["read","read:accounts","read:follows","read:blocks","read:mutes","read:statuses","read:search","read:filters","read:notifications","write:notifications","profile","write:accounts","write:statuses","write:follows","write:blocks","write:mutes","write:media","write:reports","write","follow"]
         })
     );
     data
@@ -1667,7 +1667,7 @@ async fn local_accounts() -> (Cluster, Server, sqlx::PgConnection, [i64; 3]) {
     let _server = serving(&cluster.address(5432), "one.test");
     register(
         "application/json",
-        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read read:accounts read:follows read:blocks read:statuses read:search read:filters read:notifications write:notifications write follow write:follows write:blocks write:media write:reports write:accounts write:statuses"}"#,
+        r#"{"client_name":"demo","redirect_uris":"https://a.test/end","scopes":"read read:accounts read:follows read:blocks read:mutes read:statuses read:search read:filters read:notifications write:notifications write follow write:follows write:blocks write:mutes write:media write:reports write:accounts write:statuses"}"#,
         200,
     );
     let mut ids = vec![];
@@ -5514,6 +5514,8 @@ async fn websocket_and_sse_subscriptions() {
 mod deletions;
 #[path = "serve/edits.rs"]
 mod edits;
+#[path = "serve/mutes.rs"]
+mod mutes;
 #[path = "serve/relationships.rs"]
 mod relationships;
 
@@ -8272,15 +8274,17 @@ async fn combined_search() -> Result<(), sqlx::Error> {
         search("bob&type=hashtags&exclude_unreviewed=true", 2, 200)["hashtags"],
         json!([])
     );
-    sqlx::query("INSERT INTO fedis.search_mutes VALUES ($1,$2)")
+    sqlx::query("INSERT INTO fedis.mutes(muter,muted) VALUES ($1,$2)")
         .bind(alice)
         .bind(bob)
         .execute(&mut admin)
         .await?;
-    assert_eq!(
-        search("bob", 2, 200),
-        json!({"collections":[],"accounts":[],"statuses":[],"hashtags":[]})
-    );
+    // A mute hides posts. The person can still be found.
+    let found = search("bob", 2, 200);
+    assert_eq!(found["accounts"][0]["id"], bob.to_string());
+    for list in ["statuses", "hashtags"] {
+        assert_eq!(found[list], json!([]));
+    }
     status_http::read(ids[0].as_str().unwrap(), 2, 403);
     sqlx::raw_sql("BEGIN; LOCK TABLE fedis.post_search IN ACCESS EXCLUSIVE MODE")
         .execute(&mut admin)
@@ -9032,7 +9036,7 @@ async fn notification_requests() -> Result<(), sqlx::Error> {
     }
     alert(bob, 80001).execute(&mut db).await?;
     assert_eq!(requests(2).fetch_all(&mut db).await?, [(carol, 1)]);
-    sqlx::query("INSERT INTO fedis.notification_mutes(recipient_id,sender_id) VALUES($1,$2)")
+    sqlx::query("INSERT INTO fedis.mutes(muter,muted) VALUES($1,$2)")
         .bind(alice)
         .bind(carol)
         .execute(&mut db)

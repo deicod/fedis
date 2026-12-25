@@ -636,7 +636,14 @@ async fn everything_at_once() -> Result<(), sqlx::Error> {
                 for _ in 0..60 {
                     let peer = everybody[dice.below(everybody.len())];
                     if part == 0 {
-                        if peer != actor {
+                        if peer != actor && dice.below(6) == 0 {
+                            let muted = dice.below(2) == 0;
+                            Side::Sql(format!(
+                                "SELECT fedis.mute_person(sha256('{actor}'),{peer},{muted},false,1) IS NOT NULL"
+                            ))
+                            .run(pool.clone())
+                            .await?;
+                        } else if peer != actor {
                             let op = [
                                 "follow",
                                 "follow",
@@ -657,7 +664,7 @@ async fn everything_at_once() -> Result<(), sqlx::Error> {
                     let me = format!("sha256('{actor}')");
                     let any = format!("public.mine(0,{})", dice.below(4));
                     let own = format!("public.mine({actor},{})", dice.below(4));
-                    let call = match dice.below(10) {
+                    let call = match dice.below(11) {
                         0..3 => format!(
                             "fedis.publish({me},NULL,'text','',false,NULL,'{}','{{}}')",
                             ["public", "unlisted", "followers"][dice.below(3)]
@@ -667,6 +674,7 @@ async fn everything_at_once() -> Result<(), sqlx::Error> {
                         5 => format!("fedis.change_interaction({me},{any},'favourite',false)"),
                         6 => format!("fedis.change_boost({me},{any},true)"),
                         7 => format!("fedis.change_boost({me},{any},false)"),
+                        8 => format!("fedis.mute_thread({me},{any},{})", dice.below(2) == 0),
                         _ => format!("(SELECT count(*) FROM fedis.delete_status({own},{me}))"),
                     };
                     let call = format!("SELECT {call} IS NOT NULL");

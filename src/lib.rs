@@ -209,7 +209,7 @@ async fn oauth_metadata(State(instance): State<Instance>) -> Discovery {
         "code_challenge_methods_supported": ["S256"],
         "prompt_values_supported": prompts,
         // Only advertise scopes backed by protected resources.
-        "scopes_supported": ["read", "read:accounts","read:follows","read:blocks","read:statuses","read:search","read:filters","read:notifications","write:notifications","profile", "write:accounts", "write:statuses", "write:follows","write:blocks","write:media","write:reports", "write", "follow"]
+        "scopes_supported": ["read", "read:accounts","read:follows","read:blocks","read:mutes","read:statuses","read:search","read:filters","read:notifications","write:notifications","profile", "write:accounts", "write:statuses", "write:follows","write:blocks","write:mutes","write:media","write:reports", "write", "follow"]
     })))
 }
 
@@ -362,6 +362,8 @@ async fn serve_configured(
             "/api/v1/statuses/{id}/unbookmark",
             change("bookmark", false),
         )
+        .route("/api/v1/statuses/{id}/mute", change("mute", true))
+        .route("/api/v1/statuses/{id}/unmute", change("mute", false))
         .route(
             "/api/v1/streaming/{*stream}",
             get(live::transport::events).head(reject),
@@ -649,6 +651,15 @@ async fn serve_configured(
             verification::relationship("remove_from_followers"),
         )
         .route("/api/v1/blocks", get(statuses::blocks).head(reject))
+        .route(
+            "/api/v1/accounts/{id}/mute",
+            verification::relationship("mute"),
+        )
+        .route(
+            "/api/v1/accounts/{id}/unmute",
+            verification::relationship("unmute"),
+        )
+        .route("/api/v1/mutes", get(statuses::mutes).head(reject))
         .route(
             "/api/v1/follow_requests",
             get(statuses::follow_requests).head(reject),

@@ -1110,6 +1110,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0150_lock_order.sql")),
             false,
         ),
+        Migration::new(
+            151,
+            "mutes".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0151_mutes.sql")),
+            false,
+        ),
     ]
 }
 
@@ -1870,12 +1877,12 @@ mod tests {
                 ("media_reservations".into(), "fedis_migrator".into()),
                 ("membership_history".into(), "fedis_migrator".into()),
                 ("membership_permissions".into(), "fedis_migrator".into()),
+                ("mutes".into(), "fedis_migrator".into()),
                 ("notification_decisions".into(), "fedis_migrator".into()),
                 ("notification_dismissals".into(), "fedis_migrator".into()),
                 ("notification_groups".into(), "fedis_migrator".into()),
                 ("notification_markers".into(), "fedis_migrator".into()),
                 ("notification_merges".into(), "fedis_migrator".into()),
-                ("notification_mutes".into(), "fedis_migrator".into()),
                 ("notification_progress".into(), "fedis_migrator".into()),
                 ("notification_suppression".into(), "fedis_migrator".into()),
                 ("notifications".into(), "fedis_migrator".into()),
@@ -1917,7 +1924,6 @@ mod tests {
                 ("report_rules".into(), "fedis_migrator".into()),
                 ("reports".into(), "fedis_migrator".into()),
                 ("search_batches".into(), "fedis_migrator".into()),
-                ("search_mutes".into(), "fedis_migrator".into()),
                 ("signup_limits".into(), "fedis_migrator".into()),
                 ("signup_outbox".into(), "fedis_migrator".into()),
                 ("signup_requests".into(), "fedis_migrator".into()),
@@ -1926,6 +1932,7 @@ mod tests {
                 ("tag_follows".into(), "fedis_migrator".into()),
                 ("tag_reviews".into(), "fedis_migrator".into()),
                 ("team_invitations".into(), "fedis_migrator".into()),
+                ("thread_mutes".into(), "fedis_migrator".into()),
                 ("users".into(), "fedis_migrator".into()),
                 ("vote_notes".into(), "fedis_migrator".into()),
                 ("withdrawn_proofs".into(), "fedis_migrator".into()),
@@ -2088,7 +2095,8 @@ mod tests {
                 (147, true),
                 (148, true),
                 (149, true),
-                (150, true)
+                (150, true),
+                (151, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
