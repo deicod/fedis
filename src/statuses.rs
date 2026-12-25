@@ -414,7 +414,8 @@ pub(super) async fn decide_quote(
     }
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({"state":decision})),
+        // Statuses use the name of the reference for a denied quote.
+        Json(json!({"state": if decision == "denied" { "rejected" } else { decision }})),
     )
         .into_response())
 }

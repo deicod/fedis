@@ -16,7 +16,7 @@
   import { getDraft } from "./draft.svelte.ts";
 
   /**
-   * The address says which post to answer. Another draft stays until somebody
+   * The address says which post to answer or to quote. Another draft stays until somebody
    * gives it up.
    */
   const api = getApi();
@@ -24,40 +24,54 @@
   const place = getPlace();
   const { address, signal } = place;
   const draft = getDraft(api);
-  const parent = new URL(address, location.origin).searchParams.get("reply");
+  const { searchParams } = new URL(address, location.origin);
+  const quoting = !searchParams.has("reply");
+  const target = searchParams.get(quoting ? "quote" : "reply");
   let step = $state<"loading" | "asking" | "writing">("loading");
-  let error = $state.raw<Failure>();
+  let error = $state<string>();
 
   // Until somebody writes, the address alone decides.
-  if (!parent) {
-    if (draft.empty && draft.reply) draft.clear();
+  if (!target) {
+    if (draft.empty && (draft.reply || draft.quoted)) draft.clear();
     step = "writing";
   } else {
-    store.hold(() => ({ posts: [parent] }), signal);
-    if (draft.empty) void answer(parent);
-    else step = draft.reply?.id === parent ? "writing" : "asking";
+    store.hold(() => ({ posts: [target] }), signal);
+    const begun = quoting ? draft.quoted : draft.reply;
+    if (draft.empty) void begin(target);
+    else step = begun?.id === target ? "writing" : "asking";
   }
 
-  async function answer(id: string) {
+  async function begin(id: string) {
     step = "loading";
     try {
       if (!store.post(id)) await post(api, id, { signal });
       const found = store.post(id)!;
       const original = found.reblog ? store.post(found.reblog)! : found;
       const { account, visibility } = original;
-      // Without an answer the reply begins with fewer readers.
-      if (visibility === "private" && !store.relationship(account)) {
-        await relationships(api, [account], { signal }).catch(() => {});
+      if (quoting) {
+        if (signal.aborted) return;
+        if (original.quote_approval.current_user === "denied") {
+          error = writing().noQuote(store.account(account)!.acct);
+          return;
+        }
+        draft.quote(original);
+      } else {
+        // Without an answer the reply begins with fewer readers.
+        if (visibility === "private" && !store.relationship(account)) {
+          await relationships(api, [account], { signal }).catch(() => {});
+        }
+        if (signal.aborted) return;
+        draft.answer(original, store.relationship(account)?.following ?? false);
       }
-      if (signal.aborted) return;
-      draft.answer(original, store.relationship(account)?.following ?? false);
       step = "writing";
       // The title that had the focus is gone.
       await tick();
       if (document.activeElement === document.body) place.start?.focus();
     } catch (reason) {
       if (!signal.aborted) {
-        error = reason instanceof Failure ? reason : new Failure("unreachable");
+        const failure =
+          reason instanceof Failure ? reason : new Failure("unreachable");
+        error = explain(failure, preferences.language);
       }
     }
   }
@@ -68,16 +82,16 @@
 {:else}
   <Title text={shell().write} />
   {#if error}
-    <Empty text={explain(error, preferences.language)} />
+    <Empty text={error} />
   {:else if step === "loading"}
     <Loading />
   {:else}
     <Ask
       title={writing().replace}
-      text={writing().replaceWithReply}
+      text={quoting ? writing().replaceWithQuote : writing().replaceWithReply}
       yes={writing().useShared}
       no={writing().keepDraft}
-      onyes={() => answer(parent!)}
+      onyes={() => begin(target!)}
       onclose={() => step === "asking" && location.replace(entries.write)}
     />
   {/if}

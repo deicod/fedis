@@ -652,3 +652,86 @@ test("two pages share one draft", async () => {
   const same: Draft = getDraft(api);
   expect(same).toBe(draft);
 });
+
+/** A draft that quotes post 5 of Carol or of this profile */
+async function quote(
+  acct: string,
+  more: Partial<Status>,
+  current_user: Status["quote_approval"]["current_user"],
+) {
+  const { api, draft } = await write([]);
+  const [me] = api.session!.profiles;
+  const permissions = [
+    ...["publish_public", "publish_unlisted"],
+    ...["read_followers_only", "send_direct", "read_direct"],
+  ];
+  Object.assign(me!, { role: "owner", permissions });
+  const account = person(acct === "person1" ? "1" : "2", { acct });
+  const quote_approval = { automatic: [], manual: [], current_user };
+  const { store } = api;
+  const asOf = store.begin();
+  store.keepPost(status("5", { account, quote_approval, ...more }), asOf);
+  store.end(asOf);
+  draft.quote(store.post("5")!);
+  return { api, draft };
+}
+
+test.for([
+  // Everybody may quote her here, so the audience does not matter.
+  ["carol", "automatic", "public", 4],
+  // She decides and has to read the quote first, or her server has to.
+  ["carol", "manual", "public", 2],
+  ["carol", "unknown", "public", 2],
+  ["carol@peer.test", "automatic", "public", 2],
+  ["person1", "automatic", "private", 4],
+  ["person1", "automatic", "unlisted", 4],
+] as const)(
+  "a quote of @%s (%s, %s) offers what works",
+  async ([acct, rule, visibility, count]) => {
+    const { api, draft } = await quote(acct, { visibility }, rule);
+    expect(draft).toMatchObject({
+      ...{ audience: visibility, text: "", empty: true, recipients: [] },
+      quoted: { id: "5", acct, decides: rule !== "automatic" },
+      reply: undefined,
+    });
+    const all = ["direct", "private", "unlisted", "public"];
+    expect(draft.offered).toEqual(all.slice(-count));
+    draft.text = "Look";
+    expect(draft.letter("public")).toMatchObject({ quoted_status_id: "5" });
+    expect(draft.letter("public")).not.toHaveProperty("in_reply_to_id");
+    draft.save();
+    await api.open("3");
+    await api.open("1");
+    expect(getDraft(api)).toMatchObject({ text: "Look", quoted: { id: "5" } });
+    getDraft(api).clear();
+    expect(getDraft(api).quoted).toBeUndefined();
+    expect(getDraft(api).letter("public")).not.toHaveProperty(
+      "quoted_status_id",
+    );
+  },
+);
+
+test("a post is recognized by what it quotes", () => {
+  const letter = {
+    ...{ status: "Look", visibility: "public", spoiler_text: "" },
+    ...{ sensitive: false, language: "en", quote_policy: "manual" },
+    quoted_status_id: "5",
+  } satisfies Letter;
+  const like = (quote: Status["quote"], change: Partial<Letter> = {}) =>
+    likeness(made("7", letter, quote && { quote }), { ...letter, ...change });
+  const accepted = { state: "accepted", quoted_status: status("5") } as const;
+  expect(like(accepted)).toBe(2);
+  expect(like(accepted, { quoted_status_id: "6" })).toBe(0);
+  expect(like(accepted, { status: "Listen" })).toBe(0);
+  expect(like(undefined)).toBe(0);
+  // Before an approval Fedis does not say what it quotes.
+  const pending = { state: "pending", quoted_status: null } as const;
+  expect(like(pending)).toBe(1);
+  // The store names the quoted post by its ID.
+  const kept = { ...made("7", letter), account: "1", reblog: null } as Post;
+  const known = { state: "accepted", quoted_status: "5" } as const;
+  expect(likeness({ ...kept, quote: known }, letter)).toBe(2);
+  expect(
+    likeness({ ...kept, quote: known }, { ...letter, quoted_status_id: "6" }),
+  ).toBe(0);
+});

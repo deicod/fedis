@@ -1267,6 +1267,29 @@ private mention and a public post of Rob on another server. Both started with
 `@rob@peer.test @carol @dana@third.test`, and the answer named all three. Carol could read
 it. Erin was unknown and stayed out.
 
+### M12-05a Quote approval
+
+On 2026-12-25 Mastodon v5.0.4 and Fedis gave the same `quote_approval` in 162 cases. They
+cover the policies `public`, `manual` and `nobody` with all four audiences and 19 values of
+`interactionPolicy` on public and unlisted remote posts, for the author, a follower, somebody
+the author follows and a visitor. Mastodon has no `manual` policy for its own posts, so its
+bits were set directly. Its source code shows these other differences.
+
+| Case | Mastodon v5.0.4 | Fedis |
+| --- | --- | --- |
+| Quote where the answer is `denied` | 404 | 422 |
+| Quote of an own post for followers in a public post | Becomes a post for followers | Stays public, others see `unauthorized` |
+| Quoted post is deleted | `deleted` | `unauthorized`, as for any post that is not visible |
+| Reader blocks the author | Post visible, quote refused | Post not visible |
+| Quote waits for the author | `quoted_status` is null for everybody | The author sees it with `decisions` |
+| Remote post for followers with an open policy | Answers by the policy, refuses the quote | `denied` |
+
+`bash docs/experiments/mastodon-pair.sh reader` changed the policy of a Mastodon post to
+`nobody`, `followers` and `public`. Fedis showed the same groups each time. The `author`
+direction sent two requests from Mastodon to a quiet Fedis post with the policy `manual`.
+The author found both in the notifications together with the quoted post, approved one and
+refused the other. Mastodon then showed `accepted` and `rejected`.
+
 ### M12-03 Links in local posts
 
 On 2026-12-25 the `TextFormatter` of Mastodon v5.0.4 and `fedis.text_html` turned the same

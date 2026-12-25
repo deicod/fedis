@@ -3835,6 +3835,221 @@ def reply(world, browser):
         context.close()
 
 
+def quote(world, browser):
+    """Quote Alex as Sam and decide about it as Alex, while Kim and a visitor read."""
+    world.invite("kim", "kim")
+    world.sql("""UPDATE fedis.users SET state='active',handoff_digest=NULL,
+        handoff_expires_at=NULL WHERE email='kim@one.test'""")
+    page, caller = elsewhere(world, browser, "sam")
+    sam = caller("sam")
+    author, caller = elsewhere(world, browser, "alex")
+    alex, team = caller("alex"), caller("team")
+    reader, caller = elsewhere(world, browser, "kim")
+    kim = caller("kim")
+    visitor = new_context(world, browser).new_page()
+    main = page.get_by_role("main")
+    text = page.get_by_role("textbox", name="Text")
+    menu = main.get_by_role("group", name="Who can read this")
+    decisions = re.compile("^(Allow|Refuse|Withdraw) quote$")
+    waiting = "This quote is waiting for approval by the quoted person."
+
+    def publish(write, words, **options):
+        world.sql("DELETE FROM fedis.abuse_counts")
+        body = {"status": words, "visibility": "public"} | options
+        return write("POST", "/statuses", body)["id"]
+
+    def show_post(tab, name, number):
+        path = f"/@{name}/{number}"
+        tab.goto(FEDIS + path)
+        at(tab, path, "Conversation")
+        chosen = tab.locator(f"[data-id='{number}'] > article")
+        expect(chosen).to_be_visible()
+        return chosen
+
+    def target_of(chosen):
+        return chosen.get_by_role("article", name="Quoted post")
+
+    def alerts():
+        return world.sql("""SELECT count(*) FROM fedis.notifications n
+            JOIN fedis.accounts a ON a.id=n.recipient_id
+            JOIN fedis.accounts s ON s.id=n.sender_id
+            WHERE (s.username,a.username,n.kind)=('sam','alex','quote')""")
+
+    author.goto(FEDIS + "/publish")
+    author.get_by_role("main").get_by_role("button", name="@alex").press("Enter")
+    at(author, "/publish", "Write")
+
+    # A quote begins with a key. It names who decides and shows the post.
+    original = publish(alex, "The tide is in")
+    show_post(page, "alex", original)
+    page.keyboard.press("q")
+    at(page, f"/publish?quote={original}", "Quote @alex")
+    expect(text).to_be_focused()
+    expect(target_of(main)).to_contain_text("The tide is in")
+    expect(main).to_contain_text("@alex decides whether the post appears here.")
+    main.get_by_role("button", name=re.compile("^To everyone")).press("Enter")
+    # Alex has to read the quote to decide about it.
+    expect(menu.get_by_role("button")).to_have_count(2)
+    page.keyboard.press("Escape")
+    page.keyboard.press("Escape")
+    text.focus()
+    page.keyboard.press("ControlOrMeta+Enter")
+    expect(main.get_by_role("alert")).to_have_text("Write something first.")
+    page.keyboard.type("Take the boat")
+    inspect(page)
+    page.keyboard.press("ControlOrMeta+Enter")
+    expect(page).to_have_url(re.compile(r"/@sam/\d+$"))
+    asked = page.url.rpartition("/")[2]
+    expect(notice_of(page)).to_have_text("Posted publicly.")
+
+    # Until Alex decides, nobody else learns which post it is.
+    admin.wait_for(lambda: alerts() == "1")
+    for tab, write in ((page, sam), (reader, kim), (visitor, None)):
+        chosen = show_post(tab, "sam", asked)
+        expect(chosen).to_contain_text(waiting)
+        expect(chosen).to_contain_text("Take the boat")
+        expect(chosen).not_to_contain_text("The tide is in")
+        expect(chosen.get_by_role("button", name=decisions)).to_have_count(0)
+        status = write and write("GET", f"/statuses/{asked}")
+        assert original not in json.dumps(status), "a pending quote names its post"
+    expect(visitor.get_by_role("link", name="Quote", exact=True)).to_have_count(0)
+    chosen = show_post(author, "sam", asked)
+    expect(chosen).to_contain_text("@sam would like to quote your post.")
+    expect(target_of(chosen)).to_contain_text("The tide is in")
+    inspect(author)
+    # Another tab of Alex still shows the question later.
+    late = author.context.new_page()
+    question = show_post(late, "sam", asked)
+    question.get_by_role("button", name="Allow quote").wait_for()
+    chosen.get_by_role("button", name="Allow quote").press("Enter")
+    expect(notice_of(author)).to_have_text("Quote allowed.")
+    expect(chosen.get_by_role("button", name="Allow quote")).to_have_count(0)
+    assert author.evaluate("document.activeElement.className").startswith("quote")
+    for tab in (page, reader, visitor):
+        expect(target_of(show_post(tab, "sam", asked))).to_contain_text("The tide is in")
+    question.get_by_role("button", name="Allow quote").press("Enter")
+    expect(notice_of(late)).to_have_text("Somebody has already decided about this quote.")
+    late.close()
+    assert alerts() == "1", "an approval alerted again"
+
+    # Only the author can take it back, after a question.
+    expect(page.get_by_role("button", name=decisions)).to_have_count(0)
+    for answer in ("Cancel", "Withdraw quote"):
+        chosen.get_by_role("button", name="Withdraw quote").press("Enter")
+        dialog = author.get_by_role("dialog", name="Withdraw this quote?")
+        expect(dialog).to_be_visible()
+        if answer == "Cancel":
+            inspect(author)
+        press(dialog, answer)
+        expect(dialog).to_have_count(0)
+    expect(notice_of(author)).to_have_text("Quote withdrawn.")
+    gone = "The quoted person withdrew this quote."
+    for tab in (author, page, reader, visitor):
+        chosen = show_post(tab, "sam", asked)
+        expect(chosen).to_contain_text(gone)
+        expect(chosen).not_to_contain_text("The tide is in")
+    assert alerts() == "0"
+
+    # A refusal is final as well.
+    asked = publish(sam, "Once more", quoted_status_id=original)
+    chosen = show_post(author, "sam", asked)
+    chosen.get_by_role("button", name="Refuse quote").press("Enter")
+    press(author.get_by_role("dialog", name="Refuse this quote?"), "Refuse quote")
+    expect(notice_of(author)).to_have_text("Quote refused.")
+    refused = "The quoted person didn't allow this quote."
+    for tab in (author, page, visitor):
+        chosen = show_post(tab, "sam", asked)
+        expect(chosen).to_contain_text(refused)
+        expect(chosen.get_by_role("button", name=decisions)).to_have_count(0)
+
+    # Alex edits for the team, but may not touch its public posts any more.
+    ours = publish(team, "The team rows")
+    asked = publish(kim, "Who steers?", quoted_status_id=ours)
+    assert "decisions" in team("GET", f"/statuses/{asked}")["quote"]
+    world.sql("""SET session_replication_role=replica;
+        INSERT INTO fedis.membership_permissions
+            SELECT m.id,'edit_public',false FROM fedis.account_memberships m
+            JOIN fedis.accounts a ON a.id=m.account_id WHERE a.username='team' AND m.role='editor'""")
+    hidden = {"state": "pending", "quoted_status": None}
+    assert team("GET", f"/statuses/{asked}")["quote"] == hidden
+
+    # An open post needs no approval and suits every audience.
+    free = publish(alex, "Help yourself", quote_policy="public")
+    page.goto(f"{FEDIS}/publish?quote={free}")
+    at(page, f"/publish?quote={free}", "Quote @alex")
+    expect(main).not_to_contain_text("decides whether")
+    text.fill("Thank you")
+    # Another post takes its place only after a question.
+    page.goto(f"{FEDIS}/publish?quote={original}")
+    dialog = page.get_by_role("dialog", name="Replace your draft?")
+    expect(dialog).to_contain_text("The quote would take its place.")
+    press(dialog, "Keep draft")
+    at(page, "/publish", "Quote @alex")
+    expect(target_of(main)).to_contain_text("Help yourself")
+    expect(text).to_have_value("Thank you")
+    press(main, "Post publicly")
+    expect(page).to_have_url(re.compile(r"/@sam/\d+$"))
+    expect(target_of(main)).to_contain_text("Help yourself")
+    published = page.url.rpartition("/")[2]
+    # Without the quoted post the words of the quote stay.
+    alex("DELETE", f"/statuses/{free}")
+    chosen = show_post(visitor, "sam", published)
+    expect(chosen).to_contain_text("The quoted post is gone or not visible to you.")
+    expect(chosen).to_contain_text("Thank you")
+
+    # Nobody quotes a closed post. A post that goes in the meantime says so.
+    closed = publish(alex, "Not this one", quote_policy="nobody")
+    chosen = show_post(page, "alex", closed)
+    expect(chosen.get_by_role("link", name="Reply")).to_be_visible()
+    expect(chosen.get_by_role("link", name="Quote", exact=True)).to_have_count(0)
+    page.goto(f"{FEDIS}/publish?quote={closed}")
+    expect(main).to_contain_text("@alex doesn't allow quotes of this post.")
+    page.goto(f"{FEDIS}/publish?quote={original}")
+    text.fill("Too late")
+    alex("DELETE", f"/statuses/{original}")
+    press(main, "Post publicly")
+    expect(main).to_contain_text("The post you quote is gone")
+    expect(target_of(main)).to_have_count(0)
+    press(main, "Post without it")
+    at(page, "/publish", "Write")
+    press(main, "Post publicly")
+    expect(page).to_have_url(re.compile(r"/@sam/\d+$"))
+    expect(main.get_by_role("article")).to_have_count(1)
+
+    # A quote of an own post for followers begins with followers.
+    mine = publish(alex, "Between us", visibility="private")
+    main = author.get_by_role("main")
+    author.goto(f"{FEDIS}/publish?quote={mine}")
+    at(author, f"/publish?quote={mine}", "Quote @alex")
+    main.get_by_role("button", name=re.compile("^To followers")).press("Enter")
+    menu = main.get_by_role("group", name="Who can read this")
+    menu.get_by_role("button", name=re.compile("^Public")).press("Enter")
+    expect(main).to_contain_text("Not everyone who reads this can see the post you quote.")
+    author.keyboard.press("Escape")
+
+    # Carol's server decides for Sam, and it can only read public quotes.
+    policy = '{"automatic":["public"],"manual":[]}'
+    world.sql(f"""INSERT INTO fedis.incoming_notes(uri,author,fingerprint,audience,quoting)
+            VALUES('https://peer.test/notes/q','https://peer.test/users/carol','x','public','{policy}');
+        INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,audience,content_html)
+            SELECT 65700,account_id,'https://peer.test/notes/q','https://peer.test/@carol/q',
+                now(),now(),'public','<p>From afar</p>'
+            FROM fedis.remote_actors WHERE handle='carol@peer.test';""")
+    main = page.get_by_role("main")
+    chosen = show_post(page, "carol@peer.test", "65700")
+    chosen.get_by_role("link", name="Quote", exact=True).click()
+    at(page, "/publish?quote=65700", "Quote @carol@peer.test")
+    text.fill("Greetings")
+    press(main, "Post publicly")
+    expect(page).to_have_url(re.compile(r"/@sam/\d+$"))
+    expect(main).to_contain_text(waiting)
+    number = page.url.rpartition("/")[2]
+    requests = "SELECT count(*) FROM fedis.deliveries WHERE quote_request="
+    assert world.sql(requests + number) == "1", "Carol's server gets no request"
+    for context in {one.context for one in (page, author, reader, visitor)}:
+        context.close()
+
+
 def set_scene(world, browser):
     """Let Sam ask everybody something and answer only the followers, like the team."""
     seed_stories(world)
@@ -4231,6 +4446,7 @@ def main():
         signal.signal(number, signal.default_int_handler)
     # Each part starts with fresh data.
     parts = {"rehearsal": rehearse, "composer": compose, "replies": reply}
+    parts |= {"quotes": quote}
     if options.story:
         parts = {}
     parts |= {

@@ -391,6 +391,7 @@ audience from its target. Set `quote_policy` on publication to control
 quotes **of the new post**. The default `manual` creates pending requests,
 `public` immediately accepts requests from eligible readers and `nobody`
 rejects creation with 422. A missing row in `quote_policies` means manual.
+Authors [quote themselves](#who-may-quote-in-m12-05a) at any time.
 The reference in `post_quotes` is immutable through text edits.
 
 For [Elk drafts](compatibility.md#m10-06-elk-text-drafts), JSON and form
@@ -408,12 +409,14 @@ The target author can POST to
 for a pending request, or `revoke` for an accepted one. Require read and
 write status scopes, current access to both posts and edit permission on
 the target. Denial and revocation are final. The response gives the new
-state. Only accepted requests have a local authorization URI.
+state, `accepted`, `rejected` or `revoked`. Only accepted requests have a local
+authorization URI.
 
 Status reads, including boosts and live events, return `quote.state` and
 `quote.quoted_status` for a quoting post. Embed one level of current
 content only when accepted and readable. Otherwise the embedded value
 is null and an inaccessible accepted target appears as `unauthorized`.
+Only [whoever decides](#requests-and-decisions-in-m12-05a) sees the target earlier.
 History applies the same decision to every revision. No preview is saved
 with an edit. On history, `exclude_quotes=true` suppresses the quote field's
 value while retaining all revisions. On home, list, public, tag and profile
@@ -424,8 +427,8 @@ without adding a revision to the text history.
 
 ### Remote quote requests in M7-06
 
-For a public post, `quoted_status_id` can also name an imported public
-Note. Publication queues a signed QuoteRequest to the author's personal
+For a public or unlisted post, `quoted_status_id` can also name an imported public
+or unlisted Note whose author [allows quotes](#who-may-quote-in-m12-05a). Publication queues a signed QuoteRequest to the author's personal
 inbox with the commentary as an inline Note. The request URI is the
 commentary URI plus `/quote-request`. Each post has one immutable target
 and one request. A delivery failure leaves the quote pending.
@@ -449,6 +452,56 @@ the requester's inbox. A live authorization can be read under
 `/users/{name}/statuses/{id}/quotes/{quoting_id}` using the usual signed
 read checks. Revocation withdraws the proof and sends a Delete for that
 authorization to the requester and known copies.
+
+### Who may quote in M12-05a
+
+Every status has [`quote_approval`](https://docs.joinmastodon.org/entities/QuoteApproval/) as in
+Mastodon v5.0.4. `automatic` and `manual` name groups, and `current_user` says what
+happens if this reader quotes the post. A boost answers for its original.
+
+| Post | `automatic` | `manual` | Author | Other readers | Visitor |
+| --- | --- | --- | --- | --- | --- |
+| Public or unlisted, policy `public` | `public` | | `automatic` | `automatic` | `denied` |
+| Public or unlisted, policy `manual` | | `public` | `automatic` | `manual` | `denied` |
+| Public or unlisted, policy `nobody` | | | `automatic` | `denied` | `denied` |
+| For followers | | | `automatic` | `denied` | not visible |
+| Private mention | | | `denied` | `denied` | not visible |
+
+Publication follows the same answer. `denied` returns 422. Authors quote themselves
+without a request, also with the policy `nobody`. Until [migration 0147](../migrations/0147_quote_decisions.sql)
+they had to approve themselves, and followers could ask to quote a post for followers.
+Quotes from that time keep their state.
+
+For a remote post the author's `interactionPolicy.canQuote` decides. Fedis keeps it in
+`incoming_notes.quoting` with every version. It knows everybody, the followers of the
+author and the people the author follows. Anybody else counts as `unsupported_policy`, and
+the answer is then `unknown`. Such a quote is possible and waits for the author. A post
+without a policy allows none. That includes posts from before the migration until
+their next edit.
+
+### Requests and decisions in M12-05a
+
+A pending quote alerts the author with a `quote` notification, whether the request comes
+from here or from another server. Its status is the quoting post. The approval brings no
+second alert, and a refusal, a withdrawal or the end of either post removes it. Without
+access to the quoting post there is no alert and nothing to decide.
+
+Only somebody who can decide learns which post a pending quote is about. For a member of
+the author's profile with edit permission on the quoted post, `quote` contains that post
+and what the member can do now, wherever the status appears.
+
+```json
+{"state": "pending", "quoted_status": {"id": "42"}, "decisions": ["approve", "deny"]}
+```
+
+`decisions` is a Fedis extension. Its values are the actions of
+`/api/v1/statuses/{quoting_id}/quote/{action}`, and an accepted quote has `["revoke"]`.
+Everybody else gets `{"state": "pending", "quoted_status": null}`, including the quoting
+author, visitors and members without that permission. This holds as well if the quoted
+post is on the same page. Other clients show a request as a quote that is pending.
+
+Fedis has no list of the requests for a post, no way to change the policy later and no
+`/quotes` routes of the reference yet.
 
 ### Boosts in M7-03
 

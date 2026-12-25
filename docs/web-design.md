@@ -49,6 +49,9 @@ profiles then notice the wrong sender before they publish.
 - A reply shows the post it answers above the letter. It begins with the names of
   its author and everybody named there. If more people can read the reply than that
   post, the first line says so for as long as it is true.
+- A quote shows the quoted post below the text, as in the finished post. It starts no
+  wider than that post. If its author decides first, say so before publishing and offer
+  only audiences that the author can read.
 - A private mention lists its recipients as removable names. A name in
   the text alone [grants no access](posts.md#who-can-read-a-post). Offer
   to add that person as a recipient. A post for followers lists the people who
@@ -60,11 +63,11 @@ profiles then notice the wrong sender before they publish.
   read it. Offer only audiences the member may use.
 - Show the remaining characters once fewer than 500 are left. A screen reader
   hears of it at 500, 100 and 20 and when the text is too long.
-- If the post you answer is gone, say so in its place and offer to post without it.
+- If the post you answer or quote is gone, say so and offer to post without it.
 - If the saved audience is not on offer, choose none. The button then says "Post"
   and asks for one. An editor of a profile that writes to followers sees this.
 - The options stand below the text. A post for followers has no choice about
-  quotes, because nobody can quote it.
+  quotes, because nobody else can quote it.
 - The new post opens in place of the composer. `Ctrl+Enter` publishes as well.
 
 ## Layout
@@ -120,6 +123,10 @@ and handle, time and audience, then text, media, quote and actions.
   Animations stand still until then. Sound loads when somebody plays it.
 - A line at the side marks a quoted post, because a frame would say that its
   audience is limited. Say why a quote is missing.
+- "Quote" stands next to "Reply" where the author allows it. Elsewhere it is absent.
+- A request to quote your post shows that post with "Allow quote" and "Refuse quote"
+  wherever the quoting post appears. "Withdraw quote" stands only in the opened
+  conversation. A refusal and a withdrawal are final, so ask first.
 - Preview a link with its image, title and server, but only in posts without
   media or a quote.
 - Offer Reply, Boost, Like, Save and one menu for everything else, but only to
@@ -267,6 +274,6 @@ Meet [WCAG 2.2](https://www.w3.org/TR/WCAG22/) level AA.
   that runs right to left. Forced colors remove backgrounds and shadows,
   so a button that stands on its own also needs a border.
 - Use the reference's [keys](https://github.com/mastodon/mastodon/blob/v5.0.4/app/javascript/mastodon/features/keyboard_shortcuts/index.jsx#L41-L128),
-  such as `j` and `k` to move, `r` to reply and `/` to search. `?` lists
+  such as `j` and `k` to move, `r` to reply, `q` to quote and `/` to search. `?` lists
   them. One switch turns single-key shortcuts off. `u` undoes the last step
   while its notice is visible, because the button can be far away.

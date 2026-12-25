@@ -33,9 +33,29 @@ export const words = catalog({
     quote: "Quoted post",
     answered: "The post you answer",
     reply: "Reply",
+    quoteThis: "Quote",
+    wantsToQuote: (name: string) =>
+      `@${name} would like to quote your post. Nobody else sees which one until you allow it.`,
+    approve: "Allow quote",
+    deny: "Refuse quote",
+    revoke: "Withdraw quote",
+    ask: {
+      deny: "Refuse this quote?",
+      revoke: "Withdraw this quote?",
+    },
+    final: {
+      deny: "Your post won't appear there. You can't change this later.",
+      revoke: "Your post will disappear there. You can't change this later.",
+    },
+    decided: {
+      approve: "Quote allowed.",
+      deny: "Quote refused.",
+      revoke: "Quote withdrawn.",
+    },
+    alreadyDecided: "Somebody has already decided about this quote.",
     quotes: {
       pending: "This quote is waiting for approval by the quoted person.",
-      denied: "The quoted person didn't allow this quote.",
+      rejected: "The quoted person didn't allow this quote.",
       revoked: "The quoted person withdrew this quote.",
       unavailable: "The quoted post is gone or not visible to you.",
     },
@@ -89,9 +109,30 @@ export const words = catalog({
     quote: "Zitierter Beitrag",
     answered: "Der Beitrag, auf den du antwortest",
     reply: "Antworten",
+    quoteThis: "Zitieren",
+    wantsToQuote: (name: string) =>
+      `@${name} möchte deinen Beitrag zitieren. Niemand sonst sieht, welcher es ist, bis du es erlaubst.`,
+    approve: "Zitat erlauben",
+    deny: "Zitat ablehnen",
+    revoke: "Zitat zurückziehen",
+    ask: {
+      deny: "Dieses Zitat ablehnen?",
+      revoke: "Dieses Zitat zurückziehen?",
+    },
+    final: {
+      deny: "Dein Beitrag erscheint dort nicht. Das lässt sich später nicht ändern.",
+      revoke:
+        "Dein Beitrag verschwindet dort. Das lässt sich später nicht ändern.",
+    },
+    decided: {
+      approve: "Zitat erlaubt.",
+      deny: "Zitat abgelehnt.",
+      revoke: "Zitat zurückgezogen.",
+    },
+    alreadyDecided: "Über dieses Zitat hat schon jemand entschieden.",
     quotes: {
       pending: "Dieses Zitat wartet auf die Zustimmung der zitierten Person.",
-      denied: "Die zitierte Person hat dieses Zitat nicht erlaubt.",
+      rejected: "Die zitierte Person hat dieses Zitat nicht erlaubt.",
       revoked: "Die zitierte Person hat dieses Zitat zurückgezogen.",
       unavailable: "Der zitierte Beitrag ist weg oder für dich nicht sichtbar.",
     },

@@ -118,10 +118,7 @@ export class Store {
       account: account.id,
       reblog: reblog?.id ?? null,
       ...(quote && {
-        quote: {
-          state: quote.state,
-          quoted_status: quote.quoted_status?.id ?? null,
-        },
+        quote: { ...quote, quoted_status: quote.quoted_status?.id ?? null },
       }),
     };
     this.#posts.set(

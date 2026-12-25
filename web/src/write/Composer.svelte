@@ -21,7 +21,6 @@
   import { writing } from "../words/writing.ts";
   import {
     type Audience,
-    audiences,
     getDraft,
     isClosed,
     isWider,
@@ -45,7 +44,7 @@
   const words = $derived(writing());
 
   /** From the widest to the narrowest */
-  const offered = $derived(audiences(api).reverse());
+  const offered = $derived(draft.offered.reverse());
   const audience = $derived(offered.find((one) => one === draft.audience));
   const closed = $derived(isClosed(audience));
   const kind = $derived(audience === "direct" ? "direct" : "private");
@@ -68,10 +67,11 @@
   const step = $derived(STEPS.find((count) => left < count));
 
   const { store } = api;
-  /** The post that this one answers, also after a reload */
-  const parent = $derived(draft.reply?.id);
+  /** The post that this one answers or quotes, also after a reload */
+  const parent = $derived((draft.reply ?? draft.quoted)?.id);
   store.hold(() => ({ posts: parent ? [parent] : [] }), place.signal);
-  let sought = $state(!!draft.reply && !!store.post(draft.reply.id));
+  // svelte-ignore state_referenced_locally
+  let sought = $state(!!parent && !!store.post(parent));
   const gone = $derived(!!parent && sought && !store.post(parent));
   /** Look whether the post is still there. Without an answer nobody knows. */
   async function seek() {
@@ -109,6 +109,11 @@
     ...(wider ? [words.wider[wider]] : []),
     ...(audience && draft.reply && isWider(audience, draft.reply.audience)
       ? [words.widerThanParent]
+      : []),
+    ...(audience &&
+    isClosed(draft.quoted?.audience) &&
+    isWider(audience, draft.quoted!.audience)
+      ? [words.widerThanQuoted]
       : []),
   ]);
   type Part = "audience" | "warning" | "text";
@@ -168,7 +173,7 @@
 
   /** Publish it on its own. The names in the text stay. */
   function detach() {
-    draft.reply = undefined;
+    draft.reply = draft.quoted = undefined;
     draft.save();
     wrong = error = undefined;
     if (place.address !== entries.write) return location.replace(entries.write);
@@ -261,12 +266,20 @@
   {/if}
 {/snippet}
 
-<Title text={draft.reply ? words.replyTo(draft.reply.acct) : shell().write} />
-{#if draft.reply && offered.length}
+<Title
+  text={draft.reply
+    ? words.replyTo(draft.reply.acct)
+    : draft.quoted
+      ? words.quoteOf(draft.quoted.acct)
+      : shell().write}
+/>
+{#if offered.length}
   {#if gone}
-    <p class="unsure" role="status">{words.parentGone}</p>
+    <p class="unsure" role="status">
+      {draft.reply ? words.parentGone : words.quotedGone}
+    </p>
     <Button onclick={detach}>{words.detach}</Button>
-  {:else if store.post(draft.reply.id)}
+  {:else if draft.reply && store.post(draft.reply.id)}
     <div class="parent">
       <Post id={draft.reply.id} part="answered" />
     </div>
@@ -383,6 +396,15 @@
       <p class="unseen" role="status">
         {#if left < 0}{words.over(-left)}{:else if step}{words.fewer(step)}{/if}
       </p>
+
+      {#if draft.quoted && store.post(draft.quoted.id)}
+        <div class="parent quoted">
+          <Post id={draft.quoted.id} part="quoting" />
+        </div>
+        {#if draft.quoted.decides}
+          <p class="hint">{words.decides(draft.quoted.acct)}</p>
+        {/if}
+      {/if}
 
       <div class="options">
         <Button aria-expanded={draft.warned} onclick={warn}>
@@ -551,6 +573,10 @@
     border-inline-start: 3px solid var(--rule);
   }
 
+  .quoted {
+    margin-block-start: 0;
+  }
+
   .people,
   .others {
     display: flex;
@@ -572,6 +598,7 @@
   }
 
   .hint {
+    overflow-wrap: anywhere;
     color: var(--quiet);
     font-size: var(--text-hint);
   }

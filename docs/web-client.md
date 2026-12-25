@@ -400,6 +400,26 @@ Suggestions come from `/api/v1/accounts/search` and `/api/v2/search`, 0.2 second
 the last key and from two characters on. The next key cancels the request. A search that
 fails suggests nothing and reports nothing.
 
+## Quotes and decisions
+
+`/publish?quote=42` works like a reply. `Draft.quote` takes the post, and
+[`quote_approval`](posts.md#who-may-quote-in-m12-05a) decides what is possible.
+
+- `denied` has no link. Whoever opens the address anyway reads that the author doesn't
+  allow it.
+- With `manual` or `unknown` the author decides and has to read the quote first. The server
+  of a remote author has to read it as well. Both leave only the public audiences.
+- A quote starts no wider than the quoted post. For an own post for followers a wider one is
+  possible, and the first line says that not everybody sees the quoted post then.
+- After a lost answer the client recognizes its post by the text and the quoted post. Before
+  an approval Fedis doesn't say which one that is. A text found later on the profile then
+  stays in the composer next to a link to that post.
+
+[`Quote.svelte`](../web/src/read/Quote.svelte) shows a quote and the buttons for its
+[`decisions`](posts.md#requests-and-decisions-in-m12-05a). It never works out permissions
+itself. After each decision it loads the post again, also if the decision came too late
+because another member was faster.
+
 ## Keeping the place
 
 Reading must not jump. New posts wait behind a control that says how many

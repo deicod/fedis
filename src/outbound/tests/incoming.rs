@@ -962,7 +962,19 @@ async fn quote_responses() -> Result<(), sqlx::Error> {
     let target = "https://peer.test/n";
     let doc = json!({"type":"Create","actor":ACTOR,"id":"https://peer.test/create",
         "object":{"type":"Note","attributedTo":ACTOR,"id":target,
-        "content":"first","to":["https://www.w3.org/ns/activitystreams#Public"]}});
+        "content":"first","published":"2026-01-01T00:00:00Z","to":["https://www.w3.org/ns/activitystreams#Public"]}});
+    // An edit can change who may quote a post, even if the text stays.
+    let mut n = 0;
+    let mut allow = |policy: serde_json::Value| {
+        n += 1;
+        let mut doc = doc.clone();
+        doc["type"] = "Update".into();
+        doc["id"] = format!("https://peer.test/update/{n}").into();
+        // Mastodon dates only the activity.
+        doc["published"] = format!("2026-01-01T00:00:{n:02}Z").into();
+        doc["object"]["interactionPolicy"] = json!({"canQuote":policy});
+        doc
+    };
     let post: i64 = sqlx::query_scalar("SELECT fedis.import_note($1)")
         .bind(store(ACTOR, &doc).await?)
         .fetch_one(&pool)
@@ -973,14 +985,99 @@ async fn quote_responses() -> Result<(), sqlx::Error> {
             .fetch_one(&pool)
             .await
     };
-    for early in [false, true] {
-        let quote: i64 = sqlx::query_scalar(
-            "SELECT fedis.publish(repeat('b',32)::bytea,NULL,'comment','',
-            false,'en','public','{}',NULL,$1)",
+    let publish = async |visibility: &str| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT fedis.publish(repeat('b',32)::bytea,NULL,'comment','',false,'en',$2,'{}',NULL,$1)",
         )
         .bind(post)
+        .bind(visibility)
+        .fetch_one(&pool)
+        .await
+    };
+    let public = "https://www.w3.org/ns/activitystreams#Public";
+    let followers = format!("{ACTOR}/followers");
+    let following = format!("{ACTOR}/following");
+    assert!(publish("public").await.is_err());
+    // Alice follows Bob, but not the other way round.
+    for (policy, approval) in [
+        (
+            json!({"automaticApproval":[ACTOR]}),
+            json!({"automatic":[],"manual":[],"current_user":"denied"}),
+        ),
+        (
+            json!({"automaticApproval":[],"manualApproval":[public]}),
+            json!({"automatic":[],"manual":["public"],"current_user":"manual"}),
+        ),
+        (
+            json!({"automaticApproval":[followers],"manualApproval":"as:Public"}),
+            json!({"automatic":["followers"],"manual":["public"],"current_user":"automatic"}),
+        ),
+        (
+            json!({"automaticApproval":following}),
+            json!({"automatic":["following"],"manual":[],"current_user":"denied"}),
+        ),
+        (
+            json!({"automaticApproval":[ACTOR,other]}),
+            json!({"automatic":["unsupported_policy"],"manual":[],"current_user":"unknown"}),
+        ),
+        (
+            json!({"automaticApproval":public}),
+            json!({"automatic":["public"],"manual":[],"current_user":"automatic"}),
+        ),
+    ] {
+        sqlx::query("SELECT * FROM fedis.update_note($1,NULL,NULL)")
+            .bind(store(ACTOR, &allow(policy)).await?)
+            .execute(&pool)
+            .await?;
+        let read = async |digest: Option<&[u8]>| -> serde_json::Value {
+            let raw: String = sqlx::query_scalar("SELECT payload FROM fedis.status_lookup($1,$2)")
+                .bind(post)
+                .bind(digest)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            let status: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert!(status["edited_at"].is_null());
+            status["quote_approval"].clone()
+        };
+        assert_eq!(read(Some(&[b'b'; 32])).await, approval);
+        assert_eq!(read(None).await["current_user"], "denied");
+        if approval["current_user"] == "denied" {
+            assert!(publish("public").await.is_err());
+        }
+    }
+    assert!(publish("followers").await.is_err());
+    // A late change that was made earlier cannot win.
+    let mut late = allow(json!({}));
+    late["published"] = "2026-01-01T00:00:01Z".into();
+    let action: String = sqlx::query_scalar("SELECT action FROM fedis.update_note($1,NULL,NULL)")
+        .bind(store(ACTOR, &late).await?)
         .fetch_one(&pool)
         .await?;
+    assert_eq!(action, "fetch");
+    // Deliver the next activity and return its inbox and body.
+    let send = async || {
+        let (job, token, item): (i64, i64, i64) =
+            sqlx::query_as("SELECT * FROM fedis.claim_deliveries(1)")
+                .fetch_one(&pool)
+                .await?;
+        let sent: (String, String) =
+            sqlx::query_as("SELECT inbox,payload FROM fedis.delivery_target($1,$2,$3)")
+                .bind(job)
+                .bind(token)
+                .bind(item)
+                .fetch_one(&pool)
+                .await?;
+        sqlx::query("SELECT fedis.finish_delivery($1,$2,'sent',0)")
+            .bind(job)
+            .bind(token)
+            .execute(&pool)
+            .await?;
+        Ok::<_, sqlx::Error>(sent)
+    };
+    for early in [false, true] {
+        // A quiet quote reaches the author as well.
+        let quote = publish(if early { "unlisted" } else { "public" }).await?;
         let read = async || {
             let raw: String =
                 sqlx::query_scalar("SELECT payload FROM fedis.status_lookup($1,NULL)")
@@ -990,13 +1087,17 @@ async fn quote_responses() -> Result<(), sqlx::Error> {
                     .unwrap();
             serde_json::from_str::<serde_json::Value>(&raw).unwrap()
         };
-        if !early {
-            sqlx::query(
-                "SELECT fedis.finish_delivery(job,token,'sent',0) FROM fedis.claim_deliveries(1)",
-            )
-            .execute(&pool)
-            .await?;
-        }
+        // The withdrawal of the first quote goes out before the second request.
+        let request = loop {
+            let (inbox, body) = send().await?;
+            assert_eq!(inbox, format!("{ACTOR}/inbox"));
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            if body["type"] == "QuoteRequest" {
+                break body;
+            }
+            assert!(early);
+        };
+        assert_eq!(request["object"], target);
         let uri = read().await["uri"].as_str().unwrap().to_owned();
         let proof = format!("https://peer.test/auth/{quote}");
         let accept = json!({"id":format!("{proof}#accept"),"type":"Accept","actor":ACTOR,"result":proof,
@@ -1038,17 +1139,7 @@ async fn quote_responses() -> Result<(), sqlx::Error> {
             assert_eq!(sqlx::query_scalar::<_,bool>(
                 "SELECT fedis.expand_create(job_id,generation) FROM fedis.claim_jobs('expand',1)")
                 .fetch_optional(&pool).await?,Some(false));
-            let (job, token, item): (i64, i64, i64) =
-                sqlx::query_as("SELECT * FROM fedis.claim_deliveries(1)")
-                    .fetch_one(&pool)
-                    .await?;
-            let (inbox, body): (String, String) =
-                sqlx::query_as("SELECT inbox,payload FROM fedis.delivery_target($1,$2,$3)")
-                    .bind(job)
-                    .bind(token)
-                    .bind(item)
-                    .fetch_one(&pool)
-                    .await?;
+            let (inbox, body) = send().await?;
             assert_eq!(inbox, format!("{ACTOR}/inbox"));
             assert!(body.contains("corrected"));
             assert!(apply(store(ACTOR, &delete).await?).await?);

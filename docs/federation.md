@@ -667,6 +667,14 @@ An accepted edit gives nobody access. If Bob adds Carol to a direct post, Alex s
 name and Carol still gets 404. Other names under the same text replace the old ones
 without a new version or live event.
 
+### Changes of a quote policy in M12-05a
+
+Mastodon v5.0.4 sends an Update when an author changes who may quote a post. The Note in it
+has no new `updated`, only the activity has a new `published`. Fedis used to fetch the Note to
+confirm such an Update. Mastodon serves a [copy that is up to three minutes old](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/concerns/cache_concern.rb),
+so the change was lost. A `published` later than the last known change now dates the Update. An
+older one still leads to a fetch.
+
 ## PostgreSQL 19 experiment
 
 Run `bash docs/experiments/federation.sh` with Docker. The [experiment](experiments/federation.sh)

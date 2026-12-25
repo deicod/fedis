@@ -113,15 +113,30 @@ interface StatusCore {
   reblogged?: boolean;
   bookmarked?: boolean;
   card?: Card | null;
+  quote_approval: {
+    automatic: string[];
+    manual: string[];
+    /** What happens if this reader quotes the post. Nobody knows an unknown rule. */
+    current_user: "automatic" | "manual" | "unknown" | "denied";
+  };
 }
 
 type QuoteState =
-  "pending" | "accepted" | "denied" | "revoked" | "unauthorized";
+  "pending" | "accepted" | "rejected" | "revoked" | "unauthorized";
+export type Decision = "approve" | "deny" | "revoke";
+
+/** Before an approval only somebody who can decide sees the quoted post. */
+interface Quote<Target> {
+  state: QuoteState;
+  quoted_status: Target | null;
+  /** Fedis extension: what this member can decide as the author of that post */
+  decisions?: Decision[];
+}
 
 export interface Status extends StatusCore {
   account: Account;
   reblog: Status | null;
-  quote?: { state: QuoteState; quoted_status: Status | null };
+  quote?: Quote<Status>;
 }
 
 /** A status in the store. It names other entities by ID. */
@@ -129,7 +144,7 @@ export interface Post extends StatusCore {
   account: string;
   reblog: string | null;
   /** Absent if there is none or if only a quoted copy is known */
-  quote?: { state: QuoteState; quoted_status: string | null };
+  quote?: Quote<string>;
 }
 
 export interface Revision {

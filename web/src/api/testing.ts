@@ -121,6 +121,11 @@ export function status(id: string, more: Partial<Status> = {}): Status {
     reblogs_count: 0,
     favourites_count: 0,
     quotes_count: 0,
+    quote_approval: {
+      automatic: [],
+      manual: ["public"],
+      current_user: "manual",
+    },
     ...more,
   };
 }

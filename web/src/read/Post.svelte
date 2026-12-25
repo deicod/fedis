@@ -10,17 +10,23 @@
   import { words } from "../words/post.ts";
   import { exact, when } from "../words/time.ts";
   import Content from "./Content.svelte";
-  import { nameOf, personAddress, postAddress, replyAddress } from "./links.ts";
+  import {
+    nameOf,
+    personAddress,
+    postAddress,
+    quoteAddress,
+    replyAddress,
+  } from "./links.ts";
   import Media from "./Media.svelte";
   import Poll from "./Poll.svelte";
-  import Self from "./Post.svelte";
   import Preview from "./Preview.svelte";
+  import Quote from "./Quote.svelte";
 
   interface Props {
     /** A post or a boost in the store. Without it nothing appears. */
     id: string;
-    /** Its part in another post or above a reply. Nobody can choose it there. */
-    part?: "quote" | "answered";
+    /** Its part in another post or in the composer. Nobody can choose it there. */
+    part?: "quote" | "answered" | "quoting";
     /** Ends the one post somebody has opened. It also shows the exact time. */
     details?: Snippet<[Post]>;
   }
@@ -45,18 +51,13 @@
         ? words().followers
         : words().limited,
   );
-  const quote = $derived(part === "quote" ? undefined : post?.quote);
-  const target = $derived(
-    quote?.state === "accepted" &&
-      quote.quoted_status !== null &&
-      store.post(quote.quoted_status)
-      ? quote.quoted_status
-      : undefined,
+  const quote = $derived(
+    part === "quote" || part === "quoting" ? undefined : post?.quote,
   );
   /** A post takes the focus as a whole. A part belongs to something else. */
   const name = $derived(
     part
-      ? { "aria-label": words()[part] }
+      ? { "aria-label": words()[part === "answered" ? part : "quote"] }
       : { "aria-labelledby": uid, tabindex: -1 },
   );
   let open = $state(false);
@@ -123,19 +124,7 @@
         <Preview card={post.card} />
       {/if}
       {#if quote}
-        <div class="quote">
-          {#if target}
-            <Self id={target} part="quote" />
-          {:else}
-            <p class={{ hint: true, pending: quote.state === "pending" }}>
-              {words().quotes[
-                quote.state === "accepted" || quote.state === "unauthorized"
-                  ? "unavailable"
-                  : quote.state
-              ]}
-            </p>
-          {/if}
-        </div>
+        <Quote {post} chosen={!!details} />
       {/if}
     {/if}
     {@render details?.(post)}
@@ -144,6 +133,11 @@
         <a class="action" data-key="r" href={replyAddress(post.id)}>
           <Icon name="reply" />{words().reply}
         </a>
+        {#if post.quote_approval.current_user !== "denied"}
+          <a class="action" data-key="q" href={quoteAddress(post.id)}>
+            <Icon name="quote" />{words().quoteThis}
+          </a>
+        {/if}
       </footer>
     {/if}
   </article>
@@ -218,8 +212,7 @@
 
   .handle,
   .facts,
-  .boost,
-  .hint {
+  .boost {
     color: var(--quiet);
     font-size: var(--text-hint);
   }
@@ -275,14 +268,5 @@
     color: var(--quiet);
     font-size: var(--text-hint);
     text-decoration: none;
-  }
-
-  .quote {
-    padding-inline-start: var(--space-4);
-    border-inline-start: 3px solid var(--rule);
-  }
-
-  .pending {
-    color: var(--resin);
   }
 </style>
