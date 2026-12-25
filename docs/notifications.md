@@ -49,6 +49,7 @@ post ID and the original in the same way. [Requests](posts.md#requests-and-decis
 from this server alert as well since M12-05a. A follow request and its approval
 share an edge ID but have different types. Undo removes the alert. A worker
 must still lock the live source to write, so a delayed retry cannot restore it.
+It locks the recipient first, as the [lock order](jobs.md#lock-order-in-m12-11a) demands.
 
 The leased worker runs `fedis.notification_batch` and commits the cursor
 with up to 64 candidates. A late mention replaces an opted-in status alert in place, retaining its

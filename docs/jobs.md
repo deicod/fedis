@@ -116,6 +116,36 @@ history on its database connection. Empty polls and claim failures back
 off from 100–199 milliseconds to 1–2 seconds with jitter. A successful
 claim resets the delay.
 
+### Lock order in M12-11a
+
+A request and a worker that each hold what the other needs both wait until
+one of them gives up after a second. The person gets a 503 or the worker keeps
+its lease for a minute. Two rules in [migration 0150](../migrations/0150_lock_order.sql)
+prevent that.
+
+1. A worker that fills home, writes alerts or ends a poll locks its own job
+   first. After that it waits only for profiles in `fedis.accounts`, in ID
+   order. Posts, follows, likes and quotes it takes with `SKIP LOCKED`. If one
+   of them is busy, it gives the job back and it becomes due at once.
+2. Requests and incoming activities lock the local profiles they need in ID
+   order before anything else, usually with `fedis.lock_profiles`. A reaction
+   needs the author as well, because the search record of the post locks them.
+   Whoever cancels jobs of a post calls `fedis.cancel_post_jobs`, which leaves
+   out running ones. Such a job finds the post held or changed and does nothing.
+
+`fedis.hold_posts` takes posts for a worker. After its locks a worker has to
+read again what it is about, because anything can have changed until then.
+
+To find the sides of a new conflict, set `deadlock_timeout` below the
+`lock_timeout` of one second in a test, for example to 100 ms. PostgreSQL then
+logs every statement of the circle. `cross` in `src/jobs/tests/home_locks.rs`
+stops one side at a chosen lock.
+
+Two staff commands do not follow the second rule yet. `account_action` and
+`review_appeal` lock the subject before the moderator's own profile. The worker
+that rewrites links holds several posts of one author and can cross a request
+that needs two of them. Both were found by reading and never observed.
+
 When publication enqueues real work, wake local workers after commit.
 Consider [`LISTEN` and `NOTIFY`](https://www.postgresql.org/docs/19/sql-listen.html)
 if idle polling costs too much or delays work across hosts. Always check

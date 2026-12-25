@@ -415,6 +415,14 @@ privately. A missing sample for two minutes warrants investigation.
   store afresh and reads one cleanup page. Test by denying list access.
   Alert on false and monitor write failures and space separately.
 
+A failed job, relationship command, reaction, edit or deletion leaves one line on
+stderr with the kind of work and the reason, for example `relationship command
+follow failed: PostgreSQL error 55P03`. The [error code](https://www.postgresql.org/docs/19/errcodes-appendix.html)
+`55P03` means that a lock was not free within a second and `40P01` a deadlock.
+Repeated ones point to a conflict between statements, and the PostgreSQL log
+names them. `out of time` and `no free connection` point to load instead. The
+line names neither people nor posts.
+
 Run [observe.sql](experiments/observe.sql) once per minute on the primary
 with a separate trusted collector. Use a read-only transaction, a short
 statement timeout (start with five seconds) and a fixed `pg_catalog` search

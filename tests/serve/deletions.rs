@@ -43,12 +43,31 @@ fn id(post: &Value) -> String {
     post["id"].as_str().unwrap().to_owned()
 }
 
+/// The first pages answer 206 while the worker still fills home.
+fn whole_home(key: u8) -> Value {
+    for _ in 0..500 {
+        let page = request_with_body(
+            "GET",
+            "/api/v1/timelines/home?limit=40",
+            "application/json",
+            "",
+            &format!("Authorization: Bearer {key:064x}\r\n"),
+        );
+        let (headers, body) = page.split_once("\r\n\r\n").unwrap();
+        if headers.starts_with("HTTP/1.1 200 ") {
+            return serde_json::from_str(body).unwrap();
+        }
+        assert!(headers.starts_with("HTTP/1.1 206 "), "{page}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("home stays incomplete");
+}
+
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
 async fn deletions_of_posts_from_rest() {
     let _port = HTTP_PORT.lock().await;
     let (_cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
-    defer_home(&mut admin).await;
     for (account, key) in [(alice, 1), (bob, 2), (carol, 3)] {
         grant(&mut admin, account, key, "write").await;
     }
@@ -107,8 +126,7 @@ async fn deletions_of_posts_from_rest() {
     recipients(&mention).await;
     let first = publish(2, "public", "%23news+first");
     recipients(&first).await;
-    let (_, home) = feed("/api/v1/timelines/home?limit=40", 1, 200);
-    let home: Vec<_> = home.as_array().unwrap().iter().map(id).collect();
+    let home: Vec<_> = whole_home(1).as_array().unwrap().iter().map(id).collect();
     for shown in [&public, &private, &direct, &undone_boost, &boost, &tagged] {
         assert!(home.contains(shown));
     }
@@ -248,7 +266,6 @@ async fn blocks_during_a_stalled_deletion() {
     use tokio::sync::mpsc;
     let _port = HTTP_PORT.lock().await;
     let (cluster, _server, mut admin, [alice, bob, carol]) = local_accounts().await;
-    defer_home(&mut admin).await;
     for (account, key) in [(alice, 1), (bob, 2), (carol, 3)] {
         grant(&mut admin, account, key, "write").await;
     }

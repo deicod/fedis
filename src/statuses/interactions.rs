@@ -33,8 +33,12 @@ pub(crate) fn change(kind: &'static str, adding: bool) -> MethodRouter<Instance>
             let missing = || error(StatusCode::NOT_FOUND);
             let id = status_id(&raw).ok_or_else(missing)?;
             let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
+            let failed = |cause: sqlx::Error| {
+                crate::database::report(kind, Some(&cause));
+                unavailable()
+            };
             let update = async {
-                let mut tx = instance.pool.begin().await.map_err(|_| unavailable())?;
+                let mut tx = instance.pool.begin().await.map_err(failed)?;
                 crate::database::check_session(&mut tx, &instance.domain)
                     .await
                     .map_err(|_| unavailable())?;
@@ -48,7 +52,7 @@ pub(crate) fn change(kind: &'static str, adding: bool) -> MethodRouter<Instance>
                     .bind(adding)
                     .fetch_one(&mut *tx)
                     .await
-                    .map_err(|_| unavailable())?
+                    .map_err(failed)?
                     {
                         None => return Err(forbidden()),
                         Some(0) => return Err(missing()),
@@ -64,7 +68,7 @@ pub(crate) fn change(kind: &'static str, adding: bool) -> MethodRouter<Instance>
                     .bind(adding)
                     .fetch_one(&mut *tx)
                     .await
-                    .map_err(|_| unavailable())?
+                    .map_err(failed)?
                     {
                         None => return Err(forbidden()),
                         Some(false) => return Err(missing()),
@@ -75,23 +79,26 @@ pub(crate) fn change(kind: &'static str, adding: bool) -> MethodRouter<Instance>
                 sqlx::query("SET CONSTRAINTS fedis.count_status IMMEDIATE")
                     .execute(&mut *tx)
                     .await
-                    .map_err(|_| unavailable())?;
+                    .map_err(failed)?;
                 let row = sqlx::query("SELECT * FROM fedis.status_lookup($1,$2)")
                     .bind(id)
                     .bind(digest)
                     .fetch_optional(&mut *tx)
                     .await
-                    .map_err(|_| unavailable())?
+                    .map_err(failed)?
                     .ok_or_else(missing)?;
                 let status = render(&row, true, false)
                     .map_err(|_| unavailable())?
                     .ok_or_else(missing)?;
-                tx.commit().await.map_err(|_| unavailable())?;
+                tx.commit().await.map_err(failed)?;
                 Ok(([(header::CACHE_CONTROL, "no-store")], Json(status)).into_response())
             };
             tokio::time::timeout(Duration::from_secs(3), update)
                 .await
-                .map_err(|_| unavailable())?
+                .map_err(|_| {
+                    crate::database::report(kind, None);
+                    unavailable()
+                })?
         },
     )
 }

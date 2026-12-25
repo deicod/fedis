@@ -39,6 +39,24 @@ pub async fn preflight(connection: &mut PgConnection) -> Result<(), &'static str
     Ok(())
 }
 
+/// Tell the operator on stderr why a request or a job failed. PostgreSQL quotes
+/// rows in its messages, so only name the kind of error. Without one the time
+/// ran out.
+pub(crate) fn report(task: &str, error: Option<&sqlx::Error>) {
+    eprintln!("{task} failed: {}", cause(error));
+}
+
+pub(crate) fn cause(error: Option<&sqlx::Error>) -> String {
+    match error {
+        None => "out of time".into(),
+        Some(sqlx::Error::Database(e)) => {
+            format!("PostgreSQL error {}", e.code().as_deref().unwrap_or("?"))
+        }
+        Some(sqlx::Error::PoolTimedOut) => "no free connection".into(),
+        Some(_) => "no usable answer from PostgreSQL".into(),
+    }
+}
+
 pub mod account_ids;
 pub mod accounts;
 pub mod applications;

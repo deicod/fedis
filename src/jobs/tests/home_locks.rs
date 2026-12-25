@@ -7,7 +7,9 @@ const AUTHOR: i64 = 70000;
 
 /// AUTHOR and the given number of readers. Everybody follows the
 /// first three and a few also want an alert for each post.
-async fn setup(readers: i64) -> Result<(Cluster, sqlx::PgConnection, PgPool), sqlx::Error> {
+pub(super) async fn setup(
+    readers: i64,
+) -> Result<(Cluster, sqlx::PgConnection, PgPool), sqlx::Error> {
     let (cluster, mut admin, pool) = super::setup().await?;
     sqlx::raw_sql(AssertSqlSafe(format!(
         "INSERT INTO fedis.account_ids SELECT n,'https://one.test/users/user'||n
@@ -41,7 +43,11 @@ fn publish(author: i64, audience: &str, recipients: &str, quoted: Option<i64>) -
     )
 }
 
-async fn work(pool: &PgPool, job: Lease, kind: &'static str) -> Result<bool, sqlx::Error> {
+pub(super) async fn work(
+    pool: &PgPool,
+    job: Lease,
+    kind: &'static str,
+) -> Result<bool, sqlx::Error> {
     job.finish(pool, "one.test", async |tx| {
         process_batch(kind, &job, tx).await
     })
@@ -50,13 +56,13 @@ async fn work(pool: &PgPool, job: Lease, kind: &'static str) -> Result<bool, sql
 
 /// A queue's next batch, or a statement that reports its own success.
 #[derive(Clone)]
-enum Side {
+pub(super) enum Side {
     Job(&'static str),
     Sql(String),
 }
 
 impl Side {
-    async fn run(self, pool: PgPool) -> Result<bool, sqlx::Error> {
+    pub(super) async fn run(self, pool: PgPool) -> Result<bool, sqlx::Error> {
         match self {
             Side::Job(kind) => {
                 let job = claim(&pool, "one.test", kind, 1).await?.pop().unwrap();
@@ -71,40 +77,47 @@ impl Side {
     }
 }
 
-/// Stop at the gate, start the second side, then open the gate. Report
-/// whether the second side could finish before that.
-async fn cross(
+/// Hold the gate while each side starts and either finishes or waits for a
+/// lock, then open it. Report whether the last side could finish before that.
+/// With others behind it the first side has to wait for the gate.
+pub(super) async fn cross(
     cluster: &Cluster,
     pool: &PgPool,
     gate: &str,
-    first: Side,
-    second: Side,
-) -> Result<(bool, [Result<bool, sqlx::Error>; 2]), sqlx::Error> {
+    sides: Vec<Side>,
+) -> Result<(bool, Vec<Result<bool, sqlx::Error>>), sqlx::Error> {
     let mut holder = connect(&cluster.primary()).await.unwrap();
     let mut watch = connect(&cluster.primary()).await.unwrap();
     let mut tx = sqlx::Connection::begin(&mut holder).await?;
     sqlx::raw_sql(AssertSqlSafe(gate.to_owned()))
         .execute(&mut *tx)
         .await?;
-    let mut blocked = async |count: i64, side: &tokio::task::JoinHandle<_>| {
-        while !side.is_finished()
+    let alone = sides.len() == 1;
+    let mut running: Vec<tokio::task::JoinHandle<_>> = Vec::new();
+    for side in sides {
+        running.push(tokio::spawn(side.run(pool.clone())));
+        while !running.last().unwrap().is_finished()
             && sqlx::query_scalar::<_, i64>(
                 "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock'",
             )
             .fetch_one(&mut watch)
             .await?
-                < count
+                < running.iter().filter(|side| !side.is_finished()).count() as i64
         {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        Ok::<_, sqlx::Error>(side.is_finished())
-    };
-    let a = tokio::spawn(first.run(pool.clone()));
-    assert!(!blocked(1, &a).await?, "the gate must stop the first side");
-    let b = tokio::spawn(second.run(pool.clone()));
-    let free = blocked(2, &b).await?;
+        assert!(
+            alone || !running[0].is_finished(),
+            "nothing stopped the first side: {gate}"
+        );
+    }
+    let free = running.last().unwrap().is_finished();
     tx.commit().await?;
-    Ok((free, [a.await.unwrap(), b.await.unwrap()]))
+    let mut results = Vec::new();
+    for side in running {
+        results.push(side.await.unwrap());
+    }
+    Ok((free, results))
 }
 
 #[tokio::test]
@@ -221,7 +234,7 @@ async fn home_lock_order() -> Result<(), sqlx::Error> {
         sqlx::raw_sql(AssertSqlSafe(format!("DELETE FROM fedis.jobs; {work}")))
             .execute(&mut admin)
             .await?;
-        let (free, results) = cross(&cluster, &pool, &gate, first, second).await?;
+        let (free, results) = cross(&cluster, &pool, &gate, vec![first, second]).await?;
         if !results.iter().all(|r| matches!(r, Ok(true))) || (independent && !free) {
             failures.push(format!("{name}: finished early {free}, {results:?}"));
         }
@@ -254,16 +267,8 @@ async fn home_lock_order() -> Result<(), sqlx::Error> {
         } else {
             "70001"
         };
-        let (_, [post, other]) = cross(
-            &cluster,
-            &pool,
-            gate,
-            direct(AUTHOR, to),
-            sql("SELECT true"),
-        )
-        .await?;
-        assert!(other?);
-        let refused = post.unwrap_err();
+        let (_, mut results) = cross(&cluster, &pool, gate, vec![direct(AUTHOR, to)]).await?;
+        let refused = results.remove(0).unwrap_err();
         assert_eq!(refused.as_database_error().unwrap().code().unwrap(), code);
     }
     Ok(())

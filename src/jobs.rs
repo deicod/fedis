@@ -395,7 +395,7 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
                         if let Some(work) = work {
                             work.await;
                         }
-                        if job
+                        if let Err(error) = job
                             .finish(&pool, &domain, async |tx| {
                                 if kind == "incoming_flag"
                                     && let Some(worker) = federation
@@ -406,9 +406,8 @@ async fn run_queues<F: Future<Output = ()> + Send + 'static>(
                                 process_batch(kind, &job, tx).await
                             })
                             .await
-                            .is_err()
                         {
-                            eprintln!("job completion failed");
+                            crate::database::report(&format!("{kind} job"), Some(&error));
                         }
                     });
                 }
