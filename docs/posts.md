@@ -84,8 +84,9 @@ wrap in `<p>`. For example, `a < b` renders as `<p>a &lt; b</p>`.
 Store a plain warning, boolean sensitivity and optional language tag with
 the defaults shown above. Reject rich fields. Use the audience table below,
 mapping local `private` to `followers`. Store explicit recipients separately
-with a unique account per post. The example has none. Do not infer recipients
-from text or expose `limited` as a local visibility input.
+with a unique account per post. The example has none. Do not expose `limited`
+as a local visibility input. Take recipients from the text only for a [direct post
+without IDs](#recipients-in-m12-02).
 
 ### Publishing in M4
 
@@ -98,9 +99,11 @@ before commit. A token without status read access receives only the
 decimal string `id`, even when it supplies an existing idempotency key.
 
 For private and direct posts the Fedis extension `recipient_ids` accepts up
-to 64 distinct local account IDs as decimal strings (repeat `recipient_ids[]`
+to 64 distinct account IDs as decimal strings (repeat `recipient_ids[]`
 in forms). They are silent recipients of a private post and
-[visible](#names-in-m12-01) to each other in a direct one. Direct requires at least one.
+[visible](#names-in-m12-01) to each other in a direct one. People on other servers
+count once their handle is known here. Direct requires somebody, by ID or
+[by name](#recipients-in-m12-02).
 Self, blocked and suspended recipients are rejected. Public and unlisted
 use the corresponding publish permissions. Until a separate private
 publish permission exists, private requires manager or owner and
@@ -258,7 +261,7 @@ mention or [alert](notifications.md#names-in-m12-01).
 | --- | --- |
 | `public`, `unlisted` | Everybody named |
 | `private` | Named followers and named `recipient_ids` |
-| `direct` | All `recipient_ids`, whether named or not |
+| `direct` | All recipients, whether named or not |
 
 Authors can name themselves. Blocks in either direction and suspended profiles never
 count. For example, Alex follows Jo and Carol does not. Jo's private post `@alex @carol`
@@ -270,9 +273,34 @@ access. The recipients of a direct post always stay visible. Those of direct pos
 before 0143 were promised silence and remain hidden, also after an edit, until the text
 names them. Older posts are not read again.
 
-`mentions` lists local people with `id`, `username`, `acct` and the address of their
-page. Reading drops suspended people and everybody who has a block with the author or
+`mentions` lists people with `id`, `username`, `acct` and the address of their
+page, or of their actor on another server. Somebody elsewhere counts in a private post
+only as a recipient, not as a follower. Reading drops suspended people and everybody who has a block with the author or
 the reader. The text itself stays plain until [M12-03](tasks/m12.md#m12-03).
+
+### Recipients in M12-02
+
+**Decision.** A new direct post without `recipient_ids` goes to everybody its text names.
+Other clients know no other way to address one, and the author has chosen a private
+mention. This is the only case in which text grants access. It never applies to other
+audiences, to edits or next to `recipient_ids`.
+
+Each name must belong to exactly one account, `@alex` on this server and
+`@bob@peer.test` on another. Otherwise the whole request returns 422 and nothing is
+sent, because a person left out in silence would be worse than an error. That includes
+anything that merely looks like a name, such as `@bob@peer`, `@7pm` or `@bob@peer.test/`.
+Mail addresses and the addresses of pages do not. A post names at most 16 people, and
+its author does not count as a recipient. The `error` of the answer tells the reader what
+to change. A block or a suspension gives a plain 422 as with IDs.
+
+If a handle is new here, Fedis asks its server after checking permissions and the
+idempotency key. It has eight seconds for all of them and stops at the first failure.
+The person must be found under the handle as written, so an alias returns 422.
+
+For example, Jo writes `@alex @bob@peer.test lunch?` in Elk. Alex and Bob can read it and
+see each other. Jo changes the text to `@carol lunch at one?`. Alex and Bob keep it, and
+Carol gets 404. [Migration 0144](../migrations/0144_remote_private_mentions.sql) holds the
+rules, and [federation](federation.md#private-recipients-in-m12-02) describes the delivery.
 
 ## Replies, quotes and boosts
 
@@ -398,8 +426,8 @@ A local publication accepts a decimal string `in_reply_to_id`. The token
 needs status read and write scopes, and the parent must be readable at
 publication. The reply has its own audience. Migration 0057 stores the
 parent URI, including unresolved HTTPS `inReplyTo` values from new remote
-Creates. No fetch is triggered. Local Notes send the link only for public
-or unlisted parents. Edits preserve the relationship. Deletion clears the
+Creates. No fetch is triggered. Local Notes send the link for public
+or unlisted parents and in [private conversations](federation.md#private-recipients-in-m12-02). Edits preserve the relationship. Deletion clears the
 link. The tombstone keeps whether the post answered somebody else, which
 [profiles](timelines.md#public-and-profile-reads) need for the rest of a thread.
 

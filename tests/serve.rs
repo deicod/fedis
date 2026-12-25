@@ -8102,6 +8102,133 @@ async fn local_mentions() -> Result<(), sqlx::Error> {
 
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn direct_posts_from_other_clients() -> Result<(), sqlx::Error> {
+    use serde_json::{Value, json};
+    use status_http::{mutate, read};
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, [alice, bob, carol]) = local_accounts().await;
+    for (account, key) in [(alice, 1), (bob, 2), (carol, 3)] {
+        grant(&mut db, account, key, "write").await;
+    }
+    sqlx::query("UPDATE fedis.user_tokens SET scopes=ARRAY['read','write']")
+        .execute(&mut db)
+        .await?;
+    let post = |key: u8, retry: &str, body: &Value, status: u16| -> Value {
+        let answer = post_with_headers(
+            "/api/v1/statuses",
+            "application/json",
+            &body.to_string(),
+            &format!("Authorization: Bearer {key:064x}\r\nIdempotency-Key: {retry}\r\n"),
+        );
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{answer}"
+        );
+        serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    // Neither client knows recipient_ids.
+    let elk = |text: &str| {
+        json!({"status":text,"quote_approval_policy":"public","visibility":"direct",
+            "sensitive":false,"spoiler_text":"","language":"en","media_ids":[]})
+    };
+    let android = |text: &str, parent: &Value| {
+        json!({"status":text,"in_reply_to_id":parent,"sensitive":false,"visibility":"direct",
+            "language":"en","quote_approval_policy":"nobody"})
+    };
+    let names = |post: &Value| -> Vec<String> {
+        let list = post["mentions"].as_array().unwrap();
+        list.iter()
+            .map(|one| one["acct"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let question = post(1, "question", &elk("@Bob coffee?"), 200);
+    let id = question["id"].as_str().unwrap();
+    assert_eq!(question["visibility"], "direct");
+    assert_eq!(names(&question), ["bob"]);
+    assert_eq!(post(1, "question", &elk("@Bob coffee?"), 200), question);
+    read(id, 2, 200);
+    for key in [0, 3] {
+        read(id, key, 404);
+    }
+    // Bob asks Carol to join. She can read his answer, but not the question.
+    let answer = post(
+        2,
+        "answer",
+        &android("@alice @carol@one.test yes", &question["id"]),
+        200,
+    );
+    let reply = answer["id"].as_str().unwrap();
+    assert_eq!(answer["in_reply_to_id"], question["id"]);
+    assert_eq!(names(&answer), ["alice", "carol"]);
+    assert_eq!(read(reply, 3, 200)["in_reply_to_id"], Value::Null);
+    read(id, 3, 404);
+    drain(&mut db).await?;
+    // The jobs of both posts may finish in either order.
+    let told: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT recipient_id,sender_id FROM fedis.notifications WHERE kind='mention'
+         ORDER BY recipient_id",
+    )
+    .fetch_all(&mut db)
+    .await?;
+    assert_eq!(told, [(alice, bob), (bob, alice), (carol, bob)]);
+
+    // An edit changes neither the people nor their access. Keep the worker away
+    // from the post that is deleted right after its edit (M12-11a).
+    defer_home(&mut db).await;
+    mutate("PUT", reply, 2, "status=@alice+only", &[200]);
+    assert_eq!(names(&read(reply, 3, 200)), ["alice", "carol"]);
+    mutate("PUT", id, 1, "status=now+with+@carol", &[200]);
+    read(id, 3, 404);
+    mutate("DELETE", reply, 2, "", &[200]);
+    read(reply, 3, 404);
+
+    // Nothing is sent as long as one name is unknown. The key stays free.
+    for text in [
+        "@bob and @boob",
+        "@bob and @bob@peer.test",
+        "nobody",
+        "@alice",
+    ] {
+        let refused = post(1, "typo", &elk(text), 422);
+        assert_eq!(
+            refused["error"],
+            "A private mention must name people this server can find. Nothing was sent."
+        );
+    }
+    let fixed = post(1, "typo", &elk("@bob and @carol"), 200);
+    assert_eq!(names(&fixed), ["bob", "carol"]);
+    // Other audiences keep treating names as text.
+    for audience in ["public", "private"] {
+        let mut draft = elk("@bob and @boob");
+        draft["visibility"] = json!(audience);
+        let open = post(1, audience, &draft, 200);
+        let expected: &[&str] = if audience == "public" { &["bob"] } else { &[] };
+        assert_eq!(names(&open), expected);
+        read(
+            open["id"].as_str().unwrap(),
+            2,
+            if audience == "public" { 200 } else { 404 },
+        );
+    }
+    // A block is refused without a reason.
+    sqlx::query("INSERT INTO fedis.local_blocks(blocker,blocked) VALUES($1,$2)")
+        .bind(bob)
+        .bind(alice)
+        .execute(&mut db)
+        .await?;
+    let refused = post(1, "blocked", &elk("@bob and @carol"), 422);
+    assert_eq!(refused["error"], "Unprocessable Entity");
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.posts WHERE author_id=$1")
+        .bind(alice)
+        .fetch_one(&mut db)
+        .await?;
+    assert_eq!(kept, 4);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
 async fn account_inbox() -> Result<(), sqlx::Error> {
     let _port = HTTP_PORT.lock().await;
     let (cluster, _server, mut db, [alice, bob, carol]) = local_accounts().await;

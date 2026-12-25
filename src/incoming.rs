@@ -156,6 +156,37 @@ impl Service {
             .ok_or(BUSY)
     }
 
+    /// Look up the people in a private mention that are new to this server.
+    /// The post needs all of them, so the first failure ends the search.
+    pub(crate) async fn introduce(&self, text: &str) -> bool {
+        let search = async {
+            let names: Vec<Option<String>> = sqlx::query_scalar(
+                "SELECT handle FROM fedis.private_names($1) WHERE account_id IS NULL",
+            )
+            .bind(text)
+            .fetch_all(&self.pool)
+            .await
+            .ok()?;
+            let names: Vec<String> = names.into_iter().collect::<Option<_>>()?;
+            if names.len() > 16 {
+                return None;
+            }
+            let signer = self
+                .load_signer(&format!("https://{}/actor", self.domain))
+                .await
+                .ok()?;
+            for name in &names {
+                discovery::resolve(&self.pool, &self.transport, name, &signer)
+                    .await
+                    .ok()?;
+            }
+            Some(())
+        };
+        tokio::time::timeout(Duration::from_secs(8), search)
+            .await
+            .is_ok_and(|found| found.is_some())
+    }
+
     async fn process(&self, request: Request<Body>) -> Result<Response, StatusCode> {
         let _slot = self.capacity.try_acquire().map_err(|_| BUSY)?;
         let (request, proof) = self.verify(request).await?;

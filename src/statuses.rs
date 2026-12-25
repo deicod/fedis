@@ -20,7 +20,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 const MAX_CHARACTERS: usize = 5_000;
 const MAX_WARNING: usize = 500;
@@ -260,7 +260,8 @@ fn parse(limit: ComposerLimits, media: &str, body: &[u8]) -> Option<Publication>
         "public" if recipients.is_empty() => Audience::Public,
         "unlisted" if recipients.is_empty() => Audience::Unlisted,
         "private" => Audience::Followers,
-        "direct" if !recipients.is_empty() => Audience::Direct,
+        // Without IDs the names in the text decide. fedis.publish resolves them.
+        "direct" => Audience::Direct,
         _ => return None,
     };
     Some(Publication {
@@ -307,8 +308,14 @@ pub(super) fn error(status: StatusCode) -> Response {
         .into_response()
 }
 
+// The code fedis.publish raises if a private mention names somebody unknown.
+fn unknown_name<T>(result: &Result<Result<T, sqlx::Error>, tokio::time::error::Elapsed>) -> bool {
+    matches!(result, Ok(Err(sqlx::Error::Database(e))) if e.code().as_deref() == Some("FD003"))
+}
+
 pub(super) async fn create(
     axum::Extension(limit): axum::Extension<ComposerLimits>,
+    axum::Extension(federation): axum::Extension<Option<Arc<crate::incoming::Service>>>,
     State(instance): State<Instance>,
     headers: HeaderMap,
     body: Bytes,
@@ -338,12 +345,27 @@ pub(super) async fn create(
     crate::abuse::Attempt::post(&post.source, post.recipients.len())
         .local(&instance, &profile.digest)
         .await?;
-    match tokio::time::timeout(
-        Duration::from_secs(3),
-        posts::publish(&instance, &profile, key, post),
-    )
-    .await
+    let publish = || {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            posts::publish(&instance, &profile, key, &post),
+        )
+    };
+    let mut result = publish().await;
+    // The first attempt has checked permissions and the retry key. Only then
+    // ask other servers about people they may know.
+    if unknown_name(&result)
+        && let Some(service) = &federation
+        && service.introduce(&post.source).await
     {
+        result = publish().await;
+    }
+    if unknown_name(&result) {
+        let reason = "A private mention must name people this server can find. Nothing was sent.";
+        let status = StatusCode::UNPROCESSABLE_ENTITY;
+        return Err((status, cache, Json(json!({"error":reason}))).into_response());
+    }
+    match result {
         Ok(Ok(status)) => Ok((cache, Json(status)).into_response()),
         Ok(Err(sqlx::Error::Database(e))) => Err(error(match e.code().as_deref() {
             Some("42501") => StatusCode::FORBIDDEN,
@@ -1528,7 +1550,6 @@ mod tests {
         for body in [
             r#"{"status":"x"}"#,
             r#"{"status":" ","visibility":"public"}"#,
-            r#"{"status":"x","visibility":"direct"}"#,
             r#"{"status":"x","visibility":"public","visibility":"private"}"#,
             r#"{"status":"x","visibility":"unlisted","poll":{}}"#,
             r#"{"status":"x","visibility":"private","recipient_ids":["1","1"]}"#,
