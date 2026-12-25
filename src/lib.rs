@@ -512,6 +512,10 @@ async fn serve_configured(
                 .layer(axum::Extension(_verifier.clone())),
         )
         .route(
+            "/api/v1/statuses/{id}/source",
+            get(statuses::source).head(reject),
+        )
+        .route(
             "/api/v1/statuses/{id}/history",
             get(statuses::history).head(reject),
         )

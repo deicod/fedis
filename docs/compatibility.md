@@ -27,8 +27,8 @@ Bob's request is pending.
 | C04 | Resolve Alice with [WebFinger](https://docs.joinmastodon.org/spec/webfinger/) and fetch the advertised actor without a signature | WebFinger returns `200` in both runs. With `AUTHORIZED_FETCH=actors` the actor request returns `401`. With `none` it returns `200`, the same actor URI and `manuallyApprovesFollowers=true`. | Matched [local HTTP results](#c04-actor-fetch) for discovery and both actor fetch modes. [Both peer directions](#m5-21-live-peer-exchange) matched in actors mode. |
 | C05 | [Publish](https://docs.joinmastodon.org/methods/statuses/#create) with `visibility=private` and repeat with the same `Idempotency-Key` | Both responses identify the same status by its decimal string ID. Before approval, Bob, Carol and anonymous readers receive `404` on direct lookup. | [Matched lookup](#c05-and-c06-local-status-lookup). Publish response is partial. |
 | C06 | Alice [approves Bob](https://docs.joinmastodon.org/methods/follow_requests/) | Bob can read the existing post. Carol still receives `404`. | [Matched](#c05-and-c06-local-status-lookup). |
-| C07 | Alice edits the post. Bob and Carol request [history](https://docs.joinmastodon.org/methods/statuses/#history). | ID and visibility stay unchanged. Bob sees the edited text and both versions oldest first. Carol receives `404` for history. | [Matched](#c07-local-text-edits) for text edits. |
-| C08 | Bob unfollows. Alice deletes the post. | Bob loses access to both post and history immediately on unfollow. After deletion Alice also receives `404` on both reads. | [Matched](#c08-local-deletion) for access and ID. |
+| C07 | Alice edits the post. Bob and Carol request [history](https://docs.joinmastodon.org/methods/statuses/#history). | ID and visibility stay unchanged. Bob sees the edited text and both versions oldest first. Carol receives `404` for history. | [Matched](#c07-local-text-edits). See [the fields of an edit](#m12-08-edits-and-sources). |
+| C08 | Bob unfollows. Alice deletes the post. | Bob loses access to both post and history immediately on unfollow. After deletion Alice also receives `404` on both reads. | [Matched](#c08-local-deletion). |
 
 ### C04 actor fetch
 
@@ -88,7 +88,8 @@ returned 200 with two items, first version then second. Carol got 404.
 
 ### C08 local deletion
 
-**C08 matched for access and ID.** In the [paired runs](#c05-and-c06-local-status-lookup),
+**C08 matched for access and ID.** The response matches since
+[M12-08](#m12-08-edits-and-sources). In the [paired runs](#c05-and-c06-local-status-lookup),
 unfollow returned 200 with both following and requested false. Bob got
 404 for the post and history immediately. Alice's DELETE returned 200
 with the same ID. Both reads then returned 404 for Alice.
@@ -103,10 +104,10 @@ limit client compatibility even though the access checks matched.
   The original write-only fixture still receives only `id`. The public
   account summary omits profile text and images. Mentions and custom
   emojis are empty, and the status lacks `application` and `replies_count`.
-- **C08.** Fedis returns only `id` on deletion. Mastodon included `text`.
-- **C07.** The [Fedis edit](posts.md#editing-local-text-and-reading-history)
-  returns only `id`, `uri`, `url`, `created_at`, `edited_at`, `content`
-  and `visibility`. Mastodon returned a status. History items shared
+- **C08.** Until [M12-08](#m12-08-edits-and-sources) Fedis returned only `id` on
+  deletion. A token that can read now gets the status with `text`, as in Mastodon.
+- **C07.** An edit returned part of the status until M12-08 and now returns
+  the same as lookup. History items shared
   `account`, `content`, `created_at`, `sensitive` and `spoiler_text`.
   Fedis also included `language`. Only Mastodon included `emojis` and
   `media_attachments`.
@@ -1167,6 +1168,41 @@ With `bash docs/experiments/mastodon-pair.sh author`, Mastodon v5.0.4 stored
 at the page of a missing post. A post kept under its old address accepted an
 edit and disappeared after the deletion. Afterwards its page led nowhere.
 The proxy of the pair sends `/@…` to the federation listener for this.
+
+### M12-08 Edits and sources
+
+On 2026-12-25 one client compared 40 cases on Mastodon v5.0.4 and Fedis over HTTP. Each
+edit started from a public post with a warning, `sensitive` and a language. Both returned
+after an edit exactly what a lookup returned, and `DELETE` differed from the lookup before
+it only by `text` in place of `content`. The source of the author was the same, too, with
+401 for a visitor and 403 for a token without read access. Both kept the history as it was
+after an edit that repeated everything. These answers differ.
+
+| Case | Mastodon v5.0.4 | Fedis |
+| --- | --- | --- |
+| Edit without warning, `sensitive`, files or poll | Removes them | [Keeps them](posts.md#complete-edits-in-m12-08) |
+| Edit without the text | 422, or the warning becomes the text | Keeps the text |
+| Warning with `sensitive=false` | Sensitive | As sent, as on publication |
+| Empty language or null | Keeps the language | Removes it |
+| Invalid language | Ignored | 422 |
+| Another `visibility` | Ignored, 200 | 422 |
+| Another `quote_approval_policy` | Changes the policy | 422 |
+| Source for somebody who can only read the post | 200 with the text | 404, or 403 for a member of the profile |
+| Edit or deletion with a token that cannot read | Whole status | Only `id` |
+| Fraction of a second in `poll[expires_in]` | Accepted | 422 |
+
+The cases included what the source code of **Elk v1.0.1** and **Mastodon for Android
+v2.13.8** sends on an edit. The clients themselves did not run. Before M12-08 Fedis refused
+these edits because of `visibility`. Three limits remain.
+
+- Elk always sends the quote policy `public`. Of public and quiet posts it can only edit
+  those with this policy, such as its own.
+- Elk computes the end of a poll with fractions, so it cannot edit a post with a poll.
+- Android omits what its author removed. The warning, the last files or the poll then stay,
+  and the answer shows them.
+
+`bash docs/experiments/mastodon-pair.sh author` removed a warning, a language and a poll in
+one edit. Mastodon then showed the post without them and with the same text.
 
 ### M12-01 Local mentions
 
