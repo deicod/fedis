@@ -31,10 +31,12 @@
     id: string;
     /** Its part in another post or in the composer. Nobody can choose it there. */
     part?: "quote" | "answered" | "quoting";
+    /** It stands below the heading of an entry in the inbox. */
+    within?: boolean;
     /** Ends the one post somebody has opened. It also shows the exact time. */
     details?: Snippet<[Post]>;
   }
-  let { id, part, details }: Props = $props();
+  let { id, part, within = false, details }: Props = $props();
   const uid = $props.id();
   const api = getApi();
   const { store, session } = api;
@@ -91,7 +93,7 @@
       </p>
     {/if}
     <header>
-      <svelte:element this={part === "quote" ? "h3" : "h2"} id={uid}>
+      <svelte:element this={within || part === "quote" ? "h3" : "h2"} id={uid}>
         <a href={personAddress(author.acct)}>
           <span class="avatar"><Avatar src={author.avatar_static} /></span>
           {@render person(author)}

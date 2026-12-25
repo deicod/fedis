@@ -28,6 +28,8 @@ export interface Follower {
   refresh: (gap: boolean) => Promise<unknown>;
   /** Somebody has published a post for home. */
   published?: (() => void) | undefined;
+  /** Something has arrived in the inbox. */
+  notified?: (() => void) | undefined;
 }
 
 interface Followed extends Follower {
@@ -64,6 +66,8 @@ export class Live {
   /** When the connection was opened */
   #since = 0;
   readonly #counting = latest();
+  /** The other tabs of the same member in this browser */
+  readonly #tabs: BroadcastChannel;
   #beat = 0;
   #looked = 0;
 
@@ -76,13 +80,28 @@ export class Live {
     addEventListener("pagehide", this.#rest, options);
     addEventListener("pageshow", this.#turn, options);
     addEventListener("online", this.#turn, options);
+    const { membership = "" } = api.session?.acting ?? {};
+    this.#tabs = new BroadcastChannel(`fedis-inbox-${membership}`);
+    this.#tabs.onmessage = this.#recount;
     this.#beat = this.#looked = Date.now();
     const beat = setInterval(this.#check, BEAT);
     signal.addEventListener("abort", () => {
       clearInterval(beat);
+      this.#tabs.close();
       this.#rest();
     });
     this.#turn();
+  }
+
+  /** The count as the interface shows it, or nothing */
+  get badge(): string {
+    return this.unread > 99 ? "99+" : this.unread ? String(this.unread) : "";
+  }
+
+  /** Somebody has read, dismissed or answered something in this tab. */
+  recount(): void {
+    this.#recount();
+    this.#tabs.postMessage(null);
   }
 
   /** Keep a page up to date until it is left. */
@@ -178,6 +197,7 @@ export class Live {
       // Pages have just been loaded, but posts can have arrived since then.
       this.#followed.forEach((page) => (page.gap = this.#gaps));
       this.#soon(this.#publish);
+      this.#soon(this.#notify);
     } else {
       this.#look();
     }
@@ -199,15 +219,21 @@ export class Live {
         return store.removePost(payload!);
       case "notification":
       case "notifications_merged":
-        return this.#soon(this.#recount);
+        this.#soon(this.#recount);
+        return this.#soon(this.#notify);
     }
   }
 
   readonly #publish = (): void =>
     this.#followed.forEach(({ published }) => published?.());
 
+  readonly #notify = (): void =>
+    this.#followed.forEach(({ notified }) => notified?.());
+
   readonly #recount = (): void => {
-    this.#count(this.#attempt?.signal).catch(() => {});
+    const signal = this.#attempt?.signal;
+    // During a pause between two attempts the last one has ended.
+    this.#count(signal?.aborted ? undefined : signal).catch(() => {});
   };
 
   async #count(signal?: AbortSignal): Promise<void> {

@@ -8,7 +8,7 @@
   import Posts from "./Posts.svelte";
 </script>
 
-<Posts first={home} live>
+<Posts first={home} live="published">
   <Title text={shell().home} />
   {#snippet empty()}
     <Empty text={posts().emptyHome}>

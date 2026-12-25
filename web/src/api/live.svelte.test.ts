@@ -36,6 +36,25 @@ class Socket {
   }
 }
 
+/** Reaches the other tabs at once */
+class Channel {
+  onmessage?: () => void;
+  readonly name: string;
+  constructor(name: string) {
+    this.name = name;
+    channels.push(this);
+  }
+  postMessage(): void {
+    for (const one of channels) {
+      if (one !== this && one.name === this.name) one.onmessage?.();
+    }
+  }
+  close(): void {
+    channels = channels.filter((one) => one !== this);
+  }
+}
+
+let channels: Channel[] = [];
 let sockets: Socket[] = [];
 let calls: Call[] = [];
 let unread = 0;
@@ -58,6 +77,7 @@ beforeEach(() => {
   vi.stubGlobal("dispatchEvent", frame.dispatchEvent.bind(frame));
   vi.stubGlobal("location", { origin: "https://fedis.test" });
   vi.stubGlobal("WebSocket", Socket);
+  vi.stubGlobal("BroadcastChannel", Channel);
   let bearers = 0;
   calls = serve(({ path, bearer }) => {
     if (path === "/browser") {
@@ -85,9 +105,10 @@ async function start() {
     Promise.resolve(),
   );
   const published = vi.fn();
-  live.follow({ refresh, published }, end.signal);
+  const notified = vi.fn();
+  live.follow({ refresh, published, notified }, end.signal);
   await settle();
-  return { api, live, refresh, published };
+  return { api, live, refresh, published, notified };
 }
 
 async function show(hidden: boolean) {
@@ -111,20 +132,22 @@ test("the bearer goes into the subprotocol and never into the address", async ()
 });
 
 test("posts from before the first connection are not missed", async () => {
-  const { published, refresh } = await start();
+  const { published, notified, refresh } = await start();
   await pass(5000);
   expect(published).not.toHaveBeenCalled();
   newest().onopen!();
   await pass(1250);
   expect(published).toHaveBeenCalledTimes(1);
+  expect(notified).toHaveBeenCalledTimes(1);
   expect(refresh).not.toHaveBeenCalled();
 });
 
 test("events apply at once or cause one request", async () => {
-  const { api, live, published } = await start();
+  const { api, live, published, notified } = await start();
   newest().onopen!();
   await pass(1250);
   published.mockClear();
+  notified.mockClear();
   api.store.keepPost(status("5"), api.store.begin());
   api.store.hold(() => ({ posts: ["5"] }), end.signal);
   newest().say("status.update", status("5", { content: "<p>Edited</p>" }));
@@ -146,8 +169,40 @@ test("events apply at once or cause one request", async () => {
   }
   await pass(1250);
   expect(published).toHaveBeenCalledTimes(1);
+  expect(notified).toHaveBeenCalledTimes(1);
   expect(calls).toHaveLength(before + 1);
   expect(live.unread).toBe(2);
+});
+
+test("all tabs of one member count again when one of them has read", async () => {
+  // Fedis counts up to 100.
+  unread = 100;
+  const { live } = await start();
+  newest().onopen!();
+  const { live: other } = await start();
+  newest().onopen!();
+  await pass(1250);
+  expect([live.badge, other.badge]).toEqual(["99+", "99+"]);
+  unread = 99;
+  live.recount();
+  await settle();
+  expect([live.badge, other.badge]).toEqual(["99", "99"]);
+  unread = 0;
+  other.recount();
+  await settle();
+  expect([live.badge, other.badge]).toEqual(["", ""]);
+  // This also works while there is no connection.
+  newest().onclose!();
+  unread = 1;
+  other.recount();
+  await settle();
+  expect([live.badge, other.badge]).toEqual(["1", "1"]);
+  // Somebody who acts for another profile has an inbox of their own.
+  expect(new Set(channels.map(({ name }) => name))).toEqual(
+    new Set(["fedis-inbox-1"]),
+  );
+  end.abort();
+  expect(channels).toEqual([]);
 });
 
 test("each failure doubles the pause up to a minute", async () => {

@@ -12,13 +12,20 @@
   import { explain } from "../words/failures.ts";
   import { posts } from "../words/posts.ts";
   import { shell } from "../words/shell.ts";
-  import { type End, Feed, type First } from "./feed.svelte.ts";
+  import { type End, Feed, type First, type Kind } from "./feed.svelte.ts";
   import Post from "./Post.svelte";
 
   interface Props {
     first: First;
-    /** Fedis announces new posts of this list. */
-    live?: boolean;
+    /** What stands in the list instead of posts, and how to show it */
+    kind?: Kind;
+    row?: Snippet<[string]>;
+    /** The event that announces something new for this list */
+    live?: "published" | "notified";
+    /** How to offer what is new */
+    news?: (count: number, more: boolean) => string;
+    /** Somebody has asked for what is new. */
+    onrestart?: () => void;
     /** Whatever leaves this list stays in its place until the page is left. */
     fixed?: boolean;
     /** Above the posts */
@@ -32,7 +39,11 @@
   }
   let {
     first,
-    live = false,
+    kind,
+    row: other,
+    live,
+    news = (count, more) => posts().fresh(count, more),
+    onrestart,
     fixed = false,
     children,
     empty,
@@ -53,6 +64,7 @@
     untrack(() => first),
     place.signal,
     mine,
+    untrack(() => kind),
   );
 
   let frame: HTMLElement;
@@ -184,6 +196,7 @@
   }
 
   async function restart(reload: boolean) {
+    onrestart?.();
     try {
       await feed.restart(reload);
     } catch (error) {
@@ -218,7 +231,7 @@
     {
       refresh: (gap) =>
         fixed && !gap ? feed.review(shown()) : feed.refresh(shown, gap),
-      published: untrack(() => live) ? check : undefined,
+      ...untrack(() => live && { [live]: check }),
     },
     place.signal,
   );
@@ -252,7 +265,7 @@
   <div class="fresh" role="status">
     {#if feed.fresh.length}
       <button type="button" onclick={() => restart(false)}>
-        {posts().fresh(feed.fresh.length, feed.uncounted)}
+        {news(feed.fresh.length, feed.uncounted)}
       </button>
     {/if}
   </div>
@@ -264,7 +277,9 @@
   {/if}
   <ol bind:this={list}>
     {#each feed.ids as id (id)}
-      <li data-id={id}><Post {id} /></li>
+      <li data-id={id}>
+        {#if other}{@render other(id)}{:else}<Post {id} />{/if}
+      </li>
     {/each}
   </ol>
   {#if !feed.below.reached}

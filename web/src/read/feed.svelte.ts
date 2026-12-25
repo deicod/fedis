@@ -1,6 +1,7 @@
 import type { Connection, Options } from "../api/connection.svelte.ts";
 import { Failure, isFailure } from "../api/failure.ts";
 import { type Page, page, post } from "../api/reading.ts";
+import type { Needs } from "../api/store.ts";
 import type { Position } from "../shell/memory.ts";
 
 /** Whole pages leave at the far end of the list beyond this many posts. */
@@ -18,6 +19,29 @@ const PASSED = 5;
 
 /** Loads the newest page of a list */
 export type First = (api: Connection, options: Options) => Promise<Page>;
+
+/** What a list consists of. Its IDs name posts unless the page says otherwise. */
+export interface Kind {
+  /** Load the page at an address. */
+  page: typeof page;
+  /** Leave out what is gone. */
+  existing(api: Connection, ids: string[]): string[];
+  /** What these need from the store. The list forgets all others. */
+  keep(ids: string[]): Needs;
+  /** Whether it is news to the reader */
+  news?(api: Connection, id: string): boolean;
+}
+
+const POSTS: Kind = {
+  page,
+  existing: ({ store }, ids) => ids.filter((id) => store.post(id)),
+  keep: (posts) => ({ posts }),
+  /** An own boost is no news. */
+  news({ store, session }, id) {
+    const { reblog, account } = store.post(id)!;
+    return !reblog || account !== session?.acting?.account.id;
+  },
+};
 
 /** Look this many pages down for a post without the address of its page. */
 const SEARCHED = 10;
@@ -49,6 +73,7 @@ export class Feed {
   #arriving: Page[][] = [];
   readonly #api: Connection;
   readonly #first: First;
+  readonly #kind: Kind;
   /** The first page to show, unless it is the newest */
   #from: string | undefined;
   /** Posts to look for if there is no such address */
@@ -57,15 +82,13 @@ export class Feed {
 
   /** All posts in the list that still exist */
   readonly ids = $derived.by(() => this.#existing(this.pages));
-  /** Newer posts that the reader has not asked for. An own boost is no news. */
-  readonly fresh = $derived.by(() => {
-    const { store, session } = this.#api;
-    const me = session?.acting?.account.id;
-    return this.#existing(this.#waiting).filter((id) => {
-      const { reblog, account } = store.post(id)!;
-      return !this.ids.includes(id) && !(reblog && account === me);
-    });
-  });
+  /** Newer posts that the reader has not asked for */
+  readonly fresh = $derived.by(() =>
+    this.#existing(this.#waiting).filter(
+      (id) =>
+        !this.ids.includes(id) && (this.#kind.news?.(this.#api, id) ?? true),
+    ),
+  );
   /** There may be more newer posts than counted. */
   uncounted = $state(false);
 
@@ -74,21 +97,22 @@ export class Feed {
     first: First,
     signal: AbortSignal,
     position?: Position,
+    kind = POSTS,
   ) {
     this.#api = api;
     this.#first = first;
+    this.#kind = kind;
     this.#signal = signal;
     this.#head = position?.head;
     this.#from = position?.from;
     this.#sought = position?.seen.map(([id]) => id) ?? [];
     api.store.hold(
-      () => ({
-        posts: [
-          ...this.pages,
-          ...this.#waiting,
-          ...this.#arriving.flat(),
-        ].flatMap(({ ids }) => ids),
-      }),
+      () =>
+        kind.keep(
+          [...this.pages, ...this.#waiting, ...this.#arriving.flat()].flatMap(
+            ({ ids }) => ids,
+          ),
+        ),
       signal,
     );
   }
@@ -348,7 +372,7 @@ export class Feed {
   #ask(address?: string): Promise<Page> {
     const options = { signal: this.#signal };
     return address
-      ? page(this.#api, address, options)
+      ? this.#kind.page(this.#api, address, options)
       : this.#first(this.#api, options);
   }
 
@@ -404,8 +428,8 @@ export class Feed {
   }
 
   #existing(pages: Page[]): string[] {
-    const { store } = this.#api;
-    return pages.flatMap(({ ids }) => ids).filter((id) => store.post(id));
+    const ids = pages.flatMap(({ ids }) => ids);
+    return this.#kind.existing(this.#api, ids);
   }
 }
 

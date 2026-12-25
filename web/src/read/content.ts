@@ -105,6 +105,13 @@ export function rebuild(
   }
 }
 
+/** The text of a post in one line without its links */
+export function excerpt(html: string): string {
+  const text = rebuild(html, () => undefined);
+  for (const node of text.querySelectorAll(`${BLOCKS}, br`)) node.after(" ");
+  return text.textContent.replace(/\s+/g, " ").trim();
+}
+
 const block = (node: Node | null) =>
   node instanceof HTMLElement && node.matches(BLOCKS);
 
