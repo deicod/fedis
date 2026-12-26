@@ -2648,6 +2648,18 @@ def use_parts(page):
     page.keyboard.press("Escape")
     expect(menu).to_be_hidden()
     expect(you).to_be_focused()
+    # A phone on its side is too low for the menu, which then scrolls.
+    size = page.viewport_size
+    for width, height in ((844, 390), (1280, 300), (320, 256)):
+        page.set_viewport_size({"width": width, "height": height})
+        you.press("Enter")
+        expect(menu).to_be_visible()
+        for entry in menu.locator("a, button").all():
+            entry.scroll_into_view_if_needed()
+            expect(entry).to_be_in_viewport(ratio=0.99)
+        page.keyboard.press("Escape")
+        expect(menu).to_be_hidden()
+    page.set_viewport_size(size)
 
     dialog = page.get_by_role("dialog", name="Keyboard shortcuts")
     # It leaves the page a moment after it has closed.
@@ -4074,9 +4086,22 @@ def quote(world, browser):
     # A refusal is final as well.
     asked = publish(sam, "Once more", quoted_status_id=original)
     chosen = show_post(author, "sam", asked)
-    chosen.get_by_role("button", name="Refuse quote").press("Enter")
-    press(author.get_by_role("dialog", name="Refuse this quote?"), "Refuse quote")
-    expect(notice_of(author)).to_have_text("Quote refused.")
+    refusal = author.get_by_role("dialog", name="Refuse this quote?")
+
+    def lose(route):
+        route.fetch()
+        route.abort()
+
+    # First nothing arrives, then only the answer is lost.
+    for handle, notice in (
+        (lambda route: route.abort(), "Fedis isn't answering."),
+        (lose, "Quote refused."),
+    ):
+        author.route("**/quote/deny", handle)
+        chosen.get_by_role("button", name="Refuse quote").press("Enter")
+        press(refusal, "Refuse quote")
+        expect(notice_of(author)).to_have_text(notice)
+        author.unroute("**/quote/deny")
     refused = "The quoted person didn't allow this quote."
     for tab in (author, page, visitor):
         chosen = show_post(tab, "sam", asked)
@@ -7744,6 +7769,12 @@ def tell(world, browser, language):
     page.go_back()
     at(page, "/", words.home)
     load(page.context.close)
+    if browser.browser_type.name == "webkit":
+        # Without a graphics card Mesa compiles a program for each new kind of drawing,
+        # which takes half a second for the first dialog. It keeps them, but every
+        # container starts without any. The next visits open the same dialog.
+        say(f"{language}: {slowest} ms while WebKit draws all of it for the first time")
+        slowest = 0
 
     # Somebody shared a post for followers. No address leads the sign-in elsewhere.
     visit()

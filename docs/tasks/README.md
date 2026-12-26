@@ -116,9 +116,8 @@ paragraph of the task.
   engines. Run the whole drill if something changes that most pages share, such
   as the list of posts, the navigation, the store or the connection, and in
   [M12-18](m12.md#m12-18).
-- **English WebKit story.** It often misses the time of an answer, with about
-  650 ms instead of 200, on `main` as well. Note it and go on without a
-  comparison. Any other failure needs an explanation.
+- **A failure needs an explanation.** This includes a late answer in WebKit, since
+  [M12-18](m12.md#m12-18) has found [the cause](../web-client.md#budgets) of the earlier ones.
 - **Weakened copies.** Only for rules about who sees something, permissions and
   lost data. Run them once, on the final version.
 - **Own scripts.** Try a comparison or a measurement with one small case before

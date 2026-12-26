@@ -90,6 +90,11 @@ pub(super) async fn run(executable: &Path, input: &[u8]) -> Result<Vec<u8>, Fail
 }
 
 async fn attempt(executable: &Path, input: &[u8]) -> Result<Vec<u8>, Failure> {
+    // The isolated pair runs a test binary, which cannot start itself as this child.
+    #[cfg(test)]
+    let pair = std::env::var_os("FEDIS_PAIR_IMAGES");
+    #[cfg(test)]
+    let executable = pair.as_deref().map_or(executable, Path::new);
     let mut child = Command::new(executable)
         .arg("--image-child")
         .env_clear()

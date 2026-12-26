@@ -63,13 +63,11 @@ pub(super) fn routes(pool: PgPool, domain: String) -> io::Result<(Router, Option
     let Some(key) = wrapping_key()? else {
         return Ok((Router::new(), None));
     };
-    Ok(build(
-        pool,
-        domain,
-        key,
-        required,
-        Transport::new(Default::default()),
-    ))
+    #[cfg(not(all(test, unix)))]
+    let transport = Transport::new(Default::default());
+    #[cfg(all(test, unix))]
+    let transport = crate::outbound::tests::pair::reachable();
+    Ok(build(pool, domain, key, required, transport))
 }
 
 pub(crate) fn wrapping_key() -> io::Result<Option<Zeroizing<[u8; 32]>>> {

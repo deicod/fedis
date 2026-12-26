@@ -17,6 +17,11 @@
     /** Offer to take back an approval as well. */
     chosen: boolean;
   }
+  const OUTCOMES = {
+    approve: "accepted",
+    deny: "rejected",
+    revoke: "revoked",
+  } as const satisfies Record<Decision, string>;
   let { post, chosen }: Props = $props();
   const api = getApi();
   const { store, session } = api;
@@ -52,6 +57,9 @@
     await load(api, id).catch(() => {});
     if (failure && isFailure(failure, "missing") && store.post(id)) {
       notices.show(words().alreadyDecided);
+    } else if (failure && store.post(id)?.quote?.state === OUTCOMES[decision]) {
+      // Only the answer got lost.
+      notices.show(words().decided[decision]);
     } else if (failure) {
       notices.fail(failure, { profile: session?.acting?.account.acct ?? "" });
     }

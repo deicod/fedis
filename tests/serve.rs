@@ -37,6 +37,8 @@ fn configured(address: &str, domain: &str, role: &str, settings: &[(&str, &str)]
     Server(
         Command::new(env!("CARGO_BIN_EXE_fedis"))
             .env_clear()
+            // Answers must not depend on whether somebody has built the client.
+            .env("FEDIS_WEB_CLIENT", "0")
             .envs(settings.iter().copied())
             .env(
                 "DATABASE_URL",

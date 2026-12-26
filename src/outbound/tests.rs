@@ -1257,7 +1257,7 @@ async fn signed_delivery() -> Result<(), sqlx::Error> {
 }
 
 #[cfg(unix)]
-mod pair;
+pub(crate) mod pair;
 
 #[cfg(unix)]
 #[tokio::test]

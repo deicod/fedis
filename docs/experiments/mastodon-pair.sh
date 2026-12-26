@@ -3,16 +3,25 @@
 # removes the pair, its network namespace, certificates and disposable data.
 set -euo pipefail
 # Optional arguments replace one Mastodon instance with a Fedis test build.
+# "day" adds Elk and tells the browser story of tests/day.py against that pair.
 fedis=${1:-}
 layout=${2:-combined}
 ordinary=0
+elk=
+if [[ $fedis == day ]]; then
+    # Follow the Elk browser drill in docs/administration.md for this checkout.
+    elk=$(realpath "${2:?day needs a built Elk checkout}")
+    grep -q ace6a4c43a8d13c753a4bbd72a03adecbab250dc "$elk/.output/server/chunks/nitro/nitro.mjs"
+    fedis=author
+    layout=combined
+fi
 if [[ $fedis == ordinary-reader ]]; then
     fedis=reader
     ordinary=1
 fi
 case "$fedis/$layout" in
     /combined|author/combined|reader/combined|author/split|reader/split) ;;
-    *) echo "usage: $0 [author|reader|ordinary-reader [combined|split]]" >&2; exit 2 ;;
+    *) echo "usage: $0 [author|reader|ordinary-reader [combined|split]] | day ELK [ENGINE...]" >&2; exit 2 ;;
 esac
 image=ghcr.io/mastodon/mastodon:v5.0.4@sha256:43636fa58e4a441c44ad99aa2366de73f970b01517c69f1a32f8664d9067b526
 run=fedis-pair-$(openssl rand -hex 12)
@@ -27,6 +36,9 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
+# Three stories at once need more than the small exchange of the other modes.
+room=()
+if [[ -n $elk ]]; then room=(--memory 6g --cpus 6); fi
 start() {
     docker run -d --label "fedis.pair=$run" --cpus 2 "$@"
 }
@@ -34,12 +46,12 @@ start() {
 # All containers share only lo. Docker also shares the namespace owner's
 # hosts file. No published ports, external DNS, bind mounts or host trust.
 proxy=$(start --network none --memory 128m --add-host author.test:127.0.0.2 \
-    --add-host reader.test:127.0.0.3 nginx:1.30 sleep 1800)
+    --add-host reader.test:127.0.0.3 --add-host elk.test:127.0.0.4 nginx:1.30 sleep 1800)
 net=container:$proxy
-db=$(start --network "$net" --memory 1g -e POSTGRES_HOST_AUTH_METHOD=trust postgres:19)
-docker exec -i -e FEDIS_SITE="$fedis" "$proxy" sh -eu <<'PROXY'
-for site in author reader; do
-    if [ "$site" = author ]; then ip=127.0.0.2; else ip=127.0.0.3; fi
+db=$(start --network "$net" --memory 1g "${room[@]}" -e POSTGRES_HOST_AUTH_METHOD=trust postgres:19)
+docker exec -i -e FEDIS_SITE="$fedis" -e ELK="$elk" "$proxy" sh -eu <<'PROXY'
+for site in author reader elk; do
+    case $site in author) ip=127.0.0.2 ;; reader) ip=127.0.0.3 ;; *) ip=127.0.0.4 ;; esac
     openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=$site.test" \
         -addext "basicConstraints=CA:FALSE" -addext "subjectAltName=DNS:$site.test" -keyout "/tmp/$site.key" \
         -out "/tmp/$site.crt" 2>/dev/null
@@ -50,6 +62,18 @@ for site in author reader; do
     if [ "$site" = reader ] && [ -n "$FEDIS_SITE" ]; then
         # The client drops one upstream acknowledgement on this path.
         extra="location ~ /inbox$ { proxy_pass http://127.0.0.1:3002; } $extra"
+    fi
+    if [ -n "$ELK" ]; then
+        # One listener serves everything here, also the live connection.
+        extra="client_max_body_size 64m;
+        location = /api/v1/streaming {
+            proxy_pass http://$ip:3000;
+            proxy_http_version 1.1;
+            proxy_read_timeout 600s;
+            proxy_set_header Host \$host;
+            proxy_set_header Upgrade \$http_upgrade;
+            proxy_set_header Connection upgrade;
+        }"
     fi
     cat > "/etc/nginx/conf.d/$site.conf" <<CONF
 server {
@@ -81,7 +105,7 @@ setup() {
     local site=$1 ip=$2 port=$3 web
     docker exec "$db" createdb -h 127.0.0.1 -U postgres "$site"
     start --network "$net" --memory 256m redis:7-alpine redis-server --port "$port" >/dev/null
-    web=$(start --network "$net" --memory 3g --name "$run-$site" \
+    web=$(start --network "$net" --memory 3g "${room[@]}" --name "$run-$site" \
         -e LOCAL_DOMAIN="$site.test" -e EMAIL_DOMAIN_ALLOWLIST="$site.test" \
         -e SMTP_DELIVERY_METHOD=test -e AUTHORIZED_FETCH=actors \
         -e DB_HOST=127.0.0.1 -e DB_NAME="$site" -e DB_USER=postgres \
@@ -172,6 +196,13 @@ fi
 
 web="$run-$peer"
 docker exec "$db" createdb -h 127.0.0.1 -U postgres pair
+more=()
+if [[ -n $elk ]]; then
+    more=(-e FEDIS_PAIR_WHOLE=1 -e FEDIS_ELK_ORIGIN=https://elk.test
+        -e FEDIS_MEDIA_ROOT=/tmp/media -e FEDIS_PAIR_IMAGES=/tmp/images)
+    docker exec "$web" mkdir -m 700 /tmp/media
+    npm --prefix web run build >/dev/null
+fi
 docker exec "$proxy" openssl x509 -in "/tmp/$peer.crt" -outform DER |
     docker exec -i "$web" sh -ec 'cat > /tmp/peer.der'
 
@@ -184,9 +215,18 @@ docker exec "$web" mkdir /tmp/pair-libs
 tar -chf - --transform='s|.*/||' -T - <<< "$libs" 2>/dev/null |
     docker exec -i "$web" tar -xf - -C /tmp/pair-libs
 docker exec -i "$web" sh -ec 'cat > /tmp/pair; chmod +x /tmp/pair' < "$binary"
+if [[ -n $elk ]]; then
+    # Only the server itself can be the child that converts images.
+    cargo build --locked --quiet
+    docker exec -i "$web" sh -ec 'cat > /tmp/fedis; chmod +x /tmp/fedis' < target/debug/fedis
+    docker exec -i "$web" sh -ec 'cat > /tmp/images; chmod +x /tmp/images' <<'CHILD'
+#!/bin/sh
+exec env -i /tmp/pair-libs/ld-linux*.so.* --library-path /tmp/pair-libs /tmp/fedis "$@"
+CHILD
+fi
 docker exec "$web" sh -ec 'umask 077; openssl rand -hex 32 > /tmp/actor-key'
 launch() {
-    docker exec -d -e FEDIS_PAIR_ORDINARY="$ordinary" -e FEDIS_PAIR_ROLE="$1" -e FEDIS_PAIR_SITE="$fedis" "$web" bash -ec '
+    docker exec -d "${more[@]}" -e FEDIS_PAIR_ORDINARY="$ordinary" -e FEDIS_PAIR_ROLE="$1" -e FEDIS_PAIR_SITE="$fedis" "$web" bash -ec '
         umask 077
         export FEDIS_ACTOR_KEY=$(cat /tmp/actor-key)
         cmd=(/tmp/pair-libs/ld-linux*.so.* --library-path /tmp/pair-libs /tmp/pair
@@ -205,5 +245,20 @@ done
 docker exec "$web" test -f /tmp/ready || { echo "Fedis startup or discovery failed" >&2; exit 1; }
 if [[ $layout == split ]]; then launch worker; fi
 if [[ $peer == reader ]]; then resolve reader alice@author.test; else resolve author bob@reader.test; fi
+if [[ -n $elk ]]; then
+    # Browsers sign in with a token of the fixture, so Elk's server needs no Fedis.
+    app=$(start --network "$net" --memory 1g --user "$(id -u):$(id -g)" -v "$elk/.output:/elk:ro" \
+        -e HOST=127.0.0.4 -e PORT=3000 -e NUXT_PUBLIC_DEFAULT_SERVER=author.test \
+        -e NUXT_STORAGE_FS_BASE=/tmp/elk node:24-bookworm node /elk/server/index.mjs)
+    docker exec "$app" curl -fs --retry 30 --retry-connrefused --retry-delay 1 http://127.0.0.4:3000/ >/dev/null
+    story=(uv run --with playwright "$(dirname "$0")/../../tests/day.py" "$proxy" "$db" "$web")
+    shift 2
+    if (($# == 0)); then set -- chromium firefox webkit; fi
+    running=()
+    for engine; do "${story[@]}" "$engine" & running+=($!); done
+    failed=0
+    for one in "${running[@]}"; do wait "$one" || failed=1; done
+    exit "$failed"
+fi
 docker exec -i "$web" sh -ec 'cat > /tmp/peer.rb' < "$(dirname "$0")/fedis-pair.rb"
 docker exec -e FEDIS_PAIR_ORDINARY="$ordinary" "$web" bash -ec 'source /tmp/keys; bundle exec rails runner /tmp/peer.rb'

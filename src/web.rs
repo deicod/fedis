@@ -74,9 +74,9 @@ struct File {
 
 const EMBEDDED: &[File] = include!(concat!(env!("OUT_DIR"), "/web.rs"));
 
-/// Members cannot do everything in the client yet, so it is off by default.
+/// Any value but 1 turns the client off, so that "false" does not leave it on.
 fn wanted() -> bool {
-    std::env::var_os("FEDIS_WEB_CLIENT").is_some_and(|value| value == "1")
+    std::env::var_os("FEDIS_WEB_CLIENT").is_none_or(|value| value == "1")
 }
 
 /// Whether the addresses below lead anywhere
