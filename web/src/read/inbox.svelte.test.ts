@@ -72,15 +72,6 @@ function respond({ method, path, body }: Call): Response {
         : {},
     );
   }
-  const alone = /^\/api\/v1\/notifications\/(\d+)$/.exec(pathname);
-  if (alone) {
-    const one = events.find(({ id }) => id === Number(alone[1]));
-    if (!one) return empty(404);
-    return json({
-      type: one.key.startsWith("favourite") ? "favourite" : "mention",
-      ...(one.post !== undefined && { status: status(String(one.post)) }),
-    });
-  }
   const dismissed = /^\/api\/v2\/notifications\/(.+)\/dismiss$/.exec(pathname);
   if (dismissed) {
     const rest = events.filter(({ key }) => key !== dismissed[1]);
@@ -93,7 +84,7 @@ function respond({ method, path, body }: Call): Response {
     return json({});
   }
   const below = Number(query.get("max_id") ?? Infinity);
-  const above = Number(query.get("min_id") ?? 0);
+  const above = Number(query.get("min_id") ?? query.get("since_id") ?? 0);
   const eligible = events.filter(({ id }) => id < below);
   const found = eligible.filter(({ id }) => id > above);
   const keys = [...new Set(found.map(({ key }) => key))];
@@ -528,12 +519,13 @@ test("an approval whose answer was lost counts when it is repeated", async () =>
 });
 
 test("an alert finds its entry, even if others have joined the group", async () => {
-  events = [liked(9, 8), liked(6), single(5, 3), liked(4), liked(2, 8)];
+  // Much later likes of the same post make another group.
+  const newer = { ...liked(12, 8), key: "favourite-8-2" };
+  events = [newer, liked(9, 8), liked(6), single(5, 3), liked(4), liked(2, 8)];
   const { inbox, feed } = open();
   await feed.older();
-  const asked = () =>
-    calls.filter(({ path }) => path.startsWith("/api/v1/notifications/"));
-  expect(feed.ids).toEqual(["9", "6", "5"]);
+  const asked = () => calls.filter(({ path }) => path.includes("since_id"));
+  expect(feed.ids).toEqual(["12", "9", "6", "5"]);
   expect(await inbox.find("5")).toBe("5");
   expect(asked()).toHaveLength(0);
   expect(await inbox.find("4")).toBe("6");
@@ -541,6 +533,6 @@ test("an alert finds its entry, even if others have joined the group", async () 
   // Withdrawn, dismissed or for another profile
   await expect(inbox.find("3")).rejects.toThrow("missing");
   // Further down, so nobody is led to another entry
-  events.push(single(1, 7));
+  events.push({ ...liked(1, 8), key: "favourite-8-0" });
   expect(await inbox.find("1")).toBeUndefined();
 });

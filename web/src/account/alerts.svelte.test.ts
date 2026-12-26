@@ -218,6 +218,8 @@ test("a device that Fedis does not know counts as off until it registers", async
   // The server has another key, and the old address works only with the old one.
   vapid = { public_key: "BBBB" };
   const next = (await start()).alerts;
+  expect(known["1"]!.endpoint).toBe(device!.endpoint);
+  expect(next.on).toBe(false);
   expect(await next.turn(true)).toBe(true);
   expect(known["1"]!.endpoint).toBe("https://push.test/3");
 });

@@ -2,7 +2,7 @@ import { SvelteMap } from "svelte/reactivity";
 import {
   type Alert,
   alerts,
-  event,
+  groupOf,
   clear,
   dismiss,
   later,
@@ -84,13 +84,8 @@ export class Inbox implements Kind {
   async find(id: string): Promise<string | undefined> {
     const page = await this.#newest;
     if (page.includes(id)) return id;
-    const one = await event(this.#api, id, { signal: this.#signal });
-    return page.findLast((entry) => {
-      const found = this.get(entry);
-      return (
-        found?.type === one.type && found.post === one.post && later(entry, id)
-      );
-    });
+    const key = await groupOf(this.#api, id, { signal: this.#signal });
+    return page.find((entry) => this.get(entry)?.key === key);
   }
 
   readonly page = (

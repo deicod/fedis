@@ -85,7 +85,8 @@ export class Alerts {
     if (known) this.#types = { ...TYPES, ...known.alerts };
     const registration = await navigator.serviceWorker.getRegistration();
     const device = await registration?.pushManager.getSubscription();
-    this.#active = known !== undefined && known.endpoint === device?.endpoint;
+    this.#active =
+      !!device && known?.endpoint === device.endpoint && this.#fits(device);
     this.review();
   }
 
@@ -117,7 +118,8 @@ export class Alerts {
         await this.#look().catch(() => {});
         throw error;
       } finally {
-        this.#wanted = undefined;
+        // Somebody can have changed their mind meanwhile.
+        if (this.#wanted === on) this.#wanted = undefined;
       }
       return this.#active === on;
     });
@@ -146,15 +148,17 @@ export class Alerts {
     this.#active = known.endpoint === device.endpoint;
   }
 
+  /** With another key of the server no alert reaches this address any more. */
+  #fits({ options }: PushSubscription): boolean {
+    return encode(options.applicationServerKey) === this.#key;
+  }
+
   /** All profiles in this browser share one device. */
   async #device(): Promise<PushSubscription> {
     await register();
     const { pushManager } = await navigator.serviceWorker.ready;
     const old = await pushManager.getSubscription();
-    if (old && encode(old.options.applicationServerKey) === this.#key) {
-      return old;
-    }
-    // The server has a new key, so no alert reaches the old address any more.
+    if (old && this.#fits(old)) return old;
     await old?.unsubscribe();
     return pushManager.subscribe({
       userVisibleOnly: true,

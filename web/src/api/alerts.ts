@@ -6,7 +6,7 @@ import type {
   Relationship,
   Status,
 } from "./entities.ts";
-import { isFailure } from "./failure.ts";
+import { Failure, isFailure } from "./failure.ts";
 import { type Page, relationships } from "./reading.ts";
 
 /** One entry of the inbox as Fedis sent it. A later copy has an ID of its own. */
@@ -58,13 +58,34 @@ export const alerts = (
     return { ids: found.map(({ id }) => id), partial, older, newer };
   });
 
-/** A single event. It fails as `missing` if this member has it no more. */
-export const event = (api: Connection, id: string, options: Options = {}) =>
-  api.read<{ type: AlertType; status?: Status }, Pick<Alert, "type" | "post">>(
-    `/api/v1/notifications/${encodeURIComponent(id)}`,
+/**
+ * The key of the group that has a certain event. Fedis begins another group for the
+ * same post after some hours, so nothing else names it. Ask for that event alone.
+ * It fails as `missing` if this member has it no more.
+ */
+export function groupOf(
+  api: Connection,
+  id: string,
+  options: Options = {},
+): Promise<string> {
+  const only = new URLSearchParams({
+    limit: "1",
+    since_id: String(BigInt(id) - 1n),
+    max_id: String(BigInt(id) + 1n),
+  });
+  return api.read<Grouped, string>(
+    `/api/v2/notifications?${only}`,
     options,
-    ({ body: { type, status } }) => ({ type, post: status?.id }),
+    ({
+      body: {
+        notification_groups: [group],
+      },
+    }) => {
+      if (!group) throw new Failure("missing");
+      return group.group_key;
+    },
   );
+}
 
 /** Remove an entry for this member. One that is gone already is a success. */
 export async function dismiss(api: Connection, key: string): Promise<void> {

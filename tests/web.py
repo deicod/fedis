@@ -10203,6 +10203,14 @@ def ring(world, browser):
     inspect(page)
     main.get_by_role("button", name="Act for @alex").click()
     lands()
+    # Others can like the post between the alert and the tap. They share the entry.
+    liked = it.publish("Soup at eight")
+    like = f"/statuses/{liked}/favourite"
+    (third,) = json.loads(queued(lambda: it.sam("POST", like)))
+    others = elsewhere(world, browser, "jo")[1]("team")
+    queued(lambda: others("POST", like))
+    page.goto(FEDIS + f"/notifications?alert={third['notification_id']}&profile={alex}")
+    expect(asked).to_contain_text("team @team and sam @sam liked your post")
     world.sql(f"DELETE FROM fedis.notifications WHERE id={second['notification_id']}")
     page.goto(FEDIS + address)
     expect(notice_of(page)).to_contain_text("no longer here")

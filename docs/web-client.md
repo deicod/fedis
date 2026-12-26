@@ -780,7 +780,7 @@ of somebody who is signed in. Visitors get none.
 
 - The browser asks for permission right after somebody has switched them on, never before.
 - "On" means that Fedis knows this device and the browser may show alerts. If the browser has
-  replaced its address, the page says "off" and the switch registers the new one.
+  replaced its address or the server its key, the page says "off" and the switch registers the device again.
 - Whoever has refused learns where to allow it. The page notices the new permission by itself.
 - Everything but boosts and likes is chosen at first. The rules for
   [who can notify you](#people-who-wait) apply before that.
