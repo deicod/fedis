@@ -28,6 +28,9 @@ export class Access {
    */
   #token: string | undefined;
   #login: { passkey: boolean; until: number } | undefined;
+  #asked = 0;
+  /** The latest request whose answer has arrived */
+  #known = 0;
 
   constructor(ask: (passkey: boolean) => Promise<boolean>) {
     this.#ask = ask;
@@ -35,6 +38,7 @@ export class Access {
 
   /** False if this person has to sign in again. Fedis ends any other login. */
   async read(options: Options = {}): Promise<boolean> {
+    const number = ++this.#asked;
     const { token, complete } = await session(options);
     const asked = performance.now();
     let listed: api.Listed | undefined;
@@ -45,6 +49,9 @@ export class Access {
         if (!isFailure(error, "denied")) throw error;
       }
     }
+    // A slow answer never replaces a later one.
+    if (number < this.#known) return !!listed;
+    this.#known = number;
     this.#login = undefined;
     if (!listed) return false;
     this.#token = token;

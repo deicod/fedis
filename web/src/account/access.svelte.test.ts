@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { empty, json, lost, serve } from "../api/testing.ts";
+import { empty, held, json, lost, serve } from "../api/testing.ts";
 import { Access } from "./access.svelte.ts";
 
 /** One browser with a session, as Fedis would answer it */
@@ -146,6 +146,21 @@ test("a refusal, a limit and a lost answer are not repeated", async () => {
   }
   expect(actions().filter((action) => action === "remove_key")).toHaveLength(4);
   expect(ask).not.toHaveBeenCalled();
+});
+
+test("a slow list never replaces a later one", async () => {
+  login();
+  const slow = held();
+  const list = (recovery_codes: number) =>
+    json({ recovery_codes, confirmed: left });
+  answers["list"] = () => slow.reply;
+  const first = access.read();
+  await vi.advanceTimersByTimeAsync(0);
+  answers["list"] = () => list(10);
+  await access.read();
+  slow.release(list(0));
+  expect(await first).toBe(true);
+  expect(access.listed?.recovery_codes).toBe(10);
 });
 
 test("a visitor's session is never asked for the list", async () => {

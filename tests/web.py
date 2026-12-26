@@ -7607,9 +7607,15 @@ def oversee(world, browser):
 
     # The codes appear once, on the screen and on paper.
     expect(main).to_contain_text("You have no recovery codes.")
+    # A second click while they are on their way would replace them again.
+    sent = []
+    page.on("request", lambda one: one.url == FEDIS + "/recovery" and sent.append(one))
     page.evaluate(LOSE.replace("/api/v1/statuses", "/recovery"))
-    press(main, "Create recovery codes")
+    main.get_by_role("button", name="Create recovery codes").evaluate(
+        "button => { button.click(); button.click(); }"
+    )
     expect(notice_of(page)).to_contain_text("Fedis hasn't confirmed new codes.")
+    assert len(sent) == 1, "two requests for codes at once"
     press(main, "Replace recovery codes")
     press(it.dialog("Replace your recovery codes?"), "Replace recovery codes")
     window = it.dialog("Your recovery codes")

@@ -32,6 +32,8 @@
   const access = new Access(
     (passkey) =>
       new Promise((answer) => {
+        // Only one question fits on the screen.
+        asking?.answer(false);
         asking = { passkey, answer };
       }),
   );
@@ -83,6 +85,7 @@
     try {
       await step();
     } catch (error) {
+      // Nobody sees this page any more.
       if (signal.aborted) return;
       if (isFailure(error, "missing")) notices.show(words().gone);
       else if (isFailure(error, "refused")) notices.show(words().last);
@@ -109,16 +112,22 @@
     question = { ...text, yes, then: () => void work(button, step) };
   }
 
+  /** A second request would replace the codes that the first one brings. */
+  let creating = $state(false);
   function createCodes({ currentTarget }: MouseEvent) {
     const button = currentTarget as Element;
     const then = () =>
       void work(button, async () => {
+        if (creating) return;
+        creating = true;
         try {
           codes = await access.codes({ signal });
         } catch (error) {
           // Fedis may have replaced them, and nobody has seen the new ones.
           if (!isFailure(error, "unreachable")) throw error;
           notices.show(words().codesLost);
+        } finally {
+          creating = false;
         }
       });
     if (!listed!.recovery_codes) return then();
@@ -306,7 +315,7 @@
       {/if}
       {words().recoveryText}
     </p>
-    <Button onclick={createCodes}>
+    <Button aria-disabled={creating} onclick={createCodes}>
       {listed.recovery_codes ? words().replaceCodes : words().createCodes}
     </Button>
   </div>
