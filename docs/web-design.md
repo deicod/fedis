@@ -210,6 +210,15 @@ has to know what an icon or a badge means.
 - An image opens with the part that others will see. A finger drags it, and three controls do the same by keyboard.
 - The page takes both columns until a profile or a post opens beside it.
 
+### Sign-in and access
+
+- The page answers three questions in this order: how you sign in, where you are signed in and which apps have access.
+- Say above the methods if only one is left or if there are no recovery codes, with the consequence and next to a thin
+  resin line. Both notes disappear as soon as that has changed.
+- Every row names one thing with its date and ends with the buttons for it. A row without a button is this browser.
+- A button that cannot work stays in its place and the text below says what is missing.
+- Ask before anything is removed or ended, and name what goes with it. There is no undo for these steps.
+
 ## Lists
 
 A list is a page of its own for people you follow. Say in words what makes it differ from
@@ -307,6 +316,17 @@ and name the effect.
 | Access renewed during a change | That didn't go through. Try again. |
 | Signed out elsewhere | You're signed out. Sign in to continue. |
 | Passkey cancelled or missing | No passkey was used. Try again or use a password. |
+| Before a change to sign-in or access | Confirm that it's you. For the next five minutes you can then change how you sign in and who has access. |
+| Login of somebody else beside the page | This login belongs to somebody else. Use your own to change something here. |
+| Only one way to sign in | You have only one way to sign in. Add another one, so that you still get in if you lose it. |
+| No recovery codes | You have no recovery codes. If you lose your passkeys and your password, nobody can let you in again. |
+| Last way to sign in | This is your last way to sign in. Add another one first. |
+| Before the only second step is removed | This is the only second step, so your password goes with it. |
+| Password too short, too long or common | This password is too short, too long or too common. Choose another one. |
+| Second step too late | This wasn't confirmed in time. Start again. Nothing has changed. |
+| Second step refused after a lost answer | An answer got lost, so this may already work. Close this and check the list, or start again. |
+| Recovery codes without an answer | Fedis hasn't confirmed new codes. Create them again, because the ones you have may no longer work. |
+| Passkey cancelled, missing or already there | No passkey was created. Try again, or use another device if this one already has one for you. |
 | Password refused, whatever the reason | This email address and password don't match. Check both. |
 | Code refused | This code doesn't work. Each one works only once, so wait for the next. |
 | Nobody has this name | Fedis can't find @dave. Check the name. |

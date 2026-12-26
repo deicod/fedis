@@ -69,3 +69,20 @@ test("only a complete login has to end before the next one", async () => {
   });
   expect(calls).toHaveLength(3);
 });
+
+test("a completed login is recognized by its new token", async () => {
+  serve(() => form("f2", "Signed in"));
+  expect(await signIn.renewed("f1")).toBe(true);
+  // A login that is only repeated is complete before and after.
+  expect(await signIn.renewed("f2")).toBe(false);
+  serve(() => form("f2"));
+  expect(await signIn.renewed("f1")).toBe(false);
+});
+
+test("a chosen session is not replaced by the current one", async () => {
+  const calls = serve(() => empty(202));
+  const options = { token: "f1" };
+  await signIn.password("jo@fedis.test", "synthetic", options);
+  expect(calls).toHaveLength(1);
+  expect(calls[0]!.headers.get("X-CSRF-Token")).toBe("f1");
+});

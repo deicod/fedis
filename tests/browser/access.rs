@@ -91,6 +91,13 @@ async fn open(streams: &mut [Stream]) {
     );
 }
 
+/// The list without the time that is left for changes
+fn lasting(list: &Value) -> Value {
+    let mut list = list.clone();
+    list["confirmed"].take();
+    list
+}
+
 fn ids(list: &Value) -> Vec<&str> {
     let entries = list.as_array().unwrap().iter();
     entries.map(|e| e["id"].as_str().unwrap()).collect()
@@ -242,6 +249,8 @@ async fn list_and_refusals() {
             "apps",
             "authenticator",
             "browsers",
+            "confirmed",
+            "email",
             "more_apps",
             "passkeys",
             "password",
@@ -293,7 +302,9 @@ async fn list_and_refusals() {
         owned.sort();
         assert_eq!(app["membership"], owned[(id % 3) as usize].to_string());
     }
+    assert_eq!(list["email"], "alex@one.test");
     let of_jo = f.list(&colleague).await;
+    assert_eq!(of_jo["email"], "jo@one.test");
     assert_eq!(of_jo["apps"].as_array().unwrap().len(), 2);
     assert_eq!(of_jo["browsers"].as_array().unwrap().len(), 1);
     assert_eq!(of_jo["browsers"][0]["name"], Value::Null);
@@ -435,7 +446,7 @@ async fn list_and_refusals() {
     f.act(&colleague, json!({"action":"revoke_apps"}), 204)
         .await;
     assert_eq!(f.list(&colleague).await["apps"], json!([]));
-    assert_eq!(f.list(&seat).await, list);
+    assert_eq!(lasting(&f.list(&seat).await), lasting(&list));
 
     // Five minutes after the login the list still answers and nothing changes.
     f.run(
@@ -454,7 +465,9 @@ async fn list_and_refusals() {
     ] {
         f.act(&seat, body, 403).await;
     }
-    assert_eq!(f.list(&seat).await, list);
+    let stale = f.list(&seat).await;
+    assert_eq!(lasting(&stale), lasting(&list));
+    assert_eq!(stale["confirmed"], Value::Null);
     f.run("UPDATE fedis.browser_sessions SET authenticated_at=now() WHERE user_id IS NOT NULL")
         .await;
 
@@ -536,6 +549,52 @@ async fn list_and_refusals() {
         assert_eq!(answer.status, 200);
         assert_eq!(f.list(&seat).await["browsers"][0]["name"], name);
     }
+}
+
+/// The web client acts for the person of its grant, whoever signs in beside it.
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
+async fn one_person_in_one_browser() {
+    let mut f = fixture().await;
+    let jo: i64 = sqlx::query_scalar("SELECT id FROM fedis.users WHERE email='jo@one.test'")
+        .fetch_one(&mut f.admin)
+        .await
+        .unwrap();
+    let (first, web) = f.seat(FIREFOX, f.alex).await;
+    let (other, _) = f.seat("User-Agent: curl/8.0", f.alex).await;
+    let beside = |seat: Seat| Seat {
+        cookies: format!("{}; {web}", seat.cookies),
+        ..seat
+    };
+    // A login after the first session has expired joins the same entry.
+    f.run("DELETE FROM fedis.browser_sessions WHERE name='Firefox (Linux)'")
+        .await;
+    let again = beside(f.session(FIREFOX, f.alex).await);
+    let own = f.list(&again).await["browsers"].clone();
+    assert_eq!((ids(&own).len(), &own[0]["current"]), (2, &json!(true)));
+    let entry = json!({"action":"end_browser","browser":own[0]["id"]});
+    assert_eq!(ids(&f.list(&other).await["browsers"]).len(), 2);
+
+    // The login of Jo ends without a trace of either person in the answer.
+    let foreign = beside(f.session(FIREFOX, jo).await);
+    let answer = f.access(&foreign, &json!({"action":"list"})).await;
+    assert_eq!((answer.status, answer.body), (403, Value::Null));
+    assert!(answer.cookies[0].starts_with("__Host-fedis=;"));
+    f.act(&foreign, json!({"action":"list"}), 403).await;
+    assert!(
+        f.check("SELECT NOT EXISTS(SELECT FROM fedis.browser_sessions s JOIN fedis.users u ON u.id=s.user_id WHERE u.email='jo@one.test')")
+            .await
+    );
+    f.open(&web, f.members[0]).await;
+    f.list(&again).await;
+
+    // Ending the entry takes the grant and the later login along.
+    f.act(&other, entry, 204).await;
+    f.act(&first, json!({"action":"list"}), 403).await;
+    f.act(&again, json!({"action":"list"}), 403).await;
+    // The cookie that is left over names nobody any more.
+    let later = beside(f.session(FIREFOX, jo).await);
+    assert_eq!(f.list(&later).await["email"], "jo@one.test");
 }
 
 #[tokio::test]

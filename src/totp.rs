@@ -10,6 +10,8 @@ use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305,
     aead::{Aead, Payload},
 };
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use qrcodegen::{QrCode, QrCodeEcc};
 use serde::Deserialize;
 use std::{
     collections::HashMap,
@@ -91,6 +93,19 @@ fn authenticator(seed: Vec<u8>) -> Result<TOTP, StatusCode> {
     TOTP::new(Algorithm::SHA1, 6, 0, 30, seed).map_err(|_| BUSY)
 }
 
+/// The rows of a QR code, `1` for a dark module. Apps read the
+/// [address](https://github.com/google/google-authenticator/wiki/Key-Uri-Format)
+/// in it. Everything it leaves out has the default of the format.
+fn modules(domain: &str, email: &str, secret: &str) -> Result<Vec<String>, StatusCode> {
+    let label = utf8_percent_encode(email, NON_ALPHANUMERIC);
+    let address = format!("otpauth://totp/{domain}:{label}?secret={secret}&issuer={domain}");
+    let code = QrCode::encode_text(&address, QrCodeEcc::Medium).map_err(|_| BUSY)?;
+    let shade = |x, y| if code.get_module(x, y) { '1' } else { '0' };
+    let side = 0..code.size();
+    let row = |y| side.clone().map(|x| shade(x, y)).collect();
+    Ok(side.clone().map(row).collect())
+}
+
 pub(super) async fn handle(
     State(instance): State<Instance>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -138,10 +153,17 @@ pub(super) async fn handle(
                 return Err(DENIED);
             }
             let secret = authenticator(seed)?.get_secret_base32();
+            let email: String =
+                sqlx::query_scalar("SELECT login FROM fedis.security_context($1,true)")
+                    .bind(&digest)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|_| BUSY)?;
+            let qr = modules(&instance.domain, &email, &secret)?;
             tx.commit().await.map_err(|_| BUSY)?;
             return Ok((
                 [(header::CACHE_CONTROL, "no-store")],
-                Json(serde_json::json!({"secret":secret})),
+                Json(serde_json::json!({"secret":secret,"qr":qr})),
             )
                 .into_response());
         }
@@ -149,7 +171,12 @@ pub(super) async fn handle(
     };
     let sealed = sealed.ok_or(DENIED)?;
     if !authenticator(service.open(user, &sealed)?)?.check(&code, tick as u64 * 30) {
-        return Err(DENIED);
+        // Whoever enrolls is signed in and may know that only the code was wrong.
+        return Err(if enrolling {
+            StatusCode::UNPROCESSABLE_ENTITY
+        } else {
+            DENIED
+        });
     }
     let consumed: bool = sqlx::query_scalar("SELECT fedis.consume_totp($1,$2,$3,$4,$5)")
         .bind(digest)
@@ -190,5 +217,17 @@ mod tests {
         assert_eq!(service.open(1, &sealed).unwrap(), [1; 20]);
         assert_eq!(service.open(2, &sealed), Err(BUSY));
         assert_eq!(Service::new(Some([2; 32])).open(1, &sealed), Err(BUSY));
+    }
+
+    #[test]
+    fn qr_code_of_any_address() {
+        for (domain, email) in [
+            ("a.test".to_owned(), "jo+1@a.test".to_owned()),
+            (["d"; 126].join("."), "%".repeat(254)),
+        ] {
+            let rows = modules(&domain, &email, &"A".repeat(32)).unwrap();
+            assert!(rows.iter().all(|row| row.len() == rows.len()));
+            assert!(rows[0].starts_with("11111110") && rows[0].ends_with("01111111"));
+        }
     }
 }

@@ -141,6 +141,7 @@ enum Scenario {
     Keys,
     Recovery,
     Removal,
+    Repeat,
 }
 
 async fn run(scenario: Scenario) {
@@ -171,6 +172,7 @@ async fn run(scenario: Scenario) {
     tokio::task::spawn_blocking(move || match scenario {
         Scenario::Recovery => handle.block_on(replacement::exercise(port, mail, operator, admin)),
         Scenario::Removal => handle.block_on(access::exercise(port, mail, operator)),
+        Scenario::Repeat => handle.block_on(access::repeat(port, mail, operator, admin)),
         Scenario::Passkeys | Scenario::Keys => handle.block_on(exercise_passkeys(
             Browsers::start(port),
             port,
@@ -372,7 +374,7 @@ async fn password_checks(port: u16, clients: &mut Browsers, admin: &mut PgConnec
         .to_bytes()
         .unwrap();
     let app = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 0, 30, seed).unwrap();
-    clients.post(0, json!({"action":"confirm","code":"invalid"}), 403);
+    clients.post(0, json!({"action":"confirm","code":"invalid"}), 422);
     sqlx::query("UPDATE fedis.browser_sessions SET authenticated_at=now()-interval '5 minutes' WHERE user_id IS NOT NULL").execute(&mut *admin).await.unwrap();
     clients.post(0, json!({"action":"enroll"}), 403);
     clients.post(
@@ -500,6 +502,11 @@ fn touch(device: &mut Device, mut options: Value) -> Value {
 }
 
 fn touch_key(owner: &Device, mut options: Value) -> (Device, Value) {
+    // Chromium refuses to protect a key by a verification that is only preferred.
+    assert_eq!(
+        options["publicKey"]["extensions"],
+        json!({"uvm":true,"credProps":true})
+    );
     let selection = &mut options["publicKey"]["authenticatorSelection"];
     assert_eq!(selection["userVerification"], "preferred");
     selection["userVerification"] = json!("discouraged");

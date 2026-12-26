@@ -698,8 +698,6 @@ def add_security_key(page, cdp, person):
     key = connect_key(cdp)
     post(page, "/password", {"action": "stage", "password": person.password}, 204)
     options = post(page, "/passkeys", {"action": "register_key"})["publicKey"]
-    # Chromium refuses this wish next to a verification that is only preferred.
-    del options["extensions"]["credentialProtectionPolicy"]
     for ceremony, status in ((CREATE, 200), (GET, 204)):
         credential = page.evaluate(ceremony, options)
         finish = {"action": "finish", "credential": credential}
@@ -7459,6 +7457,499 @@ def share_profile(world, browser):
         context.close()
 
 
+ACCESS = "/settings/access"
+METHODS = "Sign-in and access"
+# Whatever a browser keeps longer than a page
+KEPT = """async () => JSON.stringify([
+    {...localStorage}, {...sessionStorage}, document.cookie, location.href, history.state,
+    window.navigation?.entries().map(entry => [entry.url, entry.getState()]),
+    await indexedDB.databases(), await caches.keys(),
+])"""
+
+
+def begin_with_access(world, browser, name="sam"):
+    """Open a browser for somebody. Return the steps of all parts."""
+    person = world.people[name]
+    page = new_context(world, browser).new_page()
+    main = page.get_by_role("main")
+
+    def dialog(name, tab=page):
+        return tab.get_by_role("dialog", name=name, exact=True)
+
+    def closed(left=0):
+        """Chromium reports the end of a dialog one frame after it has gone."""
+        expect(page.locator("dialog")).to_have_count(left)
+
+    def said(text):
+        expect(notice_of(page)).to_have_text(text)
+
+    def answer(question, button, text):
+        """Press the button of a question that names what is about to go."""
+        window = page.get_by_role("dialog", name=question)
+        press(window, button)
+        said(text)
+
+    def outdate():
+        """Let the last login be older than five minutes."""
+        world.sql("""UPDATE fedis.browser_sessions
+            SET authenticated_at=authenticated_at-interval '5 minutes'
+            WHERE user_id IS NOT NULL""")
+
+    def confirm(person, inside=None):
+        """Repeat the login with the password."""
+        form = (inside or dialog("Confirm that it's you")).get_by_role(
+            "form", name="Confirm that it's you"
+        )
+        instead = form.get_by_role("button", name="Use a password instead")
+        expect(form.get_by_role("button").first).to_be_visible()
+        if instead.is_visible():
+            press(form, "Use a password instead")
+        form.get_by_label("Email address").fill(person.email)
+        form.get_by_label("Password").fill(person.password)
+        form.get_by_label("Password").press("Enter")
+        enter_code(form, one_time_code(person))
+
+    def keep():
+        """Every cookie that a login brings is a secret of its own."""
+        hidden.update(cookie["value"] for cookie in page.context.cookies())
+        kept = page.evaluate(KEPT)
+        assert not any(secret in kept for secret in hidden), "a secret is kept"
+
+    return SimpleNamespace(
+        person=person,
+        page=page,
+        main=main,
+        dialog=dialog,
+        closed=closed,
+        said=said,
+        answer=answer,
+        outdate=outdate,
+        confirm=confirm,
+        keep=keep,
+    )
+
+
+def oversee(world, browser):
+    """See and end what has access, with a login that is older than its page."""
+    it = begin_with_access(world, browser)
+    page, main, sam = it.page, it.main, it.person
+    world.sql("""INSERT INTO fedis.oauth_applications(client_id,secret_digest,name,callbacks,scopes)
+        SELECT 'client'||i,sha256(('secret'||i)::bytea),'App '||i,'{https://a.test/}',
+            '{read:statuses,push}' FROM generate_series(1,3) i;
+        INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,
+            grant_generation,callback,scopes,used_at)
+        SELECT sha256(('token'||a.id)::bytea),sha256(('used'||a.id)::bytea),m.id,a.id,0,
+            'https://a.test/','{read:statuses,push}',now()-a.id*interval '1 day'
+        FROM fedis.oauth_applications a, fedis.account_memberships m
+        JOIN fedis.users u ON u.id=m.user_id
+        WHERE a.name LIKE 'App %' AND u.email='sam@one.test'""")
+    if browser.browser_type.name == "chromium":
+        # Without a window nobody can answer whether a page may copy.
+        page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+    page.goto(FEDIS + ACCESS)
+    sign_in(page, sam)
+    at(page, ACCESS, METHODS)
+    expect(main).to_contain_text("This is about you and sam@one.test")
+    inspect(page)
+
+    # The seed has signed in as well. All others go, this one stays.
+    press(main, "Sign out all others")
+    it.answer("Sign out all other browsers?", "Sign out all others", "Signed out.")
+    expect(main.get_by_role("button", name="Sign out all others")).to_have_count(0)
+
+    # Another computer reads home. It loses access while nobody touches it.
+    other = elsewhere(world, browser, "sam")[0]
+    other.goto(FEDIS + "/home")
+    at(other, "/home", "Home")
+    page.reload()
+    rows = main.get_by_role("listitem")
+    here = rows.filter(has_text="This browser")
+    expect(here).to_have_count(1)
+    expect(here.get_by_role("button")).to_have_count(0)
+    unknown = rows.filter(has_text="Used within the last hour")
+    expect(unknown).to_have_count(1)
+    press(unknown, re.compile("^Sign out"))
+    window = page.get_by_role("dialog")
+    press(window, "Cancel")
+    expect(unknown.get_by_role("button")).to_be_focused()
+    at(other, "/home", "Home")
+    it.outdate()
+    unknown.get_by_role("button").press("Enter")
+    press(page.get_by_role("dialog"), "Sign out")
+    # Nothing has happened before the login is repeated, or without it.
+    window = it.dialog("Confirm that it's you")
+    expect(window).to_be_visible()
+    inspect(page)
+    page.keyboard.press("Escape")
+    it.closed()
+    expect(unknown.get_by_role("button")).to_be_focused()
+    at(other, "/home", "Home")
+    unknown.get_by_role("button").press("Enter")
+    press(page.get_by_role("dialog"), "Sign out")
+    it.confirm(sam)
+    it.said("Signed out.")
+    expect(unknown).to_have_count(0)
+    at(other, "/home", "Sign in")
+    expect(other.get_by_role("main")).to_contain_text("You're signed out.")
+    expect(main.get_by_role("heading", name="Where you're signed in")).to_be_focused()
+
+    # Apps end one by one or all at once. Browsers stay out of it.
+    app = rows.filter(has_text="App 2")
+    expect(app).to_contain_text("Can read and receive alerts for @sam. Last used")
+    press(app, "End access of App 2")
+    it.answer("End access of App 2?", "End access", "Access ended.")
+    expect(app).to_have_count(0)
+    expect(rows.filter(has_text="App 1")).to_have_count(1)
+    press(main, "End access of all apps")
+    it.answer("End access of all apps?", "End access of all apps", "Access ended.")
+    expect(main).to_contain_text("No app has access.")
+    act(page)
+
+    # The codes appear once, on the screen and on paper.
+    expect(main).to_contain_text("You have no recovery codes.")
+    page.evaluate(LOSE.replace("/api/v1/statuses", "/recovery"))
+    press(main, "Create recovery codes")
+    expect(notice_of(page)).to_contain_text("Fedis hasn't confirmed new codes.")
+    press(main, "Replace recovery codes")
+    press(it.dialog("Replace your recovery codes?"), "Replace recovery codes")
+    window = it.dialog("Your recovery codes")
+    expect(window.locator("code")).to_have_count(10)
+    codes = [hide(code) for code in window.locator("code").all_text_contents()]
+    assert len(set(codes)) == 10
+    inspect(page)
+    press(window, "Copy")
+    expect(window.get_by_role("status")).to_have_text(
+        "Copied. Clear the clipboard afterwards."
+    )
+    page.emulate_media(media="print")
+    expect(window.locator("li").last).to_be_visible()
+    for name in ("Copy", "Print", "Close"):
+        expect(page.get_by_role("button", name=name)).to_have_count(0)
+    expect(page.get_by_role("navigation")).to_have_count(0)
+    expect(page.get_by_role("heading")).to_have_count(0)
+    page.emulate_media(media="null")
+    it.keep()
+    press(window, "I have saved them")
+    it.closed()
+    expect(main).to_contain_text("10 codes are left.")
+    assert not any(code in page.content() for code in codes)
+    press(main, "Replace recovery codes")
+    press(it.dialog("Replace your recovery codes?"), "Cancel")
+    expect(it.dialog("Your recovery codes")).to_have_count(0)
+    assert (
+        world.sql("SELECT count(*) FROM fedis.users WHERE recovery_codes<>'{}'") == "1"
+    )
+
+    # The login of somebody else beside the page changes nothing for either.
+    world.sql("DELETE FROM fedis.browser_sessions")
+    page.reload()
+    at(page, ACCESS, METHODS)
+    expect(main).to_contain_text("Your last sign-in was a while ago.")
+    expect(main).not_to_contain_text("sam@one.test")
+    inspect(page)
+    jo = world.people["jo"]
+    it.confirm(jo, main)
+    alert = main.get_by_role("alert")
+    expect(alert).to_contain_text("This login belongs to somebody else.")
+    expect(main).not_to_contain_text("@one.test")
+    # The answer to the last step got lost, but the login counts.
+    sessions = "SELECT count(*) FROM fedis.browser_sessions WHERE user_id IS NOT NULL"
+    assert world.sql(sessions) == "0"
+    page.evaluate(LOSE.replace("/api/v1/statuses", "/totp"))
+    it.confirm(sam, main)
+    expect(alert).to_have_text("Fedis isn't answering.")
+    press(main, "Confirm")
+    expect(main).to_contain_text("This is about you and sam@one.test")
+    expect(here).to_have_count(1)
+    expect(rows.filter(has_text="Used within the last hour")).to_have_count(0)
+    it.keep()
+
+    # Without a passkey at hand there is no new password.
+    if browser.browser_type.name != "chromium":
+        world.sql("DELETE FROM fedis.passkeys WHERE NOT second_factor")
+        page.reload()
+        button = main.get_by_role("button", name=re.compile("^Change password"))
+        expect(button).to_have_attribute("aria-disabled", "true")
+        expect(main).to_contain_text(re.compile("Add a passkey first|Use a newer one"))
+        press(main, "Remove password")
+        press(it.dialog("Remove your password?"), "Remove")
+        it.said("This is your last way to sign in. Add another one first.")
+        expect(main).to_contain_text("You have only one way to sign in.")
+
+
+class Device:
+    """What a person holds next to the computer. Only Chromium simulates it."""
+
+    def __init__(self, world, page, passkey):
+        self.world, self.page = world, page
+        self.cdp, self.key = admin.virtual_passkeys(page)
+        self.hold(passkey)
+
+    def hold(self, credential):
+        self.cdp.send("WebAuthn.addCredential", self.key | {"credential": credential})
+
+    def touches(self, on):
+        """Decide whether somebody answers."""
+        send = "WebAuthn.setAutomaticPresenceSimulation"
+        self.cdp.send(send, self.key | {"enabled": on})
+
+    def swap(self, credential=None, roaming=False):
+        """Take another one."""
+        self.cdp.send("WebAuthn.removeVirtualAuthenticator", self.key)
+        if roaming:
+            self.key = connect_key(self.cdp)
+        else:
+            self.key = admin.virtual_passkeys(self.page)[1]
+        if credential:
+            # Fedis takes a counter that stands still for a copy.
+            count = credential["signCount"] + 1000
+            self.hold(credential | {"signCount": count})
+
+    def newest(self):
+        found = self.cdp.send("WebAuthn.getCredentials", self.key)["credentials"][-1]
+        hide(found["privateKey"])
+        return found
+
+    def late(self, statement):
+        """Let the time be over when the next request arrives here."""
+
+        def pause(route):
+            response = route.fetch()
+            self.world.sql(statement)
+            route.fulfill(response=response)
+
+        self.page.route("**/passkeys", pause, times=1)
+
+
+def signs_in(world, browser, person, key=None):
+    """Use the password and one second step in a browser that knows nobody."""
+    page = new_context(world, browser).new_page()
+    page.goto(FEDIS)
+    if key:
+        cdp = page.context.new_cdp_session(page)
+        cdp.send("WebAuthn.enable")
+        connect_key(cdp, key)
+    enter_password(page, person.email, person.password)
+    if key:
+        expect(page.get_by_label("Code from your")).to_be_focused()
+        press(page, "Use a security key instead")
+    else:
+        enter_code(page, one_time_code(person))
+    signed_in(page)
+    page.context.close()
+
+
+def add_ways(world, browser):
+    """Add a passkey and a password, give up at every step and use them elsewhere."""
+    it = begin_with_access(world, browser)
+    page, main, sam = it.page, it.main, it.person
+    world.sql(f"""UPDATE fedis.users SET totp=NULL,totp_step=NULL,active_password=NULL
+        WHERE email='{sam.email}'""")
+    device = Device(world, page, sam.passkey)
+    page.goto(FEDIS + ACCESS)
+    press(page, "Sign in with a passkey")
+    at(page, ACCESS, METHODS)
+    expect(main).to_contain_text("You have only one way to sign in.")
+    expect(main).to_contain_text("You have no recovery codes.")
+    rows = main.get_by_role("listitem")
+
+    # A device that has one already, a person who leaves and an answer that is late
+    press(main, "Add a passkey")
+    window = it.dialog("Add a passkey")
+    inspect(page)
+    window.get_by_label("Name").fill("Phone")
+    alert = window.get_by_role("alert")
+    press(window, "Create passkey")
+    expect(alert).to_contain_text("No passkey was created.")
+    device.swap()
+    device.touches(False)
+    press(window, "Create passkey")
+    expect(window.get_by_role("status")).to_be_visible()
+    page.keyboard.press("Escape")
+    it.closed()
+    expect(main.get_by_role("button", name="Add a passkey")).to_be_focused()
+    press(main, "Add a passkey")
+    window.get_by_label("Name").fill("Phone")
+    device.touches(True)
+    device.late("UPDATE fedis.passkey_challenges SET expires_at=now()")
+    press(window, "Create passkey")
+    expect(alert).to_contain_text("This passkey wasn't added in time.")
+    count = f"""SELECT count(*) FROM fedis.passkeys k JOIN fedis.users u
+        ON u.id=k.user_id WHERE email='{sam.email}'"""
+    assert world.sql(count) == "1"
+    press(window, "Create passkey")
+    it.said("Passkey added. You can sign in with it now.")
+    phone = rows.filter(has_text="Phone")
+    expect(phone).to_contain_text("Added ")
+    expect(main).not_to_contain_text("You have only one way")
+    passkey = device.newest()
+    friend = new_context(world, browser).new_page()
+    friend.goto(FEDIS)
+    Device(world, friend, passkey)
+    press(friend, "Sign in with a passkey")
+    signed_in(friend)
+    friend.context.close()
+    device.swap(passkey)
+
+    # A password needs a passkey login of the last minutes and then a second step.
+    it.outdate()
+    sam.password = hide("a synthetic password " + secrets.token_hex(8))
+    press(main, "Set a password")
+    window = it.dialog("Set a password")
+    inspect(page)
+    field = window.get_by_label("Password", exact=True)
+    expect(field).to_be_focused()
+    field.fill("correct horse battery staple")
+    window.get_by_label("Show the password").check()
+    expect(field).to_have_attribute("type", "text")
+    window.get_by_label("Show the password").uncheck()
+    field.press("Enter")
+    login = it.dialog("Confirm that it's you")
+    expect(login).to_contain_text("Only a passkey permits a new password.")
+    expect(login.get_by_role("button", name="Use a passkey")).to_be_focused()
+    expect(login.get_by_role("button", name="password")).to_have_count(0)
+    page.keyboard.press("Escape")
+    it.closed(1)
+    press(window, "Continue with an authenticator app")
+    device.touches(False)
+    press(login, "Use a passkey")
+    expect(login.get_by_role("status")).to_be_visible()
+    page.keyboard.press("Escape")
+    it.closed(1)
+    device.touches(True)
+    field.press("Enter")
+    press(login, "Use a passkey")
+    alert = window.get_by_role("alert")
+    expect(alert).to_contain_text("too short, too long or too common")
+    field.fill(sam.password)
+    field.press("Enter")
+
+    def secret():
+        shown = window.locator("code")
+        expect(shown).to_be_visible()
+        return hide(shown.text_content().replace(" ", "").strip())
+
+    # Staged, the password opens nothing in another browser.
+    earlier = secret()
+    inspect(page)
+    it.keep()
+    stranger = new_context(world, browser).new_page()
+    stranger.goto(FEDIS)
+    enter_password(stranger, sam.email, sam.password)
+    expect(stranger.get_by_role("alert")).to_contain_text("don't match")
+    stranger.context.close()
+    code = window.get_by_label("Code from the app")
+    code.fill("no code")
+    code.press("Enter")
+    expect(alert).to_contain_text("This code doesn't work.")
+    expect(code).to_be_focused()
+    it.outdate()
+    sam.seed, sam.step = earlier, 0
+    code.fill(one_time_code(sam))
+    code.press("Enter")
+    expect(alert).to_contain_text("This wasn't confirmed in time.")
+    expect(field).to_have_value(sam.password)
+    page.keyboard.press("Escape")
+    it.closed()
+    assert earlier not in page.content()
+    expect(main).to_contain_text("You have no password.")
+    press(main, "Set a password")
+    expect(field).to_have_value("")
+    field.fill(sam.password)
+    field.press("Enter")
+    press(login, "Use a passkey")
+    sam.seed, sam.step = secret(), 0
+    assert sam.seed != earlier
+    # The answer gets lost, and the same code cannot count twice.
+    page.evaluate(LOSE.replace("/api/v1/statuses", "/totp"))
+    code.fill(one_time_code(sam))
+    code.press("Enter")
+    expect(alert).to_have_text("Fedis isn't answering.")
+    code.press("Enter")
+    expect(alert).to_contain_text("An answer got lost, so this may already work.")
+    page.keyboard.press("Escape")
+    it.closed()
+    app = rows.filter(has_text="Authenticator app")
+    expect(app).to_have_count(1)
+    signs_in(world, browser, sam)
+
+    # One after the other goes, but never the last one.
+    press(phone, "Remove Phone")
+    it.answer("Remove Phone?", "Remove", "Removed.")
+    press(main, "Remove Passkey without a name")
+    it.answer("Remove Passkey without", "Remove", "Removed.")
+    expect(main).to_contain_text("You have no passkey yet.")
+    expect(main).to_contain_text("Add a passkey first.")
+    press(app, "Remove Authenticator app")
+    window = it.dialog("Remove Authenticator app?")
+    expect(window).to_contain_text("your password goes with it")
+    press(window, "Remove")
+    it.said("This is your last way to sign in. Add another one first.")
+    expect(app).to_have_count(1)
+    page.evaluate("localStorage.setItem('fedis-language', 'de')")
+    page.reload()
+    at(page, ACCESS, "Anmeldung und Zugriff")
+    inspect(page)
+    it.keep()
+
+
+def add_key(world, browser):
+    """Jo has a passkey and a password with an app. A security key comes along."""
+    it = begin_with_access(world, browser, "jo")
+    page, main, jo = it.page, it.main, it.person
+    device = Device(world, page, jo.passkey)
+    page.goto(FEDIS + ACCESS)
+    press(page, "Sign in with a passkey")
+    at(page, ACCESS, METHODS)
+    change = "Change password or add a second step"
+    press(main, change)
+    window = it.dialog(change)
+    window.get_by_label("Password", exact=True).fill(jo.password)
+    press(window, "Continue with a security key")
+    name = window.get_by_label("Name")
+    expect(name).to_be_focused()
+    inspect(page)
+    alert = window.get_by_role("alert")
+    press(window, "Add security key")
+    # The device beside it is already a passkey.
+    expect(alert).to_contain_text("The security key wasn't added.")
+    device.swap(roaming=True)
+    device.late("""UPDATE fedis.browser_sessions
+        SET authenticated_at=authenticated_at-interval '5 minutes'
+        WHERE user_id IS NOT NULL""")
+    press(window, "Add security key")
+    expect(alert).to_contain_text("This wasn't confirmed in time.")
+    device.swap(jo.passkey)
+    press(window, "Continue with a security key")
+    press(it.dialog("Confirm that it's you"), "Use a passkey")
+    expect(name).to_be_visible()
+    name.fill("Key ring")
+    device.swap(roaming=True)
+    press(window, "Add security key")
+    it.said("Your password works now, together with your security key.")
+    rows = main.get_by_role("listitem")
+    expect(rows.filter(has_text="Authenticator app")).to_have_count(1)
+    signs_in(world, browser, jo, device.newest())
+    signs_in(world, browser, jo)
+
+    press(rows.filter(has_text="Key ring"), "Rename Key ring")
+    window = it.dialog("Name this key")
+    expect(window.get_by_label("Name")).to_be_focused()
+    expect(window.get_by_label("Name")).to_have_value("Key ring")
+    window.get_by_label("Name").fill("Drawer")
+    window.get_by_label("Name").press("Enter")
+    it.said("Saved.")
+    key = rows.filter(has_text="Drawer")
+    press(key, "Remove Drawer")
+    it.answer("Remove Drawer?", "Remove", "Removed.")
+    expect(key).to_have_count(0)
+    expect(main).to_contain_text("Your password works together")
+    press(main, "Remove password")
+    it.answer("Remove your password?", "Remove", "Removed.")
+    expect(main).to_contain_text("You have no password.")
+    it.keep()
+
+
 def photo(page):
     """Take a landscape photo with 48 megapixels that a phone has turned upright."""
     data = bytearray(base64.b64decode(page.evaluate(PHOTO)))
@@ -8418,6 +8909,10 @@ def main():
     parts |= {"follows": befriend, "blocks": part_ways, "search": discover}
     parts |= {"lists": arrange, "profile": introduce}
     parts |= {"shared profile": share_profile}
+    parts |= {"access": oversee}
+    # Only Chromium simulates what these need.
+    keys = {"ways to sign in": add_ways, "security key": add_key}
+    parts |= keys
     if options.story:
         parts = {}
     parts |= {
@@ -8431,6 +8926,7 @@ def main():
             partial(run_engine, engine=engine, part=part, visit=visit)
             for engine in ([options.engine] if options.engine else ENGINES)
             for part, visit in parts.items()
+            if engine == "chromium" or part not in keys
         ]
     )
     shared = tempfile.gettempdir()

@@ -1,45 +1,54 @@
+<script lang="ts" module>
+  /** Repeat a login instead of beginning one. The page stays as it is. */
+  export interface Repeated {
+    email: string;
+    /** Nothing but a passkey counts. */
+    passkey: boolean;
+    /** Runs after the login. False if it belongs to somebody else. */
+    done: (options: { signal: AbortSignal }) => Promise<boolean>;
+  }
+</script>
+
 <script lang="ts">
-  import { onMount, tick } from "svelte";
-  import { Failure, isFailure } from "../api/failure.ts";
+  import { onMount, tick, untrack } from "svelte";
   import * as signIn from "../api/signing-in.ts";
   import Button from "../parts/Button.svelte";
   import Field from "../parts/Field.svelte";
   import Loading from "../parts/Loading.svelte";
   import { enter } from "../shell/acting.ts";
-  import { getApi, getPlace } from "../shell/places.svelte.ts";
-  import { preferences } from "../shell/preferences.svelte.ts";
-  import { explain } from "../words/failures.ts";
+  import { getApi } from "../shell/places.svelte.ts";
   import { shell } from "../words/shell.ts";
   import { signingIn } from "../words/signing-in.ts";
+  import { Attempt } from "./attempt.svelte.ts";
 
   type Step = "passkey" | "password" | "second";
 
+  let { repeated }: { repeated?: Repeated } = $props();
   const api = getApi();
-  const { signal: left } = getPlace();
-  // Older browsers cannot read the server's options.
-  const keys =
-    typeof PublicKeyCredential === "function" &&
-    "parseRequestOptionsFromJSON" in PublicKeyCredential;
+  const keys = signIn.passkeys;
 
   let step = $state<Step>(keys ? "passkey" : "password");
-  let email = $state("");
+  let email = $state(untrack(() => repeated?.email ?? ""));
   let password = $state("");
   let code = $state("");
-  let form: HTMLFormElement;
-  let running = $state.raw<AbortController>();
-  /** A refused value belongs to its field, everything else to the form. */
-  let problem = $state.raw<{ text: string; refused: boolean }>();
+  let form: HTMLFormElement | undefined;
+  const attempt = new Attempt(() => form);
+  const { problem, refused } = $derived(attempt);
   const words = $derived(signingIn());
-  const refused = $derived(problem?.refused ? problem.text : undefined);
+  /** The session whose password was right */
+  let started = "";
 
-  const focus = () => form.querySelector<HTMLElement>("input, button")?.focus();
+  const focus = () =>
+    form?.querySelector<HTMLElement>("input, button")?.focus();
   // A page begins with its title. In a dialog nothing else matters.
-  onMount(() => {
-    if (form.closest("dialog")) focus();
+  onMount(async () => {
+    // It may open together with its dialog, which takes the focus first.
+    await tick();
+    if (form?.closest("dialog")) focus();
   });
 
   async function show(next: Step) {
-    problem = undefined;
+    attempt.problem = undefined;
     password = code = "";
     step = next;
     await tick();
@@ -47,105 +56,70 @@
   }
 
   function change(next: Step) {
-    running?.abort();
+    attempt.cancel();
     void show(next);
   }
 
-  /** Take one step at a time and say what went wrong. */
-  async function attempt(
-    work: (options: { signal: AbortSignal }) => Promise<void>,
-    texts: { denied: string; cancelled?: string; refused?: boolean },
-  ) {
-    if (running) return;
-    const mine = (running = new AbortController());
-    const signal = AbortSignal.any([left, mine.signal]);
-    problem = undefined;
-    try {
-      await work({ signal });
-    } catch (error) {
-      // The person left, chose another way or signed out in another tab.
-      if (signal.aborted || (error as Error).name === "AbortError") return;
-      const denied = isFailure(error, "denied");
-      if (denied) {
-        problem = { text: texts.denied, refused: texts.refused ?? false };
-      } else if (error instanceof Failure) {
-        const text = explain(error, preferences.language);
-        problem = { text, refused: false };
-      } else if (error instanceof DOMException && texts.cancelled) {
-        problem = { text: texts.cancelled, refused: false };
-      } else {
-        throw error;
-      }
-      await tick();
-      form.querySelector<HTMLInputElement>("[aria-invalid]")?.select();
-    } finally {
-      if (running === mine) running = undefined;
-    }
-  }
+  /** Nobody else can sign in as long as a login is open. */
+  const begin = async (options: { signal: AbortSignal }) => {
+    if (!repeated) await signIn.begin(options);
+  };
 
   const usePasskey = () =>
-    attempt(
+    attempt.run(
       async (options) => {
-        await signIn.begin(options);
-        await prove(await signIn.passkey(options), options);
+        await begin(options);
+        const challenge = await signIn.passkey(options);
+        await signIn.finish(await signIn.prove(challenge, options), options);
         await stay(options);
       },
       { denied: words.wrongPasskey, cancelled: words.noPasskey },
     );
 
   const checkPassword = () =>
-    attempt(
+    attempt.run(
       async (options) => {
-        await signIn.begin(options);
-        await signIn.password(email, password, options);
+        await begin(options);
+        started = (await signIn.session(options)).token;
+        await signIn.password(email, password, { ...options, token: started });
         await show("second");
       },
-      { denied: words.wrongPassword, refused: true },
+      { denied: words.wrongPassword, field: true },
     );
 
   const useCode = () =>
-    attempt(
+    attempt.run(
       async (options) => {
         // The answer to the last attempt may have been lost.
-        if (!(await signIn.complete(options))) {
+        if (!(await signIn.renewed(started, options))) {
           await signIn.code(code.replace(/\s/g, ""), options);
         }
         await stay(options);
       },
-      { denied: words.wrongCode, refused: true },
+      { denied: words.wrongCode, field: true },
     );
 
   const useKey = () =>
-    attempt(
+    attempt.run(
       async (options) => {
-        if (!(await signIn.complete(options))) {
-          await prove(await signIn.securityKey(options), options);
+        if (!(await signIn.renewed(started, options))) {
+          const challenge = await signIn.securityKey(options);
+          await signIn.finish(await signIn.prove(challenge, options), options);
         }
         await stay(options);
       },
       { denied: words.wrongKey, cancelled: words.noKey },
     );
 
-  async function prove(
-    { publicKey }: signIn.Challenge,
-    options: { signal: AbortSignal },
-  ) {
-    const credential = await navigator.credentials.get({
-      publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(publicKey),
-      ...options,
-    });
-    await signIn.finish(
-      (
-        credential as PublicKeyCredential
-      ).toJSON() as AuthenticationResponseJSON,
-      options,
-    );
-  }
-
   /** The page behind the sign-in takes the place of this one. */
   async function stay(options: { signal: AbortSignal }) {
-    await signIn.remember(options);
-    await enter(api, true);
+    if (!repeated) {
+      await signIn.remember(options);
+      await enter(api, true);
+    } else if (!(await repeated.done(options))) {
+      await show(step === "second" ? "password" : step);
+      attempt.problem = { text: words.stranger, field: false };
+    }
   }
 
   const submit = {
@@ -157,7 +131,7 @@
 
 <form
   bind:this={form}
-  aria-label={shell().signIn}
+  aria-label={repeated ? words.repeat : shell().signIn}
   onsubmit={(event) => {
     event.preventDefault();
     void submit[step]();
@@ -201,19 +175,25 @@
       {/snippet}
     </Field>
   {/if}
-  {#if problem && !problem.refused}
+  {#if problem && !problem.field}
     <p class="problem" role="alert">{problem.text}</p>
   {/if}
 
   <div>
     <Button main type="submit">
       {step === "passkey"
-        ? words.usePasskey
+        ? repeated
+          ? words.repeatPasskey
+          : words.usePasskey
         : step === "password"
           ? words.next
-          : shell().signIn}
+          : repeated
+            ? words.confirm
+            : shell().signIn}
     </Button>
-    {#if step === "passkey"}
+    {#if repeated?.passkey}
+      <!-- There is no other way. -->
+    {:else if step === "passkey"}
       <Button onclick={() => change("password")}>
         {words.passwordInstead}
       </Button>
@@ -226,7 +206,7 @@
       <Button onclick={() => change("passkey")}>{words.passkeyInstead}</Button>
     {/if}
   </div>
-  {#if running}<Loading />{/if}
+  {#if attempt.running}<Loading />{/if}
 </form>
 
 <style>

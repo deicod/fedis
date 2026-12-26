@@ -215,12 +215,16 @@ within the last five minutes.
 
 Changes answer 204. A missing login, a login older than five minutes and a
 malformed request get 403. An item that is gone or belongs to somebody else
-gets 404, an unusable name 422. A 409 refuses to remove the last complete way
+gets 404, an unusable name 422. If the browser's [grant](#m11-03-browser-grants) belongs to
+somebody else than the login, for example after that person has approved an app there,
+`list` ends the login and answers 403. A 409 refuses to remove the last complete way
 to sign in or to end the browser that asks. It leaves by
 [signing out](#m11-03-browser-grants).
 
 | Field of `list` | Content |
 | --- | --- |
+| `email` | The address of this person, which [adding a passkey](#m3-08-passkeys) asks for |
+| `confirmed` | Null once the last login no longer permits changes. Until then `seconds` tells how long it still does and `passkey` whether it used one. |
 | `browsers` | `id`, `name`, `used_at` and `current`. The asking browser comes first. |
 | `passkeys`, `security_keys` | `id`, `name` and `created_at`, which is null for keys from before migration 0158 |
 | `password`, `authenticator` | Whether each is active |
@@ -235,7 +239,8 @@ to sign in or to end the browser that asks. It leaves by
   signed in and appears under `browsers`. A login that finishes later fails.
   Removing a key therefore ends no browser. End those separately.
 - `browsers` joins a [session](#m3-07-session-interface) with the grant its
-  browser got from `remember`. A session from an older page such as `/enroll`
+  browser got from `remember`. `list` joins a login that was repeated after the
+  session had expired. A session from an older page such as `/enroll`
   has an entry of its own.
 - An app stands for one application in one profile. Several sign-ins of
   the same app there share an entry with all their scopes and end together.
@@ -245,7 +250,8 @@ to sign in or to end the browser that asks. It leaves by
   Each server process writes the use of an app at most once an hour. An open stream
   counts as use. An app unused since migration 0158 has null.
 
-[Migration 0158](../migrations/0158_access.sql) holds the rules.
+[Migration 0158](../migrations/0158_access.sql) holds the rules and
+[migration 0159](../migrations/0159_confirm_login.sql) those about repeating a login.
 `tests/browser/access.rs` removes the credentials in every order and covers the
 races, stale logins, items of others and what an end reaches.
 `tests/session/access.rs` signs in with software keys.
@@ -302,14 +308,17 @@ isolated SMTP. Physical authenticators and public relays remain untested.
 Use protected JSON `POST /password` with the session cookie, origin and CSRF
 header used for passkeys. The `stage` action takes `password` and returns
 204 only after checking fresh passkey authentication before and after the
-hash. It writes only `staged_password`. Authenticator app or security key
+hash. A password that is too short, too long or common gets 422. It writes
+only `staged_password`. Authenticator app or security key
 confirmation promotes it. [Removing](#m13-02-access) the last second factor
 clears the active hash.
 
-From a signed-out session, `verify` takes `email` and `password`. Incorrect,
+`verify` takes `email` and `password`. Incorrect,
 disabled, staged-only and missing credentials return 403. A match against
 `active_password` returns 202 and sets only `pending_user` and `pending_until`
-on that anonymous session for at most five minutes. Check both fields and
+on that session for at most five minutes. A signed-in session accepts only the
+own credentials. This repeats a login for people without a passkey. It stays as
+old as it was until the second factor completes it. Check both fields and
 session validity under lock at second-factor completion. Rotation clears
 the proof, as do changes to user state, email or the active hash.
 
@@ -334,11 +343,13 @@ Use the same protected JSON requests as for passwords.
 
 1. After staging a password, send `{"action":"enroll"}` to `/totp`.
    Enter the returned Base32 `secret` in the authenticator using SHA-1,
-   six digits and a 30-second period. Restarting replaces the staged seed.
+   six digits and a 30-second period. `qr` holds the rows of a QR code with the
+   same secret, `1` for a dark module. Restarting replaces the staged seed.
 2. Send `{"action":"confirm","code":"…"}` with the six-digit string.
    Both steps require the same fresh passkey session as staging. Confirmation
    activates the password and seed together, replacing any previous pair.
-   It consumes this period and clears pending password challenges.
+   It consumes this period and clears pending password challenges. A wrong
+   code gets 422, a login that is too old 403.
 3. After password verification returns 202, send
    `{"action":"complete","code":"…"}` with a new code. Only the current
    PostgreSQL time step is valid. Success returns 204 and rotates the cookie.
@@ -368,7 +379,9 @@ Security keys share the ten-credential cap and unique ID namespace with
 passkeys. WebAuthn requests preferred user verification for these keys.
 A touch can suffice after password verification. Even a verified assertion
 from a credential registered this way cannot sign in by itself. Tests use
-a software authenticator. Physical keys remain untested.
+a software authenticator. Physical keys remain untested. The options ask for no
+credential protection. Chromium refuses to protect a key by a verification
+that is only preferred.
 
 ### M3-11 recovery proofs
 

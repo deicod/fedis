@@ -35,7 +35,7 @@ those in mutes, so their rows are gone.
 
 | Area | Observation | Task |
 | --- | --- | --- |
-| Credentials | Recovery codes, second factors, invitations and appeals exist only as JSON endpoints without a page. | [M13](tasks/m13.md), [M14-12](tasks/m14.md#m14-12) |
+| Credentials | Recovery, invitations and appeals exist only as JSON endpoints without a page. | [M13](tasks/m13.md), [M14-12](tasks/m14.md#m14-12) |
 | Staff | Reports, accounts and appeals cannot be listed. No operation removes a single post. | [M14](tasks/m14.md) |
 
 ## Stack and layout
@@ -141,6 +141,7 @@ keep working.
 | `/public`, `/public/local` | [Public posts](#public-posts-and-lists) of all known servers and of this one |
 | `/notifications`, `/notifications/mentions` | [Inbox](#the-inbox), with everything or mentions only |
 | `/notifications/requests`, `/settings/notifications` | [People who wait](#people-who-wait) and the rules that make them wait |
+| `/settings/access` | [How you sign in](#managing-sign-in-and-access), where you are signed in and which apps have access |
 | `/settings/profile` | [The profile and the habits](#editing-the-profile) of a member |
 | `/lists`, `/lists/7`, `/lists/7/members` | [Your lists](#public-posts-and-lists), the posts of one and the people on it |
 | `/bookmarks`, `/favourites`, `/follow_requests`, `/blocks`, `/mutes` | Your own collections |
@@ -290,6 +291,33 @@ Persistent browser storage would hand a token to [any injected
 script](https://cheatsheetseries.owasp.org/cheatsheets/HTML5_Security_Cheat_Sheet.html#local-storage).
 Mastodon's web client also uses a [token owned by the login session](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/session_activation.rb#L59-L73).
 Fedis adds an expiry and keeps it out of the page source.
+
+## Managing sign-in and access
+
+`/settings/access` belongs to the person and not to the acting profile.
+[`Methods.svelte`](../web/src/account/Methods.svelte) shows what
+[`POST /access`](authentication.md#m13-02-access) lists, and
+[`access.svelte.ts`](../web/src/account/access.svelte.ts) decides when a login has to be repeated.
+
+- Every change needs a complete login of the last five minutes. If it is older, the same
+  [`SignIn`](../web/src/account/SignIn.svelte) opens in a dialog, and the change goes on afterwards. Whoever closes the
+  dialog changes nothing.
+- Setting a password starts with at least three minutes left and adding a passkey with one, because both wait for a
+  device. Only a passkey permits a new password.
+- Repeat only the first request of a step after a 403. Anything later would ask the device twice.
+- The page keeps the form token of the session that `list` has answered. If somebody else signs in beside it, the next
+  change fails instead of reaching them. Without a login the page shows nothing about the person.
+- A password counts once its second step is confirmed. If that comes too late, the dialog begins again with the same
+  password and a new key for the app.
+- A passkey gets its name in a second request. If that fails, it stays without one.
+- Passwords, the key of the app and recovery codes exist only in a component. Closing its dialog drops them. None
+  reaches the storage, the history or an address. Only a button copies one into the clipboard.
+- Fedis draws the QR code, so the client needs no library for it. Its colors stay the same in every scheme. There is no
+  `otpauth:` link, because a browser without such an app would keep the address.
+- On paper only the recovery codes and the names of login and server appear, however somebody prints the open dialog.
+- After each step and each closed dialog the page reads the list again. It then shows whatever a lost answer has changed.
+
+Browsers that cannot read creation options in JSON still show and end access, but add no keys.
 
 ## Requests and state
 
@@ -1022,14 +1050,14 @@ violation, an uncaught error, a request to another origin or a finding of
 The drill visits Chromium, Firefox and WebKit in turn. In each it rehearses
 every part of the client, writes, edits and deletes posts, votes, likes, boosts
 and saves, adds files, answers others, reads the inbox, decides who gets through, follows, mutes and blocks
-people, sorts them into lists and then tells one story twice, by keyboard alone and in German at
+people, sorts them into lists, edits a profile, manages sign-in and access and then tells one story twice, by keyboard alone and in German at
 the width of a phone. A visitor follows a
 shared link, signs in, reads for the team and loses access while reading. Each part begins with an empty database.
 Most tasks need [only some parts](tasks/README.md#how-much-to-check).
 Name one engine after the image to run only that. `--story` skips all but the story
 and takes about a minute and a half per engine instead of twelve to fourteen. Virtual
-passkeys exist only in Chromium. The others sign in with a password and an
-authenticator app. All engines run in Playwright's container image, which
+passkeys exist only in Chromium, so only there the drill adds passkeys, passwords and security
+keys. The others sign in with a password and an authenticator app. All engines run in Playwright's container image, which
 the first run downloads (2.5 GB). The container has no network. A gateway
 leads to the instance and reports every other destination.
 
