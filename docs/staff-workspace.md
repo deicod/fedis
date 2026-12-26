@@ -129,7 +129,7 @@ Fedis extensions keep the same scopes, decimal string IDs and `Link` pages.
 | `POST /statuses/:id/action` | Remove a post or cover its media, using the reference's [action names](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/admin/moderation_action.rb#L4-L7) | [M14-07](tasks/m14.md#m14-07) |
 | `GET /appeals` | List pending and closed appeals | [M14-11](tasks/m14.md#m14-11) |
 | `GET /action_logs` | Page through the audit trail | [M14-15](tasks/m14.md#m14-15) |
-| `GET`, `PATCH /instance` and `/rules` | Read and change the instance settings and rules | [M14-02](tasks/m14.md#m14-02) |
+| `GET`, `PATCH /instance` and `/rules` | [Read and change the instance settings and rules](#reading-and-changing-the-settings) | [M14-02](tasks/m14.md#m14-02) |
 
 Accept the reference's admin scope for each new route when an app registers.
 Clients that never send a [revision](moderation.md#case-review) keep working.
@@ -186,6 +186,47 @@ saw. Changing any setting needs the new `manage_instance` action, a
 recent login and an audit event. Staff [appointments](administration.md#operator-commands-and-recovery)
 stay with the operator commands, so a stolen browser cannot create an
 administrator.
+
+### Reading and changing the settings
+
+[Migration 0163](../migrations/0163_instance_settings.sql) and `src/settings.rs`
+serve these routes. All of them need `manage_instance`. Reading needs the scope
+`admin:read`, everything else `admin:write`.
+
+| Route below `/api/v1/admin` | Effect |
+| --- | --- |
+| `GET /instance` | Every setting with `revision`, `updated_at` and `updated_by` |
+| `PATCH /instance` | Change the fields in the JSON object and return the same page |
+| `GET /rules`, `GET /rules/:id` | All current rules, or one that may be retired |
+| `POST /rules`, `PATCH /rules/:id` | Add or edit a rule with `{"text":"…"}` |
+| `DELETE /rules/:id` | Retire a rule |
+
+| Setting | Limit |
+| --- | --- |
+| `title` | 100 characters in one line. Without one, visitors see the domain. |
+| `description` | 200 characters |
+| `extended_description`, `privacy_policy` | 20,000 characters each |
+| `contact_email` | One address with a domain |
+| `contact_account` | The handle of a local profile that is not suspended |
+| `languages` | 10 distinct language tags such as `de` or `en-GB` |
+| `registrations` | The [sign-up switch](administration.md#public-signup) |
+| Rule `text` | 1,000 characters, 50 current rules |
+
+An empty text or list clears a setting. `null` and unknown fields return 422.
+Send the displayed revision in `X-Instance-Revision` or `X-Rule-Revision`.
+A stale one returns 409 and changes nothing. A change by SQL also raises the revision
+and leaves `updated_by` empty. Without the grant every route returns 403.
+Repeating the current value is no change and leaves no event.
+
+Texts are stored as written. The two long ones and `description` in the v1 document
+are served as HTML paragraphs in which addresses and hashtags become links as in a post. Everything
+else in them is escaped. All other texts are plain text for the client to escape.
+A suspended contact profile is missing from the public documents until the suspension ends.
+The setting itself stays. Reports can still name a rule that was retired while
+somebody was writing, as in the reference.
+
+The audit events `manage_instance` and `manage_rule` record revision, old and new values.
+The contact address and the long texts appear only by name under `changed`.
 
 ## Left out
 

@@ -102,8 +102,9 @@ blocked or suspended target, unavailable collection, or any unavailable
 or mismatched post fails the whole submission with 404. Fedis has no
 reportable collections yet. Forwarding requests return 422 until supported.
 
-Maintenance populates `fedis.report_rules` with current IDs, revisions and
-descriptions. Submission snapshots matching rules, the selected posts
+Staff manage the rules in [the instance settings](staff-workspace.md#reading-and-changing-the-settings).
+`fedis.report_rules` keeps their IDs, revisions and descriptions, also of retired
+rules. Submission snapshots matching rules, the selected posts
 and their local media versions. For boosts this includes the accessible
 original. Only the submitted IDs appear in the response. Deleting a post leaves the case copy and
 durable renditions protected from retirement. Remote documents retain

@@ -402,9 +402,9 @@ the v1 boolean `registrations`. Elk supplies its own API version hint
 during conversion. Fedis advertises no API level on v1.
 
 Compared with the [Mastodon v5.0.4 serializer](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/rest/v1/instance_serializer.rb),
-Fedis leaves both descriptions and email empty and omits statistics,
-thumbnail, languages, invite policy, contact account, rules, featured tag
-limits and `characters_reserved_per_url`. Both versions omit media limits
+Fedis omits statistics, thumbnail, invite policy, featured tag
+limits and `characters_reserved_per_url`. [M14-02](#m14-02-instance-settings-and-rules)
+has added descriptions, contact, languages and rules. Both versions omit media limits
 without storage and report zero attachment capacity in that case.
 
 ### M10-13 Complete Elk workflow
@@ -1291,6 +1291,28 @@ Elk 1.0.1 and Mastodon for Android 2.13.8 still sign in as an administrator and 
 twice in an emulator and stored `5876` and `0` as numbers. With the bits for reports or people it offers filters for
 the alerts `admin.report` and `admin.sign_up` in its settings. Fedis accepts these names and
 [sends such alerts later](tasks/m14.md#m14-16).
+
+### M14-02 Instance settings and rules
+
+An isolated Mastodon v5.0.4 rendered both instance documents, `rules`, `extended_description` and
+`privacy_policy` with its own serializers, first without any settings and then with markup in every text, one edited rule,
+one deleted rule and a suspended contact. Names, types and nesting of the fields below match in Fedis.
+
+| Field | Mastodon v5.0.4 | Fedis |
+| --- | --- | --- |
+| `title` without a setting | `Mastodon` | The domain |
+| `languages` | Always one, the default language of the server | What staff have set, otherwise `[]` |
+| `privacy_policy` without a setting | A template dated 2022-10-07 | `{"updated_at":null,"content":""}`, as for `extended_description` in both |
+| `description` in v1 | A legacy setting without a page, usually empty | The short description as HTML |
+| Markup in the long texts | Markdown. HTML passes through, including `<script>`. | Paragraphs and links. Everything else is escaped. |
+| Suspended contact | Stays with `suspended` | `null` |
+| `hint` and `translations` of a rule | Editable | Always empty |
+| Report naming a deleted rule | Accepted | Accepted |
+
+Fedis has no policy template because it would promise something nobody has decided. `updated_at` has
+the reference's format without fractions of a second.
+Statistics, thumbnail, icons, source address and the addresses of the public pages are still missing.
+The [about page](tasks/m14.md#m14-03) follows with the workspace.
 
 ### M13-08 A team changes hands
 

@@ -899,6 +899,9 @@ async fn parallel_sign_ins_respect_the_limit() {
 #[path = "browser/access.rs"]
 mod access;
 
+#[path = "browser/settings.rs"]
+mod settings;
+
 #[path = "browser/staff.rs"]
 mod staff;
 

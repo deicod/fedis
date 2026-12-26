@@ -37,6 +37,7 @@ mod recovery;
 mod registration;
 pub mod search;
 pub mod session;
+mod settings;
 mod statuses;
 mod team;
 mod token;
@@ -127,16 +128,20 @@ async fn legacy_discovery(
     axum::Extension(limit): axum::Extension<statuses::ComposerLimits>,
 ) -> Result<Response, (StatusCode, Json<Value>)> {
     discovery_ready(&instance).await?;
+    let settings = settings::public(&instance).await?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(json!({
             "uri": instance.domain,
-            "title": instance.domain,
-            "short_description": "",
-            "description": "",
-            "email": "",
+            "title": settings["title"],
+            "short_description": settings["description"],
+            "description": settings["description_html"],
+            "email": settings["email"],
+            "contact_account": settings["account"],
+            "languages": settings["languages"],
+            "rules": settings["rules"],
             "version": VERSION,
-            "registrations": instance.signup_enabled().await,
+            "registrations": settings["signup"],
             "approval_required": false,
             "urls": {"streaming_api": instance.streaming_url()},
             "configuration": limit.configuration(),
@@ -152,7 +157,8 @@ async fn discovery(
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, Json<Value>)> {
     discovery_ready(&instance).await?;
-    let registrations = if instance.signup_enabled().await {
+    let settings = settings::public(&instance).await?;
+    let registrations = if settings["signup"] == true {
         json!({"enabled":true,"oauth":true,"approval_required":false,"reason_required":false,
           "url":format!("https://{}/signup",instance.domain)})
     } else {
@@ -180,8 +186,11 @@ async fn discovery(
         ],
         Json(json!({
             "domain": instance.domain,
-            "title": instance.domain,
-            "description": "",
+            "title": settings["title"],
+            "description": settings["description"],
+            "contact": {"email": settings["email"], "account": settings["account"]},
+            "languages": settings["languages"],
+            "rules": settings["rules"],
             "version": VERSION,
             "registrations": registrations,
             "configuration":configuration,
@@ -291,6 +300,7 @@ async fn serve_configured(
             get(legacy_discovery).head(reject).fallback(reject),
         )
         .route("/api/v2/instance", instance)
+        .merge(settings::routes())
         .route(
             "/api/v1/custom_emojis",
             // Fedis has no listed local emoji. Attachments are never catalog entries.

@@ -5,7 +5,7 @@ use super::*;
 
 const RULES: &str = "/api/v1/admin/domain_blocks";
 const RULE: &str = r#"{"domain":"peer.test","severity":"suspend"}"#;
-const ADMIN: &[(&str, &str)] = &[("instance_admin", "instance")];
+pub(super) const ADMIN: &[(&str, &str)] = &[("instance_admin", "instance")];
 const ACTING: &str = "SELECT EXISTS (SELECT FROM fedis.issued_tokens WHERE session_id IS NOT NULL)";
 
 /// The cookie and form token that belong to the secret of a session
@@ -22,7 +22,7 @@ fn seat(secret: &str) -> Seat {
 impl Fixture {
     /// A login of Alex verified just now, apart from the limit on new sessions.
     /// Its secret is the digest of the name.
-    async fn desk(&mut self, name: &str) -> Seat {
+    pub(super) async fn desk(&mut self, name: &str) -> Seat {
         let secret = hex::encode(digest(name));
         sqlx::query(
             "INSERT INTO fedis.browser_sessions(digest,user_id,method,authenticated_at,idle_until,ends_at)
@@ -36,7 +36,7 @@ impl Fixture {
         seat(&secret)
     }
 
-    async fn appoint(&mut self, member: Option<i64>, grants: &[(&str, &str)]) {
+    pub(super) async fn appoint(&mut self, member: Option<i64>, grants: &[(&str, &str)]) {
         let (actions, targets): (Vec<&str>, Vec<&str>) = grants.iter().copied().unzip();
         sqlx::query("SELECT fedis.set_staff($1,$2,$3,$4)")
             .bind(self.alex)
@@ -48,7 +48,7 @@ impl Fixture {
             .unwrap();
     }
 
-    async fn elevate(&self, seat: &Seat, member: i64) -> Answer {
+    pub(super) async fn elevate(&self, seat: &Seat, member: i64) -> Answer {
         let body = json!({"action":"elevate","membership":member.to_string()});
         let headers = [ORIGIN, JSON, &seat.cookies, &seat.csrf];
         self.send("POST", "/browser", &headers, &body.to_string())
@@ -73,7 +73,7 @@ impl Fixture {
     }
 }
 
-fn token(answer: &Answer) -> &str {
+pub(super) fn token(answer: &Answer) -> &str {
     answer.body["access_token"].as_str().unwrap()
 }
 

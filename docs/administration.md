@@ -75,8 +75,9 @@ Duplicate or invalid input rolls back the appointment and profile.
 ## Public signup
 
 Set up the first administrator and [mail delivery](#mail-delivery) first.
-To open registration on this instance, connect to its database as the
-table owner or database administrator and run
+Staff with `manage_instance` open and close registration with `registrations` in
+[the instance settings](staff-workspace.md#reading-and-changing-the-settings).
+Alternatively, connect to the database as the table owner or database administrator and run
 
 ```sql
 UPDATE fedis.instance SET public_signup = true WHERE singleton;
