@@ -338,6 +338,7 @@ Every sign-in form leads to `/recover`, also the one for an app and that of `/en
 3. Create a passkey. This changes nothing yet, and "Cancel" ends the recovery.
 4. Read what ends and use the new passkey. Only this signature replaces everything else.
 5. Sign in with it. [Sign-in and access](#managing-sign-in-and-access) opens and asks for new recovery codes.
+   Somebody with several profiles chooses one before that.
 
 - A recovery code is used up in step 2, so the page must not waste it. `fedis-recovery` in `localStorage` holds nothing
   but the time until which step 3 is possible. The page writes it before both codes leave and goes on with step 3 if the tab was
@@ -1169,19 +1170,22 @@ violation, an uncaught error, a request to another origin or a finding of
 The drill visits Chromium, Firefox and WebKit in turn. In each it rehearses
 every part of the client, writes, edits and deletes posts, votes, likes, boosts
 and saves, adds files, answers others, reads the inbox, decides who gets through, follows, mutes and blocks
-people, sorts them into lists, edits a profile, manages sign-in and access, changes a team, receives alerts and then tells one story twice, by keyboard alone and in German at
+people, sorts them into lists, edits a profile, manages sign-in and access, changes a team, receives alerts, hands a team over and then tells one story twice, by keyboard alone and in German at
 the width of a phone. A visitor follows a
 shared link, signs in, reads for the team and loses access while reading. Each part begins with an empty database.
 Most tasks need [only some parts](tasks/README.md#how-much-to-check).
 Name one engine after the image to run only that. `--story` skips all but the story
-and takes about a minute and a half per engine instead of twelve to fourteen. Virtual
+and takes about a minute and a half per engine instead of about fifteen. Virtual
 passkeys exist only in Chromium, so only there the drill adds passkeys, passwords and security
 keys and completes a recovery. There it also tries every permission of each role with and without an exception and compares the words of the page with the answers of the API. The others sign in with a password and an authenticator app. All engines run in Playwright's container image, which
 the first run downloads (2.5 GB). The container has no network. A gateway
 leads to the instance and reports every other destination.
 
-The part about alerts brings a push service for Firefox. Only this part allows the worker, because
-Playwright cannot replace answers behind one.
+Two parts need alerts and bring a push service for Firefox. Only these allow the worker, because
+Playwright cannot replace answers behind one. The second one, "team changes hands", is a story about
+[a shared profile](compatibility.md#m13-08-a-team-changes-hands). After each step it compares what
+everybody can read, write and receive with the [role defaults](accounts.md#role-defaults), in the client and
+through the API.
 
 The drill has no other server. This tells [a whole day](compatibility.md#m12-18-a-day-with-a-peer-and-elk) with one:
 

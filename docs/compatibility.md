@@ -1272,6 +1272,54 @@ home while the original is near. The others are these.
 | Muting a conversation with `write:mutes` alone | 200 | 403, the answer needs `read` or `read:statuses` |
 | `limit` of the list above 40 | Up to 80 | 400 |
 
+### M13-08 A team changes hands
+
+On 2026-12-26 the drill told [a story](../tests/web.py) about a shared profile, twice in Chromium 161 and once each in Firefox 162 and
+WebKit 27.2, always with fresh data. Alex owns the team and Kim writes for it. Jo and Sam have profiles of their own.
+Sam and the team follow each other. After each step the drill compared what Alex, Jo, Sam and a visitor could do with the
+[role defaults](accounts.md#role-defaults) and [the abilities](web-client.md#working-as-a-team) that follow from them. Everything matched.
+
+| Step | Alex | Jo | A private question by Sam alerts |
+| --- | --- | --- | --- |
+| Alex names the profile, writes for each audience and switches alerts on | Owner | Nobody | Not asked yet |
+| Alex invites Jo, who has not accepted | Owner | Nobody | Not asked yet |
+| Jo accepts and switches alerts on. Both write. | Owner | Manager | Alex and Jo |
+| Jo loses the device, comes back in another browser and ends the old one | Owner | Manager | Alex |
+| Jo switches alerts on in the new browser | Owner | Manager | Alex and the new browser |
+| Alex takes private mentions away from Jo | Owner | Manager without them | Alex |
+| Alex makes an editor of Jo | Owner | Editor | Alex |
+| Alex hands the team over, which ends the exception | Manager | Owner | Alex and Jo |
+| Alex leaves | Nobody | Owner | Jo |
+
+Public questions reached everybody who was in the team and had alerts on at that time. One to Alex's own profile still
+reached Alex after the end.
+
+- **Read.** Each person opened one post for each audience in the client and through the API. The inbox showed the questions that the
+  person may read and no others. After the last change Jo found the private ones from before again.
+- **Write.** The page about the team, the audiences in the composer and 20 requests to the API agreed. An old membership or
+  bearer opened nothing. Sam saw each post once and only the team as its author.
+- **Receive.** For each question the drill asked for the subscriptions that the worker would use right now. It does so with the function that
+  the worker calls before each request, and brought the message to exactly these browsers. Three questions were still waiting when Jo's
+  old browser, Jo's right to read them or Alex's membership ended. None of them was due there any more.
+
+In one more run with a changed build the worker sent by itself, through a local TLS provider to Firefox. Its 18 requests for 12
+questions reached the browsers from the table and no other. The three questions could not wait in that run.
+
+Only Chromium has a passkey to lose, so there Jo came back with an email and a recovery code. In the others Jo
+signed in with the password and an authenticator app and signed out all other browsers. WebKit refuses alerts. There the drill
+registered a device through the API and compared only who would receive something.
+
+The logs and what each browser keeps held no password, code, key, cookie, bearer or address of a device, and no browser kept a private
+text. Seven pages passed the accessibility checks on the way. These gaps remain.
+
+- A lost device reads and receives alerts until its person ends it or an owner removes the member. Owners neither see nor
+  end the browsers of others.
+- An alert that is still on the screen when somebody leaves a team opens the inbox of another profile. It says there that the
+  entry is no longer here, not that the membership has ended.
+- A private mention by somebody whom the profile doesn't follow waits among the
+  [requests](notifications.md#request-handling-in-m8-08) and alerts nobody. That is the default and applies to a team as well.
+- No real device, push service or phone took part.
+
 ### M12-18 A day with a peer and Elk
 
 On 2026-12-26 `bash docs/experiments/mastodon-pair.sh day` ran twice with fresh servers, each time in Chromium 161, Firefox 162 and

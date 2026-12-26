@@ -46,6 +46,9 @@ MODULES = ("/src/", "/node_modules/", "/@vite/", "/@fs/", "/@id/")
 REQUEST = "request to another origin"
 # Seen by the gateway. It notices what a page event cannot show.
 CONNECTION = "connection to another origin"
+# Chromium itself asks Google about the fields of a form. A page that did so would
+# still be reported for its request.
+AUTOFILL = "content-autofill.googleapis.com:443"
 AUDIENCES = ("public", "unlisted", "private", "direct")
 # Where the browsers' container finds the gateway.
 PORT = 8080
@@ -477,7 +480,8 @@ class Gateway(http.server.BaseHTTPRequestHandler):
 
     def do_CONNECT(self):
         if self.path != "one.test:443":
-            self.server.report(CONNECTION, self.path)
+            if self.path != AUTOFILL:
+                self.server.report(CONNECTION, self.path)
             self.send_error(403)
             return
         if self.server.cut:
@@ -1217,9 +1221,9 @@ def inspect(page):
     page.set_viewport_size(size)
 
 
-def show(page, number):
+def show(page, number, author="alex"):
     """Open a post by its address and return it."""
-    path = f"/@alex/{number}"
+    path = f"/@{author}/{number}"
     page.goto(FEDIS + path)
     at(page, path, "Conversation")
     article = page.get_by_role("article").first
@@ -7874,8 +7878,13 @@ def cooperate(world, browser):
     # An invitation ends while Sam looks at it, and the next one is withdrawn.
     it.invite()
     expect(it.open.get_by_role("listitem")).to_contain_text("@sam")
-    press(it.ask(), "Close")
-    expect(jo.get_by_role("dialog")).to_have_count(0)
+    # The answer moves the focus to the field, so wait for it before closing.
+    form = it.ask()
+    expect(form.get_by_role("alert")).to_have_text(
+        "@sam is in this team already or has an open invitation."
+    )
+    press(form, "Close")
+    it.closed()
     it.enter(other)
     offer = it.offers.get_by_role("listitem")
     expect(offer).to_contain_text("@team")
@@ -8653,7 +8662,11 @@ def begin_with_recovery(world, browser):
     digests = ",".join(f"sha256('{code}')" for code in codes)
     world.sql(f"""UPDATE fedis.users SET recovery_codes=ARRAY[{digests}]
         WHERE email='{sam.email}'""")
-    context = new_context(world, browser)
+    return recovering(world, new_context(world, browser), sam, codes)
+
+
+def recovering(world, context, person, codes):
+    """The steps of somebody who has lost every device but kept the codes"""
 
     def visit():
         page = context.new_page()
@@ -8661,7 +8674,7 @@ def begin_with_recovery(world, browser):
         at(page, RECOVER, LOST)
         return page
 
-    def ask(page, email=sam.email):
+    def ask(page, email=person.email):
         """Ask for the email. The answer never tells who has a login."""
         page.get_by_label("Email address").fill(email)
         press(page, "Send me an email")
@@ -8688,16 +8701,16 @@ def begin_with_recovery(world, browser):
         expect(page.get_by_role("button", name="Send me another email")).to_be_enabled()
 
     def count(what, where=""):
-        """Count something of Sam."""
+        """Count something of this person."""
         return world.sql(f"""SELECT count(*) FROM fedis.{what} x JOIN fedis.users u
-            ON u.email='{sam.email}' {where}""")
+            ON u.email='{person.email}' {where}""")
 
     def left():
         return world.sql(f"""SELECT cardinality(recovery_codes) FROM fedis.users
-            WHERE email='{sam.email}'""")
+            WHERE email='{person.email}'""")
 
     return SimpleNamespace(
-        sam=sam,
+        sam=person,
         codes=codes,
         context=context,
         visit=visit,
@@ -9973,27 +9986,61 @@ TAP = """async () => {
 }"""
 
 
+def with_alerts(world, browser):
+    """Start the same engine once more so that it can show alerts."""
+    kind = browser.browser_type
+    if kind.name == "webkit":
+        # Playwright's WebKit always refuses.
+        return browser
+    if kind.name == "chromium":
+        # The smaller browser for tests never shows an alert. A context forgives the
+        # certificate of a page, but not of a worker.
+        arguments = ["--ignore-certificate-errors"]
+        return kind.launch(channel="chromium", args=arguments)
+    admin.docker("exec", "-d", world.browsers, f"{DRIVER}/node", "-e", PROVIDER)
+    return kind.launch(
+        firefox_user_prefs={
+            "alerts.useSystemBackend": False,
+            "dom.push.connection.enabled": True,
+            "dom.push.serverURL": "ws://127.0.0.1:8090/",
+            "dom.push.testing.allowInsecureServerURL": True,
+        }
+    )
+
+
+def push_service(world, context):
+    """Return an empty page and a way to bring a message to a device."""
+    blank = context.new_page()
+    chromium = context.browser.browser_type.name == "chromium"
+    if chromium:
+        control = context.new_cdp_session(blank)
+        found = []
+        control.on(
+            "ServiceWorker.workerRegistrationUpdated",
+            lambda event: found.extend(event["registrations"]),
+        )
+        control.send("ServiceWorker.enable")
+        admin.wait_for(lambda: blank.wait_for_timeout(50) or found)
+
+    def deliver(device, message):
+        text = json.dumps(message)
+        if chromium:
+            number = found[-1]["registrationId"]
+            push = {"origin": FEDIS, "registrationId": number, "data": text}
+            control.send("ServiceWorker.deliverPushMessage", push)
+        else:
+            body = json.dumps(device | {"text": text})
+            send = "fetch('http://127.0.0.1:8090', {method: 'POST', body: process.argv[1]})"
+            send += ".then(({status}) => process.exit(status === 201 ? 0 : 1))"
+            admin.docker("exec", world.browsers, f"{DRIVER}/node", "-e", send, body)
+
+    return blank, deliver
+
+
 def ring(world, browser):
     """Alex lets this device show alerts, receives some and switches them off."""
     engine = browser.browser_type.name
-    if engine == "chromium":
-        # The smaller browser for tests never shows an alert.
-        browser = browser.browser_type.launch(
-            channel="chromium",
-            # A context forgives the certificate of a page, but not of a worker.
-            args=["--ignore-certificate-errors"],
-        )
-    elif engine == "firefox":
-        command = ("exec", "-d", world.browsers, f"{DRIVER}/node", "-e", PROVIDER)
-        admin.docker(*command)
-        browser = browser.browser_type.launch(
-            firefox_user_prefs={
-                "alerts.useSystemBackend": False,
-                "dom.push.connection.enabled": True,
-                "dom.push.serverURL": "ws://127.0.0.1:8090/",
-                "dom.push.testing.allowInsecureServerURL": True,
-            }
-        )
+    browser = with_alerts(world, browser)
     it = begin_with_inbox(world, browser)
     page, _ = elsewhere(world, browser, "alex", service_workers="allow")
     context = page.context
@@ -10122,28 +10169,10 @@ def ring(world, browser):
 
     # Received with an open page, and then without any
     device = page.evaluate(SHOWN)["device"]
-    blank = context.new_page()
-    if engine == "chromium":
-        control = context.new_cdp_session(blank)
-        found = []
-        control.on(
-            "ServiceWorker.workerRegistrationUpdated",
-            lambda event: found.extend(event["registrations"]),
-        )
-        control.send("ServiceWorker.enable")
-        admin.wait_for(lambda: blank.wait_for_timeout(50) or found)
+    blank, send = push_service(world, context)
 
     def deliver(message):
-        text = json.dumps(message)
-        if engine == "chromium":
-            number = found[-1]["registrationId"]
-            push = {"origin": FEDIS, "registrationId": number, "data": text}
-            control.send("ServiceWorker.deliverPushMessage", push)
-        else:
-            body = json.dumps(device | {"text": text})
-            send = "fetch('http://127.0.0.1:8090', {method: 'POST', body: process.argv[1]})"
-            send += ".then(({status}) => process.exit(status === 201 ? 0 : 1))"
-            admin.docker("exec", world.browsers, f"{DRIVER}/node", "-e", send, body)
+        send(device, message)
 
     def shows(tab, number):
         """One generic alert about the latest event"""
@@ -10239,6 +10268,542 @@ def ring(world, browser):
 
     if engine == "chromium":
         prove_installable(context, page)
+    browser.close()
+
+
+# What each role promises, see "Role defaults" in docs/accounts.md. The client keeps
+# a list of its own. This one only follows the document.
+EDITS = {"public", "editPublic", "quiet", "editQuiet", "files"}
+MANAGES = EDITS | {
+    *("readFollowers", "writeFollowers", "readPrivate", "writePrivate", "react"),
+    *("boostPublic", "boostQuiet", "profile", "follow", "block", "inbox", "report"),
+}
+OWNS = MANAGES | {"invite", "members", "owners", "end"}
+
+
+class Computer:
+    """A browser of one person that may show alerts for several profiles"""
+
+    def __init__(self, world, browser, name):
+        self.world, self.person = world, world.people[name]
+        self.engine = browser.browser_type.name
+        self.context = new_context(world, browser, service_workers="allow")
+        if self.engine == "chromium":
+            self.context.add_init_script(DEVICE)
+        self.take(self.context.new_page())
+        # The subscription of each membership
+        self.rows = {}
+
+    def take(self, page):
+        self.page, self.main = page, page.get_by_role("main")
+
+    def act_for(self, seat):
+        """Choose the profile that the next page belongs to."""
+        self.page.evaluate(
+            "id => ['local', 'session'].forEach(one =>"
+            " globalThis[`${one}Storage`].setItem('fedis-profile', id))",
+            seat,
+        )
+
+    def visit(self, path, title, seat):
+        self.act_for(seat)
+        self.page.goto(FEDIS + path)
+        at(self.page, path, title)
+
+    def switch_on(self, seat):
+        """Ask for alerts of one profile."""
+        known = "SELECT coalesce(max(revision),0) FROM fedis.push_subscriptions"
+        before = self.world.sql(known)
+        self.visit("/settings/alerts", "Alerts on this device", seat)
+        switch = self.main.get_by_role("checkbox", name="Show alerts", exact=True)
+        expect(switch).not_to_be_checked()
+        if self.engine == "webkit":
+            # It refuses the permission, so only the request of the client remains.
+            endpoint = f"https://push.test/{secrets.token_hex(16)}"
+            keys = {"p256dh": public_key(), "auth": "A" * 22}
+            self.device = {"endpoint": endpoint, "keys": keys}
+            body = {"subscription": self.device | {"standard": True}}
+            body |= {"data": {"alerts": {"mention": True}}}
+            bearer = act(self.page, seat)["access_token"]
+            path = "/api/v1/push/subscription"
+            call(self.page, "POST", path, body, bearer=bearer)
+        else:
+            if self.engine == "firefox":
+                self.context.grant_permissions(["notifications"], origin=FEDIS)
+            else:
+                cdp = self.context.browser.new_browser_cdp_session()
+                where = {"browserContextId": context_id(cdp, self.context)}
+                where |= {"origin": FEDIS, "setting": "granted"}
+                rule = {"permission": {"name": "notifications"}}
+                cdp.send("Browser.setPermission", where | rule)
+            switch.click()
+            expect(notice_of(self.page)).to_have_text("Alerts are on.")
+            expect(switch).to_be_checked()
+            if not self.rows:
+                self.send = push_service(self.world, self.context)[1]
+            self.device = self.page.evaluate(SHOWN)["device"]
+        self.rows[seat] = self.world.sql(known)
+        assert self.rows[seat] != before, "Fedis knows no new device"
+
+    def receive(self, alert, seat):
+        """Bring an alert to this device and find it on the screen."""
+        if self.engine == "webkit":
+            return
+        message = {"notification_id": int(alert), "notification_type": "mention"}
+        message |= {"title": "Not from here", "body": "", "membership": seat}
+        self.send(self.device, message)
+        wanted = {"alert": alert, "profile": seat}
+
+        def shown():
+            self.page.wait_for_timeout(50)
+            alerts = self.page.evaluate(SHOWN)["alerts"]
+            return wanted in [one["data"] for one in alerts]
+
+        # The browsers of the drill take it away after 20 seconds.
+        admin.wait_for(shown)
+
+
+def begin_with_change(world, browser):
+    """Alex owns the team, for which Kim writes. Jo has only an own profile. Sam and
+    the team follow each other. Bea is there to be invited, mentioned and muted."""
+    for name, profile in (("kim", "jo"), ("bea", "bea")):
+        world.invite(name, profile)
+    world.sql("""UPDATE fedis.users SET state='active',handoff_digest=NULL,
+            handoff_expires_at=NULL WHERE email IN ('kim@one.test','bea@one.test');
+        INSERT INTO fedis.account_memberships(account_id,user_id,role)
+            SELECT a.id,u.id,'owner' FROM fedis.accounts a, fedis.users u
+            WHERE a.username='jo' AND u.email='jo@one.test';
+        DELETE FROM fedis.account_memberships m USING fedis.users u, fedis.accounts a
+            WHERE u.id=m.user_id AND a.id=m.account_id AND (a.username,u.email) IN
+                (('jo','kim@one.test'),('team','jo@one.test'),('team','alex@one.test'));
+        INSERT INTO fedis.account_memberships(account_id,user_id,role)
+            SELECT a.id,u.id,w.role FROM fedis.accounts a, fedis.users u,
+                (VALUES ('kim@one.test','editor'),('alex@one.test','owner')) w(email,role)
+            WHERE a.username='team' AND u.email=w.email;
+        INSERT INTO fedis.local_follows(follower,followed,active)
+            SELECT f.id,t.id,true FROM fedis.accounts f, fedis.accounts t
+            WHERE (f.username,t.username)=('team','sam');""")
+    ids = {
+        name: world.sql(f"SELECT id FROM fedis.accounts WHERE username='{name}'")
+        for name in ("alex", "bea", "jo", "sam", "team")
+    }
+    kim = world.sql(f"""SELECT m.id FROM fedis.account_memberships m
+        JOIN fedis.users u ON u.id=m.user_id
+        WHERE m.account_id={ids["team"]} AND u.email='kim@one.test'""")
+    reader, sam = elsewhere(world, browser, "sam")
+    visitor = new_context(world, browser).new_page()
+    visitor.goto(FEDIS)
+    alex, jo = (Computer(world, browser, name) for name in ("alex", "jo"))
+    computers = [alex, jo]
+    square = base64.b64encode(png(8, 8, (90, 120, 160))).decode()
+    # Sam's messages to the team in their order, with their audience
+    letters = []
+
+    def profiles(computer):
+        """The memberships of a person by the name of the profile"""
+        found = act(computer.page)["profiles"]
+        return {one["account"]["username"]: one["membership"] for one in found}
+
+    def due(alert):
+        """The browsers to which the worker would send this alert right now"""
+        # It asks the same function right before each request. Here it has no key
+        # and never sends, so nobody else needs the lease.
+        found = world.sql(f"""UPDATE fedis.jobs SET lease_until=now()+interval '1 hour'
+                WHERE kind='push';
+            SELECT w.revision,p.member FROM fedis.push_attempts w
+            JOIN fedis.jobs j ON j.id=w.job_id
+            CROSS JOIN LATERAL fedis.push_attempt(j.id,j.generation) p
+            WHERE p.alert={alert}""")
+        rows = {tuple(line.split("|")) for line in found.splitlines()}
+        known = {
+            (row, seat): computer
+            for computer in computers
+            for seat, row in computer.rows.items()
+        }
+        assert rows <= known.keys(), "an alert for an unknown browser"
+        return [one for one in computers if one in {known[row] for row in rows}]
+
+    def ask(audience, *expected, to="team"):
+        """Let Sam write to a profile. The alert reaches exactly these browsers."""
+        world.sql("DELETE FROM fedis.abuse_counts")
+        words = f"Question {len(letters) + 1}, @{to}?"
+        body = {"status": words, "visibility": audience}
+        if audience == "direct":
+            body["recipient_ids"] = [ids[to]]
+        number = sam("sam")("POST", "/statuses", body)["id"]
+        found = f"""SELECT id FROM fedis.notifications
+            WHERE post_id={number} AND recipient_id={ids[to]}"""
+        admin.wait_for(lambda: world.sql(found))
+        alert = world.sql(found)
+        told = due(alert)
+        assert told == [one for one in computers if one in expected], (
+            f"a {audience} question reached {[one.person.email for one in told]}"
+        )
+        for computer in told:
+            computer.receive(alert, it.seats[to, computer.person.email])
+        if to == "team":
+            letters.append((number, audience, words))
+        return alert
+
+    def shows(page, number, visible):
+        """Open a post of the team and find it or the words for a missing one."""
+        if visible:
+            show(page, number, "team")
+        else:
+            withheld(page, number, "team")
+
+    def compare(**rights):
+        """Compare the page and the API with what the documents promise. Without
+        rights somebody is not in the team."""
+        # This is about rights and not about the age of a login.
+        world.sql("""DELETE FROM fedis.abuse_counts;
+            UPDATE fedis.browser_sessions SET authenticated_at=now()
+                WHERE user_id IS NOT NULL""")
+        for computer, name in ((alex, "alex"), (it.jo, "jo")):
+            can, page = rights[name], computer.page
+            seats = profiles(computer)
+            assert set(seats) == {name} | ({"team"} if can else set()), name
+            for profile, seat in seats.items():
+                it.seats[profile, computer.person.email] = seat
+            # For the own profile the team is like any other.
+            own = act(page, seats[name])["access_token"]
+            assert readable(world, page, own) == {"public", "unlisted"}, name
+            if not can:
+                check_outside(computer)
+                continue
+            check_member(computer, seats["team"], can)
+        # Nobody else notices anything.
+        others = {"public", "unlisted"}
+        for page, open_to in (
+            (reader, others | {"private", "direct"}),
+            (visitor, others),
+        ):
+            bearer = None
+            if page is reader:
+                bearer = act(page, membership(act(page), "sam"))["access_token"]
+            assert readable(world, page, bearer) == open_to
+            for audience, number in world.posts.items():
+                shows(page, number, audience in open_to)
+
+    def check_outside(computer):
+        page = computer.page
+        for audience, number in world.posts.items():
+            shows(page, number, audience in ("public", "unlisted"))
+        team = {"action": "list", "profile": ids["team"]}
+        post(page, "/team", team, 403)
+        # An old membership opens nothing. Before the invitation there is none.
+        if seat := it.seats.get(("team", computer.person.email)):
+            body = {"action": "open", "membership": seat}
+            call(page, "POST", "/browser", body, status=404)
+
+    def check_member(computer, seat, can):
+        page, main = computer.page, computer.main
+        computer.visit(TEAM, "Team", seat)
+        expect(main).to_contain_text("Your role: ")
+        assert set(page.evaluate(SAID)["can"]) == can, "the page promises more or less"
+
+        # Reading, and what Sam has written to the team
+        open_to = {"public", "unlisted"}
+        open_to |= {"private"} if "readFollowers" in can else set()
+        open_to |= {"direct"} if "readPrivate" in can else set()
+        bearer = act(page, seat)["access_token"]
+        assert readable(world, page, bearer) == open_to
+        for audience, number in world.posts.items():
+            shows(page, number, audience in open_to)
+        wanted = [one for one in letters if one[1] in open_to]
+        computer.visit("/notifications", "Inbox", seat)
+        for _, audience, words in letters:
+            expected = 1 if audience in open_to else 0
+            expect(main.get_by_text(words)).to_have_count(expected)
+        bearer = act(page, seat)["access_token"]
+        path = "/api/v1/notifications?limit=40&types[]=mention"
+        inbox = call(page, "GET", path, bearer=bearer)
+        assert [one["status"]["id"] for one in inbox] == [
+            number for number, _, _ in reversed(wanted)
+        ]
+
+        # Writing and everything else
+        computer.visit("/publish", "Write", seat)
+        press(main, "To everyone")
+        menu = main.get_by_role("group", name="Who can read this")
+        offers = {"public": "Public", "quiet": "Quiet public"}
+        offers |= {"writeFollowers": "Followers", "writePrivate": "Private mention"}
+        choices = menu.get_by_role("button").all_inner_texts()
+        assert {one.splitlines()[0] for one in choices} == {
+            offers[ability] for ability in can & offers.keys()
+        }
+        bearer = act(page, seat)["access_token"]
+        tried = page.evaluate(PROBE, [bearer, it.probe | world.posts, square])
+        for ability, status in tried.items():
+            assert status in (200, 202, 403, 404), f"{ability} got {status}"
+            permitted = status in (200, 202)
+            assert permitted == (ability in can), f"{ability} got {status}"
+
+    it = SimpleNamespace(
+        alex=alex,
+        jo=jo,
+        sam=sam,
+        reader=reader,
+        computers=computers,
+        ids=ids,
+        letters=letters,
+        # The memberships by profile and person
+        seats={},
+        probe={
+            "open": world.posts["alex", "public"],
+            "quiet": world.posts["alex", "unlisted"],
+            "profile": ids["team"],
+            "member": kim,
+            "alex": ids["bea"],
+            "sam": ids["bea"],
+        },
+        profiles=profiles,
+        due=due,
+        ask=ask,
+        compare=compare,
+    )
+    return it
+
+
+def change_hands(world, browser):
+    """Alex shares the team with Jo, who loses the only device. Alex limits what Jo
+    can do, hands the team over and leaves."""
+    browser = with_alerts(world, browser)
+    it = begin_with_change(world, browser)
+    alex, jo = it.alex, it.jo
+    page, main = alex.page, alex.main
+    for computer in (alex, jo):
+        computer.page.goto(FEDIS)
+        sign_in(computer.page, computer.person)
+
+    # Alex sets the profile up and writes for everybody, for followers and for Sam.
+    mine = it.profiles(alex)
+    team = mine["team"]
+    alex.visit(PROFILE, EDITOR, team)
+    main.get_by_label("Name", exact=True).fill("Harbour club")
+    main.get_by_label("Bio", exact=True).fill("We mend boats.")
+    press(main.get_by_role("form", name="Profile", exact=True), "Save profile")
+    expect(notice_of(page)).to_have_text("Profile saved.")
+    bearer = act(page, team)["access_token"]
+    world.posts = {}
+    for audience in AUDIENCES:
+        body = {"status": f"Harbour {audience}", "visibility": audience}
+        if audience == "direct":
+            body["recipient_ids"] = [it.ids["sam"]]
+        status = call(page, "POST", "/api/v1/statuses", body, bearer=bearer)
+        assert status["account"]["display_name"] == "Harbour club"
+        world.posts[audience] = status["id"]
+    it.compare(alex=OWNS, jo=None)
+    for seat in (team, mine["alex"]):
+        alex.switch_on(seat)
+    inspect(page)
+    it.ask("public", alex)
+
+    def group(name):
+        heading = page.get_by_role("heading", name=name, exact=True)
+        return main.locator(".group").filter(has=heading)
+
+    # The invitation alone gives Jo nothing.
+    alex.visit(TEAM, "Team", team)
+    press(group("Open invitations"), "Invite somebody")
+    window = page.get_by_role("dialog", name="Invite somebody")
+    window.get_by_label("Handle").fill("@jo")
+    window.get_by_label("Role").select_option(label="Manager")
+    press(window, "Compare")
+    expect(window).to_contain_text("This includes all private mentions so far")
+    inspect(page)
+    press(window, "Invite @jo: Manager")
+    expect(notice_of(page)).to_have_text(re.compile("^Invited for 24 hours"))
+    it.compare(alex=OWNS, jo=None)
+    jo.page.goto(FEDIS + TEAM)
+    at(jo.page, TEAM, "Team")
+    inspect(jo.page)
+    press(jo.main, "Accept the invitation of @team")
+    joined = "You are in the team of @team now. Switch to it in the menu."
+    expect(notice_of(jo.page)).to_have_text(joined)
+    seat = it.profiles(jo)["team"]
+    it.compare(alex=OWNS, jo=MANAGES)
+    jo.switch_on(seat)
+
+    # Both write. Readers see the team and never who it was.
+    def write(computer, words, audience, button, said):
+        world.sql("DELETE FROM fedis.abuse_counts")
+        computer.visit("/publish", "Write", it.profiles(computer)["team"])
+        computer.main.get_by_role("textbox", name="Text").fill(words)
+        press(computer.main, "To everyone")
+        menu = computer.main.get_by_role("group", name="Who can read this")
+        menu.get_by_role("button", name=re.compile(f"^{audience}")).press("Enter")
+        press(computer.main, button)
+        expect(notice_of(computer.page)).to_have_text(said)
+        expect(computer.page).to_have_url(re.compile(r"/@team/\d+$"))
+        return computer.page.url.rpartition("/")[2]
+
+    said = ("Public", "Post publicly", "Posted publicly.")
+    first = write(alex, "We meet at six.", *said)
+    said = ("Followers", "Post to followers", "Posted to followers.")
+    second = write(jo, "The key is below the mat.", *said)
+    sam = it.sam("sam")
+    for number in (first, second):
+        status = sam("GET", f"/statuses/{number}")
+        assert status["account"]["acct"] == "team"
+        assert not re.search(r"\b(alex|jo)\b", json.dumps(status)), "a name leaks"
+        expect(show(it.reader, number, "team")).to_contain_text("@team")
+    admin.wait_for(
+        lambda: world.sql("SELECT count(*) FROM fedis.jobs WHERE kind='home'") == "0"
+    )
+    seat_of_sam = membership(act(it.reader), "sam")
+    bearer = act(it.reader, seat_of_sam)["access_token"]
+    assert {first, second} <= home(it.reader, bearer)
+    it.reader.goto(FEDIS + "/home")
+    for number in (first, second):
+        expect(it.reader.locator(f"#list [data-id='{number}']")).to_have_count(1)
+    it.ask("public", alex, jo)
+
+    # Jo writes codes on paper and loses the only device. It goes on until Jo ends it.
+    jo.page.goto(FEDIS + ACCESS)
+    at(jo.page, ACCESS, METHODS)
+    press(jo.main, "Create recovery codes")
+    window = jo.page.get_by_role("dialog", name="Your recovery codes")
+    expect(window.locator("code")).to_have_count(10)
+    codes = [hide(code) for code in window.locator("code").all_text_contents()]
+    press(window, "I have saved them")
+    waiting = it.ask("direct", alex, jo)
+    jo.visit("/notifications", "Inbox", seat)
+    expect(jo.main).to_contain_text(it.letters[-1][2])
+    old = act(jo.page, seat)["access_token"]
+    lost, jo = jo, Computer(world, browser, "jo")
+    it.jo = jo
+    it.computers.append(jo)
+    if jo.person.passkey:
+        steps = recovering(world, jo.context, jo.person, codes)
+        jo.take(steps.visit())
+        steps.ask(jo.page)
+        steps.enter(jo.page, steps.mailed(), codes[0])
+        expect(jo.page.get_by_text("Both codes are right.")).to_be_focused()
+        inspect(jo.page)
+        cdp, key = admin.virtual_passkeys(jo.page)
+        press(jo.page, "Create passkey")
+        expect(jo.page.get_by_text("Your new passkey is ready.")).to_be_visible()
+        press(jo.page, "Use it and end everything else")
+        expect(jo.page.get_by_text("Everything else has ended.")).to_be_focused()
+        assert steps.mailed() == "notice"
+        (passkey,) = cdp.send("WebAuthn.getCredentials", key)["credentials"]
+        hide(passkey["privateKey"])
+        press(jo.main, "Sign in with a passkey")
+        signed_in(jo.page)
+    else:
+        jo.page.goto(FEDIS + ACCESS)
+        sign_in(jo.page, jo.person)
+    # With two profiles Jo chooses one before the page about the sign-in opens.
+    jo.main.get_by_role("button", name="@jo").press("Enter")
+    at(jo.page, ACCESS, METHODS)
+    if jo.person.passkey:
+        expect(jo.main).to_contain_text("You have no recovery codes.")
+    else:
+        # Without a recovery Jo has to end the lost browser.
+        press(jo.main, "Sign out all others")
+        window = jo.page.get_by_role("dialog", name="Sign out all other browsers?")
+        press(window, "Sign out all others")
+        expect(notice_of(jo.page)).to_have_text("Signed out.")
+    inspect(jo.page)
+    at(lost.page, "/notifications", "Sign in")
+    expect(lost.main).to_contain_text("You're signed out.")
+    call(lost.page, "GET", "/api/v1/notifications", bearer=old, status=401)
+    assert it.due(waiting) == [alex], "the lost device still receives"
+    if lost.engine != "webkit":
+        left = {"device": None, "alerts": []}
+        admin.wait_for(
+            lambda: lost.page.wait_for_timeout(100) or lost.page.evaluate(SHOWN) == left
+        )
+    it.compare(alex=OWNS, jo=MANAGES)
+    it.ask("direct", alex)
+    jo.switch_on(seat)
+
+    def change(*steps):
+        """Let Alex choose something about Jo and confirm it."""
+        alex.visit(TEAM, "Team", team)
+        press(group("Who is in the team"), "Change rights of @jo")
+        window = page.get_by_role("dialog", name="@jo")
+        for step in steps:
+            press(window, step)
+        press(window, "Change now")
+        return window
+
+    # Alex takes away what Jo is just reading. The alert about it is still waiting.
+    waiting = it.ask("direct", alex, jo)
+    jo.act_for(seat)
+    private = show(jo.page, world.posts["direct"], "team")
+    both = "read private mentions; write, edit and delete private mentions"
+    window = change(f"Take away: {both}")
+    expect(window.get_by_role("status")).to_have_text("Changed.")
+    expect(notice_of(jo.page)).to_have_text(
+        f"An owner has changed what you can do for @team. You can no longer: {both}."
+    )
+    expect(private).to_have_count(0)
+    assert it.due(waiting) == [alex], "an alert outlived the right to read"
+    it.compare(alex=OWNS, jo=MANAGES - {"readPrivate", "writePrivate"})
+    it.ask("direct", alex)
+    it.ask("public", alex, jo)
+    window = change("Make editor")
+    expect(window.get_by_role("status")).to_have_text("Changed.")
+    it.compare(alex=OWNS, jo=EDITS)
+    it.ask("direct", alex)
+    it.ask("public", alex, jo)
+
+    # The new owner reads everything again. Alex is a manager and leaves.
+    change("Hand over ownership")
+    expect(notice_of(page)).to_contain_text("Your role for @team is now: Manager.")
+    expect(notice_of(jo.page)).to_contain_text("Your role for @team is now: Owner.")
+    it.compare(alex=MANAGES, jo=OWNS)
+    waiting = it.ask("direct", alex, jo)
+    old = act(page, team)["access_token"]
+    alex.visit(TEAM, "Team", team)
+    press(main, "Leave the team")
+    window = page.get_by_role("dialog", name="Leave @team?")
+    press(window, "Leave the team")
+    expect(notice_of(page)).to_have_text("You have left the team of @team.")
+    expect(main).to_contain_text("Who can act for @alex.")
+    inspect(page)
+    call(page, "GET", "/api/v1/notifications", bearer=old, status=401)
+    assert it.due(waiting) == [jo], "an alert outlived the membership"
+    # An alert that is still on the screen leads to nothing.
+    alex.visit(f"/notifications?alert={waiting}&profile={team}", "Inbox", mine["alex"])
+    expect(notice_of(page)).to_contain_text("no longer here")
+    expect(main).not_to_contain_text("Question")
+    it.compare(alex=None, jo=OWNS)
+    it.ask("direct", jo)
+    it.ask("public", alex, to="alex")
+    jo.visit(TEAM, "Team", seat)
+    inspect(jo.page)
+
+    # Kim has kept the role all the time, and the history names everybody.
+    roles = f"""SELECT string_agg(u.email||':'||m.role,' ' ORDER BY m.role)
+        FROM fedis.account_memberships m JOIN fedis.users u ON u.id=m.user_id
+        WHERE m.account_id={it.ids["team"]}"""
+    assert world.sql(roles) == "kim@one.test:editor jo@one.test:owner"
+    history = world.sql(f"""SELECT split_part(a.email,'@',1),split_part(u.email,'@',1),
+            h.old_role,h.new_role,h.old_overrides<>h.new_overrides
+        FROM fedis.membership_history h JOIN fedis.users a ON a.id=h.actor_user_id
+        JOIN fedis.users u ON u.id=h.user_id
+        WHERE h.account_id={it.ids["team"]} ORDER BY h.id""").splitlines()
+    assert history == [
+        "alex|jo||manager|f",
+        "alex|jo|manager|manager|t",
+        "alex|jo|manager|editor|t",
+        "alex|jo|editor|owner|f",
+        "alex|alex|owner|manager|f",
+        "alex|alex|manager||f",
+    ]
+
+    # Nothing secret or private stays in any browser, and no log names a device.
+    private = {words for _, _, words in it.letters}
+    private |= {"Harbour direct", "Harbour private", "The key is below the mat."}
+    for one in [*(computer.page for computer in it.computers), it.reader]:
+        kept = one.evaluate(KEPT)
+        assert json.loads(kept)[-2:] == [[], []], "a database or cache is left"
+        assert not any(secret in kept for secret in hidden), "a secret is kept"
+        assert not any(text in kept for text in private), "a private text is kept"
+    hidden.update(one.device["endpoint"] for one in it.computers)
     browser.close()
 
 
@@ -10355,6 +10920,7 @@ def main():
         "app access": give_access,
     }
     parts |= {"team": cooperate, "lost profile": dismiss, "alerts": ring}
+    parts |= {"team changes hands": change_hands}
     # Only Chromium simulates what these need. One engine is enough for the rights.
     keys = {"rights": prove_rights}
     keys |= {"ways to sign in": add_ways, "security key": add_key, "recovery": recover}
