@@ -4,6 +4,7 @@
 mod support;
 
 mod abuse;
+mod access;
 pub mod actors;
 mod addresses;
 mod authorize;
@@ -71,6 +72,7 @@ struct Instance {
     totp: totp::Service,
     registrations: registration::Limit,
     sessions: registration::Limit,
+    uses: access::Uses,
 }
 
 impl Instance {
@@ -275,6 +277,7 @@ async fn serve_configured(
     let (federation, _verifier) = incoming::routes(pool.clone(), domain.clone())?;
     let actor_enabled = _verifier.is_some();
     let (stop, stopping) = tokio::sync::watch::channel(());
+    let uses = access::Uses::default();
     use statuses::interactions::{change, saved};
     let app = notifications::routes()
         .merge(push::routes())
@@ -412,6 +415,10 @@ async fn serve_configured(
         .route(
             "/browser",
             axum::routing::post(browser::handle).layer(axum::extract::DefaultBodyLimit::max(256)),
+        )
+        .route(
+            "/access",
+            axum::routing::post(access::handle).layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
         .route(
             "/logout",
@@ -700,7 +707,12 @@ async fn serve_configured(
                 }),
         )
         .layer(axum::Extension(limit))
+        .layer(axum::middleware::from_fn_with_state(
+            (uses.clone(), pool.clone()),
+            access::track,
+        ))
         .with_state(Instance {
+            uses,
             shutdown: stopping,
             live: Default::default(),
             pool,

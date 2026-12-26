@@ -267,6 +267,9 @@ lists answers and limits. `elevate` follows in [M14-01](tasks/m14.md#m14-01).
 - Ask people with several profiles which one to use. Never pick one for them.
 - A browser grant never counts as a fresh login. Changing credentials
   or team access still needs the session.
+- People see their browsers and end others through
+  [`POST /access`](authentication.md#m13-02-access). An ended browser gets 403
+  from `open` and 401 for its bearer.
 - Remember only the last profile's membership ID in the browser. Each tab
   keeps its own through a reload, and a new tab starts with the last choice.
   Signing out clears it, so people with several profiles choose again.

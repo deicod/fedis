@@ -101,6 +101,7 @@ async fn database_fixture() -> Result<(Cluster, sqlx::PgConnection, Instance), s
         passkeys: passkey::Service::new("one.test", Default::default()).unwrap(),
         registrations: Default::default(),
         sessions: Default::default(),
+        uses: Default::default(),
     };
     Ok((cluster, db, instance))
 }

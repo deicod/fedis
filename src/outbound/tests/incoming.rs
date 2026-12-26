@@ -1622,6 +1622,7 @@ async fn remote_media_cache() -> Result<(), sqlx::Error> {
             domain,
             registrations: Default::default(),
             sessions: Default::default(),
+            uses: Default::default(),
         });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2093,6 +2094,7 @@ fn preview_instance(pool: sqlx::PgPool, domain: String) -> crate::Instance {
         domain,
         registrations: Default::default(),
         sessions: Default::default(),
+        uses: Default::default(),
     }
 }
 

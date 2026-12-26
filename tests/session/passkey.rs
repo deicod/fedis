@@ -19,6 +19,7 @@ impl Browsers {
             "enroll" | "confirm" | "complete" => "/totp",
             "stage" | "verify" => "/password",
             "codes" | "link" | "redeem" => "/recovery",
+            "list" | "remove_key" | "remove_password" => "/access",
             _ => "/passkeys",
         };
         let (_, body, _) = self.send(json!([jar, null, data, ORIGIN, path, token]), status);
@@ -132,12 +133,14 @@ async fn security_keys() {
     run(Scenario::Keys).await
 }
 
+mod access;
 mod replacement;
 
 enum Scenario {
     Passkeys,
     Keys,
     Recovery,
+    Removal,
 }
 
 async fn run(scenario: Scenario) {
@@ -165,19 +168,17 @@ async fn run(scenario: Scenario) {
         std::future::pending(),
     ));
     let handle = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        if matches!(scenario, Scenario::Recovery) {
-            handle.block_on(replacement::exercise(port, mail, operator, admin))
-        } else {
-            handle.block_on(exercise_passkeys(
-                Browsers::start(port),
-                port,
-                mail,
-                operator,
-                admin,
-                matches!(scenario, Scenario::Keys),
-            ))
-        }
+    tokio::task::spawn_blocking(move || match scenario {
+        Scenario::Recovery => handle.block_on(replacement::exercise(port, mail, operator, admin)),
+        Scenario::Removal => handle.block_on(access::exercise(port, mail, operator)),
+        Scenario::Passkeys | Scenario::Keys => handle.block_on(exercise_passkeys(
+            Browsers::start(port),
+            port,
+            mail,
+            operator,
+            admin,
+            matches!(scenario, Scenario::Keys),
+        )),
     })
     .await
     .unwrap();
@@ -498,6 +499,27 @@ fn touch(device: &mut Device, mut options: Value) -> Value {
     )
 }
 
+fn touch_key(owner: &Device, mut options: Value) -> (Device, Value) {
+    let selection = &mut options["publicKey"]["authenticatorSelection"];
+    assert_eq!(selection["userVerification"], "preferred");
+    selection["userVerification"] = json!("discouraged");
+    let mut token = SoftPasskey::new(false);
+    let reg = json!(
+        token
+            .do_registration(
+                ORIGIN.parse().unwrap(),
+                serde_json::from_value(options).unwrap()
+            )
+            .unwrap()
+    );
+    let device = Device {
+        token,
+        handle: owner.handle.clone(),
+        id: reg["rawId"].clone(),
+    };
+    (device, reg)
+}
+
 async fn key_checks(
     clients: &mut Browsers,
     email: &str,
@@ -512,24 +534,7 @@ async fn key_checks(
     clients.post(0, enroll.clone(), 403);
     clients.post(0, stage, 204);
     clients.post(1, enroll.clone(), 403);
-    let mut options = clients.post(0, enroll, 200);
-    let selection = &mut options["publicKey"]["authenticatorSelection"];
-    assert_eq!(selection["userVerification"], "preferred");
-    selection["userVerification"] = json!("discouraged");
-    let mut token = SoftPasskey::new(false);
-    let reg = json!(
-        token
-            .do_registration(
-                ORIGIN.parse().unwrap(),
-                serde_json::from_value(options).unwrap()
-            )
-            .unwrap()
-    );
-    let mut device = Device {
-        token,
-        handle: owner.handle.clone(),
-        id: reg["rawId"].clone(),
-    };
+    let (mut device, reg) = touch_key(owner, clients.post(0, enroll, 200));
     let proof = clients.post(0, json!({"action":"finish","credential":reg}), 200);
     clients.post(1, verify.clone(), 403);
     clients.finish(0, &touch(&mut device, proof), 204);

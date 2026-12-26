@@ -175,11 +175,13 @@ pub(crate) async fn events(
     let (_, _, writer) = connect(&instance, digest, initial).await?;
     let (tx, rx) = mpsc::channel(1);
     let monitor = tx.clone();
+    let used = instance.uses.keep(instance.pool, digest);
     let mut shutdown = instance.shutdown;
     tokio::spawn(async move {
         tokio::select! {
             _ = shutdown.changed() => (),
             _ = monitor.closed() => (),
+            _ = used => (),
             _ = writer.run(async move |d| write_event(&tx,d).await) => (),
         }
     });
@@ -225,13 +227,16 @@ pub(crate) async fn upgrade(
         ws
     };
     let (weak, id, writer) = connect(&instance, digest, initial).await?;
+    let used = instance.uses.keep(instance.pool, digest);
     Ok(ws
         .read_buffer_size(4096)
         .max_frame_size(4096)
         .max_message_size(4096)
         .write_buffer_size(0)
         .max_write_buffer_size(257 * 1024)
-        .on_upgrade(move |socket| session(socket, weak, id, writer)))
+        .on_upgrade(async move |socket| {
+            tokio::select! { _ = session(socket, weak, id, writer) => (), _ = used => () }
+        }))
 }
 
 #[derive(Deserialize)]
