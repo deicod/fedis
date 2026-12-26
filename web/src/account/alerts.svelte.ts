@@ -32,17 +32,25 @@ export type Problem =
   /** The browser could not register with its push service. */
   | "provider";
 
+/** Two equal choices are not the same one. */
+interface Choice {
+  readonly on: boolean;
+}
+
 /** The alerts of this browser for one profile */
 export class Alerts {
   /** What has to change before anybody can switch them on */
   missing = $state<"browser" | "server">();
   loaded = $state(false);
   problem = $state<Problem>();
-  #types = $state.raw(TYPES);
+  /** What Fedis has confirmed */
+  #saved = $state.raw(TYPES);
+  /** The latest choice for each type until its own request has ended */
+  #chosen = $state.raw<Partial<Record<AlertType, Choice | undefined>>>({});
   /** Fedis knows this device and the browser shows what it sends. */
   #active = $state(false);
   /** What somebody has just asked for */
-  #wanted = $state<boolean>();
+  #wanted = $state.raw<Choice>();
   /** One change after the other, so the last choice wins */
   #queue: Promise<unknown> = Promise.resolve();
   #key = "";
@@ -72,17 +80,21 @@ export class Alerts {
   }
 
   get on(): boolean {
-    return this.#wanted ?? this.#active;
+    return this.#wanted?.on ?? this.#active;
   }
 
   get types(): Types {
-    return this.#types;
+    const types = { ...this.#saved };
+    for (const type of Object.keys(types) as AlertType[]) {
+      types[type] = this.#chosen[type]?.on ?? types[type];
+    }
+    return types;
   }
 
   /** Compare what Fedis knows with this browser. */
   async #look(options?: Options): Promise<void> {
     const known = await subscribed(this.#api, options);
-    if (known) this.#types = { ...TYPES, ...known.alerts };
+    if (known) this.#saved = { ...TYPES, ...known.alerts };
     const registration = await navigator.serviceWorker.getRegistration();
     const device = await registration?.pushManager.getSubscription();
     this.#active =
@@ -104,7 +116,7 @@ export class Alerts {
    */
   turn(on: boolean): Promise<boolean> {
     this.problem = undefined;
-    this.#wanted = on;
+    const mine = (this.#wanted = { on });
     const asked = on ? Notification.requestPermission() : undefined;
     return this.#next(async () => {
       try {
@@ -119,7 +131,7 @@ export class Alerts {
         throw error;
       } finally {
         // Somebody can have changed their mind meanwhile.
-        if (this.#wanted === on) this.#wanted = undefined;
+        if (this.#wanted === mine) this.#wanted = undefined;
       }
       return this.#active === on;
     });
@@ -143,7 +155,7 @@ export class Alerts {
     const known: Subscribed = await subscribe(
       this.#api,
       device.toJSON(),
-      this.#types,
+      this.#saved,
     );
     this.#active = known.endpoint === device.endpoint;
   }
@@ -167,17 +179,19 @@ export class Alerts {
   }
 
   /** Choose whether alerts of one type arrive. */
-  choose(type: AlertType, wanted: boolean): Promise<void> {
-    const change = (on: boolean) => {
-      this.#types = { ...this.#types, [type]: on };
-    };
-    change(wanted);
+  choose(type: AlertType, on: boolean): Promise<void> {
+    const mine = { on };
+    this.#chosen = { ...this.#chosen, [type]: mine };
     return this.#next(async () => {
       try {
-        await chooseTypes(this.#api, this.#types);
-      } catch (error) {
-        change(!wanted);
-        throw error;
+        const next = { ...this.#saved, [type]: on };
+        await chooseTypes(this.#api, next);
+        this.#saved = next;
+      } finally {
+        // A request that fails takes back its own choice and none that came later.
+        if (this.#chosen[type] === mine) {
+          this.#chosen = { ...this.#chosen, [type]: undefined };
+        }
       }
     });
   }

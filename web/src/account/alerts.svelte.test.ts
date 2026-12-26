@@ -258,6 +258,44 @@ test("types change one after the other and a failure is taken back", async () =>
   expect(known["1"]!.alerts).toEqual({ ...TYPES, reblog: true });
 });
 
+test("an older failure takes back no newer choice", async () => {
+  const { alerts } = await start();
+  await alerts.turn(true);
+  let requests = 0;
+  const { reply, release } = held();
+  instead = ({ method }) =>
+    method === "PUT" && ++requests === 1 ? reply : undefined;
+  const [first, ...others] = [false, true, false].map((on) =>
+    alerts.choose("mention", on),
+  );
+  await vi.waitFor(() => expect(requests).toBe(1));
+  release(empty(503));
+  await expect(first).rejects.toThrow("unreachable");
+  expect(alerts.types.mention).toBe(false);
+  await Promise.all(others);
+  expect(alerts.types.mention).toBe(false);
+  expect(known["1"]!.alerts).toEqual({ ...TYPES, mention: false });
+  expect((await start()).alerts.types.mention).toBe(false);
+});
+
+test("the last press of the switch counts, whatever happens to the first", async () => {
+  const { alerts } = await start();
+  await alerts.turn(true);
+  const { reply, release } = held();
+  let requests = 0;
+  instead = ({ method }) =>
+    method === "DELETE" && ++requests === 1 ? reply : undefined;
+  const first = alerts.turn(false);
+  const others = [alerts.turn(true), alerts.turn(false)];
+  await vi.waitFor(() => expect(requests).toBe(1));
+  release(empty(503));
+  await expect(first).rejects.toThrow("unreachable");
+  expect(alerts.on).toBe(false);
+  await Promise.all(others);
+  expect(alerts.on).toBe(false);
+  expect(known).toEqual({});
+});
+
 test("a permission that comes late counts for no other profile", async () => {
   const { api, alerts } = await start();
   let allow!: () => void;
