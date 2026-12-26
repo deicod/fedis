@@ -43,8 +43,9 @@
   const { signal } = getPlace();
   const profile = api.mine!.account.acct;
 
-  let body: HTMLElement;
-  const attempt = new Attempt(() => body);
+  /** Null once somebody has closed the dialog. An answer can still arrive. */
+  let body: HTMLElement | null;
+  const attempt = new Attempt(() => body ?? undefined);
   let wanted = $state.raw<Wanted>();
   /** What the change would do, or has done if that turned out differently */
   let effect = $state.raw<Done>();
@@ -54,7 +55,10 @@
 
   let handle = $state("");
   let role = $state<Role>("editor");
-  const invited = $derived(`@${handle.trim().replace(/^@/, "")}`);
+  /** The person in the form, which can still change while Fedis compares */
+  const typed = $derived(`@${handle.trim().replace(/^@/, "")}`);
+  /** The person who gets the invitation */
+  const invited = $derived(wanted?.action === "invite" ? wanted.handle : "");
 
   /** A change concerns one other person, this one or both. */
   const name = (membership: string | null) =>
@@ -95,7 +99,7 @@
   );
   const yes = $derived(
     wanted?.action === "invite"
-      ? words().inviteAs(invited, signingIn().roles[role])
+      ? words().inviteAs(invited, signingIn().roles[wanted.role])
       : wanted?.action === "leave"
         ? words().leave
         : words().confirm,
@@ -104,24 +108,27 @@
   onMount(async () => {
     await tick();
     if (about.kind === "leave") await compare({ action: "leave" });
-    else body.querySelector("input")?.focus();
+    else body?.querySelector("input")?.focus();
   });
 
   const texts = (wanted: Wanted) => ({
     denied: words().denied(profile),
     refused: {
-      invite: words().already(invited),
+      invite: words().already("handle" in wanted ? wanted.handle : ""),
       leave: words().lastOwner,
       change: words().impossible,
       exception: words().impossible,
     }[wanted.action],
     missing:
-      wanted.action === "invite" ? words().nobody(invited) : words().vanished,
+      wanted.action === "invite"
+        ? words().nobody(wanted.handle)
+        : words().vanished,
   });
 
   /** The button that was pressed is gone, so begin at the text. */
   async function begin() {
     await tick();
+    if (!body) return;
     body.focus();
     body.closest("dialog")!.scrollTop = 0;
   }
@@ -165,8 +172,9 @@
       return begin();
     }
     if (action === "invite") {
+      const person = invited;
       close();
-      return notices.show(words().invited(invited));
+      return notices.show(words().invited(person));
     }
     if (member && team.owns) {
       back();
@@ -186,7 +194,7 @@
   }
 
   /** Closing it properly returns the focus. */
-  const close = () => body.closest("dialog")!.close();
+  const close = () => body?.closest("dialog")?.close();
 
   const change = (operation: Role | "transfer" | "remove") =>
     compare({
@@ -266,7 +274,7 @@
         id="invite"
         onsubmit={(event) => {
           event.preventDefault();
-          void compare({ action: "invite", handle: invited, role });
+          void compare({ action: "invite", handle: typed, role });
         }}
       >
         <Field

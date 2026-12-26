@@ -266,6 +266,23 @@ test("an update finds a new profile and keeps the page", async () => {
   expect(api.store).toBe(store);
 });
 
+test("an update does not settle for a renewal from before", async () => {
+  const early = held();
+  const answers = [opened("t1"), early.reply, opened("t3")];
+  const calls = serve(({ path }) =>
+    path === "/browser" ? answers.shift()! : json([]),
+  );
+  const api = new Connection();
+  await api.open("1");
+  vi.advanceTimersByTime(3600 * 1000);
+  const reading = home(api);
+  await vi.advanceTimersByTimeAsync(0);
+  const updating = api.update();
+  early.release(opened("t2"));
+  await settle(Promise.all([reading, updating]));
+  expect(browser(calls)).toHaveLength(3);
+});
+
 test("visitors read without a bearer", async () => {
   const calls = serve(({ path }) =>
     path.endsWith("/home") ? empty(401) : json([status("7")]),

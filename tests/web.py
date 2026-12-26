@@ -7806,6 +7806,28 @@ def cooperate(world, browser):
     it.closed()
     assert world.sql(offers) == "0", "a comparison has invited somebody"
 
+    # Somebody types on while the comparison is on its way. It stays about @sam.
+    press(it.open, "Invite somebody")
+    form = it.window("Invite somebody")
+    form.get_by_label("Handle").fill("@sam")
+    held = []
+    jo.route("**/team", held.append)
+    press(form, "Compare")
+    admin.wait_for(lambda: jo.wait_for_timeout(50) or held)
+    form.get_by_label("Handle").fill("@bea")
+    form.get_by_label("Role").select_option(label="Manager")
+    held.pop().continue_()
+    jo.unroute_all()
+    expect(form).to_contain_text("After: Editor")
+    expect(form.get_by_role("heading", level=3)).to_have_text("@sam")
+    expect(form).not_to_contain_text("@bea")
+    press(form, "Invite @sam: Editor")
+    it.said(re.compile("^Invited for 24 hours.* tell @sam to look"))
+    it.closed()
+    expect(it.open.get_by_role("listitem")).to_contain_text("@sam")
+    press(it.open, "Withdraw the invitation of @sam")
+    it.said("Invitation withdrawn.")
+
     # An invitation ends while Sam looks at it, and the next one is withdrawn.
     it.invite()
     expect(it.open.get_by_role("listitem")).to_contain_text("@sam")
@@ -7923,6 +7945,16 @@ def cooperate(world, browser):
     # Whoever hands the team over is a manager from then on.
     it.visit(other)
     at(sam, TEAM, "Team")
+    # Somebody closes the dialog before the comparison has arrived.
+    held = []
+    sam.route("**/team", held.append)
+    press(it.their, "Leave the team")
+    admin.wait_for(lambda: sam.wait_for_timeout(50) or held)
+    sam.keyboard.press("Escape")
+    other.closed()
+    held.pop().continue_()
+    sam.unroute_all()
+    expect(it.their.get_by_role("button", name="Leave the team")).to_be_focused()
     press(it.their, "Leave the team")
     expect(sam.get_by_role("dialog", name="Leave @team?")).to_contain_text(
         "After: Not in the team"
@@ -8117,6 +8149,27 @@ def dismiss(world, browser):
     expect(fresh.get_by_role("main")).to_contain_text(
         "You can no longer use this profile."
     )
+
+    # Somebody without any profile still finds an invitation from before.
+    it.invite()
+    world.sql("""DELETE FROM fedis.account_memberships m USING fedis.users u,
+        fedis.accounts a WHERE u.id=m.user_id AND a.id=m.account_id
+        AND u.email='sam@one.test' AND a.username='sam'""")
+    fresh.reload()
+    at(fresh, TEAM, "Choose a profile")
+    main = fresh.get_by_role("main")
+    expect(main).to_contain_text("You have no profile on this server right now.")
+    fresh.route("**/session", lambda route: route.abort())
+    press(main, "Show invitations")
+    expect(notice_of(fresh)).to_have_text("Fedis isn't answering.")
+    fresh.unroute_all()
+    press(main, "Show invitations")
+    expect(main.get_by_role("listitem").first).to_contain_text("As: Manager")
+    inspect(fresh)
+    press(main, "Accept the invitation of @team")
+    at(fresh, TEAM, "Team")
+    expect(main).to_contain_text("Who can act for @team.")
+    expect(main).to_contain_text("Your role: Manager")
 
 
 # Runs in the page of the member. Each entry returns whether Fedis permitted it.

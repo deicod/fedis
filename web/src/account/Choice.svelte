@@ -25,7 +25,9 @@
   const team = new Team(api, access);
   const open = ({ currentTarget }: MouseEvent) =>
     void nearby(currentTarget as Element, () =>
-      team.open({ signal: place.signal }).catch(notices.fail),
+      team
+        .open({ signal: place.signal })
+        .catch((error: unknown) => notices.fail(error)),
     );
 </script>
 

@@ -157,6 +157,9 @@ export class Connection {
   async update(): Promise<void> {
     const scope = this.#scope;
     if (!scope.membership) return void (await this.open());
+    // One that is on its way may not know about the change yet.
+    await scope.renewal?.catch(() => {});
+    if (this.#scope !== scope) return;
     scope.bearer = undefined;
     await this.#bearer(scope);
   }
