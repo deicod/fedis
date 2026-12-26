@@ -85,8 +85,8 @@ experimental and `typescript-eslint` accepts versions below 6.1.
 [`src/web.rs`](../src/web.rs) serves it. One file still serves one instance
 and the client always matches its server.
 
-- The client is off until [M12-18](tasks/m12.md#m12-18). `serve` offers it only
-  with `FEDIS_WEB_CLIENT=1`. Otherwise its addresses return 404, as in a build
+- `serve` offers the client since [M12-18](tasks/m12.md#m12-18). `FEDIS_WEB_CLIENT=0`, or any
+  other value but `1`, turns it off. Its addresses then return 404, as in a build
   without the client. This includes the pages that posts, profiles and hashtags
   link to. Apps and other servers do not need them.
 - `cargo build` works without Node. Without a built client, its addresses
@@ -467,7 +467,8 @@ about the deleted post, the reader returns to the page before or else sees the p
 [`Quote.svelte`](../web/src/read/Quote.svelte) shows a quote and the buttons for its
 [`decisions`](posts.md#requests-and-decisions-in-m12-05a). It never works out permissions
 itself. After each decision it loads the post again, also if the decision came too late
-because another member was faster.
+because another member was faster. If only the answer got lost, the post shows that the
+decision counts, and nobody hears of the failure.
 
 ## Polls
 
@@ -937,28 +938,36 @@ worker for that if it turns out to disturb people who are writing.
 
 ## Budgets
 
-[M11-15](tasks/m11.md#m11-15) measured reading on 2026-12-24. The sizes include the
-sign-in on every page from [M11-15a](tasks/m11.md#m11-15a). The limits stay,
-because writing still has to fit in. [M12-18](tasks/m12.md#m12-18) measures again.
+[M11-15](tasks/m11.md#m11-15) measured reading on 2026-12-24 and [M12-18](tasks/m12.md#m12-18)
+the client with writing on 2026-12-26. The limits stay for the
+[account pages](tasks/m13.md) and the [staff workspace](staff-workspace.md).
 
-| Measure | Limit | Reading |
-| --- | --- | --- |
-| Script and styles before the first post of a signed-in member | 80 KiB with Brotli | 50.0 KiB |
-| Each further area, loaded on demand | 60 KiB with Brotli | 5.0 KiB at most |
-| Cold start to the first post in Chromium with fourfold CPU slowdown, 1.6 Mbit/s and 150 ms round trips | 2.5 s | 1.3 to 1.6 s |
-| API round trips in sequence before the first post | 2 | 2 |
-| [Response](https://web.dev/articles/inp) to a tap or key, in Chromium with fourfold CPU slowdown | 200 ms | 112 ms at most |
-| Layout shift from images with known dimensions | None | None |
-| Script memory after reading 5,000 posts instead of 400 | 2 MiB more | 1.1 MiB more |
+| Measure | Limit | Reading | With writing |
+| --- | --- | --- | --- |
+| Script and styles before the first post of a signed-in member | 80 KiB with Brotli | 50.0 KiB | 68.1 KiB |
+| Each further area, loaded on demand | 60 KiB with Brotli | 5.0 KiB at most | 23.1 KiB at most |
+| Cold start to the first post in Chromium with fourfold CPU slowdown, 1.6 Mbit/s and 150 ms round trips | 2.5 s | 1.3 to 1.6 s | 1.7 s |
+| API round trips in sequence before the first post | 2 | 2 | 2 |
+| [Response](https://web.dev/articles/inp) to a tap or key, in Chromium with fourfold CPU slowdown | 200 ms | 112 ms at most | 128 ms at most |
+| Layout shift from images with known dimensions | None | None | None |
+| Script memory after reading 5,000 posts instead of 400 | 2 MiB more | 1.1 MiB more | 1.0 MiB more |
 
 [`web/budget.ts`](../web/budget.ts) checks the first two rows in every build.
 The start is `index.html` and home with their static imports. Any other area is
 a dynamic import with whatever it adds to the start. A build above a limit
 writes no files. In Chromium the [drill](#checks) measures all others. The live
-connection opens beside the two round trips. A list of 400 posts holds 15.9 MiB of
-script memory. The response is the longest of a whole story, from the first page to
-the last, and of a list with 400 posts. Firefox needed up to 120 ms and WebKit up to
-56 ms without a slowdown.
+connection opens beside the two round trips. A list of 400 posts holds 25 MiB of
+script memory, 9 MiB more than before each post had its buttons. The response is the longest of a whole story, from the first page to
+the last, and of a list with 400 posts. Firefox needed up to 104 ms and WebKit up to
+104 ms without a slowdown.
+
+WebKit's first visit does not count. The browsers have no graphics card, so
+[Mesa](https://docs.mesa3d.org/drivers/llvmpipe.html) compiles a program for each new kind of drawing and keeps it in
+`~/.cache/mesa_shader_cache`. A new container has none, so the first frame in which a dialog fades in takes
+about 600 ms. The script of the client needs 1 or 2 ms of that. Without this folder every fresh browser
+was as slow, and with nothing but this folder none was. The release of the Enter key often falls into that
+frame, a tap ends before it, so only the story by keyboard was late. Its later visits open the same dialog and
+all of them count.
 
 ## Checks
 
@@ -993,6 +1002,17 @@ passkeys exist only in Chromium. The others sign in with a password and an
 authenticator app. All engines run in Playwright's container image, which
 the first run downloads (2.5 GB). The container has no network. A gateway
 leads to the instance and reports every other destination.
+
+The drill has no other server. This tells [a whole day](compatibility.md#m12-18-a-day-with-a-peer-and-elk) with one:
+
+```sh
+bash docs/experiments/mastodon-pair.sh day path/to/elk
+```
+
+It needs the client's packages, the prerequisites of the [pair check](compatibility.md#two-server-scenario) and a
+[built checkout of Elk](administration.md#elk-browser-drill). Fedis runs as a test build here, because a
+released one never reaches a private peer. [`tests/day.py`](../tests/day.py) then tells the same story in each engine at the
+same time, with people of its own. A run takes about four minutes. Name engines at the end to run only those.
 
 ```sh
 uv run --with playwright tests/web.py fedis:local --dev

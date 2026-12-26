@@ -29,6 +29,16 @@ fn transport(peer: &'static str) -> Transport {
     transport
 }
 
+/// Without FEDIS_PAIR_WHOLE this is the transport of any other instance. With it one
+/// listener serves the client, its API and federation, as `serve` does.
+pub(crate) fn reachable() -> Transport {
+    if env::var_os("FEDIS_PAIR_WHOLE").is_some() {
+        transport("reader.test")
+    } else {
+        Transport::new(Default::default())
+    }
+}
+
 async fn seed(admin: &mut sqlx::PgConnection, domain: &str, name: &str) -> Result<(), sqlx::Error> {
     let app = database::applications::create(
         &mut *admin,

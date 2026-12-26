@@ -107,7 +107,9 @@ profiles then notice the wrong sender before they publish.
   the list keeps its place. Leave the pane empty until something is selected.
 
 Lists have no entry in the bottom bar. There they are in the menu behind
-"You", next to the profile, the settings and the keyboard shortcuts. The menu
+"You", next to the profile, the settings and the keyboard shortcuts. Every menu
+opens where there is more room and scrolls if that is too little, as on a phone
+held sideways. The menu
 leads to saved and liked posts on every screen.
 Visitors see only "Home", "Search", "Sign in" and "You". "Sign in" is absent where the page
 itself is the sign-in.

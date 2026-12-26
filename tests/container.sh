@@ -41,8 +41,8 @@ export FEDIS_DOMAIN=one.test
 export DATABASE_URL="postgres://fedis_migrator:$migration_password@db/postgres"
 docker run --rm --network "$network" -e FEDIS_DOMAIN -e DATABASE_URL "$image" migrate
 export DATABASE_URL="postgres://fedis_runtime:$runtime_password@db/postgres"
-# The web client stays off unless the instance asks for it.
-for client in "" FEDIS_WEB_CLIENT=1; do
+# The web client is there unless the instance turns it off.
+for client in FEDIS_WEB_CLIENT=0 ""; do
     server=$(docker run -d --network "$network" -e FEDIS_DOMAIN -e DATABASE_URL \
         ${client:+-e "$client"} -p 127.0.0.1::8080 "$image")
     address=$(docker port "$server" 8080/tcp)
@@ -50,7 +50,7 @@ for client in "" FEDIS_WEB_CLIENT=1; do
         curl --noproxy '*' -fsS --retry 8 --retry-all-errors --retry-delay 1 \
             --max-time 2 "http://$address/$path" >/dev/null
     done
-    if [[ -z $client ]]; then
+    if [[ -n $client ]]; then
         for path in / /home /@alex; do
             status=$(curl --noproxy '*' -sS --max-time 2 -o /dev/null -w '%{http_code}' \
                 "http://$address$path")

@@ -735,6 +735,8 @@ The check verifies test mail, loopback isolation, delivery queues and mutual
 account resolution. The [Ruby client](experiments/mastodon-pair.rb) then
 exercises the REST API over HTTPS using disposable user credentials.
 
+`day` instead of a side puts Elk next to Fedis and [tells a whole day](#m12-18-a-day-with-a-peer-and-elk) in the browser.
+
 Exit or Ctrl-C removes the containers and volumes. After a hard interruption,
 set `label` to the complete `fedis.pair=...` value printed at startup and run
 `docker ps -aq --filter "label=${label:?}" | xargs -r docker rm -fv`.
@@ -1250,6 +1252,45 @@ home while the original is near. The others are these.
 | Muting oneself | 200 without an effect | 403 |
 | Muting a conversation with `write:mutes` alone | 200 | 403, the answer needs `read` or `read:statuses` |
 | `limit` of the list above 40 | Up to 80 | 400 |
+
+### M12-18 A day with a peer and Elk
+
+On 2026-12-26 `bash docs/experiments/mastodon-pair.sh day` ran twice with fresh servers, each time in Chromium 161, Firefox 162 and
+WebKit 27.2 at once. Fedis with its [web client](web-client.md) stood on the author's side, Mastodon v5.0.4 on the reader's
+side and Elk v1.0.1 beside them, all in one network without a way out. Alex approves followers by hand. Sam, on the same
+server, and Bob, on Mastodon, follow Alex. Kim is only named. Lee, Carol on Mastodon and a visitor know nobody.
+
+After each step the [story](../tests/day.py) opened the post as everybody in the client and in Elk, read it through the API of
+both servers and counted it in each home. All of them agreed.
+
+| Written by Alex | Can read it | Have it in home once |
+| --- | --- | --- |
+| Public or quiet public | Everybody | Alex, Sam, Bob |
+| To followers, also with a poll, a photo or from Elk | Alex, Sam, Bob | Alex, Sam, Bob |
+| To followers and Kim | Alex, Sam, Bob, Kim | Alex, Sam, Bob |
+| Private mention of Kim | Alex, Kim | Alex |
+| Private mention of Bob | Alex, Bob | Alex, Bob |
+| To followers, after Alex has blocked Sam and Bob | Alex | Alex |
+| Deleted | Nobody | Nobody |
+
+A reply by Sam to his followers reached Alex and not Bob, who follows only Alex. The private answer of Kim stayed with Alex and
+the one of Bob with Alex as well. The file of the photo opened for Sam and neither for Kim and Lee nor for the visitor. A quote by Sam named the quoted
+post to nobody until Alex had agreed. Votes from both servers added up. A mute by Alex took Sam's reply out of Alex's home and changed
+nothing for Sam.
+
+Each kind of write lost its network twice. First the whole browser was offline, so nothing left it. Then the server did what was asked
+and only its answer got lost. Every post existed once afterwards and had the audience that was chosen.
+
+| Write | What the client does after a lost answer |
+| --- | --- |
+| Post, reply, quote, poll, photo, correction | Keeps the text and says so. The next attempt finds what is there. |
+| Follow, mute, block, vote, like, boost, save, decision about a quote | Finds out by itself that it has arrived |
+| Approval of a follower, deletion | Asks to try again. The next attempt succeeds, or the live connection was faster. |
+| Upload | Offers "Try again" and sends the file once more. Fedis removes the first one later. |
+
+A like from Elk appeared in the client and could be taken back there. A post for followers from Elk had the same readers as one
+from the client. On Elk's side two things need care. It shows no composer to a new profile until somebody has moved between two pages, and
+in Chromium it waits for a language model, which never answers without a network.
 
 ### M12-17 Single lists
 

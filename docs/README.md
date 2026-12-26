@@ -71,7 +71,7 @@ and live updates across processes. A [load test](experiments/streaming.sh)
 exercises the WebSocket transport with a shared public feed.
 
 The [web client](web-client.md) is a Svelte app that the Fedis binary serves
-itself. So far members can read in it. Its [design](web-design.md) makes the
+itself. Members read and take part in it. Its [design](web-design.md) makes the
 audience of every post visible. The [staff workspace](staff-workspace.md) brings
 moderation and administration into the same client and follows the Mastodon
 v5.0.4 admin API.

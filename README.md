@@ -3,7 +3,7 @@
 Fedis is a project to build a lightweight Fediverse server backend from
 scratch in Rust. We aim for full compatibility with Mastodon 5 and later.
 Where compatibility conflicts with security, security takes priority.
-A [web client](docs/web-client.md) is being built in [`web/`](#web-client).
+It serves its own [web client](docs/web-client.md) from [`web/`](#web-client).
 
 [Project plan](docs/README.md) · [Roadmap](docs/roadmap.md) · [One task per session](docs/tasks/README.md)
 
@@ -67,10 +67,9 @@ writes to `web/dist` and fails above the [size budget](docs/web-client.md#budget
 running Fedis and synthetic people, use the
 [development mode](docs/web-client.md#checks) of `tests/web.py` instead.
 
-The next `cargo build` embeds `web/dist` in the binary. The client is still
-[incomplete](docs/tasks/m12.md) and off by default. Set `FEDIS_WEB_CLIENT=1` on
-`serve` to offer it at [its addresses](docs/web-client.md#addresses). Without
-this setting or without `web/dist` they return 404.
+The next `cargo build` embeds `web/dist` in the binary, and `serve` offers the
+client at [its addresses](docs/web-client.md#addresses). With `FEDIS_WEB_CLIENT=0`
+or without `web/dist` they return 404.
 
 ## Tagged releases
 
@@ -135,8 +134,10 @@ to run only background jobs. The image sets `FEDIS_LISTEN_ADDR=0.0.0.0:8080`
 inside the container. Other containers on the same network can reach it.
 Keep plain HTTP behind a TLS proxy and avoid host networking.
 
-The image contains the [web client](#web-client) but serves it only with
-`FEDIS_WEB_CLIENT=1` in `runtime.env`.
+The image serves the [web client](#web-client) on the instance's own domain. Let the
+proxy forward every path to Fedis, including `/`. Other software on that domain, such
+as a redirect from `/`, would hide the client. Set `FEDIS_WEB_CLIENT=0` in `runtime.env`
+to go without it.
 
 For a separately hosted Elk client, set `FEDIS_ELK_ORIGIN=https://elk.example.org`
 on `serve` and forward `OPTIONS` and `Origin` through the proxy. The

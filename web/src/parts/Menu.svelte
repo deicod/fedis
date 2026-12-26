@@ -77,6 +77,10 @@
         flip-block,
         flip-inline,
         flip-block flip-inline;
+      /* It takes the side with more room and scrolls if that is too little, for
+         example on a phone on its side. The percentage is the room there. */
+      position-try-order: most-block-size;
+      max-block-size: calc(100% - 2 * var(--space-1));
     }
   }
 
