@@ -111,20 +111,16 @@ pending request and its filtered rows. Keep later arrivals outside that batch.
 
 ### Request handling in M8-08
 
-Migration 0083 exposes SQL functions to the runtime. Pass a user token
-digest with `read` for `notification_requests` or `write` for
-`set_notification_policy` and `decide_notification_request`. Narrow
-notification scopes are registered as of M8-09. Managers and owners have `manage_notifications` by default.
+Migration 0083 keeps the policy and the decisions. [M12-15](#requests-and-policy-in-m12-15) serves both
+to clients. Managers and owners have `manage_notifications` by default.
 A decision requires access to every pending item from that sender.
 
 Patch the six `for_*` fields with action strings or supply `filter_*`
 booleans. Sender age uses the local account ID timestamp (first observation
 for remote actors). Existing follows start the three-day window at upgrade.
-Bot and limited flags have database inputs only. These rules cover the event types emitted by M8-07.
+These rules cover the event types emitted by M8-07.
 
-Requests are derived from pending rows, grouped by sender, in pages of 64
-after a sender ID. The latest ID identifies a visible mention or quote.
-As in v5.0.4, `follow_request` is filterable. A filtered follow alert
+Requests are derived from pending rows, grouped by sender. As in v5.0.4, `follow_request` is filterable. A filtered follow alert
 alone opens no notification request. The pending follow remains actionable
 through `/api/v1/follow_requests/{id}` and its authorize and reject routes.
 A decision records the highest pending ID under the inbox lock. Acceptance
@@ -133,6 +129,58 @@ ID ranges in pages of 64, rechecking access and retaining suppression keys
 for retries. Completion records a timestamp and wakes listeners with an
 empty `notifications_merged` signal. M8-11 owns client stream delivery.
 Suppression keys and decision history currently have no expiry.
+
+### Requests and policy in M12-15
+
+[`requests.rs`](../src/notifications/requests.rs) serves them with
+[migration 0154](../migrations/0154_alert_requests.sql). Reading takes `read:notifications` or `read`,
+changing `write:notifications` or `write` and the permission `manage_notifications`.
+
+| Request | Answer |
+| --- | --- |
+| `GET /api/v1/notifications/requests` | Pages of 40 requests, at most 80, the newest first |
+| `GET /api/v1/notifications/requests/:id` | One request, or 404 |
+| `POST …/requests/:id/accept` and `/dismiss` | `{}`, or 404 if it is not open any more |
+| `POST …/requests/accept` and `/dismiss` with `id[]` | `{}`. IDs that are gone are left out. More than 256 give 422. |
+| `GET …/requests/merged` | Whether everything that was accepted has arrived in the inbox |
+| `GET`, `PATCH`, `PUT /api/v2/notifications/policy` | Six rules with `accept`, `filter` or `drop`, and a summary |
+| `GET`, `PATCH`, `PUT /api/v1/notifications/policy` | Five of them as yes and no. "Yes" stands for `filter` and `drop` and sets `filter`. |
+
+- **A request has the ID of its first entry** that waits. After a decision a later entry makes a
+  new request with another ID, so an old page never decides about what came after a decision. If the first
+  post is deleted, the ID changes as well. The old one then gives 404 and the list has the new one.
+- **Members see what their role lets them read.** Neither the ID, nor the number, nor the times tell
+  an editor that a private mention waits as well. Only a decision does. It covers everything that
+  waits, so a member who cannot read all of it gets 403, for several requests at once without any change.
+- **Counts** include mentions and quotes and stop at 100, and so does the summary. Likes, boosts and
+  follows wait along with them.
+- "Clear" also hides from a member what waits by then. Others still see it, and a decision covers it.
+- A muted person's request returns with the end of the mute. In Mastodon it is gone.
+
+**Limited people.** Until 0154 nothing from a stranger whom [the staff has limited](moderation.md#who-can-act)
+ever arrived, whatever the policy said. Now `for_limited_accounts` decides. It is `filter` at first,
+so these people wait in a request. What they had sent before the limit stays hidden
+unless somebody accepts them or the rule says `accept`. `fedis.alert_people` returns NULL for them.
+
+**Bots.** `for_bots` uses what their server says in the profile that Fedis
+[shows](federation.md#remote-profile-views). It is refreshed before an incoming post becomes an alert. If the
+server does not serve it, Fedis does not know.
+
+`fedis.request_page` groups the waiting mentions and quotes with an index of their own and then checks only
+the latest 100 of each person on the page. Until then every read checked all of them. Measured on
+2026-12-26 with PostgreSQL 19 in memory, in milliseconds. All of them were private mentions, two from each person.
+
+| | 1,000 | 10,000 | 100,000 |
+| --- | --- | --- | --- |
+| 64 requests without people and posts, before | 510 | 5,050 | |
+| Page of 40 requests, whole | 46 | 53 | 91 |
+| Policy with its summary | 10 | 13 | 33 |
+| Page for a member who may not read any of it | 2 | 8 | 74 |
+| Accept one request | 5 | 6 | 25 |
+| Page if the staff has suspended everybody | 3 | 10 | 221 |
+
+If a member has dismissed some of these 100, `fedis.request_size` goes on with older ones until
+it has counted 100 or nothing is left.
 
 ### Mutes in M12-12
 

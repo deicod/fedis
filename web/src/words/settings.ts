@@ -13,6 +13,8 @@ export const settings = catalog({
     keys: "Single-key shortcuts",
     keysHint:
       "Turn them off if you dictate text or often press keys by accident.",
+    profile: (name: string) =>
+      `What follows counts for everybody who acts for @${name}.`,
   },
   de: {
     title: "Einstellungen",
@@ -26,5 +28,7 @@ export const settings = catalog({
     keys: "Kürzel mit einzelnen Tasten",
     keysHint:
       "Schalte sie aus, wenn du Text diktierst oder oft versehentlich Tasten drückst.",
+    profile: (name: string) =>
+      `Das Folgende gilt für alle, die für @${name} handeln.`,
   },
 });

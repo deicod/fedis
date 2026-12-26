@@ -5520,6 +5520,8 @@ mod inbox;
 mod mutes;
 #[path = "serve/relationships.rs"]
 mod relationships;
+#[path = "serve/requests.rs"]
+mod requests;
 
 #[cfg(all(target_os = "linux", not(debug_assertions)))]
 #[path = "serve/feed_load.rs"]
@@ -8871,6 +8873,8 @@ async fn account_inbox() -> Result<(), sqlx::Error> {
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
 async fn notification_requests() -> Result<(), sqlx::Error> {
+    use relationships::act;
+    use serde_json::json;
     use sha2::{Digest, Sha256};
     let _port = HTTP_PORT.lock().await;
     let (cluster, _server, mut db, [alice, bob, carol]) = local_accounts().await;
@@ -8888,17 +8892,15 @@ async fn notification_requests() -> Result<(), sqlx::Error> {
         .execute(&mut db)
         .await?;
     let policy = |i| {
-        sqlx::query_scalar::<_, Option<String>>(
-            "SELECT fedis.set_notification_policy($1,
-        '{\"filter_not_following\":true,\"for_bots\":\"drop\"}')->>'for_not_following'",
-        )
-        .bind(key(i))
+        let body = json!({"for_not_following":"filter","for_bots":"drop"}).to_string();
+        let headers = format!("Authorization: Bearer {i:064x}\r\n");
+        let path = "/api/v2/notifications/policy";
+        let answer = request_with_body("PATCH", path, "application/json", &body, &headers);
+        assert!(answer.starts_with("HTTP/1.1 403") || answer.contains(r#""for_bots":"drop""#));
+        answer[9..12].to_owned()
     };
-    assert_eq!(policy(3).fetch_one(&mut db).await?, None);
-    assert_eq!(
-        policy(1).fetch_one(&mut db).await?.as_deref(),
-        Some("filter")
-    );
+    assert_eq!(policy(3), "403");
+    assert_eq!(policy(1), "200");
     // A follow request is actionable via the follow API even when its
     // notification is filtered. Only mentions and quotes open inbox requests.
     let mut follow = sqlx::Connection::begin(&mut db).await?;
@@ -8920,15 +8922,20 @@ async fn notification_requests() -> Result<(), sqlx::Error> {
         .fetch_one(&mut *follow)
         .await?
     );
-    assert!(
-        !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT FROM fedis.notification_requests($1))"
-        )
-        .bind(key(1))
-        .fetch_one(&mut *follow)
-        .await?
-    );
-    follow.rollback().await?;
+    follow.commit().await?;
+    let requests = |i| {
+        let page = feed("/api/v1/notifications/requests", i, 200).1;
+        let one = |r: &serde_json::Value| {
+            [&r["account"]["username"], &r["notifications_count"]]
+                .map(|v| v.as_str().unwrap().to_owned())
+        };
+        page.as_array().unwrap().iter().map(one).collect::<Vec<_>>()
+    };
+    let waiting = |count: &str| vec![["carol".to_owned(), count.to_owned()]];
+    assert!(requests(1).is_empty());
+    sqlx::query("DELETE FROM fedis.local_follows")
+        .execute(&mut db)
+        .await?;
     sqlx::query("INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
             audience,source_text,content_html)
             SELECT i,$1,'post'||i,'url',now(),now(),CASE WHEN i=80000 THEN 'public' ELSE 'direct' END,'word','word'
@@ -8963,21 +8970,14 @@ async fn notification_requests() -> Result<(), sqlx::Error> {
         .execute(&mut db)
         .await?;
     alert(bob, 80001).execute(&mut db).await?;
-    let requests = |i| {
-        sqlx::query_as::<_, (i64, i64)>(
-            "SELECT sender,pending FROM fedis.notification_requests($1)",
-        )
-        .bind(key(i))
+    assert_eq!(requests(1), waiting("66"));
+    assert_eq!(requests(3), waiting("1"));
+    let decide = |i, op: &str| {
+        let path = "/api/v1/notifications/requests";
+        let id = feed(path, i, 200).1[0]["id"].as_str().unwrap().to_owned();
+        act(&format!("{path}/{id}/{op}"), "", "", i).0
     };
-    assert_eq!(requests(1).fetch_all(&mut db).await?, [(carol, 66)]);
-    assert_eq!(requests(3).fetch_all(&mut db).await?, [(carol, 1)]);
-    let decide = |i, accept: bool| {
-        sqlx::query_scalar::<_, bool>("SELECT fedis.decide_notification_request($1,$2,$3)")
-            .bind(key(i))
-            .bind(carol)
-            .bind(accept)
-    };
-    assert!(!decide(3, true).fetch_one(&mut db).await?);
+    assert_eq!(decide(3, "accept"), 403);
     // Management by itself cannot authorize changing hidden rows. Grant
     // replacement is necessary because the override revokes previous tokens.
     sqlx::query(
@@ -8990,20 +8990,25 @@ async fn notification_requests() -> Result<(), sqlx::Error> {
         SELECT $1,$2,m.id,a.id,a.grant_generation,'https://a.test/end',ARRAY['read','write']
         FROM fedis.account_memberships m JOIN fedis.oauth_applications a ON a.id>0 WHERE m.role='editor'")
         .bind(key(4)).bind(vec![4u8;32]).execute(&mut db).await?;
-    assert_eq!(
-        policy(4).fetch_one(&mut db).await?.as_deref(),
-        Some("filter")
-    );
-    assert!(!decide(4, true).fetch_one(&mut db).await?);
-    assert!(decide(2, false).fetch_one(&mut db).await?);
+    assert_eq!(policy(4), "200");
+    assert_eq!(decide(4, "accept"), 403);
+    assert_eq!(decide(2, "dismiss"), 200);
     alert(bob, 80002).execute(&mut db).await?;
-    assert_eq!(requests(2).fetch_all(&mut db).await?, [(carol, 1)]);
-    assert_eq!(requests(1).fetch_all(&mut db).await?, [(carol, 66)]);
+    assert_eq!(requests(2), waiting("1"));
+    assert_eq!(requests(1), waiting("66"));
 
     let mut other =
         <sqlx::PgConnection as sqlx::Connection>::connect_with(&cluster.primary()).await?;
     let mut tx = sqlx::Connection::begin(&mut db).await?;
-    assert!(decide(1, true).fetch_one(&mut *tx).await?);
+    let (code,): (i32,) = sqlx::query_as(
+        "SELECT code FROM fedis.alert_requests($1,'accept',jsonb_build_object('one',true,'ids',
+            (SELECT jsonb_agg(id) FROM fedis.notifications WHERE recipient_id=$2 AND filtered)))",
+    )
+    .bind(key(1))
+    .bind(alice)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(code, 200);
     // Pause the leased merge so that a target can disappear after acceptance.
     sqlx::query(
         "UPDATE fedis.jobs SET run_at=now()+interval '1 day' WHERE kind='notification_decision'",
@@ -9037,7 +9042,7 @@ async fn notification_requests() -> Result<(), sqlx::Error> {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     alert(bob, 80001).execute(&mut db).await?;
-    assert_eq!(requests(2).fetch_all(&mut db).await?, [(carol, 1)]);
+    assert_eq!(requests(2), waiting("1"));
     sqlx::query("INSERT INTO fedis.mutes(muter,muted) VALUES($1,$2)")
         .bind(alice)
         .bind(carol)
@@ -9394,13 +9399,12 @@ async fn live_notifications() -> Result<(), sqlx::Error> {
             .bind(id)
     };
     alert(80000).execute(&mut db).await?;
-    assert!(
-        sqlx::query_scalar::<_, bool>("SELECT fedis.decide_notification_request($1,$2,true)")
-            .bind(key(3).as_slice())
-            .bind(carol)
-            .fetch_one(&mut db)
-            .await?
+    let request = feed("/api/v1/notifications/requests", 4, 200).1[0]["id"].clone();
+    let path = format!(
+        "/api/v1/notifications/requests/{}/accept",
+        request.as_str().unwrap()
     );
+    assert_eq!(relationships::act(&path, "", "", 3).0, 200);
     timeout(LIMIT, async {
         while sqlx::query_scalar::<_, bool>(
             "SELECT completed_at IS NULL FROM fedis.notification_decisions",
@@ -10050,13 +10054,14 @@ async fn account_restrictions() -> Result<(), sqlx::Error> {
     .bind(photo.parse::<i64>().unwrap())
     .execute(&mut db)
     .await?;
+    // Bob follows her. For Carol she is a stranger and waits in a request.
     assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            "SELECT recipient_id FROM fedis.notifications WHERE kind='mention'"
+        sqlx::query_as::<_, (i64, bool)>(
+            "SELECT recipient_id,filtered FROM fedis.notifications WHERE kind='mention' ORDER BY 1"
         )
         .fetch_all(&mut db)
         .await?,
-        [bob]
+        [(bob, false), (carol, true)]
     );
     let pending = send(
         &format!("/api/v1/accounts/{carol}/follow"),

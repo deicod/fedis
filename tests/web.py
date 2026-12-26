@@ -5649,6 +5649,281 @@ def sift(world, browser):
     assert world.sql(marker) == world.sql("SELECT max(id) FROM fedis.notifications")
 
 
+def admit(world, browser):
+    """Decide who gets through to the inbox while others go on writing."""
+    it = begin_with_inbox(world, browser)
+    page, main, sam, ids = it.page, it.main, it.sam, it.ids
+    colleague, caller = elsewhere(world, browser, "jo")
+    team = caller("team")
+    # Alex follows nobody, so private mentions wait.
+    world.sql(f"DELETE FROM fedis.local_follows WHERE follower={ids['alex']}")
+    private = {"visibility": "direct", "recipient_ids": [ids["alex"]]}
+    policy = "/settings/notifications"
+
+    def section(tab=page):
+        return tab.get_by_role("region", name="Waiting for your decision")
+
+    def asks(name, tab=page):
+        """The request of somebody, wherever it is"""
+        heading = tab.get_by_role("heading", name=re.compile(rf"@{name} wrote to you"))
+        return tab.locator("#list [data-id] > article").filter(has=heading)
+
+    def entries(*sentences):
+        """What the inbox itself shows, from top to bottom"""
+        expect(page.locator("#list ol h2")).to_have_text(list(sentences))
+
+    def said(text, tab=page):
+        expect(notice_of(tab)).to_have_text(text)
+
+    def waits(count, name="alex"):
+        """Wait until Fedis has worked off the events."""
+        found = f"""SELECT count(*) FROM fedis.notifications
+            WHERE filtered AND recipient_id={ids[name]}"""
+        admin.wait_for(lambda: world.sql(found) == str(count))
+
+    def visit(path, tab=page):
+        world.sql("DELETE FROM fedis.abuse_counts")
+        tab.goto(FEDIS + path)
+        expect(tab.get_by_role("heading", level=1)).to_be_visible()
+
+    it.publish("Is the hall free?", sam, **private)
+    waits(1)
+    it.publish("Hello @alex", team)
+    it.reported(2)
+    visit("/notifications")
+    entries("team mentioned you")
+    it.counted("Inbox")
+    expect(section()).to_contain_text("Is the hall free?")
+    inspect(page)
+
+    # The page waits for Fedis. A failure changes nothing.
+    page.route("**/accept", lambda route: route.abort())
+    press(asks("sam"), "Accept")
+    said("Fedis isn't answering.")
+    page.unroute("**/accept")
+    expect(asks("sam").get_by_role("button", name="Accept")).to_be_focused()
+    press(asks("sam"), "Accept")
+    accepted = (
+        "Accepted. Entries from @{} now go to the inbox, also those that have waited."
+    )
+    said(accepted.format("sam"))
+    expect(section()).to_have_count(0)
+    # It is older than what is on screen and takes its place there by itself.
+    entries("team mentioned you", "sam sent you a private mention")
+    expect(main.get_by_role("button", name=re.compile("^Show"))).to_have_count(0)
+    it.publish("And tomorrow?", sam, **private)
+    it.show("Show 1 new entry")
+    entries(
+        "sam sent you a private mention",
+        "team mentioned you",
+        "sam sent you a private mention",
+    )
+
+    # Somebody else decides first. The next message makes a new request.
+    it.publish("Minutes of the meeting", team, spoiler_text="Internal", **private)
+    waits(1)
+    page.reload()
+    expect(asks("team")).to_contain_text("Internal")
+    expect(asks("team")).not_to_contain_text("Minutes")
+    other = page.context.new_page()
+    visit("/notifications/requests", other)
+    at(other, "/notifications/requests", "Inbox")
+    press(asks("team", other), "Dismiss")
+    said("Dismissed. If @team writes to you again, that makes a new request.", other)
+    expect(other.get_by_role("main")).to_contain_text(
+        "Nobody is waiting for a decision."
+    )
+    press(asks("team"), "Accept")
+    said(
+        "This request from @team is no longer open. A new one appears as a new request."
+    )
+    expect(section()).to_have_count(0)
+    waits(0)
+    it.publish("Once more", team, **private)
+    waits(1)
+    it.publish("And again", team, **private)
+    waits(2)
+    other.reload()
+    expect(asks("team", other)).to_contain_text("wrote to you 2 times")
+    expect(asks("team", other)).to_contain_text("And again")
+    expect(asks("team", other)).not_to_contain_text("Minutes")
+    other.close()
+
+    # Many people at once. Three stand above the inbox and all on their own page.
+    world.sql(f"""SET session_replication_role=replica;
+        INSERT INTO fedis.account_ids SELECT 900000+n,'https://peer.test/users/guest'||n
+            FROM generate_series(1,50) n;
+        INSERT INTO fedis.accounts(id,kind,username) SELECT 900000+n,'remote','guest'||n
+            FROM generate_series(1,50) n;
+        INSERT INTO fedis.remote_actors(account_id,handle,key_id,public_pem,inbox)
+            SELECT 900000+n,'guest'||n||'@peer.test','key'||n,'pem','https://peer.test/inbox'
+            FROM generate_series(1,50) n;
+        INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
+                audience,source_text,content_html)
+            SELECT 90000+n,900000+n,'https://peer.test/guest/'||n,'https://peer.test/',now(),
+                now(),'public','Letter '||n,'<p>Letter '||n||'</p>' FROM generate_series(1,50) n;
+        INSERT INTO fedis.notifications(recipient_id,sender_id,kind,source_event_id,post_id,filtered)
+            SELECT {ids["alex"]},900000+n,'mention',90000+n,90000+n,true
+            FROM generate_series(1,50) n ORDER BY n""")
+    visit("/notifications")
+    letters = section().locator("article")
+    expect(letters).to_have_count(3)
+    expect(letters).to_contain_text(["Letter 50", "Letter 49", "Letter 48"])
+    press(letters.first, "Dismiss")
+    expect(letters).to_contain_text(["Letter 49", "Letter 48", "Letter 47"])
+    expect(letters.first).to_be_focused()
+    page.keyboard.press("j")
+    expect(letters.nth(1)).to_be_focused()
+    section().get_by_role("link", name="Show all requests").press("Enter")
+    at(page, "/notifications/requests", "Inbox")
+    listed = page.locator("#list ol article")
+    expect(listed.first).to_contain_text("Letter 49")
+    inspect(page)
+    for _ in range(20):
+        page.mouse.wheel(0, 3000)
+        if main.get_by_text("No older requests").is_visible():
+            break
+        page.wait_for_timeout(150)
+    expect(main.get_by_text("No older requests")).to_be_visible()
+    expect(listed).to_have_count(50)
+    expect(listed.last).to_contain_text("And again")
+    # Opening the post and coming back changes nothing.
+    listed.last.get_by_role("link", name="And again").press("Enter")
+    expect(page.locator("#detail")).to_contain_text("And again")
+    page.go_back()
+    expect(asks("team")).to_be_visible()
+
+    # Six rules. Each choice counts at once and can be taken back.
+    page.evaluate("scrollTo(0, 0)")
+    main.get_by_role("link", name="Who can notify you").press("Enter")
+    at(page, policy, "Who can notify you")
+    expect(main).to_contain_text("What is dropped is gone for good.")
+    choices = main.get_by_role("combobox")
+    expect(choices).to_have_count(6)
+    drop = "are dropped for good"
+    for choice in choices.all():
+        expect(choice.get_by_role("option")).to_have_text(
+            ["go to the inbox", "wait as a request", drop]
+        )
+    inspect(page)
+
+    def rule(name):
+        return world.sql(f"""SELECT notification_policy->>'for_{name}'
+            FROM fedis.accounts WHERE id={ids["alex"]}""")
+
+    strangers = main.get_by_label("Private mentions from people you don't follow")
+    expect(strangers).to_have_value("filter")
+    strangers.select_option(drop)
+    said("Saved. This counts from now on.")
+    assert rule("private_mentions") == "drop"
+    press(page.locator("main ~ div"), "Undo")
+    expect(strangers).to_have_value("filter")
+    said("Saved. This counts from now on.")
+    assert rule("private_mentions") == "filter"
+    page.route("**/policy", lambda route: route.abort())
+    strangers.select_option(drop)
+    said("Fedis isn't answering.")
+    expect(strangers).to_have_value("filter")
+    page.unroute("**/policy")
+    # Two choices in a row, while the first one is still on its way
+    late = []
+
+    def hold(route):
+        if late:
+            route.continue_()
+        else:
+            late.append(route)
+
+    page.route("**/policy", hold)
+    strangers.select_option(drop)
+    main.get_by_label("Entries from bots you don't follow").select_option(drop)
+    admin.wait_for(lambda: page.wait_for_timeout(50) or late)
+    expect(strangers).to_have_value("drop")
+    late[0].continue_()
+    admin.wait_for(lambda: page.wait_for_timeout(50) or rule("bots") == "drop")
+    page.unroute("**/policy")
+    assert rule("private_mentions") == "drop"
+    page.reload()
+    expect(strangers).to_have_value("drop")
+
+    # A dropped mention leaves no trace in the inbox. The post itself is there.
+    dropped = it.publish("Too late", team, **private)
+    admin.wait_for(
+        lambda: (
+            world.sql(f"""SELECT count(*) FROM fedis.notification_suppression
+            WHERE source_event_id={dropped}""")
+            == "1"
+        )
+    )
+    visit("/notifications/requests")
+    expect(listed.first).to_contain_text("Letter 49")
+    expect(main).not_to_contain_text("Too late")
+    visit(f"/@team/{dropped}")
+    expect(page.locator("#detail")).to_contain_text("Too late")
+
+    # Clearing the inbox is about those who wait, too.
+    visit("/notifications")
+    expect(letters).to_have_count(3)
+    press(main, "Clear inbox")
+    dialog = page.get_by_role("dialog", name="Clear the whole inbox?")
+    expect(dialog).to_contain_text("those that wait as a request")
+    press(dialog, "Clear inbox")
+    said("Inbox cleared.")
+    entries()
+    expect(section()).to_have_count(0)
+
+    # Alex may not decide for the team, and later not about what they cannot read.
+    world.sql(f"DELETE FROM fedis.local_follows WHERE follower={ids['team']}")
+    world.sql(f"""UPDATE fedis.accounts SET notification_policy=notification_policy
+        || '{{"for_not_following":"filter"}}' WHERE id={ids["team"]}""")
+    it.publish(
+        "Only for the owners", sam, visibility="direct", recipient_ids=[ids["team"]]
+    )
+    it.publish("For the whole @team", sam)
+    waits(2, "team")
+    it.act_for("team")
+    visit("/notifications")
+    expect(asks("sam")).to_contain_text("For the whole @team")
+    expect(section()).not_to_contain_text("2 times")
+    denied = "Your role on @team doesn't allow this. Ask an owner."
+    expect(asks("sam")).to_contain_text(denied)
+    expect(asks("sam").get_by_role("button")).to_have_count(0)
+    visit(policy)
+    expect(main).to_contain_text(denied)
+    expect(choices.first).to_have_value("filter")
+    expect(choices.first).to_be_disabled()
+    # Tokens end with a change of permissions. Leave this one alone.
+    world.sql(f"""SET session_replication_role=replica;
+        INSERT INTO fedis.membership_permissions
+            SELECT m.id,'manage_notifications',true FROM fedis.account_memberships m
+            JOIN fedis.users u ON u.id=m.user_id WHERE m.account_id={ids["team"]}
+                AND u.email='{world.people["alex"].email}'""")
+    visit("/notifications")
+    press(asks("sam"), "Accept")
+    said(
+        "Your role doesn't let you read everything in this request. Ask an owner to decide."
+    )
+    expect(asks("sam")).to_be_visible()
+    # Whoever may read all of it sees both and can decide.
+    waits(2, "team")
+    colleague.evaluate(
+        """(own) => {
+            sessionStorage.setItem('fedis-profile', own);
+            localStorage.setItem('fedis-profile', own);
+        }""",
+        membership(act(colleague), "team"),
+    )
+    visit("/notifications", colleague)
+    expect(asks("sam", colleague)).to_contain_text("wrote to you 2 times")
+    press(asks("sam", colleague), "Accept")
+    said(accepted.format("sam"), colleague)
+    waits(0, "team")
+    page.reload()
+    entries("sam mentioned you")
+    # What was accepted for the team counts for all who act for it.
+    expect(section()).to_have_count(0)
+
+
 def begin_with_people(world, browser):
     """Let Alex and Sam change what they are to each other."""
     it = begin_with_posts(world, browser)
@@ -7066,7 +7341,7 @@ def main():
     parts |= {"quotes": quote, "polls": poll, "files": attach}
     parts |= {"stray files": stray, "edits": amend}
     parts |= {"deletions": withdraw, "reactions": respond, "saved posts": collect}
-    parts |= {"inbox": receive, "long inbox": sift}
+    parts |= {"inbox": receive, "long inbox": sift, "requests": admit}
     parts |= {"follows": befriend, "blocks": part_ways}
     if options.story:
         parts = {}

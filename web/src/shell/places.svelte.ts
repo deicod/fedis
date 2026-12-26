@@ -43,6 +43,7 @@ export const routes: Record<string, Route> = {
   "/home": { area: home, members: true },
   "/notifications": { area: inbox, members: true },
   "/notifications/mentions": { area: inbox, members: true },
+  "/notifications/requests": { area: inbox, members: true },
   "/search": { area: unfinished, members: true },
   "/tags/{tag}": { area: unfinished },
   "/public": { area: unfinished },
@@ -58,6 +59,10 @@ export const routes: Record<string, Route> = {
   "/share": { area: share, members: true },
   "/authorize_interaction": { area: unfinished, members: true },
   "/settings": { area: () => import("../account/Settings.svelte") },
+  "/settings/notifications": {
+    area: () => import("../account/Notifications.svelte"),
+    members: true,
+  },
   "/settings/{*page}": { area: unknown },
   "/recover": { area: unfinished },
   "/appeal": { area: unfinished },

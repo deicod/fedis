@@ -1,10 +1,13 @@
 <script lang="ts">
   import Field from "../parts/Field.svelte";
+  import { getApi } from "../shell/places.svelte.ts";
   import { notices } from "../shell/notices.svelte.ts";
   import { type Language, preferences } from "../shell/preferences.svelte.ts";
   import Title from "../shell/Title.svelte";
+  import { requests } from "../words/requests.ts";
   import { settings } from "../words/settings.ts";
 
+  const acting = getApi().session?.acting;
   const words = $derived(settings());
 
   function speak(language: Language) {
@@ -54,6 +57,10 @@
       />
     {/snippet}
   </Field>
+  {#if acting}
+    <p>{words.profile(acting.account.acct)}</p>
+    <a href="/settings/notifications">{requests().policy}</a>
+  {/if}
 </div>
 
 <style>
@@ -66,5 +73,12 @@
 
   p {
     color: var(--quiet);
+  }
+
+  a {
+    display: grid;
+    align-items: center;
+    justify-self: start;
+    min-block-size: 2.75rem;
   }
 </style>

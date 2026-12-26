@@ -13,6 +13,7 @@ interface Texts {
   parts: string;
   all: string;
   mentions: string;
+  requests: string;
   fresh: (count: number, more: boolean) => string;
   /** Follows the names of those who did it */
   did: Record<Sentence, string> & Record<Together, (one: boolean) => string>;
@@ -37,6 +38,7 @@ export const inbox = catalog<Texts>({
     parts: "Parts of the inbox",
     all: "Everything",
     mentions: "Mentions",
+    requests: "Requests",
     fresh: (count, more) =>
       count === 1 && !more
         ? "Show 1 new entry"
@@ -63,7 +65,7 @@ export const inbox = catalog<Texts>({
     clear: "Clear inbox",
     ask: "Clear the whole inbox?",
     final: (profile) =>
-      `All entries go for good, also those you haven't seen yet. Posts and follow requests stay. Nothing changes for others who act for @${profile}.`,
+      `All entries go for good, also those you haven't seen yet and those that wait as a request. Posts and follow requests stay. Nothing changes for others who act for @${profile}.`,
     cleared: "Inbox cleared.",
     end: "No older entries",
     none: "Nothing here yet. Mentions, follows, likes and boosts appear on this page.",
@@ -73,6 +75,7 @@ export const inbox = catalog<Texts>({
     parts: "Teile des Eingangs",
     all: "Alles",
     mentions: "Erwähnungen",
+    requests: "Anfragen",
     fresh: (count, more) =>
       count === 1 && !more
         ? "1 neuen Eintrag zeigen"
@@ -101,7 +104,7 @@ export const inbox = catalog<Texts>({
     clear: "Eingang leeren",
     ask: "Den ganzen Eingang leeren?",
     final: (profile) =>
-      `Alle Einträge verschwinden endgültig, auch die, die du noch nicht gesehen hast. Beiträge und Follow-Anfragen bleiben. Für andere, die für @${profile} handeln, ändert sich nichts.`,
+      `Alle Einträge verschwinden endgültig, auch die, die du noch nicht gesehen hast oder die als Anfrage warten. Beiträge und Follow-Anfragen bleiben. Für andere, die für @${profile} handeln, ändert sich nichts.`,
     cleared: "Eingang geleert.",
     end: "Keine älteren Einträge",
     none: "Hier ist noch nichts. Auf dieser Seite erscheinen Erwähnungen, Follows, Likes und geteilte Beiträge.",

@@ -256,9 +256,11 @@ export class Live {
       case "delete":
         return store.removePost(payload!);
       case "notification":
-      case "notifications_merged":
         this.#soon(this.#recount);
         return this.#soon(this.#notify);
+      case "notifications_merged":
+        // Somebody was accepted. Their entries return anywhere in the inbox.
+        return this.#soon(this.#relate);
     }
   }
 

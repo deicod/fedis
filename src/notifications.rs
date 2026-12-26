@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgPool};
 
+mod requests;
+
 pub(super) fn routes() -> Router<Instance> {
     Router::new()
         .route("/api/v1/notifications", get(list))
@@ -25,6 +27,40 @@ pub(super) fn routes() -> Router<Instance> {
         .route("/api/v2/notifications/{key}/accounts", get(group_accounts))
         .route("/api/v2/notifications/{key}/dismiss", post(group_dismiss))
         .route("/api/v2/notifications/clear", post(clear))
+        .route("/api/v1/notifications/requests", get(requests::list))
+        .route(
+            "/api/v1/notifications/requests/merged",
+            get(requests::merged),
+        )
+        .route(
+            "/api/v1/notifications/requests/accept",
+            post(requests::accept_all),
+        )
+        .route(
+            "/api/v1/notifications/requests/dismiss",
+            post(requests::dismiss_all),
+        )
+        .route("/api/v1/notifications/requests/{id}", get(requests::show))
+        .route(
+            "/api/v1/notifications/requests/{id}/accept",
+            post(requests::accept),
+        )
+        .route(
+            "/api/v1/notifications/requests/{id}/dismiss",
+            post(requests::dismiss),
+        )
+        .route(
+            "/api/v1/notifications/policy",
+            get(requests::flags)
+                .put(requests::set_flags)
+                .patch(requests::set_flags),
+        )
+        .route(
+            "/api/v2/notifications/policy",
+            get(requests::policy)
+                .put(requests::set_policy)
+                .patch(requests::set_policy),
+        )
         .layer(DefaultBodyLimit::max(8192))
 }
 
@@ -128,7 +164,17 @@ async fn execute(
     let mut tx = conn.begin().await.map_err(|_| BUSY)?;
     // Keep token verification, membership permissions and serialization on one
     // snapshot. Writes instead take the recipient lock before reading state.
-    if !matches!(op, "mark" | "clear" | "dismiss" | "group_dismiss") {
+    if !matches!(
+        op,
+        "mark"
+            | "clear"
+            | "dismiss"
+            | "group_dismiss"
+            | "request:accept"
+            | "request:dismiss"
+            | "request:set_policy"
+            | "request:set_flags"
+    ) {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
             .await
@@ -138,14 +184,17 @@ async fn execute(
         .execute(&mut *tx)
         .await
         .map_err(|_| BUSY)?;
+    let request = op.strip_prefix("request:");
     let query = if op.starts_with("group") {
         "SELECT * FROM fedis.grouped_notifications($1,$2,$3::text::jsonb)"
+    } else if request.is_some() {
+        "SELECT * FROM fedis.alert_requests($1,$2,$3::text::jsonb)"
     } else {
         "SELECT * FROM fedis.individual_notifications($1,$2,$3::text::jsonb)"
     };
     let (code, payload): (i32, Option<String>) = sqlx::query_as(query)
         .bind(key.as_slice())
-        .bind(op)
+        .bind(request.unwrap_or(op))
         .bind(opts.to_string())
         .fetch_one(&mut *tx)
         .await
@@ -179,10 +228,14 @@ async fn execute(
             value["first"].as_str(),
             value["last"].as_str(),
         ),
-        "list" => {
+        "list" | "request:list" => {
             let rows = value.as_array().ok_or(BUSY)?;
             (
-                "v1/notifications".to_owned(),
+                match request {
+                    Some(_) => "v1/notifications/requests",
+                    None => "v1/notifications",
+                }
+                .to_owned(),
                 rows.first().and_then(|row| row["id"].as_str()),
                 rows.last().and_then(|row| row["id"].as_str()),
             )

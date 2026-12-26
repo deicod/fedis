@@ -206,7 +206,11 @@ people at most and counts the others. An icon or the face of a single person sta
 
 - Whatever others have written stands below as a whole post with its actions. Of the own post
   the first two lines suffice, or its warning if it has one. They lead to the conversation.
-- "Everything" and "Mentions" are the only choice. There are no filters by type.
+- "Everything", "Mentions" and "Requests" are the only choice. There are no filters by type.
+- People who wait for a decision stand above the entries on a sheet of their own, three at most. Say
+  who wrote how often, show the latest text and offer "Accept" and "Dismiss".
+- The rules for who has to wait are six sentences that end in a choice, such as "Entries from bots you
+  don't follow / wait as a request". Say above them that what is dropped is gone for good.
 - Say "New" in words next to what was unread. Never color a whole entry.
 - Decisions stand in the entry itself, "Approve" and "Reject" for a follow request and those
   [for a quote](#a-post). An answered follow request goes, and a notice repeats the result.
@@ -303,7 +307,11 @@ and name the effect.
 | Blocked | @dave is blocked. Undo ends the block, but follows don't return. |
 | Before a follower is removed | They no longer see your new posts in Home or read your posts to followers. You can't undo this. @dave can follow you again. |
 | Follow request withdrawn, replaced or answered | This request from @dave is no longer open. A new one appears as a new entry. |
-| Before the inbox is cleared | All entries go for good, also those you haven't seen yet. Posts and follow requests stay. Nothing changes for others who act for @project. |
+| Before the inbox is cleared | All entries go for good, also those you haven't seen yet and those that wait as a request. Posts and follow requests stay. Nothing changes for others who act for @project. |
+| Request accepted | Accepted. Entries from @dave now go to the inbox, also those that have waited. |
+| Request dismissed | Dismissed. If @dave writes to you again, that makes a new request. |
+| Request with something the role hides | Your role doesn't let you read everything in this request. Ask an owner to decide. |
+| Rule about notifications changed | Saved. This counts from now on. |
 | Before a deletion | It will be gone here for good, together with its boosts, likes and votes. Copies on other servers can remain. |
 | Another profile chosen | You now act for @project. |
 | Access to the profile lost | You can no longer use this profile. Choose another one. |
