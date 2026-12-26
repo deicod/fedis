@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::time::Duration;
 
 mod update;
-pub(super) use update::update;
+pub(super) use update::{clear, limits, update};
 
 pub(super) struct Profile {
     pub(super) id: i64,

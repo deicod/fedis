@@ -75,7 +75,10 @@
     {#key router.list}
       <section
         id="list"
-        class={{ behind: router.detail }}
+        class={{
+          behind: router.detail,
+          wide: router.list.wide && !router.detail,
+        }}
         aria-label={router.list.title || undefined}
       >
         <Page place={router.list} />
@@ -148,6 +151,11 @@
   @media (width >= 72rem) {
     main {
       grid-template-columns: repeat(2, minmax(0, 38rem));
+    }
+
+    .wide {
+      grid-column: 1 / -1;
+      max-inline-size: none;
     }
 
     .beside {

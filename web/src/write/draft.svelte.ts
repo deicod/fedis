@@ -1,5 +1,11 @@
 import type { Connection } from "../api/connection.svelte.ts";
-import type { Account, Attachment, Post, Status } from "../api/entities.ts";
+import type {
+  Account,
+  Attachment,
+  Credentials,
+  Post,
+  Status,
+} from "../api/entities.ts";
 import { Failure, isFailure } from "../api/failure.ts";
 import {
   page,
@@ -130,6 +136,8 @@ export class Draft implements Omit<Kept, "files"> {
   readonly #membership: string;
   /** This server, which names of its own people can leave out */
   readonly #home: string;
+  /** How this member usually writes, as the draft has begun */
+  #usual: Credentials["source"] | undefined;
 
   constructor(api: Connection) {
     const { membership, account } = api.session!.acting!;
@@ -194,6 +202,17 @@ export class Draft implements Omit<Kept, "files"> {
       (blank(warning) || warning === reply?.warning) &&
       !files.list.length &&
       !(asked && isBegun(question))
+    );
+  }
+
+  /** Whether nobody has added anything and a new draft would differ from it */
+  get outdated(): boolean {
+    const { source } = this.#api.session!.acting!.account;
+    return (
+      this.empty &&
+      (["privacy", "language", "quote_policy"] as const).some(
+        (name) => source[name] !== this.#usual?.[name],
+      )
     );
   }
 
@@ -516,6 +535,7 @@ export class Draft implements Omit<Kept, "files"> {
   /** Replace everything. A post that is or could be out keeps its files. */
   #fill(kept: Partial<Kept> = {}, published = this.sending): void {
     const { source } = this.#api.session!.acting!.account;
+    this.#usual = source;
     this.files.clear(published);
     this.text = kept.text ?? "";
     this.warning = kept.warning ?? "";

@@ -32,6 +32,7 @@
   let step = $state<"loading" | "asking" | "writing">("loading");
   let error = $state<string>();
 
+  if (draft.outdated) draft.clear();
   // Until somebody writes, the address alone decides.
   if (!target) {
     if (draft.empty && (draft.reply || draft.quoted || draft.edits)) {

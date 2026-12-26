@@ -44,6 +44,13 @@ test.for<[string, Record<string, string>, boolean]>([
   expect(place.signal.aborted).toBe(true);
 });
 
+test("only the profile editor takes the space beside it", () => {
+  const wide = Object.keys(routes).filter((address) => routes[address]!.wide);
+  expect(wide).toEqual(["/settings/profile"]);
+  expect(open("/settings/profile", "member")!.wide).toBe(true);
+  expect(open("/settings/profile", "visitor")!.wide).toBe(false);
+});
+
 test("a fragment is not part of the page", () => {
   const place = open("https://fedis.test/home?a=1#content", "member")!;
   expect(place.address).toBe("/home?a=1");

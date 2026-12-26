@@ -10,7 +10,7 @@ export interface Call {
   headers: Headers;
   credentials: string | undefined;
   body: Record<string, unknown> | undefined;
-  /** An upload */
+  /** A form, such as an upload */
   form?: FormData;
   /** Let the last part of an upload leave. Otherwise half of it has left. */
   sent?: () => void;
@@ -30,7 +30,9 @@ export function serve(handle: (call: Call, index: number) => Reply): Call[] {
       bearer: headers.get("Authorization")?.replace("Bearer ", ""),
       headers,
       credentials: init.credentials,
-      body: init.body ? JSON.parse(init.body as string) : undefined,
+      ...(init.body instanceof FormData
+        ? { body: undefined, form: init.body }
+        : { body: init.body ? JSON.parse(init.body as string) : undefined }),
     };
     calls.push(call);
     const { signal } = init;

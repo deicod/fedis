@@ -13,6 +13,8 @@ interface Route {
   members?: boolean;
   /** Opens next to the list it was chosen from if there is space */
   detail?: boolean;
+  /** Takes the space next to it as long as nothing opens there */
+  wide?: boolean;
 }
 
 const unknown: Area = () => import("./Unknown.svelte");
@@ -71,6 +73,11 @@ export const routes: Record<string, Route> = {
     area: () => import("../account/Notifications.svelte"),
     members: true,
   },
+  "/settings/profile": {
+    area: () => import("../account/ProfileEditor.svelte"),
+    members: true,
+    wide: true,
+  },
   "/settings/{*page}": { area: unknown },
   "/recover": { area: unfinished },
   "/appeal": { area: unfinished },
@@ -104,6 +111,7 @@ export class Place {
   readonly address: string;
   readonly params: Readonly<Record<string, string>>;
   readonly detail: boolean;
+  readonly wide: boolean;
   readonly #route: Route;
   /** Settled once the area has arrived or failed */
   readonly loaded: Promise<void>;
@@ -128,6 +136,7 @@ export class Place {
     this.address = address;
     this.params = params;
     this.detail = route.detail ?? false;
+    this.wide = route.wide ?? false;
     this.#route = route;
     this.loaded = route.area().then(
       (module) => {

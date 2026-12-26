@@ -123,6 +123,8 @@ fn probe_instance_response(path: &str, status: u16, uploads: bool) -> String {
                 "registrations": {"enabled": false, "oauth": false},
                 "configuration": {
                     "urls": {"streaming":"wss://one.test"},
+                    "accounts": {"max_display_name_length":256,"max_note_length":4096,"max_profile_fields":4,
+                                 "profile_field_name_limit":255,"profile_field_value_limit":255},
                     "statuses": {"max_characters":5000,"characters_reserved_per_url":23,
                                  "max_spoiler_characters":500,"max_media_attachments": if uploads {4} else {0}},
                     "polls": {"max_options":4,"max_characters_per_option":100,
@@ -10968,6 +10970,12 @@ async fn android_profile_text() -> Result<(), sqlx::Error> {
         assert_eq!(profile_patch(key, &profile_form(&fields), 200), expected);
         assert_eq!(read(), expected);
     }
+    // Browsers send line breaks as CRLF. They count and return as one character.
+    let lines = format!("{}é", "\n".repeat(4095));
+    let sent = profile_form(&[("note", &lines.replace('\n', "\r\n"))]);
+    assert_eq!(profile_patch(2, &sent, 200)["source"]["note"], lines);
+    profile_patch(2, &profile_form(&[("note", "é\r\n<b>&")]), 200);
+    assert_eq!(read(), expected);
     drop(server);
     let _server = serving(&cluster.address(5432), "one.test");
     assert_eq!(read(), expected);
@@ -11213,10 +11221,10 @@ async fn android_profile_settings() -> Result<(), sqlx::Error> {
         422,
     );
     assert_eq!(denied["error"], "Unsupported quote_policy");
+    patch(1, r#"{"source":{"quote_policy":""}}"#, 422);
     for invalid in [
         r#"{"locked":true,"source":{"privacy":"limited"}}"#,
         r#"{"source":{"language":"!"}}"#,
-        r#"{"source":{"quote_policy":null}}"#,
         r#"{"source":{"privacy":null}}"#,
         r#"{"source":{"home_order":null}}"#,
         r#"{"source":{"home_order":"invalid"}}"#,
@@ -11244,6 +11252,12 @@ async fn android_profile_settings() -> Result<(), sqlx::Error> {
     assert_eq!(locked["source"]["quote_policy"], "nobody");
     assert_eq!(read(4)["source"]["indexable"], true);
     assert_eq!(read(4)["discoverable"], true);
+    // Without a choice of their own members decide about each quote. Others keep theirs.
+    let undecided = patch(1, r#"{"source":{"quote_policy":null}}"#, 200);
+    assert_eq!(undecided["source"]["quote_policy"], json!(null));
+    assert_eq!(undecided["source"]["privacy"], "private");
+    assert_eq!(prefs(2)["posting:default:quote_policy"], json!(null));
+    assert_eq!(prefs(4)["posting:default:quote_policy"], "public");
     let follow = send(&format!("/api/v1/accounts/{alice}/follow"), 5, "", "follow");
     assert_eq!(follow["requested"], true);
     assert_eq!(follow["following"], false);
@@ -11255,6 +11269,84 @@ async fn android_profile_settings() -> Result<(), sqlx::Error> {
     editor["source"]["note"] = "winterberry".into();
     assert_eq!(read(4)["source"], editor["source"]);
     assert_eq!(read(3), other);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn clear_profile_images() -> Result<(), sqlx::Error> {
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut admin, [alice, bob, _]) = local_accounts().await;
+    grant(&mut admin, alice, 1, "write:accounts").await;
+    grant(&mut admin, alice, 2, "read").await;
+    grant(&mut admin, alice, 3, "write:media").await;
+    grant_editor(&mut admin, alice, bob).await?;
+    grant(&mut admin, bob, 5, "read").await;
+    sqlx::query(
+        "INSERT INTO fedis.media(account_id,uploader,kind,state) SELECT account_id,id,'image','ready'
+        FROM fedis.account_memberships CROSS JOIN generate_series(1,2) WHERE role='owner' AND account_id=ANY($1)",
+    )
+    .bind([alice, bob])
+    .execute(&mut admin)
+    .await?;
+    sqlx::query(
+        "UPDATE fedis.media m SET uploader=NULL,profile_slot=CASE WHEN EXISTS
+        (SELECT FROM fedis.media o WHERE o.account_id=m.account_id AND o.id<m.id) THEN 'header' ELSE 'avatar' END",
+    )
+    .execute(&mut admin)
+    .await?;
+    let read = |key| feed("/api/v1/accounts/verify_credentials", key, 200).1;
+    let clear = |key: u8, slot: &str, status: u16| {
+        let response = request_with_body(
+            "DELETE",
+            &format!("/api/v1/profile/{slot}"),
+            "application/json",
+            "",
+            &format!("Authorization: Bearer {key:064x}\r\n"),
+        );
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        assert!(status == 404 || response.contains("cache-control: no-store"));
+        let body = response.split_once("\r\n\r\n").unwrap().1;
+        serde_json::from_str::<serde_json::Value>(body).unwrap_or_default()
+    };
+    let (mut expected, other) = (read(2), read(5));
+    for slot in ["avatar", "header"] {
+        assert!(!expected[slot].as_str().unwrap().is_empty());
+        // Neither an editor nor another scope nor nobody at all
+        for (key, status) in [(4, 403), (2, 403), (3, 403), (9, 401)] {
+            clear(key, slot, status);
+        }
+    }
+    clear(1, "banner", 404);
+    // A grant can end between its first check and the change.
+    let late: Option<String> = sqlx::query_scalar(
+        "SELECT fedis.clear_profile_image(sha256(convert_to($1,'UTF8')),'avatar')",
+    )
+    .bind(format!("{:064x}", 2))
+    .fetch_one(&mut admin)
+    .await?;
+    assert_eq!(late, None);
+    assert_eq!(read(2), expected);
+    for slot in ["avatar", "header"] {
+        for name in [slot.to_owned(), format!("{slot}_static")] {
+            expected[name] = "".into();
+        }
+        // The second time there is nothing left to remove.
+        for _ in 0..2 {
+            assert_eq!(clear(1, slot, 200), expected);
+            assert_eq!(read(2), expected);
+        }
+    }
+    assert_eq!(read(5), other);
+    let retired: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT account_id FROM fedis.media WHERE state='retired' AND profile_slot IS NULL",
+    )
+    .fetch_all(&mut admin)
+    .await?;
+    assert_eq!(retired, [alice]);
     Ok(())
 }
 

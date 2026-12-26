@@ -8,7 +8,6 @@
     profilePosts,
     relationships,
   } from "../api/reading.ts";
-  import Avatar from "../parts/Avatar.svelte";
   import Button from "../parts/Button.svelte";
   import Empty from "../parts/Empty.svelte";
   import Icon from "../parts/Icon.svelte";
@@ -26,9 +25,10 @@
   import { explain } from "../words/failures.ts";
   import { profile as words } from "../words/profile.ts";
   import { shell } from "../words/shell.ts";
-  import Content from "./Content.svelte";
+  import About from "./About.svelte";
   import type { First } from "./feed.svelte.ts";
   import { nameOf, web } from "./links.ts";
+  import Pictures from "./Pictures.svelte";
   import Posts from "./Posts.svelte";
   import Relation from "./Relation.svelte";
 
@@ -53,8 +53,6 @@
   /** Everything Fedis can say has arrived. */
   let complete = $state(false);
   let failure = $state.raw<unknown>();
-  /** A header image that did not load */
-  let broken = $state<string>();
 
   const account = $derived(gone || !id ? undefined : store.account(id));
   /**
@@ -143,19 +141,15 @@
     place.start = nav.querySelector<HTMLElement>("[aria-current]") ?? undefined;
     place.turned = undefined;
   });
-
-  /** Fedis sends the text of a profile as HTML, but without links. */
-  const text = (content: string) => ({
-    content,
-    language: null,
-    mentions: [],
-    tags: [],
-  });
 </script>
 
 {#snippet about(account: Account)}
   <p class="handle">@{account.acct}</p>
-  {#if reader && id !== reader}<Relation {account} />{/if}
+  {#if reader && id !== reader}
+    <Relation {account} />
+  {:else if reader && api.allows("edit_profile")}
+    <a class="edit" href="/settings/profile">{words().edit}</a>
+  {/if}
   {#if !blocked}{@render bio(account)}{/if}
 {/snippet}
 
@@ -164,17 +158,7 @@
     <p class="hint"><Icon name="private" />{words().locked}</p>
   {/if}
   {#if account.limited}<p class="limited">{words().limited}</p>{/if}
-  {#if account.note}<Content post={text(account.note)} />{/if}
-  {#if account.fields.length}
-    <dl>
-      {#each account.fields as { name, value }, n (n)}
-        <div>
-          <dt><Content post={text(name)} /></dt>
-          <dd><Content post={text(value)} bare /></dd>
-        </div>
-      {/each}
-    </dl>
-  {/if}
+  <About note={account.note} fields={account.fields} />
   {#if counts.length}
     <ul>
       {#each counts as { name, text } (name)}
@@ -214,18 +198,10 @@
 
 <Posts {first} {empty} {missing} end={host ? end : undefined}>
   <header>
-    {#if account?.header_static}
-      <div class="banner">
-        {#if account.header_static !== broken}
-          <img
-            src={account.header_static}
-            alt=""
-            onerror={() => (broken = account?.header_static)}
-          />
-        {/if}
-      </div>
-    {/if}
-    <span class="avatar"><Avatar src={account?.avatar_static ?? ""} /></span>
+    <Pictures
+      avatar={account?.avatar_static ?? ""}
+      header={account?.header_static ?? ""}
+    />
     <Title text="@{account?.acct ?? name}">
       <bdi>{account ? nameOf(account) : `@${name}`}</bdi>
     </Title>
@@ -301,39 +277,6 @@
     max-inline-size: var(--measure);
   }
 
-  .banner,
-  dl {
-    inline-size: 100%;
-    max-inline-size: none;
-  }
-
-  .banner {
-    block-size: 8rem;
-    overflow: hidden;
-    background: var(--rule);
-    border-radius: var(--round-frame);
-  }
-
-  .banner img {
-    display: block;
-    inline-size: 100%;
-    block-size: 100%;
-    object-fit: cover;
-  }
-
-  .avatar {
-    --avatar: 5rem;
-    background: var(--page);
-    border-radius: var(--round-control);
-  }
-
-  .banner + .avatar {
-    position: relative;
-    margin-block-start: calc(-1 * var(--space-12));
-    margin-inline-start: var(--space-3);
-    box-shadow: 0 0 0 3px var(--page);
-  }
-
   /* Stacked marks must not reach the lines around the name. */
   bdi {
     display: block;
@@ -363,35 +306,17 @@
     color: var(--clay);
   }
 
-  dl,
-  dd,
   ul {
     margin: 0;
     padding: 0;
-  }
-
-  dl > div {
-    padding-block: var(--space-2);
-    border-block-start: 1px solid var(--rule);
-  }
-
-  dl > div:last-child {
-    border-block-end: 1px solid var(--rule);
-  }
-
-  dt {
-    color: var(--quiet);
-    font-size: var(--text-hint);
-  }
-
-  ul {
     display: flex;
     flex-wrap: wrap;
     gap: 0 var(--space-4);
     list-style: none;
   }
 
-  .original {
+  .original,
+  .edit {
     padding-block: var(--space-2);
   }
 

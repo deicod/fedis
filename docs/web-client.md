@@ -141,6 +141,7 @@ keep working.
 | `/public`, `/public/local` | [Public posts](#public-posts-and-lists) of all known servers and of this one |
 | `/notifications`, `/notifications/mentions` | [Inbox](#the-inbox), with everything or mentions only |
 | `/notifications/requests`, `/settings/notifications` | [People who wait](#people-who-wait) and the rules that make them wait |
+| `/settings/profile` | [The profile and the habits](#editing-the-profile) of a member |
 | `/lists`, `/lists/7`, `/lists/7/members` | [Your lists](#public-posts-and-lists), the posts of one and the people on it |
 | `/bookmarks`, `/favourites`, `/follow_requests`, `/blocks`, `/mutes` | Your own collections |
 | `/publish`, `/publish?reply=42`, `/publish?edit=42`, `/share?text=…` | Composer, alone, with a post to answer or to edit or with a text. Opening it never publishes. |
@@ -713,6 +714,31 @@ shows the posts of one or the people on it, and
 - A list can end while it is open. The tabs of the same browser learn it at once, other devices with
   the next event or within a minute. The page then says that the list is gone and leads to the others.
 - If the answer to a deletion is lost, the page reads the list again before it reports a failure.
+
+## Editing the profile
+
+`/settings/profile` has four sections with a button each. The profile and the rules for finding and following belong to
+everybody who acts for it, the defaults for new posts and the order of home only to the member. Each section says so.
+[`ProfileEditor.svelte`](../web/src/account/ProfileEditor.svelte) shows them and
+[`editor.svelte.ts`](../web/src/account/editor.svelte.ts) decides what is sent.
+
+- Send only what somebody has changed. Everything else stays as others have left it.
+- Read the profile again before each save. If a colleague has changed the same text or image since, name it and send
+  nothing. A second press replaces that version, or somebody takes it over. PATCH takes no expected version, so a change in
+  the moment between both requests still goes unnoticed. All fields count as one value.
+- After a lost answer the own texts are already there and count as saved. An unknown image is then probably the own one,
+  so it is sent again without a question.
+- Keep all input after a failure, but only as long as the page is open.
+- An image takes effect with the profile. New ones go with the texts in one request, a removal follows on its own. If that
+  fails, only the removal is still open.
+- The browser cuts a square of up to 400 × 400 pixels or a header of up to 1500 × 500, the sizes of Mastodon v5.0.4, from a copy
+  with at most the pixels that Fedis accepts. What leaves the device has no metadata and never more pixels than its original.
+- Whoever may not edit the profile sees its preview and the rules, and still chooses the own defaults.
+- Every answer replaces the credentials in the [connection](../web/src/api/connection.svelte.ts). An empty draft that
+  began with other defaults begins again.
+
+A member can set back the language and who can quote. The audience has no such value, because without one the
+[lock decides](authentication.md#authorized-identity).
 
 ## Keeping the place
 

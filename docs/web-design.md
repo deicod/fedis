@@ -202,6 +202,14 @@ has to know what an icon or a badge means.
 - The numbers of your own profile lead to the lists of these people.
 - "More" leads to the [lists](#lists) of somebody you follow.
 
+### The editor
+
+- Show the public profile next to the fields, below them on a phone. It changes with every key and leads nowhere.
+- Say below the title of each section whom it concerns. A button names what it saves and rests until something has changed.
+- One empty field follows the filled ones. Whoever empties a field removes it.
+- An image opens with the part that others will see. A finger drags it, and three controls do the same by keyboard.
+- The page takes both columns until a profile or a post opens beside it.
+
 ## Lists
 
 A list is a page of its own for people you follow. Say in words what makes it differ from
@@ -327,6 +335,8 @@ and name the effect.
 | Request with something the role hides | Your role doesn't let you read everything in this request. Ask an owner to decide. |
 | Rule about notifications changed | Saved. This counts from now on. |
 | Before a deletion | It will be gone here for good, together with its boosts, likes and votes. Copies on other servers can remain. |
+| Colleague changed the same part of the profile | Someone else has changed the name since you opened this page. If you save anyway, your version replaces theirs. |
+| Image taken off the profile, but not saved yet | Removed as soon as you save the profile. |
 | Another profile chosen | You now act for @project. |
 | Access to the profile lost | You can no longer use this profile. Choose another one. |
 | No live connection for 15 seconds | There is no live connection. New posts can take longer to appear. |

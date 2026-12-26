@@ -64,6 +64,16 @@ class Scope {
     const renewAt = Date.now() + expires_in * 900;
     this.bearer = { token: access_token, renewAt };
   }
+
+  adopt(account: Credentials): void {
+    const { profiles, acting } = this.session!;
+    this.session = {
+      profiles: profiles.map((one) =>
+        one.membership === acting!.membership ? { ...one, account } : one,
+      ),
+      acting: { ...acting!, account },
+    };
+  }
 }
 
 /**
@@ -91,6 +101,11 @@ export class Connection {
   /** Another profile, a sign-in and a sign-out each bring a new one. */
   get store(): Store {
     return this.#scope.store;
+  }
+
+  /** Take over what an answer says about the acting profile. */
+  adopt(account: Credentials): void {
+    this.#scope.adopt(account);
   }
 
   /** Why the person has to sign in or choose again */

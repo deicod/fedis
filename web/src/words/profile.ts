@@ -9,6 +9,7 @@ export const profile = catalog({
     replies: "With replies",
     media: "Media",
     parts: "Parts of this profile",
+    edit: "Edit profile",
     counts: {
       posts: (count: number) =>
         count === 1 ? "1 post" : `${en.format(count)} posts`,
@@ -33,6 +34,7 @@ export const profile = catalog({
     replies: "Mit Antworten",
     media: "Medien",
     parts: "Teile dieses Profils",
+    edit: "Profil bearbeiten",
     counts: {
       posts: (count: number) =>
         count === 1 ? "1 Beitrag" : `${de.format(count)} Beiträge`,

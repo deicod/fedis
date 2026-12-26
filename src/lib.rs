@@ -625,6 +625,8 @@ async fn serve_configured(
             get(verification::account).head(reject).fallback(reject),
         )
         .route("/api/v1/accounts/update_credentials", update)
+        .route("/api/v1/profile/avatar", verification::clear("avatar"))
+        .route("/api/v1/profile/header", verification::clear("header"))
         .route(
             "/api/v1/announcements",
             get(verification::announcements)

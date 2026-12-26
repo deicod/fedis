@@ -225,6 +225,15 @@ LOSE = """() => {
         throw new TypeError("The answer is lost");
     };
 }"""
+# The same for the next request with an image. WebKit shows no route what is in it.
+LOSE_IMAGE = """() => {
+    const { send } = XMLHttpRequest.prototype;
+    XMLHttpRequest.prototype.send = function (body) {
+        XMLHttpRequest.prototype.send = send;
+        this.onload = this.onerror;
+        send.call(this, body);
+    };
+}"""
 # The next post never leaves the page. Only the client can end the request.
 HANG = """() => {
     const real = window.fetch;
@@ -2568,7 +2577,7 @@ def open_beside(page):
     page.evaluate("scrollTo(0, 100)")
     you = page.get_by_role("button", name="@sam")
     you.press("Enter")
-    page.get_by_role("link", name="Profile").press("Enter")
+    page.get_by_role("link", name="Profile", exact=True).press("Enter")
     place = "[scrollY, document.querySelector('#list').checkVisibility()]"
     expect(at(page, "/@sam", "@sam", "sam")).to_be_focused()
     assert page.evaluate(place) == [100, True]
@@ -2598,7 +2607,7 @@ def open_beside(page):
     # WebKit needs a moment to remember the position. People take longer.
     page.wait_for_timeout(400)
     you.press("Enter")
-    page.get_by_role("link", name="Profile").press("Enter")
+    page.get_by_role("link", name="Profile", exact=True).press("Enter")
     expect(at(page, "/@sam", "@sam", "sam")).to_be_focused()
     assert page.evaluate("scrollY") == 0
     page.go_back()
@@ -2644,7 +2653,7 @@ def use_parts(page):
     expect(menu).to_be_visible()
     inspect(page)
     page.keyboard.press("Tab")
-    expect(menu.get_by_role("link", name="Profile")).to_be_focused()
+    expect(menu.get_by_role("link", name="Profile", exact=True)).to_be_focused()
     page.keyboard.press("Escape")
     expect(menu).to_be_hidden()
     expect(you).to_be_focused()
@@ -7005,6 +7014,447 @@ def part_ways(world, browser):
     inspect(page)
 
 
+PROFILE = "/settings/profile"
+EDITOR = "Profile and new posts"
+UPDATE = "**/api/v1/accounts/update_credentials"
+
+
+def begin_with_profile(world, browser):
+    """Open the profile of the team as Jo, an owner. Return the steps of both parts."""
+    # Jo asks for bearers on another computer, so the page keeps its own.
+    jo = elsewhere(world, browser, "jo")[1]
+    page = elsewhere(world, browser, "jo")[0]
+    visitor = new_context(world, browser).new_page()
+    main = page.get_by_role("main")
+
+    def verify(who=jo, profile="team"):
+        return who(profile)("GET", "/accounts/verify_credentials")
+
+    def form(name, tab=page):
+        return tab.get_by_role("form", name=name, exact=True)
+
+    def visit(tab=page, profile=None):
+        world.sql("DELETE FROM fedis.abuse_counts")
+        tab.goto(FEDIS + PROFILE)
+        if profile:
+            at(tab, PROFILE, "Choose a profile")
+            tab.get_by_role("main").get_by_role("button", name=profile).press("Enter")
+        at(tab, PROFILE, EDITOR)
+        expect(form("Home", tab)).to_be_visible()
+
+    def save(section, label, said, tab=page):
+        button = form(section, tab).get_by_role("button", name=label, exact=True)
+        expect(button).to_have_attribute("aria-disabled", "false")
+        with tab.expect_response(lambda one: one.request.method in ("PATCH", "DELETE")):
+            button.press("Enter")
+        expect(notice_of(tab)).to_have_text(said)
+        button = form(section, tab).locator("[type=submit]")
+        expect(button).to_have_attribute("aria-disabled", "true")
+        expect(button).to_be_focused()
+
+    def save_profile(tab=page):
+        save("Profile", "Save profile", "Profile saved.", tab)
+
+    def public():
+        visitor.goto(FEDIS + "/@team")
+        expect(visitor.locator("#detail .handle").first).to_have_text("@team")
+        return visitor.locator("#detail header").first
+
+    return SimpleNamespace(
+        jo=jo,
+        page=page,
+        visitor=visitor,
+        main=main,
+        name=main.get_by_label("Name", exact=True),
+        note=main.get_by_label("Bio", exact=True),
+        verify=verify,
+        form=form,
+        visit=visit,
+        save=save,
+        save_profile=save_profile,
+        public=public,
+    )
+
+
+def introduce(world, browser):
+    """Say who the team is, in words and images, and keep both after a failure."""
+    it = begin_with_profile(world, browser)
+    page, visitor, main, form = it.page, it.visitor, it.main, it.form
+    verify, visit, public, save_profile = (
+        it.verify,
+        it.visit,
+        it.public,
+        it.save_profile,
+    )
+    sheet = main.locator(".sheet")
+
+    def fails(words):
+        press(form("Profile"), "Save profile")
+        expect(form("Profile").get_by_role("alert")).to_have_text(words)
+
+    def choose(label, data, kind="image/jpeg"):
+        with page.expect_file_chooser() as chooser:
+            press(main, label)
+        chooser.value.set_files([{"name": "IMG", "mimeType": kind, "buffer": data}])
+
+    # Texts. The preview and the public profile show the same.
+    page.goto(FEDIS + "/settings")
+    main.get_by_role("link", name=EDITOR).click()
+    at(page, PROFILE, EDITOR)
+    expect(form("Profile")).to_contain_text("For everybody who acts for @team.")
+    expect(form("New posts")).to_contain_text("Only for you, also in other apps.")
+    note = "Bread & <b>butter</b>\nEvery day"
+    it.name.fill("Baking team")
+    it.note.fill(note)
+    main.get_by_label("Field 1").fill("Site")
+    main.get_by_label("Content 1").fill("https://bread.test/")
+    main.get_by_label("Field 2").fill("Pronouns")
+    expect(main.get_by_label("Field 3")).to_be_visible()
+    for text in ("Baking team", "<b>butter</b>\nEvery day", "bread.test"):
+        expect(sheet).to_contain_text(text, use_inner_text=True)
+    inspect(page)
+    # Enter in a field saves as well.
+    with page.expect_response(UPDATE):
+        it.name.press("Enter")
+    expect(notice_of(page)).to_have_text("Profile saved.")
+    profile = public()
+    for text in ("Baking team", "<b>butter</b>\nEvery day", "bread.test"):
+        expect(profile).to_contain_text(text, use_inner_text=True)
+    assert verify()["source"]["note"] == note, "a line break has changed"
+    visit()
+    expect(it.note).to_have_value(note)
+    expect(main.get_by_label("Content 1")).to_have_value("https://bread.test/")
+    expect(main.get_by_label("Field 2")).to_have_value("Pronouns")
+    expect(main.get_by_label("Content 2")).to_have_value("")
+
+    # Page and server count alike, up to the last character.
+    limits = call(page, "GET", "/api/v2/instance")["configuration"]["accounts"]
+    longest = {
+        "Name": "\U0001f98a" * limits["max_display_name_length"],
+        # Browsers take seconds to insert thousands of lines anywhere.
+        "Bio": ("\U0001f98a" * 511 + "\n") * (limits["max_note_length"] // 512),
+    }
+    count = limits["max_profile_fields"]
+    for at_ in range(1, count + 1):
+        longest[f"Field {at_}"] = "\u732b" * limits["profile_field_name_limit"]
+        longest[f"Content {at_}"] = "\u732b" * limits["profile_field_value_limit"]
+    for label, text in longest.items():
+        field = main.get_by_label(label, exact=True)
+        field.fill(text + "x")
+        press(form("Profile"), "Save profile")
+        expect(form("Profile").get_by_role("alert")).to_have_text(
+            "This is too long by 1 character."
+        )
+        expect(field).to_be_focused()
+        field.fill(text)
+    expect(main.get_by_label(f"Field {count + 1}")).to_have_count(0)
+    save_profile()
+    source = verify()["source"]
+    assert source["note"] == longest["Bio"] and len(source["fields"]) == count
+    main.get_by_label("Field 2").fill("")
+    fails("Give this field a name.")
+    expect(main.get_by_label("Field 2")).to_be_focused()
+
+    # Whatever is empty disappears.
+    for label in longest:
+        main.get_by_label(label, exact=True).fill("")
+    save_profile()
+    expect(main.get_by_label("Field 2")).to_have_count(0)
+    cleared = verify()
+    assert cleared["display_name"] == cleared["note"] == "" and not cleared["fields"]
+    expect(public().get_by_role("heading")).to_have_text("team")
+
+    # A photo with 48 megapixels. A part of it is enough for a small picture.
+    dialog = page.get_by_role("dialog")
+    canvas = dialog.locator("canvas")
+    color = """canvas => [...canvas.getContext("2d").getImageData(
+        canvas.width / 2, canvas.height / 2, 1, 1).data]"""
+    choose("Choose a profile picture", photo(page))
+    expect(dialog).to_be_visible(timeout=30_000)
+    dialog.get_by_label("Zoom").press("End")
+    dialog.get_by_label("From top to bottom").press("Home")
+    admin.wait_for(lambda: canvas.evaluate(color)[0] > 150)
+    inspect(page)
+    dialog.get_by_label("From left to right").press("End")
+    box = canvas.bounding_box()
+    middle = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    for _ in range(6):
+        page.mouse.move(*middle)
+        page.mouse.down()
+        page.mouse.move(middle[0], middle[1] - 60, steps=3)
+        page.mouse.move(middle[0], middle[1] - 120)
+        page.mouse.up()
+    admin.wait_for(lambda: canvas.evaluate(color)[2] > 150)
+    dialog.get_by_role("button", name="Use this part").press("Enter")
+    expect(dialog).to_have_count(0)
+    expect(main.get_by_role("button", name="Choose a profile picture")).to_be_focused()
+    assert loaded(sheet.locator(".avatar img")).startswith("blob:")
+    assert verify()["avatar"] == "", "an image left before somebody saved it"
+    # Closing the dialog changes nothing, and neither does a file without an image.
+    choose("Choose a header image", png(90, 40, (10, 200, 10)), "image/png")
+    press(dialog, "Close")
+    expect(sheet.locator(".banner")).to_have_count(0)
+    choose("Choose a header image", b"no image", "image/png")
+    expect(main.get_by_role("alert")).to_have_text(
+        "This browser can't open it as an image."
+    )
+    choose("Choose a header image", transparent(), "image/png")
+    press(dialog, "Use this part")
+    expect(sheet.locator(".banner img")).to_be_visible()
+    expect(main.get_by_role("alert")).to_have_count(0)
+    save_profile()
+    images = public().locator("img")
+    kinds = []
+    for image, size in ((images.nth(1), [400, 400]), (images.nth(0), [80, 27])):
+        address = loaded(image)
+        assert address.startswith(FEDIS + "/media/")
+        found = image.evaluate("node => [node.naturalWidth, node.naturalHeight]")
+        assert found == size, f"an image has {found} pixels"
+        kind, private = visitor.evaluate(
+            """async address => {
+                const answer = await fetch(address);
+                const text = new TextDecoder("latin1").decode(await answer.arrayBuffer());
+                return [answer.headers.get("content-type"), text.includes("SecretCam")];
+            }""",
+            address,
+        )
+        assert not private, "an image tells about the camera"
+        kinds.append(kind)
+    assert kinds == ["image/jpeg", "image/png"], kinds
+
+    # An image goes with the next save and can return until then.
+    press(main, "Remove the profile picture")
+    expect(sheet.locator(".avatar img")).to_have_count(0)
+    expect(main.get_by_role("button", name="Choose a profile picture")).to_be_focused()
+    expect(notice_of(page)).to_have_text("Removed as soon as you save the profile.")
+    press(page.locator("main ~ div"), "Undo")
+    expect(sheet.locator(".avatar img")).to_be_visible()
+    press(main, "Remove the profile picture")
+    save_profile()
+    told = verify()
+    assert told["avatar"] == "" and told["header"], "the wrong image is gone"
+    visit()
+    expect(sheet.locator(".avatar img")).to_have_count(0)
+    expect(sheet.locator(".banner img")).to_be_visible()
+
+    # A failure keeps the texts and the image, whatever the reason.
+    it.name.fill("Kept")
+    choose("Choose a profile picture", png(300, 200, (10, 10, 200)), "image/png")
+    press(dialog, "Use this part")
+    silence = "Fedis isn't answering. Your text is still here."
+    for answer, words in (
+        (lambda route: route.abort(), silence),
+        (
+            lambda route: route.fulfill(status=422, json={}),
+            "Fedis didn't accept this. Check it and try again.",
+        ),
+        (
+            lambda route: route.fulfill(status=507, json={}),
+            "Fedis has no room left for this file.",
+        ),
+    ):
+        page.route(UPDATE, answer)
+        fails(words)
+        expect(form("Profile").locator("[type=submit]")).to_be_focused()
+        page.unroute(UPDATE)
+        expect(it.name).to_have_value("Kept")
+        assert loaded(sheet.locator(".avatar img")).startswith("blob:")
+    inspect(page)
+    assert verify()["display_name"] != "Kept"
+    # Fedis has changed the profile, but nobody hears about it.
+    page.evaluate(LOSE_IMAGE)
+    fails(silence)
+    assert verify()["display_name"] == "Kept"
+    save_profile()
+    expect(form("Profile").get_by_role("alert")).to_have_count(0)
+
+    # A server without storage says so. Everything else still works.
+    def bare(route):
+        answer = route.fetch()
+        body = answer.json()
+        del body["configuration"]["media_attachments"]
+        route.fulfill(response=answer, json=body)
+
+    page.route("**/api/v2/instance", bare)
+    visit()
+    expect(form("Profile")).to_contain_text("This server doesn't store files.")
+    expect(main.get_by_role("button", name=re.compile("^Choose"))).to_have_count(0)
+    it.name.fill("Without images")
+    save_profile()
+    page.unroute("**/api/v2/instance")
+
+    # The same page in German on a phone
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.evaluate("localStorage.setItem('fedis-language', 'de')")
+    page.reload()
+    at(page, PROFILE, "Profil und neue Beiträge")
+    expect(form("Finden und folgen")).to_be_visible()
+    inspect(page)
+    it.name.fill("Backstube")
+    it.save("Profil", "Profil speichern", "Profil gespeichert.")
+    for context in {one.context for one in (page, visitor)}:
+        context.close()
+
+
+def share_profile(world, browser):
+    """Change the profile together with Sam and write for it as Alex, an editor."""
+    world.sql("""INSERT INTO fedis.account_memberships(account_id,user_id,role)
+        SELECT a.id,u.id,'manager' FROM fedis.accounts a, fedis.users u
+        WHERE a.username='team' AND u.email='sam@one.test'""")
+    it = begin_with_profile(world, browser)
+    jo, page, main, form = it.jo, it.page, it.main, it.form
+    verify, visit, public = it.verify, it.visit, it.public
+    save, save_profile = it.save, it.save_profile
+    alex, sam = (elsewhere(world, browser, name)[1] for name in ("alex", "sam"))
+    other, writer = (elsewhere(world, browser, name)[0] for name in ("sam", "alex"))
+
+    # Rules count for everybody who acts for the team.
+    rules = ("Approve each new follower", "Find the profile by its bio")
+    rules += ("Find public posts by their text",)
+    kept = [verify(who, "team")["source"]["privacy"] for who in (alex, sam)]
+    assert kept == ["public", "public"]
+    for on in (True, False):
+        visit()
+        for rule in rules:
+            main.get_by_label(rule).set_checked(on)
+        save("Finding and following", "Save rules", "Rules saved.")
+        told = verify(sam)
+        found = [told["locked"], told["discoverable"], told["source"]["indexable"]]
+        assert found == [on] * 3, found
+        hint = public().get_by_text("Approves each new follower.")
+        expect(hint).to_have_count(1 if on else 0)
+
+    # A colleague changes the profile at the same time. What only one of them has
+    # touched stays, and nobody replaces the rest unseen.
+    visit()
+    visit(other, "@team")
+    their = other.get_by_role("main")
+    their.get_by_label("Name", exact=True).fill("Sam's team")
+    their.get_by_label("Bio", exact=True).fill("Sam wrote this.")
+    save_profile(other)
+    it.name.fill("Jo's team")
+    press(form("Profile"), "Save profile")
+    alert = form("Profile").get_by_role("alert")
+    expect(alert).to_have_text(
+        "Someone else has changed the name since you opened this page. "
+        "If you save anyway, your version replaces theirs."
+    )
+    expect(it.note).to_have_value("Sam wrote this.")
+    expect(it.name).to_have_value("Jo's team")
+    assert verify()["display_name"] == "Sam's team"
+    inspect(page)
+    # The current profile opens beside, and the texts stay here.
+    main.get_by_role("link", name="Show the current profile").click()
+    at(page, "/@team", "@team", "Sam's team")
+    page.go_back()
+    at(page, PROFILE, EDITOR)
+    expect(it.name).to_have_value("Jo's team")
+    press(main, "Use their version")
+    expect(it.name).to_have_value("Sam's team")
+    expect(alert).to_have_count(0)
+    expect(form("Profile").locator("[type=submit]")).to_be_focused()
+    press(page.locator("main ~ div"), "Undo")
+    expect(it.name).to_have_value("Jo's team")
+    their.get_by_label("Name", exact=True).fill("Sam's own team")
+    save_profile(other)
+    press(form("Profile"), "Save profile")
+    expect(alert).to_contain_text("Someone else has changed the name")
+    save("Profile", "Save anyway", "Profile saved.")
+    told = verify()
+    assert told["display_name"] == "Jo's team"
+    assert told["source"]["note"] == "Sam wrote this."
+
+    # Somebody loses the right to edit while writing.
+    visit(other)
+    world.sql("""INSERT INTO fedis.membership_permissions
+        SELECT m.id,'edit_profile',false FROM fedis.account_memberships m
+        JOIN fedis.users u ON u.id=m.user_id JOIN fedis.accounts a ON a.id=m.account_id
+        WHERE u.email='sam@one.test' AND a.username='team'""")
+    denied = "Your role on @team doesn't allow this. Ask an owner."
+    their.get_by_label("Name", exact=True).fill("Too late")
+    press(form("Profile", other), "Save profile")
+    expect(form("Profile", other).get_by_role("alert")).to_have_text(denied)
+    expect(their.get_by_label("Name", exact=True)).to_have_value("Too late")
+    assert verify()["display_name"] == "Jo's team"
+
+    # Alex sees the profile and decides only about own posts and the own home.
+    others = [(jo, "team"), (sam, "team"), (alex, "alex")]
+    before = [verify(*one)["source"] for one in others]
+    visit(writer, "@team")
+    mine = writer.get_by_role("main")
+    for section in ("Profile", "Finding and following"):
+        expect(form(section, writer)).to_contain_text(denied)
+        expect(form(section, writer).get_by_role("button")).to_have_count(0)
+    expect(mine.locator(".sheet")).to_contain_text("Jo's team")
+    expect(mine.get_by_label("Name", exact=True)).to_have_count(0)
+    for rule in rules:
+        expect(mine.get_by_label(rule)).to_be_disabled()
+    inspect(writer)
+    audience = mine.get_by_label("Who can read this")
+    expect(audience.locator("option")).to_have_text(["Public", "Quiet public"])
+    audience.select_option("unlisted")
+    mine.get_by_label("Language").select_option("de")
+    mine.get_by_label("Who can quote this").select_option("nobody")
+    saved = "Saved. Your new posts begin like this."
+    save("New posts", "Save for new posts", saved, writer)
+    mine.get_by_label("Order").select_option("original")
+    save("Home", "Save order", "Order saved.", writer)
+    assert [verify(*one)["source"] for one in others] == before, "a habit has spread"
+    habits = verify(alex)["source"]
+    assert [
+        habits[key] for key in ("privacy", "language", "quote_policy", "home_order")
+    ] == [*("unlisted", "de", "nobody", "original")]
+
+    # New posts begin like that, also in a composer that was open before.
+    def begins(audience, language, quotes):
+        writer.get_by_role("link", name="Write", exact=True).click()
+        at(writer, "/publish", "Write")
+        expect(mine.get_by_role("button", name=audience, exact=True)).to_be_visible()
+        expect(mine.get_by_label("Language")).to_have_value(language)
+        expect(mine.get_by_label("Who can quote this")).to_have_value(quotes)
+
+    begins("To everyone, quietly", "de", "nobody")
+    visit(writer)
+    for label, value in (
+        ("Who can read this", "unlisted"),
+        ("Language", "de"),
+        ("Who can quote this", "nobody"),
+        ("Order", "original"),
+    ):
+        expect(mine.get_by_label(label)).to_have_value(value)
+    begins("To everyone, quietly", "de", "nobody")
+    writer.go_back()
+    at(writer, PROFILE, EDITOR)
+    audience.select_option("public")
+    mine.get_by_label("Language").select_option("")
+    mine.get_by_label("Who can quote this").select_option("manual")
+    save("New posts", "Save for new posts", saved, writer)
+    begins("To everyone", "en", "manual")
+    habits = verify(alex)["source"]
+    assert habits["language"] is habits["quote_policy"] is None
+
+    # A boost of an old post stands where the member wants it.
+    number = world.posts["team", "public"]
+    alex("alex")("POST", f"/statuses/{number}/reblog")
+    visit(other)
+    press(other.get_by_role("navigation"), "@team")
+    other.get_by_role("group", name="Act for").get_by_text("@sam").click()
+    expect(notice_of(other)).to_have_text("You now act for @sam.")
+    other.get_by_role("link", name="Home", exact=True).click()
+    at(other, "/home", "Home")
+    top = other.locator("#list article").first
+    expect(top).to_contain_text("team writes public")
+    visit(other)
+    their.get_by_label("Order").select_option("original")
+    save("Home", "Save order", "Order saved.", other)
+    other.get_by_role("link", name="Home", exact=True).click()
+    at(other, "/home", "Home")
+    expect(other.locator("#list article").first).to_be_visible()
+    expect(top).not_to_contain_text("team writes public")
+    for context in {one.context for one in (page, other, writer, it.visitor)}:
+        context.close()
+
+
 def photo(page):
     """Take a landscape photo with 48 megapixels that a phone has turned upright."""
     data = bytearray(base64.b64decode(page.evaluate(PHOTO)))
@@ -7962,7 +8412,8 @@ def main():
     parts |= {"deletions": withdraw, "reactions": respond, "saved posts": collect}
     parts |= {"inbox": receive, "long inbox": sift, "requests": admit}
     parts |= {"follows": befriend, "blocks": part_ways, "search": discover}
-    parts |= {"lists": arrange}
+    parts |= {"lists": arrange, "profile": introduce}
+    parts |= {"shared profile": share_profile}
     if options.story:
         parts = {}
     parts |= {
