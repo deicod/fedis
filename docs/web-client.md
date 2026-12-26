@@ -640,9 +640,10 @@ Whatever the [policy](notifications.md#requests-and-policy-in-m12-15) holds back
   can belong anywhere in it, so each page then reads again as after a [gap](#live-updates). What is
   newer than the first entry waits behind the button like all others.
 
-[`Notifications.svelte`](../web/src/account/Notifications.svelte) shows the policy. A choice counts at
+[`Notifications.svelte`](../web/src/account/Notifications.svelte) shows the policy and
+[`Choices`](../web/src/account/choices.svelte.ts) sends the changes. A choice counts at
 once and offers an undo. Several choices are sent one after the other, and one that fails returns to what
-it was.
+it was. Whoever switches to another profile meanwhile leaves the rest of them behind.
 
 ## Keeping the place
 

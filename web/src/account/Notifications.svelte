@@ -1,14 +1,6 @@
 <script lang="ts">
   import { Failure } from "../api/failure.ts";
-  import {
-    type Action,
-    ACTIONS,
-    policy as read,
-    type Policy,
-    type Rule,
-    RULES,
-    setRule,
-  } from "../api/requests.ts";
+  import { type Action, ACTIONS, type Rule, RULES } from "../api/requests.ts";
   import Button from "../parts/Button.svelte";
   import Empty from "../parts/Empty.svelte";
   import Field from "../parts/Field.svelte";
@@ -20,6 +12,7 @@
   import { explain } from "../words/failures.ts";
   import { requests } from "../words/requests.ts";
   import { shell } from "../words/shell.ts";
+  import { Choices } from "./choices.svelte.ts";
 
   const api = getApi();
   const { signal } = getPlace();
@@ -27,15 +20,13 @@
   const allowed = api.allows("manage_notifications");
   const words = $derived(requests());
 
-  let policy = $state.raw<Policy>();
-  /** Chosen, but not confirmed yet */
-  let chosen = $state.raw<Partial<Record<Rule, Action | undefined>>>({});
+  const choices = new Choices(api);
   let failure = $state.raw<Failure>();
 
   async function load() {
     failure = undefined;
     try {
-      policy = await read(api, { signal });
+      await choices.load({ signal });
     } catch (error) {
       if (signal.aborted) return;
       if (!(error instanceof Failure)) throw error;
@@ -44,28 +35,20 @@
   }
   void load();
 
-  /** One change after the other, so the last choice wins. */
-  let queue = Promise.resolve();
-  function choose(rule: Rule, action: Action) {
-    chosen = { ...chosen, [rule]: action };
-    queue = queue.then(() => save(rule, action));
-  }
-
-  async function save(rule: Rule, action: Action) {
-    const before = policy![rule];
+  async function choose(rule: Rule, action: Action) {
     try {
-      policy = await setRule(api, rule, action);
-      notices.show(requests().saved, () => choose(rule, before));
+      const before = await choices.choose(rule, action);
+      if (before) {
+        notices.show(requests().saved, () => void choose(rule, before));
+      }
     } catch (error) {
       notices.fail(error, { profile });
     }
-    // Somebody can have chosen something else meanwhile.
-    if (chosen[rule] === action) chosen = { ...chosen, [rule]: undefined };
   }
 </script>
 
 <Title text={words.policy} />
-{#if policy}
+{#if choices.loaded}
   <div>
     <p>{words.scope(profile)}</p>
     <p class="gone">{words.gone}</p>
@@ -79,8 +62,7 @@
             {...attributes}
             disabled={!allowed}
             bind:value={
-              () => chosen[rule] ?? policy![rule],
-              (action) => choose(rule, action)
+              () => choices.get(rule)!, (action) => void choose(rule, action)
             }
           >
             {#each ACTIONS as action (action)}

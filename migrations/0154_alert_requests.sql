@@ -94,6 +94,31 @@ BEGIN ATOMIC
                 AND p.deleted_at IS NULL AND NOT fedis.role_reads(p.audience, followers_ok, direct_ok)));
 END;
 
+-- How much of what waits from a person a member sees, up to 100, and the latest.
+-- A member can have dismissed any number of these entries one by one.
+CREATE FUNCTION fedis.request_size(
+    member_id bigint, person bigint, profile bigint, cleared bigint, followers_ok boolean, direct_ok boolean
+) RETURNS TABLE(pending bigint, latest bigint)
+LANGUAGE plpgsql STABLE ROWS 1 SET search_path = pg_catalog, pg_temp SET plan_cache_mode = force_custom_plan AS $$
+DECLARE
+    upper_id bigint := 9223372036854775807;
+    step integer := 400;
+    ids bigint[];
+BEGIN
+    pending := 0;
+    LOOP
+        ids := ARRAY(SELECT n.id FROM fedis.waiting_alerts(profile, cleared, followers_ok, direct_ok) n
+            WHERE n.sender_id = person AND n.id < upper_id ORDER BY n.id DESC LIMIT step);
+        SELECT least(100, pending + count(*)), coalesce(latest, max(v.id)) INTO pending, latest
+        FROM fedis.member_alerts(member_id, ids) v;
+        EXIT WHEN pending = 100 OR cardinality(ids) < step;
+        upper_id := ids[step];
+        step := least(4 * step, 8192);
+    END LOOP;
+    RETURN NEXT;
+END
+$$;
+
 -- The requests a member sees, by the first entry that waits. That entry names
 -- the request until somebody decides, so a later one gets another name.
 -- Counts stop at 100, as in Mastodon.
@@ -129,16 +154,27 @@ BEGIN
     WHILE amount > 0 AND done < cardinality(firsts) LOOP
         FOR id, sender, pending, latest IN
             WITH slice AS MATERIALIZED (
-                SELECT * FROM unnest(firsts[done + 1:done + step], senders[done + 1:done + step]) s(first, person)
+                SELECT s.first, s.person
+                FROM unnest(firsts[done + 1:done + step], senders[done + 1:done + step]) s(first, person)
+                JOIN fedis.alert_people(profile, senders[done + 1:done + step]) p ON p.id = s.person
+                WHERE p.heard IS NOT FALSE
             ), alerts AS MATERIALIZED (
                 SELECT s.first, s.person, w.id FROM slice s CROSS JOIN LATERAL (
                     SELECT n.id FROM fedis.waiting_alerts(profile, cleared, followers_ok, direct_ok) n
                     WHERE n.sender_id = s.person
                     ORDER BY n.id DESC LIMIT 100) w
+            ), sizes AS MATERIALIZED (
+                SELECT a.first, a.person, count(v.id) AS pending, max(v.id) AS latest,
+                    count(*) = 100 AND count(v.id) < 100 AS more
+                FROM alerts a LEFT JOIN fedis.member_alerts(member_id, ARRAY(SELECT x.id FROM alerts x)) v ON v.id = a.id
+                GROUP BY a.first, a.person
             )
-            SELECT a.first, a.person, count(*), max(a.id) FROM alerts a
-            JOIN fedis.member_alerts(member_id, ARRAY(SELECT x.id FROM alerts x)) v ON v.id = a.id
-            GROUP BY a.first, a.person ORDER BY CASE WHEN ascending_page THEN a.first ELSE -a.first END LIMIT amount
+            SELECT s.first, s.person, r.pending, r.latest FROM sizes s CROSS JOIN LATERAL (
+                SELECT s.pending, s.latest WHERE NOT s.more
+                -- Older entries can still be there if the member misses some of these.
+                UNION ALL SELECT z.pending, z.latest FROM fedis.request_size(
+                    member_id, s.person, profile, cleared, followers_ok, direct_ok) z WHERE s.more) r
+            WHERE r.pending > 0 ORDER BY CASE WHEN ascending_page THEN s.first ELSE -s.first END LIMIT amount
         LOOP
             RETURN NEXT;
             amount := amount - 1;
@@ -230,7 +266,8 @@ END
 $$;
 
 REVOKE ALL ON FUNCTION fedis.role_reads(text, boolean, boolean),
-    fedis.waiting_alerts(bigint, bigint, boolean, boolean), fedis.request_page(bigint, jsonb, integer),
+    fedis.waiting_alerts(bigint, bigint, boolean, boolean),
+    fedis.request_size(bigint, bigint, bigint, bigint, boolean, boolean), fedis.request_page(bigint, jsonb, integer),
     fedis.alert_requests(bytea, text, jsonb), fedis.set_notification_policy(bytea, jsonb)
     FROM PUBLIC, fedis_runtime;
 GRANT EXECUTE ON FUNCTION fedis.alert_requests(bytea, text, jsonb) TO fedis_runtime;

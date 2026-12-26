@@ -173,13 +173,14 @@ the latest 100 of each person on the page. Until then every read checked all of 
 | | 1,000 | 10,000 | 100,000 |
 | --- | --- | --- | --- |
 | 64 requests without people and posts, before | 510 | 5,050 | |
-| Page of 40 requests, whole | 46 | 51 | 83 |
-| Policy with its summary | 8 | 11 | 33 |
+| Page of 40 requests, whole | 46 | 53 | 91 |
+| Policy with its summary | 10 | 13 | 33 |
 | Page for a member who may not read any of it | 2 | 8 | 74 |
-| Accept one request | 4 | 6 | 25 |
-| Page if the staff has suspended everybody | 11 | 55 | 671 |
+| Accept one request | 5 | 6 | 25 |
+| Page if the staff has suspended everybody | 3 | 10 | 221 |
 
-The last row is the limit of this design, as with [a full inbox](#a-full-inbox-in-m12-13a).
+If a member has dismissed some of these 100, `fedis.request_size` goes on with older ones until
+it has counted 100 or nothing is left.
 
 ### Mutes in M12-12
 

@@ -280,6 +280,7 @@ async fn requests_and_decisions() {
     act(&format!("/api/v1/accounts/{carol}/mute"), "", "", 2);
     assert_eq!(waiting(2), ["alice 1"]);
     assert_eq!(decide(id, "accept", 2), 404);
+    feed(&format!("/api/v1/notifications/{id}"), 2, 404);
     act(&format!("/api/v1/accounts/{carol}/unmute"), "", "", 2);
 
     // IDs of others, of requests that are gone and of anything else
@@ -562,6 +563,38 @@ async fn request_pages() {
         }
         assert_eq!(back, wanted);
     }
+    // Somebody has dismissed the latest 120 of these, one by one. The others wait.
+    let long = "SELECT n.id FROM fedis.notifications n WHERE n.sender_id=900001 AND n.filtered";
+    sql(
+        &mut db,
+        &format!(
+            "INSERT INTO fedis.notification_dismissals SELECT m.id,n.id FROM fedis.account_memberships m,
+                ({long} ORDER BY n.id DESC LIMIT 120) n WHERE m.account_id={bob}"
+        ),
+    )
+    .await;
+    let last = |path: &str| seen(&feed(path, 2, 200).1).last().unwrap().clone();
+    let oldest: i64 =
+        sqlx::query_scalar("SELECT min(id) FROM fedis.notifications WHERE sender_id=900001")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+    let near = format!("{REQUESTS}?max_id={}", oldest + 1);
+    assert_eq!(last(&near), ("p900001".into(), 33));
+    let one = feed(&format!("{REQUESTS}/{oldest}"), 2, 200).1;
+    assert_eq!(one["last_status"]["id"], "710030");
+    // Now nothing is left to see.
+    sql(
+        &mut db,
+        &format!(
+            "INSERT INTO fedis.notification_dismissals SELECT m.id,n.id FROM fedis.account_memberships m,
+                ({long}) n WHERE m.account_id={bob} ON CONFLICT DO NOTHING"
+        ),
+    )
+    .await;
+    feed(&format!("{REQUESTS}/{oldest}"), 2, 404);
+    sql(&mut db, "DELETE FROM fedis.notification_dismissals").await;
+
     let since = feed(&format!("{REQUESTS}?limit=3"), 2, 200).1[2]["id"].clone();
     let path = format!("{REQUESTS}?since_id={}", since.as_str().unwrap());
     assert_eq!(seen(&feed(&path, 2, 200).1), wanted[..2]);
