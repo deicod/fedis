@@ -30,8 +30,9 @@ export interface Follower {
    * certain either.
    */
   refresh: (gap: boolean) => Promise<unknown>;
-  /** Somebody has published a post for home. */
+  /** Somebody has published a post for home, or for this list if there is one. */
   published?: (() => void) | undefined;
+  list?: string | undefined;
   /** Something has arrived in the inbox. */
   notified?: (() => void) | undefined;
   /** Nothing leaves this page or joins it because of a follow, mute or block. */
@@ -63,12 +64,19 @@ export class Live {
   #outage: ReturnType<typeof setTimeout> | undefined;
   #hidden: ReturnType<typeof setTimeout> | undefined;
   /** Requests that wait for further events */
-  #waiting: { work: () => void; timer: ReturnType<typeof setTimeout> }[] = [];
+  #waiting: {
+    work: (list?: string) => void;
+    list: string | undefined;
+    timer: ReturnType<typeof setTimeout>;
+  }[] = [];
   /** Attempts and short connections since the last one that held */
   #failures = 0;
   /** Connections so far. Between two of them is a gap. */
   #gaps = 0;
   #open = false;
+  #socket: WebSocket | undefined;
+  /** Lists that somebody reads and that existed during this connection */
+  #lists: string[] = [];
   /** When the connection was opened */
   #since = 0;
   readonly #counting = latest();
@@ -139,6 +147,32 @@ export class Live {
     });
   }
 
+  /**
+   * Hear of new posts on a list until the page is left. Fedis ends the whole
+   * connection for a list that is gone. So read the list first, and do both
+   * again after each gap.
+   */
+  hear(list: string, signal: AbortSignal): void {
+    if (signal.aborted || this.#lists.includes(list)) return;
+    this.#lists.push(list);
+    if (this.#open) this.#subscribe(list);
+    signal.addEventListener("abort", () => {
+      if (!this.#lists.includes(list)) return;
+      this.#lists = this.#lists.filter((one) => one !== list);
+      if (this.#open) this.#say("unsubscribe", list);
+    });
+  }
+
+  #subscribe(list: string): void {
+    this.#say("subscribe", list);
+    // Posts can have arrived since the page was read.
+    this.#soon(this.#publish, list);
+  }
+
+  #say(type: "subscribe" | "unsubscribe", list: string): void {
+    this.#socket?.send(JSON.stringify({ type, stream: "list", list }));
+  }
+
   /** The tab was shown or hidden, or the network is back. */
   readonly #turn = (): void => {
     clearTimeout(this.#hidden);
@@ -168,7 +202,14 @@ export class Live {
   #drop(): void {
     this.#attempt?.abort();
     this.#attempt = undefined;
+    this.#close();
+  }
+
+  /** Whether a list still exists has to be asked again. */
+  #close(): void {
+    if (this.#open) this.#lists = [];
     this.#open = false;
+    this.#socket = undefined;
   }
 
   readonly #connect = async (): Promise<void> => {
@@ -181,7 +222,7 @@ export class Live {
       this.#attempt!.abort();
       const held = this.#open && Date.now() - this.#since >= HELD;
       if (held) this.#failures = 0;
-      this.#open = false;
+      this.#close();
       const pause = Math.min(PAUSE, SECOND * 2 ** this.#failures++);
       // The pause can last longer than an outage may go unmentioned.
       this.#outage ??= setTimeout(() => (this.down = true), OUTAGE);
@@ -198,6 +239,7 @@ export class Live {
       socket.onopen = () => {
         if (signal.aborted) return;
         clearTimeout(patience);
+        this.#socket = socket;
         this.#opened();
       };
       socket.onmessage = ({ data }) => {
@@ -230,6 +272,7 @@ export class Live {
     clearTimeout(this.#outage);
     this.#outage = undefined;
     this.down = false;
+    this.#lists.forEach((list) => this.#subscribe(list));
     const first = !this.#gaps++ && !this.#failures;
     if (first) {
       // Pages have just been loaded, but posts can have arrived since then.
@@ -243,11 +286,15 @@ export class Live {
   }
 
   #receive(data: string): void {
-    const { event, payload } = JSON.parse(data) as Record<string, string>;
+    const { stream, event, payload } = JSON.parse(data) as {
+      stream: string[];
+      event: string;
+      payload?: string;
+    };
     const { store } = this.#api;
     switch (event) {
       case "update":
-        return this.#soon(this.#publish);
+        return this.#soon(this.#publish, stream[1]);
       case "status.update": {
         const asOf = store.begin();
         store.keepPost(JSON.parse(payload!) as Status, asOf, { event: true });
@@ -264,8 +311,8 @@ export class Live {
     }
   }
 
-  readonly #publish = (): void =>
-    this.#followed.forEach(({ published }) => published?.());
+  readonly #publish = (list?: string): void =>
+    this.#followed.forEach((page) => page.list === list && page.published?.());
 
   readonly #notify = (): void =>
     this.#followed.forEach(({ notified }) => notified?.());
@@ -286,14 +333,16 @@ export class Live {
    * Ask once for all that arrives within a short time, and not at the same
    * moment as everybody else who follows the same person.
    */
-  #soon(work: () => void): void {
-    if (this.#waiting.some((one) => one.work === work)) return;
+  #soon(work: (list?: string) => void, list?: string): void {
+    const same = (one: { work: unknown; list?: string | undefined }) =>
+      one.work === work && one.list === list;
+    if (this.#waiting.some(same)) return;
     const run = () => {
-      this.#waiting = this.#waiting.filter((one) => one.work !== work);
-      work();
+      this.#waiting = this.#waiting.filter((one) => !same(one));
+      work(list);
     };
     const timer = setTimeout(run, (0.25 + Math.random()) * SECOND);
-    this.#waiting.push({ work, timer });
+    this.#waiting.push({ work, list, timer });
   }
 
   readonly #check = (): void => {

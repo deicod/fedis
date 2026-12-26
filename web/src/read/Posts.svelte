@@ -22,6 +22,8 @@
     row?: Snippet<[string]>;
     /** The event that announces something new for this list */
     live?: "published" | "notified" | undefined;
+    /** The list on the server whose posts these are, unless it is home */
+    of?: string | undefined;
     /** How to offer what is new */
     news?: (count: number, more: boolean) => string;
     /** Somebody has asked for what is new. */
@@ -45,6 +47,7 @@
     kind,
     row: other,
     live,
+    of,
     news = (count, more) => posts().fresh(count, more),
     onrestart,
     fixed = false,
@@ -203,7 +206,8 @@
     try {
       await feed.restart(reload);
     } catch (error) {
-      return notices.fail(error);
+      if (!missing || !isFailure(error, "missing")) notices.fail(error);
+      return;
     }
     await tick();
     // The control is gone. Continue from the title.
@@ -218,7 +222,12 @@
     hold();
   }
 
-  place.keeper = { save, restore, restart: () => void restart(true) };
+  place.keeper = {
+    save,
+    restore,
+    restart: () => restart(true),
+    reload: () => feed.restart(true),
+  };
 
   function check() {
     // Nobody asked for this, so nobody has to know if it fails.
@@ -234,7 +243,11 @@
     {
       refresh: (gap) =>
         fixed && !gap ? feed.review(shown()) : feed.refresh(shown, gap),
-      ...untrack(() => ({ steady: fixed, ...(live && { [live]: check }) })),
+      ...untrack(() => ({
+        steady: fixed,
+        list: of,
+        ...(live && { [live]: check }),
+      })),
     },
     place.signal,
   );

@@ -1251,6 +1251,25 @@ home while the original is near. The others are these.
 | Muting a conversation with `write:mutes` alone | 200 | 403, the answer needs `read` or `read:statuses` |
 | `limit` of the list above 40 | Up to 80 | 400 |
 
+### M12-17 Single lists
+
+On 2026-12-26 an isolated Mastodon v5.0.4 and Fedis received the same requests for single lists. The
+status and fields of 52 groups were compared: reading, changing and deleting with and without a token,
+with other scopes and by somebody else, with unknown and malformed IDs, partial and invalid settings,
+the members after an unfollow, a new follow, a block and a mute, two pages of them, and
+everything around the end of a list. All agreed except for this.
+
+| Case | Mastodon v5.0.4 | Fedis |
+| --- | --- | --- |
+| Title with 101 to 256 characters | Accepted | 422 |
+| `exclusive=maybe` | True | 422 |
+| Unknown field | Ignored | 422, as when creating a list |
+| Somebody whose approval is still open | Joins the list | 422 until the follow is active |
+
+Its source code shows two more differences. `app/lib/feed_manager.rb` applies `exclusive` and the reply rule to each post when
+it arrives, so a change leaves older posts where they are. Fedis applies both
+[whenever it reads](timelines.md#one-list-in-m12-17). `app/models/list.rb` allows 50 lists for each account. Fedis has no such limit.
+
 ### M12-16 Hashtags and following from elsewhere
 
 On 2026-12-26 Mastodon v5.0.4 and Fedis ran in one loopback network, as in

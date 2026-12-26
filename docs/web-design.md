@@ -198,6 +198,18 @@ has to know what an icon or a badge means.
   request adds "Approve" and "Reject", a mute "Unmute".
 - Say until when somebody is muted and that you get an alert about each new post.
 - The numbers of your own profile lead to the lists of these people.
+- "More" leads to the [lists](#lists) of somebody you follow.
+
+## Lists
+
+A list is a page of its own for people you follow. Say in words what makes it differ from
+home, above its first post: which replies it shows and whether its people are missing from
+Home. Nobody learns that they are on a list, and the overview says so.
+
+- The two parts are "Posts" and "People". "Change" and "Delete list" stand above both.
+- The three rules are "To people on this list", "To anyone you follow" and "None". Never
+  show the names of the API.
+- An exclusive list is called "Not in Home". The question before its deletion says that these posts return there.
 
 ## The inbox
 

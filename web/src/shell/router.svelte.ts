@@ -131,7 +131,7 @@ export class Router {
         this.#show(next, list, past && !still);
         await this.focus(back, event.signal);
         if (event.signal.aborted) return;
-        if (again) again.restart?.();
+        if (again) void again.restart?.();
         else if (still && !next.detail && !wide) keeper?.restore?.();
       },
     });

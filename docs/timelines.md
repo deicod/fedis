@@ -337,6 +337,24 @@ ID for lists and account ID for members. The default is 20. On the members
 route only, larger positive limits such as Elk's `limit=1000` are capped
 at 40. Clients that only read the first page can miss entries.
 
+### One list in M12-17
+
+`GET /api/v1/lists/{id}` returns one list with `id`, `title`, `exclusive` and
+`replies_policy` and needs `read`. `PUT` changes only the settings it names, in a form or
+as JSON, and returns the list. `DELETE` returns `{}`. Both need `write` and the
+`manage_follows` permission. Titles have at most 100 characters. A missing list
+and one of somebody else both give 404.
+
+- `fedis.edit_list` in [migration 0156](../migrations/0156_edit_lists.sql) checks token, permission and
+  owner in the same statement as the change. `GET` uses `fedis.account_lists`.
+- Every reading of home and of the list checks `exclusive` and the reply rule. A change
+  therefore applies to older posts as well, in both directions.
+- Deleting a list deletes its members with it. The follows stay, and the posts of an
+  exclusive list return to home.
+- A deleted list [ends the connections](streaming.md#home-and-list-routing-in-m6-10) that follow it.
+
+[The comparison](compatibility.md#m12-17-single-lists) lists the differences from v5.0.4.
+
 ### Reply filters in M7-01
 
 Home keeps the reader's own replies, replies that address or

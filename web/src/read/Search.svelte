@@ -8,10 +8,11 @@
   import Parts from "../parts/Parts.svelte";
   import { getApi, getPlace, getSignIn } from "../shell/places.svelte.ts";
   import Title from "../shell/Title.svelte";
+  import { publicPosts } from "../words/public.ts";
   import { search as words } from "../words/search.ts";
   import { shell } from "../words/shell.ts";
   import { type First, type Kind as List, POSTS } from "./feed.svelte.ts";
-  import { resultsAddress } from "./links.ts";
+  import { LOCAL, PUBLIC, resultsAddress } from "./links.ts";
   import Posts from "./Posts.svelte";
   import Result from "./Result.svelte";
   import Results from "./Results.svelte";
@@ -101,6 +102,7 @@
     </Field>
     <Button main type="submit">{words().submit}</Button>
   </form>
+  {#if !q}{@render around()}{/if}
   {#if !q || !text.trim()}{@render operators()}{/if}
   {#if q && !long}
     <Parts
@@ -130,6 +132,16 @@
       <p>{words().combine}</p>
     </section>
   {/if}
+{/snippet}
+
+{#snippet around()}
+  <section>
+    <h2>{publicPosts().look}</h2>
+    <ul>
+      <li><a href={LOCAL}>{publicPosts().localText}</a></li>
+      <li><a href={PUBLIC}>{publicPosts().knownText}</a></li>
+    </ul>
+  </section>
 {/snippet}
 
 {#snippet door()}
@@ -182,6 +194,18 @@
 
   dl {
     margin: 0;
+  }
+
+  ul {
+    margin: 0 0 var(--space-4);
+    padding: 0;
+    list-style: none;
+  }
+
+  li a {
+    display: flex;
+    align-items: center;
+    min-block-size: 2.75rem;
   }
 
   dl > div {

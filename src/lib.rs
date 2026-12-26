@@ -482,6 +482,14 @@ async fn serve_configured(
                 .layer(axum::extract::DefaultBodyLimit::max(8192)),
         )
         .route(
+            "/api/v1/lists/{id}",
+            get(statuses::lists::show)
+                .head(reject)
+                .put(statuses::lists::edit)
+                .delete(statuses::lists::edit)
+                .layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
+        .route(
             "/api/v1/lists/{id}/accounts",
             get(statuses::lists::members)
                 .head(reject)

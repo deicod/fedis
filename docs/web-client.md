@@ -137,10 +137,12 @@ keep working.
 | `/@alex`, `/@carol@peer.test`, `/@alex/42` | Profile and conversation |
 | `/@alex/with_replies`, `/@alex/media` | The other parts of a profile |
 | `/@alex/followers`, `/@alex/following` | [Lists of people](#following-muting-and-blocking), only for members who act for Alex |
-| `/home`, `/tags/{tag}`, `/public`, `/public/local` | Reading |
+| `/home`, `/tags/{tag}` | Reading |
+| `/public`, `/public/local` | [Public posts](#public-posts-and-lists) of all known servers and of this one |
 | `/notifications`, `/notifications/mentions` | [Inbox](#the-inbox), with everything or mentions only |
 | `/notifications/requests`, `/settings/notifications` | [People who wait](#people-who-wait) and the rules that make them wait |
-| `/bookmarks`, `/favourites`, `/lists`, `/lists/{id}`, `/follow_requests`, `/blocks`, `/mutes` | Your own collections |
+| `/lists`, `/lists/7`, `/lists/7/members` | [Your lists](#public-posts-and-lists), the posts of one and the people on it |
+| `/bookmarks`, `/favourites`, `/follow_requests`, `/blocks`, `/mutes` | Your own collections |
 | `/publish`, `/publish?reply=42`, `/publish?edit=42`, `/share?text=…` | Composer, alone, with a post to answer or to edit or with a text. Opening it never publishes. |
 | `/search?q=…`, `/search?q=…&type=accounts` | [Search](#searching), with the best results or all of one kind |
 | `/authorize_interaction?uri=…` | [Open a person or post](#arriving-from-another-server) that another server handed over |
@@ -561,7 +563,7 @@ relationship is read when that menu opens.
 | Command | Undo |
 | --- | --- |
 | Follow, ask to follow | Unfollow or withdraw |
-| Unfollow | Follow again, with the alerts from before. Not offered if the person approves followers, because only they could restore it. The page asks first in that case. |
+| Unfollow | Follow again, with the alerts from before. The person has left all [lists](#public-posts-and-lists) and does not return to them. Not offered if the person approves followers, because only they could restore it. The page asks first in that case. |
 | Withdraw | Ask again, as a new request |
 | Alerts about new posts | The other choice |
 | Mute | Unmute |
@@ -668,7 +670,7 @@ is the page, and each search has its own address.
   result has to be the same address.
 - Fedis serves two searches at a time and answers 503 to others. The client then repeats the
   request, as for [any read](#requests-and-state).
-- The operators stand below the empty field. Visitors don't see them, because posts are only
+- Below the empty field are links to the [public posts](#public-posts-and-lists), then the operators. Visitors don't see them, because posts are only
   for members. They find people and hashtags, one page of each, and a button to sign in.
 
 ### Arriving from another server
@@ -685,6 +687,30 @@ A visitor signs in first. Until then no request carries the address, so a crafte
 [`Hashtag.svelte`](../web/src/read/Hashtag.svelte) shows the public posts with a hashtag to everybody. Members with `manage_follows` can
 follow it and undo that. The choice shows at once. If an answer is lost, the page
 reads the [state](timelines.md#one-hashtag-in-m12-16) again.
+
+## Public posts and lists
+
+[`Public.svelte`](../web/src/read/Public.svelte) shows the public posts of this server and of all known servers to
+everybody. The empty search and the front door lead there. No event announces these posts. "Refresh"
+begins again with the newest ones. Members also see every minute how many are waiting, as on
+other pages. [The server](timelines.md#public-and-profile-reads) leaves out limited people, unless
+one follows them, and whoever is blocked.
+
+[`Lists.svelte`](../web/src/read/Lists.svelte) names all lists by title. [`List.svelte`](../web/src/read/List.svelte)
+shows the posts of one or the people on it, and
+[`lists.ts`](../web/src/api/lists.ts) sends the requests.
+
+- A new list opens with its people, because it has no posts yet. The field there finds
+  [people one follows](timelines.md#account-lists-in-m6-06). Nobody else can be on a list.
+- Whoever is taken off stays in place with "Add", as on the other
+  [lists of people](#following-muting-and-blocking).
+- "Choose lists" in the menu of a followed person opens a box for each list. Every choice counts
+  at once, and a box shows only what Fedis has confirmed.
+- After each change `Live.related` lets all pages and tabs read again, because home and
+  the list gain or lose posts.
+- A list can end while it is open. The tabs of the same browser learn it at once, other devices with
+  the next event or within a minute. The page then says that the list is gone and leads to the others.
+- If the answer to a deletion is lost, the page reads the list again before it reports a failure.
 
 ## Keeping the place
 
@@ -784,8 +810,7 @@ would move the page, and 400 posts do not need it.
 [`Live`](../web/src/api/live.svelte.ts) opens one
 [WebSocket](streaming.md#websockets-in-m6-11) per visible tab and passes the
 bearer as its subprotocol. The address asks for `user`, so Fedis has subscribed
-the connection before it accepts it. Lists follow in
-[M12-17](tasks/m12.md#m12-17). Visitors have no stream.
+the connection before it accepts it. Visitors have no stream.
 
 - **Edits and deletions** go into the store at once and thus apply on every page.
 - **An accepted person** makes [all pages read again](#people-who-wait).
@@ -794,6 +819,10 @@ the connection before it accepts it. Lists follow in
   covers everything that arrives within a short time. It waits 0.25 to 1.25 seconds
   at random, so the followers of a popular person do not all ask at once. The first
   connection causes one as well, because posts can arrive between the list and it.
+- **The page of a list** subscribes to that list on the same connection and leaves it with the page.
+  Fedis ends a connection that follows a list [without access](streaming.md#home-and-list-routing-in-m6-10).
+  So the page reads the list first and calls `hear`, after each gap again. New posts then only
+  concern the pages of the same list, and those of `user` only the others.
 - **Every minute** each page reads what it has on screen again, with or without a
   connection. Fedis [announces](streaming.md#deletions-in-m11-14a) edits and
   deletions of posts that belong in home, and deletions also to the people a
@@ -953,7 +982,7 @@ violation, an uncaught error, a request to another origin or a finding of
 The drill visits Chromium, Firefox and WebKit in turn. In each it rehearses
 every part of the client, writes, edits and deletes posts, votes, likes, boosts
 and saves, adds files, answers others, reads the inbox, decides who gets through, follows, mutes and blocks
-people and then tells one story twice, by keyboard alone and in German at
+people, sorts them into lists and then tells one story twice, by keyboard alone and in German at
 the width of a phone. A visitor follows a
 shared link, signs in, reads for the team and loses access while reading. Each part begins with an empty database.
 Most tasks need [only some parts](tasks/README.md#how-much-to-check).

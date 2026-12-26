@@ -20,6 +20,13 @@ class Socket {
   onclose?: () => void;
   onmessage?: (event: { data: string }) => void;
   close = vi.fn();
+  /** What the client has said, such as `subscribe 7` */
+  said: string[] = [];
+  send(text: string): void {
+    const { type, stream, list } = JSON.parse(text) as Record<string, string>;
+    expect(stream).toBe("list");
+    this.said.push(`${type} ${list}`);
+  }
   readonly url: string;
   readonly bearer: string;
   constructor(url: string, bearer: string) {
@@ -27,11 +34,11 @@ class Socket {
     this.bearer = bearer;
     sockets.push(this);
   }
-  say(event: string, payload: unknown): void {
+  say(event: string, payload: unknown, stream = ["user"]): void {
     const text =
       typeof payload === "string" ? payload : JSON.stringify(payload);
     this.onmessage!({
-      data: JSON.stringify({ stream: ["user"], event, payload: text }),
+      data: JSON.stringify({ stream, event, payload: text }),
     });
   }
 }
@@ -496,4 +503,71 @@ test("a long pause after a short connection is mentioned in time", async () => {
   newest().onclose!();
   await pass(15_000);
   expect(live.down).toBe(true);
+});
+
+test("the page of a list hears only of its own posts", async () => {
+  const { live, published } = await start();
+  const mine = vi.fn();
+  const leave = new AbortController();
+  const { signal } = leave;
+  const refresh = () => Promise.resolve();
+  live.follow({ refresh, published: mine, list: "7" }, signal);
+  // The list was read before the connection was there.
+  live.hear("7", signal);
+  expect(newest().said).toEqual([]);
+  newest().onopen!();
+  expect(newest().said).toEqual(["subscribe 7"]);
+  live.hear("7", signal);
+  expect(newest().said).toEqual(["subscribe 7"]);
+  // Posts can have arrived before Fedis knew of it.
+  await pass(1250);
+  expect(mine).toHaveBeenCalledTimes(1);
+  published.mockClear();
+  for (const id of ["1", "2"])
+    newest().say("update", status(id), ["list", "7"]);
+  await pass(1250);
+  expect(mine).toHaveBeenCalledTimes(2);
+  expect(published).not.toHaveBeenCalled();
+  newest().say("update", status("3"));
+  newest().say("update", status("4"), ["list", "8"]);
+  await pass(1250);
+  expect(mine).toHaveBeenCalledTimes(2);
+  expect(published).toHaveBeenCalledTimes(1);
+
+  leave.abort();
+  expect(newest().said).toEqual(["subscribe 7", "unsubscribe 7"]);
+  // Whoever has left this page before the answer hears nothing.
+  live.hear("8", signal);
+  expect(newest().said).toHaveLength(2);
+});
+
+test("a list is subscribed again only after it was read again", async () => {
+  const { live } = await start();
+  let exists = true;
+  const { signal } = end;
+  const refresh = vi.fn(() => {
+    if (exists) live.hear("7", signal);
+    return Promise.resolve();
+  });
+  live.follow({ refresh, list: "7" }, signal);
+  live.hear("7", signal);
+  newest().onopen!();
+  await pass(10_000);
+  newest().onclose!();
+  await pass(1000);
+  expect(sockets).toHaveLength(2);
+  expect(newest().said).toEqual([]);
+  newest().onopen!();
+  await settle();
+  expect(refresh).toHaveBeenLastCalledWith(true);
+  expect(newest().said).toEqual(["subscribe 7"]);
+  // Fedis would end each new connection because of a list that is gone.
+  exists = false;
+  await pass(10_000);
+  newest().onclose!();
+  await pass(1000);
+  newest().onopen!();
+  await pass(1250);
+  expect(sockets).toHaveLength(3);
+  expect(newest().said).toEqual([]);
 });

@@ -33,6 +33,7 @@ const PAGES: &[&str] = &[
     "/favourites",
     "/lists",
     "/lists/{id}",
+    "/lists/{id}/members",
     "/follow_requests",
     "/blocks",
     "/mutes",

@@ -13,6 +13,10 @@ export const personAddress = (acct: string) => `/@${acct}`;
 export const postAddress = (acct: string, id: string) => `/@${acct}/${id}`;
 export const hashtagAddress = (name: string) =>
   `/tags/${encodeURIComponent(name)}`;
+export const listAddress = (id: string) => `${entries.lists}/${id}`;
+/** Public posts of all known servers and of this one alone */
+export const PUBLIC = "/public";
+export const LOCAL = "/public/local";
 /** Results of one kind, or the best of all */
 export const resultsAddress = (q: string, type?: string) =>
   `${entries.search}?${new URLSearchParams({ q, ...(type && { type }) })}`;
