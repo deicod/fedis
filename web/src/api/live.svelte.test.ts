@@ -236,6 +236,22 @@ test("a follow, mute or block is like a gap in all tabs of a member", async () =
   expect(steady.mock.calls).toEqual([[false], [false]]);
 });
 
+test("entries of an accepted person can return anywhere", async () => {
+  const { refresh, notified } = await start();
+  newest().onopen!();
+  await pass(1250);
+  refresh.mockClear();
+  notified.mockClear();
+  const before = calls.length;
+  newest().say("notifications_merged", "1");
+  newest().say("notifications_merged", "1");
+  await pass(1250);
+  // A look for newer entries alone would miss them.
+  expect(refresh.mock.calls).toEqual([[true]]);
+  expect(notified).not.toHaveBeenCalled();
+  expect(calls.length).toBe(before + 1);
+});
+
 test("a page that failed after a block tries again", async () => {
   const { live, refresh } = await start();
   newest().onopen!();

@@ -9,17 +9,31 @@
   import { getApi, getLive, getPlace } from "../shell/places.svelte.ts";
   import Title from "../shell/Title.svelte";
   import { inbox as words } from "../words/inbox.ts";
+  import { requests as asking } from "../words/requests.ts";
   import { shell } from "../words/shell.ts";
   import Entry from "./Entry.svelte";
   import { Inbox } from "./inbox.svelte.ts";
   import Posts from "./Posts.svelte";
+  import Request from "./Request.svelte";
+  import { Requests } from "./requests.svelte.ts";
+  import Waiting from "./Waiting.svelte";
 
   const api = getApi();
   const place = getPlace();
   const profile = api.session!.acting!.account.acct;
-  const parts = { all: entries.inbox, mentions: `${entries.inbox}/mentions` };
+  const parts = {
+    all: entries.inbox,
+    mentions: `${entries.inbox}/mentions`,
+    requests: `${entries.inbox}/requests`,
+  };
   const mentions = place.address.startsWith(parts.mentions);
-  const inbox = new Inbox(api, getLive(), place.signal, mentions);
+  /** Only on the page about them. The others show the latest at the top. */
+  const requests = place.address.startsWith(parts.requests)
+    ? new Requests(api)
+    : undefined;
+  const inbox = requests
+    ? undefined
+    : new Inbox(api, getLive(), place.signal, mentions);
 
   let shown: HTMLElement[] = [];
   /**
@@ -28,7 +42,8 @@
    * tab nobody has seen anything yet.
    */
   function report() {
-    if (!document.hidden) inbox.see(shown.map(({ dataset }) => dataset["at"]!));
+    if (!document.hidden)
+      inbox?.see(shown.map(({ dataset }) => dataset["at"]!));
   }
   const watcher = new IntersectionObserver((changes) => {
     for (const { isIntersecting, target } of changes) {
@@ -46,13 +61,16 @@
     };
   };
 
-  let asking = $state(false);
+  let clearing = $state(false);
+  /** Whoever waits goes as well, so the list of them begins again. */
+  let cleared = $state(0);
   async function clear() {
     try {
-      await inbox.clear();
+      await inbox!.clear();
     } catch (error) {
       return notices.fail(error);
     }
+    cleared++;
     notices.show(words().cleared);
     if (!place.signal.aborted) place.keeper?.restart?.();
   }
@@ -60,43 +78,67 @@
 
 <svelte:document onvisibilitychange={report} />
 
-<Posts
-  first={inbox.first}
-  kind={inbox}
-  live="notified"
-  news={(count, more) => words().fresh(count, more)}
-  onrestart={inbox.renew}
->
+{#snippet head()}
   <Title text={shell().inbox} />
   <!-- The offer of new entries needs the space next to the title. -->
   <div>
     <Parts
       label={words().parts}
-      links={[
-        { href: parts.all, text: words().all, current: !mentions },
-        { href: parts.mentions, text: words().mentions, current: mentions },
-      ]}
+      links={(["all", "mentions", "requests"] as const).map((part) => ({
+        href: parts[part],
+        text: words()[part],
+        current: place.address.split("?")[0] === parts[part],
+      }))}
     />
-    {#if !mentions}
-      <Button onclick={() => (asking = true)}>{words().clear}</Button>
+    {#if !mentions && !requests}
+      <Button onclick={() => (clearing = true)}>{words().clear}</Button>
     {/if}
   </div>
-  {#snippet row(id: string)}
-    {const alert = $derived(inbox.get(id))}
-    {#if alert}<Entry {inbox} {alert} {watch} />{/if}
-  {/snippet}
-  {#snippet empty()}
-    <Empty text={mentions ? words().noMentions : words().none} />
-  {/snippet}
-  {#snippet end()}<p class="end">{words().end}</p>{/snippet}
-</Posts>
-{#if asking}
+{/snippet}
+
+{#if requests}
+  <Posts
+    first={requests.first}
+    kind={requests}
+    news={(count, more) => asking().fresh(count, more)}
+  >
+    {@render head()}
+    <p class="about">{asking().about(profile)}</p>
+    <a class="policy" href="/settings/notifications">{asking().policy}</a>
+    {#snippet row(id: string)}
+      {const request = $derived(requests.get(id))}
+      {#if request}<Request {requests} {request} />{/if}
+    {/snippet}
+    {#snippet empty()}<Empty text={asking().none} />{/snippet}
+    {#snippet end()}<p class="end">{asking().end}</p>{/snippet}
+  </Posts>
+{:else if inbox}
+  <Posts
+    first={inbox.first}
+    kind={inbox}
+    live="notified"
+    news={(count, more) => words().fresh(count, more)}
+    onrestart={inbox.renew}
+  >
+    {@render head()}
+    {#key cleared}<Waiting href={parts.requests} />{/key}
+    {#snippet row(id: string)}
+      {const alert = $derived(inbox.get(id))}
+      {#if alert}<Entry {inbox} {alert} {watch} />{/if}
+    {/snippet}
+    {#snippet empty()}
+      <Empty text={mentions ? words().noMentions : words().none} />
+    {/snippet}
+    {#snippet end()}<p class="end">{words().end}</p>{/snippet}
+  </Posts>
+{/if}
+{#if clearing}
   <Ask
     title={words().ask}
     text={words().final(profile)}
     yes={words().clear}
     onyes={clear}
-    onclose={() => (asking = false)}
+    onclose={() => (clearing = false)}
   />
 {/if}
 
@@ -110,8 +152,21 @@
     margin-block-start: var(--space-3);
   }
 
+  .about {
+    max-inline-size: var(--measure);
+    margin-block-start: var(--space-4);
+  }
+
+  .policy {
+    display: grid;
+    align-items: center;
+    justify-self: start;
+    inline-size: fit-content;
+    min-block-size: 2.75rem;
+  }
+
+  .about,
   .end {
-    padding-block: var(--space-4);
     color: var(--quiet);
     font-size: var(--text-hint);
   }

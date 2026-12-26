@@ -1251,6 +1251,28 @@ home while the original is near. The others are these.
 | Muting a conversation with `write:mutes` alone | 200 | 403, the answer needs `read` or `read:statuses` |
 | `limit` of the list above 40 | Up to 80 | 400 |
 
+### M12-15 Requests and policy
+
+On 2026-12-26 five people wrote, liked, followed and quoted on Mastodon v5.0.4 and Fedis in the same order,
+while one of them read and decided. The reference ran its jobs at once. 57 of 67 results were equal. They cover
+both versions of the policy with JSON and forms, five scopes, the fields of a request, counts and the summary,
+what others may read, `accept`, `dismiss` and the bulk forms with stale IDs,
+`merged`, the live event, entries after a decision, quotes, limited people, bots and each of the three
+actions. The rest is this.
+
+| Case | Mastodon v5.0.4 | Fedis |
+| --- | --- | --- |
+| Unknown action for a rule, or `null` | 500 | 422, and nothing changes |
+| `filter_bots=false` or `0` in a form | Read as yes | No |
+| Last page of requests | No `next` | `next` leads to an empty page, as in every list of Fedis |
+| Deleted post that began a request | The request keeps its ID | The next entry gives it a new one |
+| Request of a person after a mute has ended | Gone | Returns |
+| More than 100 requests in the summary | Counted | 100 |
+| More than 256 IDs at once | Accepted | 422 |
+
+`tests/serve/requests.rs` repeats it on Fedis and adds teams, pages with 300 people, and decisions
+while entries arrive.
+
 ### M12-14 Posts that name a blocked person
 
 Mastodon v5.0.4 [leaves out](https://github.com/mastodon/mastodon/blob/v5.0.4/app/lib/feed_manager.rb#L510-L518)

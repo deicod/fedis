@@ -13,7 +13,7 @@ const GROUPS: &str = "/api/v2/notifications";
 
 /// People and posts by number, without the work that usually follows them.
 /// Each statement can use the ID of Alice as `me`.
-async fn seed(db: &mut sqlx::PgConnection, alice: i64, script: &str) {
+pub(super) async fn seed(db: &mut sqlx::PgConnection, alice: i64, script: &str) {
     let script = script.replace("me()", &alice.to_string());
     sql(
         db,
@@ -23,14 +23,14 @@ async fn seed(db: &mut sqlx::PgConnection, alice: i64, script: &str) {
 }
 
 /// `n` people of as many servers, beginning with ID `from`
-fn people(from: i64, n: i64, server: &str) -> String {
+pub(super) fn people(from: i64, n: i64, server: &str) -> String {
     format!(
         "INSERT INTO fedis.account_ids SELECT {from}+i,'https://h'||i||'.{server}/u/'||{from}+i FROM generate_series(0,{n}-1) i;
          INSERT INTO fedis.accounts(id,kind,username) SELECT {from}+i,'remote','p'||{from}+i FROM generate_series(0,{n}-1) i;"
     )
 }
 
-fn post(id: i64, author: impl std::fmt::Display, audience: &str) -> String {
+pub(super) fn post(id: i64, author: impl std::fmt::Display, audience: &str) -> String {
     format!(
         "INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,audience,source_text,content_html)
          VALUES({id},{author},'post{id}','url',now(),now(),'{audience}','word','word');"
@@ -326,9 +326,11 @@ async fn visible_alerts() {
         .unwrap()
     };
     for (id, [owner, _]) in wanted.range(100..300) {
-        // The author of another post counts only when somebody reads.
+        // The author of another post counts only when somebody reads. Somebody
+        // whom the staff has limited can still end up in a request.
         let begins = begins(&mut db, *id).await;
-        assert_eq!(begins, *owner || matches!(id, 213..=216), "{id}");
+        let more = matches!(id, 109 | 111 | 113 | 213..=216);
+        assert_eq!(begins, *owner || more, "{id}");
     }
     sql(
         &mut db,

@@ -139,6 +139,7 @@ keep working.
 | `/@alex/followers`, `/@alex/following` | [Lists of people](#following-muting-and-blocking), only for members who act for Alex |
 | `/home`, `/search`, `/tags/{tag}`, `/public`, `/public/local` | Reading |
 | `/notifications`, `/notifications/mentions` | [Inbox](#the-inbox), with everything or mentions only |
+| `/notifications/requests`, `/settings/notifications` | [People who wait](#people-who-wait) and the rules that make them wait |
 | `/bookmarks`, `/favourites`, `/lists`, `/lists/{id}`, `/follow_requests`, `/blocks`, `/mutes` | Your own collections |
 | `/publish`, `/publish?reply=42`, `/publish?edit=42`, `/share?text=…` | Composer, alone, with a post to answer or to edit or with a text. Opening it never publishes. |
 | `/authorize_interaction?uri=…` | Open a person or post another server handed over |
@@ -618,9 +619,30 @@ succeeds if the person already follows. Members without `manage_follows` see why
 answer.
 
 Private mentions appear only to members who may read them, because Fedis leaves them out for
-everybody else. The time of the post opens the conversation. Fedis
-[filters](notifications.md#filtering-and-requests) those from strangers until
-[M12-15](tasks/m12.md#m12-15) shows them.
+everybody else. The time of the post opens the conversation.
+
+### People who wait
+
+Whatever the [policy](notifications.md#requests-and-policy-in-m12-15) holds back waits as a request.
+[`Waiting.svelte`](../web/src/read/Waiting.svelte) shows the newest three at the top of the inbox, and
+`/notifications/requests` lists all of them like posts. Both use
+[`Request.svelte`](../web/src/read/Request.svelte) and [`Requests`](../web/src/read/requests.svelte.ts).
+
+- A request shows the person, how often they wrote and the first lines of the latest post, or
+  its warning. Images of a stranger appear only in the conversation.
+- It goes once Fedis has confirmed the decision. There is no undo, because Fedis removes
+  dismissed entries and lets an accepted person through from then on. The post itself stays.
+- If a colleague was faster, the page says that the request is no longer open.
+- Members without `manage_notifications` read why they cannot decide. Those who have it, but
+  cannot read everything in the request, read that an owner has to.
+- Fedis announces no request. Pages look for them every minute.
+- `notifications_merged` says that the entries of an accepted person are in the inbox. They
+  can belong anywhere in it, so each page then reads again as after a [gap](#live-updates). What is
+  newer than the first entry waits behind the button like all others.
+
+[`Notifications.svelte`](../web/src/account/Notifications.svelte) shows the policy. A choice counts at
+once and offers an undo. Several choices are sent one after the other, and one that fails returns to what
+it was.
 
 ## Keeping the place
 
@@ -724,6 +746,7 @@ the connection before it accepts it. Lists follow in
 [M12-17](tasks/m12.md#m12-17). Visitors have no stream.
 
 - **Edits and deletions** go into the store at once and thus apply on every page.
+- **An accepted person** makes [all pages read again](#people-who-wait).
 - **New posts and notifications** only cause a request, for the list and for the unread
   number. The server's links keep deciding the order of a list and the server counts. One request
   covers everything that arrives within a short time. It waits 0.25 to 1.25 seconds
@@ -887,7 +910,7 @@ violation, an uncaught error, a request to another origin or a finding of
 
 The drill visits Chromium, Firefox and WebKit in turn. In each it rehearses
 every part of the client, writes, edits and deletes posts, votes, likes, boosts
-and saves, adds files, answers others, reads the inbox, follows, mutes and blocks
+and saves, adds files, answers others, reads the inbox, decides who gets through, follows, mutes and blocks
 people and then tells one story twice, by keyboard alone and in German at
 the width of a phone. A visitor follows a
 shared link, signs in, reads for the team and loses access while reading. Each part begins with an empty database.
