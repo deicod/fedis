@@ -60,6 +60,19 @@ pub(crate) fn person<'a>(address: &'a str, domain: &str) -> Option<&'a str> {
         .filter(|name| handle(name))
 }
 
+/// Somebody from another server, or the ID of our copy of a post by them, from
+/// the address of its page here.
+pub(crate) fn guest(address: &str, domain: &str) -> Option<(String, Option<i64>)> {
+    let rest = local(address, domain)?.strip_prefix("/@")?;
+    let (name, id) = match rest.split_once('/') {
+        Some((name, id)) => (name, Some(crate::statuses::status_id(id)?)),
+        None => (rest, None),
+    };
+    let name = name.to_ascii_lowercase();
+    crate::outbound::discovery::account(&name, domain).ok()?;
+    Some((name, id))
+}
+
 /// The identity of a local post from either of its addresses.
 pub(crate) fn post(address: &str, domain: &str) -> Option<String> {
     let path = local(address, domain)?;
@@ -221,6 +234,34 @@ mod tests {
             "https://one.test/@alex/42?x",
         ] {
             assert_eq!(post(address, "one.test"), None, "{address}");
+        }
+    }
+
+    #[test]
+    fn a_page_can_show_somebody_from_another_server() {
+        let found = |address| guest(address, "one.test");
+        let carol = || "carol@peer.test".to_owned();
+        assert_eq!(
+            found("https://one.test/@Carol@peer.test"),
+            Some((carol(), None))
+        );
+        assert_eq!(
+            found("https://one.test/@carol@peer.test/42"),
+            Some((carol(), Some(42)))
+        );
+        for address in [
+            "https://one.test/@alex",
+            "https://one.test/@alex/42",
+            "https://one.test/@alex@one.test/42",
+            "https://one.test/@carol@peer.test/media",
+            "https://one.test/@carol@peer.test/42/",
+            "https://one.test/@carol@peer.test/042",
+            "https://one.test/@carol@evil@peer.test/42",
+            "https://one.test/@carol@peer.test/42?x",
+            "https://two.test/@carol@peer.test/42",
+            "https://one.test.evil.test/@carol@peer.test/42",
+        ] {
+            assert_eq!(found(address), None, "{address}");
         }
     }
 

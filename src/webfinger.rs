@@ -1,11 +1,11 @@
-use crate::{Instance, database};
+use crate::{Instance, database, web};
 use axum::{
     Json,
     extract::{RawQuery, State},
     http::{StatusCode, header},
     response::IntoResponse,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::Duration;
 
 pub(super) async fn lookup(
@@ -61,21 +61,84 @@ pub(super) async fn lookup(
         Ok(Ok(None)) => return Err(StatusCode::NOT_FOUND),
         _ => return Err(StatusCode::SERVICE_UNAVAILABLE),
     };
-    let mut answer = json!({"subject": subject, "links": [
-        {"rel":"self","type":"application/activity+json","href":actor}
-    ]});
-    if !application {
-        let page = format!("https://{domain}/@{handle}");
-        answer["aliases"] = json!([page, actor]);
-        answer["links"].as_array_mut().unwrap().push(json!(
-            {"rel":"http://webfinger.net/rel/profile-page","type":"text/html","href":page}
-        ));
-    }
+    let page = (!application).then(|| format!("https://{domain}/@{handle}"));
     Ok((
         [
             (header::CONTENT_TYPE, "application/jrd+json"),
             (header::CACHE_CONTROL, "no-store"),
+            // Pages of other servers read this in the browser (RFC 7033, section 5).
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
         ],
-        Json(answer),
+        Json(describe(&subject, domain, &actor, page, web::offered())),
     ))
+}
+
+/// `client` tells whether somebody can continue in the browser here.
+fn describe(subject: &str, domain: &str, actor: &str, page: Option<String>, client: bool) -> Value {
+    let mut links = vec![json!({"rel":"self","type":"application/activity+json","href":actor})];
+    let mut answer = json!({ "subject": subject });
+    if let Some(page) = page {
+        links.push(json!(
+            {"rel":"http://webfinger.net/rel/profile-page","type":"text/html","href":page}
+        ));
+        answer["aliases"] = json!([page, actor]);
+        if client {
+            // Another server asks where its visitors can follow or answer.
+            let open = format!("https://{domain}/authorize_interaction?uri=");
+            links.push(json!(
+                {"rel":"http://ostatus.org/schema/1.0/subscribe","template":format!("{open}{{uri}}")}
+            ));
+            links.push(json!(
+                {"rel":"https://w3id.org/fep/3b86/Object","template":format!("{open}{{object}}")}
+            ));
+        }
+    }
+    answer["links"] = links.into();
+    answer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn templates_need_the_client() {
+        let templates = |page: Option<&str>, client| {
+            let answer = describe(
+                "acct:alex@one.test",
+                "one.test",
+                "https://one.test/users/alex",
+                page.map(str::to_owned),
+                client,
+            );
+            answer["links"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|link| {
+                    Some((
+                        link["rel"].as_str()?.to_owned(),
+                        link["template"].as_str()?.to_owned(),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        let page = Some("https://one.test/@alex");
+        let open = "https://one.test/authorize_interaction?uri=";
+        assert_eq!(
+            templates(page, true),
+            [
+                (
+                    "http://ostatus.org/schema/1.0/subscribe".into(),
+                    format!("{open}{{uri}}")
+                ),
+                (
+                    "https://w3id.org/fep/3b86/Object".into(),
+                    format!("{open}{{object}}")
+                ),
+            ]
+        );
+        assert!(templates(page, false).is_empty());
+        assert!(templates(None, true).is_empty());
+    }
 }

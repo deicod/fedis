@@ -51,12 +51,15 @@ pub(super) struct Page {
 }
 
 impl Page {
-    /// The address of a local profile finds the same as its full handle.
+    /// The page of a profile here finds the same as its full handle.
     pub(super) fn recognize(&mut self, domain: &str) {
-        if self.resolve
-            && let Some(name) = crate::addresses::person(&self.term, domain)
-        {
+        if !self.resolve {
+            return;
+        }
+        if let Some(name) = crate::addresses::person(&self.term, domain) {
             self.term = format!("@{name}@{domain}");
+        } else if let Some((handle, None)) = crate::addresses::guest(&self.term, domain) {
+            self.term = format!("@{handle}");
         }
     }
 }

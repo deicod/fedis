@@ -394,7 +394,7 @@ Full-text search is separate.
 
 POST to `/api/v1/tags/{name}/follow` or `/api/v1/tags/{name}/unfollow`
 with `write`, `write:follows` or `follow` and the account's `manage_follows`
-permission. Both operations return the normalized name and following flag.
+permission. Both operations return the hashtag as described below.
 Home reads current public matches for the account's tags, skips exclusive
 authors and unions IDs with all other sources before limiting the page.
 Following a tag grants no additional access to a post.
@@ -412,6 +412,14 @@ links](identifiers.md#timeline-pagination) to traverse those IDs in
 descending order (20 by default, up to 40). Repeating a follow preserves
 its position. Unfollowing removes the row and leaves its cursor usable.
 A subsequent follow gets a new position.
+
+### One hashtag in M12-16
+
+`GET /api/v1/tags/{name}` returns `id`, `name`, `url` and an empty `history`. Everybody can
+ask, also for a hashtag that nobody has used, so the answer says nothing about posts. With a profile
+token it adds `following` and `featuring: false`. A token needs `read`, `read:follows` or
+`follow`. A name that cannot be a hashtag is 404. Following and unfollowing return the same
+fields. `fedis.tag_state` in migration 0155 normalizes the name.
 
 ## PostgreSQL 19 experiment
 

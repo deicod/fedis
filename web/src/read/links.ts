@@ -11,6 +11,11 @@ export interface Link {
 
 export const personAddress = (acct: string) => `/@${acct}`;
 export const postAddress = (acct: string, id: string) => `/@${acct}/${id}`;
+export const hashtagAddress = (name: string) =>
+  `/tags/${encodeURIComponent(name)}`;
+/** Results of one kind, or the best of all */
+export const resultsAddress = (q: string, type?: string) =>
+  `${entries.search}?${new URLSearchParams({ q, ...(type && { type }) })}`;
 export const replyAddress = (id: string) => `${entries.write}?reply=${id}`;
 export const quoteAddress = (id: string) => `${entries.write}?quote=${id}`;
 export const editAddress = (id: string) => `${entries.write}?edit=${id}`;
@@ -67,7 +72,7 @@ export function lead(
   );
   if (tag) {
     return {
-      href: `/tags/${encodeURIComponent(tag.name)}`,
+      href: hashtagAddress(tag.name),
       text: word === `#${tag.name.toLowerCase()}` ? text : `#${tag.name}`,
     };
   }

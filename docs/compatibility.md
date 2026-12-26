@@ -1251,6 +1251,28 @@ home while the original is near. The others are these.
 | Muting a conversation with `write:mutes` alone | 200 | 403, the answer needs `read` or `read:statuses` |
 | `limit` of the list above 40 | Up to 80 | 400 |
 
+### M12-16 Hashtags and following from elsewhere
+
+On 2026-12-26 Mastodon v5.0.4 and Fedis ran in one loopback network, as in
+[mastodon-pair.sh](experiments/mastodon-pair.sh), but with the [web client](web-client.md#arriving-from-another-server) in Fedis and a browser beside them.
+
+A visitor opened a profile on Mastodon, chose "Follow" and entered a handle on Fedis. Mastodon's page read the
+template from the WebFinger answer in the browser and led to the same profile in Fedis. Nobody was
+followed until somebody pressed "Follow" there. Mastodon stored the follow and Fedis its answer. Fedis then
+opened a handle, the address of a profile and both addresses of a post it had received. It found
+nothing for an unknown person or post, a server without an address or one that was down. After a
+rule had blocked Mastodon, neither the search nor a handed over address found anything, and no request reached it.
+
+`GET /api/v1/tags/{name}` and the two commands gave the same status and fields except for this.
+
+| Case | Mastodon v5.0.4 | Fedis |
+| --- | --- | --- |
+| `Café` | Named as in the request, `url` ends in `cafe` | Named `café`, `url` ends in `caf%C3%A9`. The accent [distinguishes hashtags](timelines.md#hashtag-feeds-in-m6-07). |
+| `id` | Number, empty without a use | The normalized name |
+| `history` | Seven days | Empty |
+| Invalid token | 200, as for a visitor | 401 |
+| WebFinger link `https://w3id.org/fep/3b86/Create` | Leads to `/share` | Missing |
+
 ### M12-15 Requests and policy
 
 On 2026-12-26 five people wrote, liked, followed and quoted on Mastodon v5.0.4 and Fedis in the same order,

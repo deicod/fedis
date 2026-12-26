@@ -19,6 +19,7 @@ pub(super) fn candidate(term: &str, local: &str) -> bool {
     discovery::account(&handle, local).is_ok_and(|(_, h)| h.contains('.'))
         || discovery::endpoint(term).is_ok_and(|url| url.domain() != Some(local))
         || addresses::post(term, local).is_some()
+        || addresses::guest(term, local).is_some()
 }
 
 impl Resolver<'_> {
@@ -74,12 +75,14 @@ impl Resolver<'_> {
         accounts_only: bool,
         following: bool,
     ) -> Result<Option<Value>, Error> {
+        // A server that doesn't answer in time has nothing to say, like one that
+        // cannot be reached. Clients would repeat anything else.
         tokio::time::timeout(
             Duration::from_secs(12),
             self.lookup(digest, term, accounts_only, following),
         )
         .await
-        .map_err(|_| Error::Unavailable)?
+        .unwrap_or(Ok(None))
     }
 
     async fn lookup(
@@ -111,6 +114,19 @@ impl Resolver<'_> {
             return self
                 .result(digest, None, Some(&uri), accounts_only, following)
                 .await;
+        }
+        if let Some((acct, Some(id))) = addresses::guest(term, &local) {
+            if accounts_only {
+                return Ok(None);
+            }
+            let found = sqlx::query_scalar("SELECT fedis.copied_post($1,$2,$3)")
+                .bind(digest)
+                .bind(id)
+                .bind(acct)
+                .fetch_one(pool)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            return self.permitted(found);
         }
         let mut url = discovery::endpoint(term).ok();
         let mut handle = Some(term.strip_prefix('@').unwrap_or(term).to_ascii_lowercase());
@@ -183,16 +199,20 @@ impl Resolver<'_> {
         following: bool,
     ) -> Result<Option<Value>, Error> {
         let pool = &self.executor.pool;
-        let result: Option<String> =
-            sqlx::query_scalar("SELECT fedis.resolved_search($1,$2,$3,$4,$5)")
-                .bind(digest)
-                .bind(target)
-                .bind(uri)
-                .bind(accounts_only)
-                .bind(following)
-                .fetch_one(pool)
-                .await
-                .map_err(|_| Error::Unavailable)?;
+        let found = sqlx::query_scalar("SELECT fedis.resolved_search($1,$2,$3,$4,$5)")
+            .bind(digest)
+            .bind(target)
+            .bind(uri)
+            .bind(accounts_only)
+            .bind(following)
+            .fetch_one(pool)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        self.permitted(found)
+    }
+
+    /// Whatever the domain rules hide stays hidden at any address.
+    fn permitted(&self, result: Option<String>) -> Result<Option<Value>, Error> {
         let Some(json) = result else { return Ok(None) };
         let mut value: Value = serde_json::from_str(&json).map_err(|_| Error::Unavailable)?;
         if let Some(account) = value.get_mut("account") {

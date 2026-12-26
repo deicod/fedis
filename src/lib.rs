@@ -427,6 +427,7 @@ async fn serve_configured(
             "/api/v1/followed_tags",
             get(statuses::followed_tags).head(reject),
         )
+        .route("/api/v1/tags/{tag}", get(statuses::show_tag).head(reject))
         .route("/api/v1/tags/{tag}/follow", statuses::tag_follow(true))
         .route("/api/v1/tags/{tag}/unfollow", statuses::tag_follow(false))
         .route(

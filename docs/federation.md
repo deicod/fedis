@@ -34,7 +34,10 @@ identity during the first profile lookup. WebFinger checks actor eligibility
 without generating a key. Serve the subject and an
 `application/activity+json` self link from the reserved actor URI. A profile
 also has a link to its [page](web-client.md#addresses), and both addresses are
-its aliases.
+its aliases. If the instance offers the [web client](web-client.md#delivery), the answer has two templates that lead to
+[`/authorize_interaction`](web-client.md#arriving-from-another-server), one for `http://ostatus.org/schema/1.0/subscribe` and one for
+`https://w3id.org/fep/3b86/Object`. Mastodon's page reads them in the visitor's
+browser, so WebFinger allows every origin, as [RFC 7033](https://www.rfc-editor.org/rfc/rfc7033#section-5) requires.
 Unknown, inactive and nonlocal handles return an empty 404 without
 contacting a peer. Renaming a handle changes the subject but preserves
 the actor URI.

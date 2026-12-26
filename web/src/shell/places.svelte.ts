@@ -26,6 +26,9 @@ const saved: Area = () => import("../read/Saved.svelte");
 const liked: Area = () => import("../read/Saved.svelte");
 const people: Area = () => import("../read/People.svelte");
 const inbox: Area = () => import("../read/Inbox.svelte");
+const search: Area = () => import("../read/Search.svelte");
+const hashtag: Area = () => import("../read/Hashtag.svelte");
+const handover: Area = () => import("../read/Handover.svelte");
 const composer: Area = () => import("../write/Write.svelte");
 const share: Area = () => import("../write/Share.svelte");
 const choice: Area = () => import("../account/Choice.svelte");
@@ -44,8 +47,8 @@ export const routes: Record<string, Route> = {
   "/notifications": { area: inbox, members: true },
   "/notifications/mentions": { area: inbox, members: true },
   "/notifications/requests": { area: inbox, members: true },
-  "/search": { area: unfinished, members: true },
-  "/tags/{tag}": { area: unfinished },
+  "/search": { area: search },
+  "/tags/{tag}": { area: hashtag },
   "/public": { area: unfinished },
   "/public/local": { area: unfinished },
   "/bookmarks": { area: saved, members: true },
@@ -57,7 +60,8 @@ export const routes: Record<string, Route> = {
   "/mutes": { area: people, members: true },
   "/publish": { area: composer, members: true },
   "/share": { area: share, members: true },
-  "/authorize_interaction": { area: unfinished, members: true },
+  // It leads elsewhere, so nothing opens next to it.
+  "/authorize_interaction": { area: handover, members: true, detail: true },
   "/settings": { area: () => import("../account/Settings.svelte") },
   "/settings/notifications": {
     area: () => import("../account/Notifications.svelte"),

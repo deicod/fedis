@@ -36,7 +36,7 @@ export interface Kind {
   news?(api: Connection, id: string): boolean;
 }
 
-const POSTS: Kind = {
+export const POSTS: Kind = {
   page,
   existing: ({ store }, ids) => ids.filter((id) => store.post(id)),
   keep: (posts) => ({ posts }),

@@ -109,7 +109,7 @@ profiles then notice the wrong sender before they publish.
 Lists have no entry in the bottom bar. There they are in the menu behind
 "You", next to the profile, the settings and the keyboard shortcuts. The menu
 leads to saved and liked posts on every screen.
-Visitors see only "Home", "Sign in" and "You". "Sign in" is absent where the page
+Visitors see only "Home", "Search", "Sign in" and "You". "Sign in" is absent where the page
 itself is the sign-in.
 
 The last entry names the acting profile on every page. The bar shortens a
@@ -316,6 +316,10 @@ and name the effect.
 | Another profile chosen | You now act for @project. |
 | Access to the profile lost | You can no longer use this profile. Choose another one. |
 | No live connection for 15 seconds | There is no live connection. New posts can take longer to appear. |
+| Nothing found | Fedis found nothing for “rust”. |
+| Person or address not found | Fedis can't find @dave@peer.test. Check it for mistakes. The other server may also be out of reach or blocked here. |
+| Search with a mistake | Fedis doesn't understand this search. Quotation marks come in pairs, and operators need a word next to them. |
+| Following a hashtag | You follow #garden now. Public posts with it appear in Home. |
 | Empty home | Follow someone to fill this page. Search by name or handle. |
 | Home still in preparation | Fedis is still preparing this page. Try again in a moment. |
 | Case changed by a colleague | Someone else changed this case. This is its current state. |

@@ -30,7 +30,10 @@
           name,
           href: entries[name],
         }))
-      : [{ name: "home", href: "/" } as const],
+      : ([
+          { name: "home", href: "/" },
+          { name: "search", href: entries.search },
+        ] as const),
   );
   const current = ({ membership }: Profile) =>
     membership === acting?.membership;

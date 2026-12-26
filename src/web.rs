@@ -74,9 +74,17 @@ struct File {
 const EMBEDDED: &[File] = include!(concat!(env!("OUT_DIR"), "/web.rs"));
 
 /// Members cannot do everything in the client yet, so it is off by default.
+fn wanted() -> bool {
+    std::env::var_os("FEDIS_WEB_CLIENT").is_some_and(|value| value == "1")
+}
+
+/// Whether the addresses below lead anywhere
+pub(crate) fn offered() -> bool {
+    wanted() && !EMBEDDED.is_empty()
+}
+
 pub(super) fn routes() -> Router {
-    let wanted = std::env::var_os("FEDIS_WEB_CLIENT").is_some_and(|value| value == "1");
-    build(if wanted { EMBEDDED } else { &[] })
+    build(if wanted() { EMBEDDED } else { &[] })
 }
 
 fn build(files: &[File]) -> Router {

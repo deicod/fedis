@@ -28,7 +28,7 @@ from contextlib import ExitStack, contextmanager
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import admin
 import playwright
@@ -2525,10 +2525,10 @@ def walk(context, kept):
     page.evaluate("() => { window.kept = true; }")
 
     page.get_by_role("link", name="Search").press("Enter")
-    heading = at(page, "/search", "Search")
+    at(page, "/search", "Search")
     assert page.evaluate("window.kept === true") == kept
     if kept:
-        expect(heading).to_be_focused()
+        expect(page.get_by_role("searchbox")).to_be_focused()
     page.get_by_role("link", name="Inbox").click()
     at(page, "/notifications", "Inbox")
     expect(page.locator("nav").first.locator("[aria-current]")).to_contain_text("Inbox")
@@ -2544,6 +2544,8 @@ def walk(context, kept):
         at(opened.value, "/publish", "Write")
         opened.value.close()
     at(page, "/search", "Search")
+    # Keys belong to the field that has the focus.
+    page.get_by_role("heading", level=1).focus()
     page.keyboard.press("g")
     page.keyboard.press("h")
     at(page, "/home", "Home")
@@ -2561,7 +2563,8 @@ def open_beside(page):
     """Open a profile next to a list that keeps its place."""
     page.goto(FEDIS + "/settings")
     at(page, "/settings", "Settings")
-    page.set_viewport_size({"width": 1280, "height": 300})
+    # The menu has to fit. Otherwise Chromium moves the page to the link in it.
+    page.set_viewport_size({"width": 1280, "height": 420})
     page.evaluate("scrollTo(0, 100)")
     you = page.get_by_role("button", name="@sam")
     you.press("Enter")
@@ -3020,7 +3023,7 @@ def choose(world, page, other):
     you = page.get_by_role("navigation").get_by_role("button")
     theirs = other.get_by_role("navigation").get_by_role("button")
     at(page, "/home", "Choose a profile")
-    at(other, "/search", "Choose a profile")
+    at(other, "/lists", "Choose a profile")
     inspect(page)
     page.reload()
     at(page, "/home", "Choose a profile")
@@ -3082,16 +3085,16 @@ def leave(world, page, other):
     other.add_init_script("delete window.navigation")
     for tab in (page, other):
         tab.goto(FEDIS + "/home")
-        tab.get_by_role("link", name="Search").click()
-        at(tab, "/search", "Search")
+        tab.get_by_role("link", name="Lists").click()
+        at(tab, "/lists", "Lists")
     sign_out(other)
     expect(viewer.get_by_role("main")).to_contain_text("This post is gone")
     assert not viewer.evaluate(ALIVE, source), "a copy outlived the sign-out"
     viewer.close()
-    at(page, "/search", "Sign in")
+    at(page, "/lists", "Sign in")
     expect(page.get_by_role("main")).to_contain_text("You're signed out.")
     other.go_back()
-    at(other, "/search", "Sign in")
+    at(other, "/lists", "Sign in")
     for tab in (page, other):
         tab.go_back()
         for _ in range(2):
@@ -3111,8 +3114,8 @@ def rehearse(world, browser):
     alex, sam = world.people["alex"], world.people["sam"]
     # A tab of the visitor learns of the sign-in by itself.
     other = context.new_page()
-    other.goto(FEDIS + "/search")
-    at(other, "/search", "Sign in")
+    other.goto(FEDIS + "/lists")
+    at(other, "/lists", "Sign in")
     code = stumble(page, alex)
     choose(world, page, other)
     choice = act(page)
@@ -5970,6 +5973,267 @@ def begin_with_people(world, browser):
     return it
 
 
+def discover(world, browser):
+    """Find people, posts and hashtags, follow a hashtag and arrive from elsewhere."""
+    it = begin_with_people(world, browser)
+    page, reader, main, detail = it.page, it.reader, it.main, it.detail
+    told, undo, publish = it.told, it.undo, it.publish
+    lists = page.locator("#list")
+    world.sql("UPDATE fedis.accounts SET indexable=true WHERE username IN ('sam','alex')")
+    fresh = publish("Fresh bread #baking", it.sam)
+    secret = publish("Secret bread", it.sam, visibility="private")
+    mine = publish("My bread")
+    loaves = " ".join(f"#loaf{n:02}" for n in range(1, 61))
+    publish(loaves, it.sam)
+    # A copy of a post from another server
+    copy = world.sql(f"""WITH post AS (INSERT INTO fedis.posts(id,author_id,object_uri,url,
+            published_at,received_at,content_html,audience)
+        SELECT max(id)+1,{it.ids["carol"]},'https://peer.test/users/carol/statuses/9',
+            'https://peer.test/@carol/9',now(),now(),'<p>From afar</p>','public'
+        FROM fedis.posts RETURNING id) SELECT id FROM post""")
+    asked = []
+
+    def note(request):
+        if "/api/v2/search" in request.url:
+            asked.append(parse_qs(urlsplit(request.url).query))
+
+    page.on("request", note)
+    field = main.get_by_role("searchbox")
+
+    def look_for(words, tab=page):
+        box = tab.get_by_role("searchbox")
+        box.fill(words)
+        box.press("Enter")
+
+    def results(words, tab=page):
+        query = urlencode({"q": words})
+        expect(tab).to_have_url(f"{FEDIS}/search?{query}")
+        return tab.locator("#list")
+
+    # The key leads into the field. Until something is there, the page explains it.
+    page.goto(FEDIS + "/home")
+    at(page, "/home", "Home")
+    page.keyboard.press("/")
+    at(page, "/search", "Search")
+    expect(field).to_be_focused()
+    expect(main).to_contain_text("in:library")
+    inspect(page)
+    field.press("Enter")
+    expect(page).to_have_url(FEDIS + "/search")
+    assert not asked, "an empty field asked for something"
+
+    look_for("bread")
+    found = results("bread")
+    expect(it.row(page, fresh)).to_be_visible()
+    expect(it.row(page, mine)).to_be_visible()
+    expect(it.row(page, secret)).to_have_count(0)
+    expect(found.get_by_role("region")).to_have_count(1)
+    expect(found.get_by_role("region", name="Posts")).to_be_visible()
+    expect(main).not_to_contain_text("in:library")
+    inspect(page)
+    assert asked == [{"q": ["bread"], "limit": ["6"]}]
+    field.fill("")
+    expect(main).to_contain_text("in:library")
+    look_for("bread -fresh")
+    results("bread -fresh")
+    expect(it.row(page, mine)).to_be_visible()
+    expect(it.row(page, fresh)).to_have_count(0)
+    look_for("bread from:@sam")
+    results("bread from:@sam")
+    expect(it.row(page, fresh)).to_be_visible()
+    expect(it.row(page, mine)).to_have_count(0)
+
+    # What Fedis cannot read or find
+    for words, answer in (
+        ('"bread', "doesn't understand this search"),
+        ("from:@sam", "doesn't understand this search"),
+        ("nowhere", "Fedis found nothing for “nowhere”."),
+        ("<b>&", "Fedis found nothing for “<b>&”."),
+    ):
+        asked.clear()
+        look_for(words)
+        expect(results(words)).to_contain_text(answer)
+        assert len(asked) == 1, words
+    asked.clear()
+    page.goto(f"{FEDIS}/search?q={'ü' * 513}")
+    expect(lists).to_contain_text("This is too long for a search.")
+    assert not asked
+
+    # A mixed page leads to all results of one kind, which load on the way down.
+    look_for("loaf")
+    found = results("loaf")
+    expect(found.get_by_role("link", name=re.compile("^#loaf"))).to_have_count(5)
+    found.get_by_role("link", name="All hashtags").click()
+    expect(page).to_have_url(f"{FEDIS}/search?q=loaf&type=hashtags")
+    rows = lists.locator("[data-id]")
+    expect(rows).to_have_count(60)
+    rows.last.scroll_into_view_if_needed()
+    expect(lists).to_contain_text("No more results")
+    inspect(page)
+    rows.last.get_by_role("link").click()
+    at(page, "/tags/loaf60", "#loaf60")
+    page.go_back()
+    expect(rows.last.get_by_role("link")).to_be_in_viewport()
+
+    # A handle and an address open at once, and the step back skips the search.
+    page.goto(FEDIS + "/search")
+    for words, path, title, name in (
+        ("@sam@one.test", "/@sam", "@sam", "sam"),
+        ("carol@peer.test", "/@carol@peer.test", "@carol@peer.test", "Carol"),
+        ("https://one.test/@sam", "/@sam", "@sam", "sam"),
+        (f"https://one.test/@sam/{fresh}", f"/@sam/{fresh}", "Conversation", None),
+        (
+            f"https://one.test/@carol@peer.test/{copy}",
+            f"/@carol@peer.test/{copy}",
+            "Conversation",
+            None,
+        ),
+    ):
+        look_for(words)
+        at(page, path, title, name)
+        page.wait_for_timeout(200)
+        page.reload()
+        at(page, path, title, name)
+        page.go_back()
+        at(page, "/search", "Search")
+    for words in ("@nobody@peer.test", "https://peer.test/@carol/9"):
+        asked.clear()
+        look_for(words)
+        expect(results(words)).to_contain_text(f"Fedis can't find {words}.")
+        assert asked[-1]["resolve"] == ["true"]
+
+    # Fedis serves two searches at a time. The others wait for their turn.
+    tabs = [page.context.new_page() for _ in range(5)]
+    for tab in tabs:
+        tab.goto(FEDIS + "/search")
+        expect(tab.get_by_role("searchbox")).to_be_visible()
+    for tab in tabs:
+        look_for("bread", tab)
+    for tab in tabs:
+        expect(it.row(tab, fresh)).to_be_visible(timeout=15_000)
+        tab.close()
+
+    # Hashtags
+    it.visit("/tags/BAKING", "#baking")
+    expect(it.row(page, fresh)).to_be_visible()
+    inspect(page)
+    state = "SELECT count(*) FROM fedis.tag_follows WHERE tag='baking'"
+    press(lists, "Follow")
+    told("You follow #baking now. Public posts with it appear in Home.")
+    expect(lists.get_by_role("button", name="Unfollow")).to_be_focused()
+    assert world.sql(state) == "1"
+    page.reload()
+    press(lists, "Unfollow")
+    told(
+        "You no longer follow #baking. Posts leave Home unless you follow their authors."
+    )
+    assert world.sql(state) == "0"
+    undo("You follow #baking now. Public posts with it appear in Home.")
+    assert world.sql(state) == "1"
+    page.goto(FEDIS + "/home")
+    expect(it.row(page, fresh)).to_be_visible()
+    page.goto(FEDIS + "/tags/baking")
+    page.route("**/unfollow", lambda route: route.abort())
+    press(lists, "Unfollow")
+    told("Fedis isn't answering.")
+    page.unroute_all()
+    expect(lists.get_by_role("button", name="Unfollow")).to_be_visible()
+    it.visit("/tags/nothing", "#nothing")
+    expect(lists).to_contain_text("Fedis knows no public post with #nothing yet.")
+    it.visit("/tags/2026", "#2026")
+    expect(lists).to_contain_text("This can't be a hashtag.")
+    expect(lists.get_by_role("button", name="Follow")).to_have_count(0)
+
+    # An editor may search for the team, but not follow for it.
+    it.act_for("team")
+    page.reload()
+    it.visit("/tags/baking", "#baking")
+    press(lists, "Follow")
+    told("Your role on @team doesn't allow this. Ask an owner.")
+    it.act_for("alex")
+
+    # Another server knows where its visitors can follow.
+    finger = call(page, "GET", "/.well-known/webfinger?resource=acct:sam@one.test")
+    finger = json.loads(finger) if isinstance(finger, str) else finger
+    templates = {link["rel"]: link.get("template") for link in finger["links"]}
+    begin = FEDIS + "/authorize_interaction?uri="
+    assert templates["http://ostatus.org/schema/1.0/subscribe"] == begin + "{uri}"
+    assert templates["https://w3id.org/fep/3b86/Object"] == begin + "{object}"
+    before = world.sql("SELECT count(*) FROM fedis.local_follows")
+    for uri, path, title, name in (
+        ("https://one.test/users/sam", "/@sam", "@sam", "sam"),
+        ("acct:carol@peer.test", "/@carol@peer.test", "@carol@peer.test", "Carol"),
+        (f"https://one.test/@sam/{fresh}", f"/@sam/{fresh}", "Conversation", None),
+    ):
+        page.goto(FEDIS + "/authorize_interaction?" + urlencode({"uri": uri}))
+        at(page, path, title, name)
+    for uri, answer in (
+        ("https://peer.test/@nobody", "Fedis can't find https://peer.test/@nobody."),
+        ("https://one.test/publish?reply=" + mine, "This link names no person"),
+        ("javascript:alert(1)", "This link names no person"),
+        ("", "This link names no person"),
+    ):
+        page.goto(FEDIS + "/authorize_interaction?" + urlencode({"uri": uri}))
+        expect(detail).to_contain_text(answer)
+    inspect(page)
+    assert world.sql("SELECT count(*) FROM fedis.local_follows") == before
+
+    # A visitor finds people and hashtags that Fedis knows and nothing else.
+    context = new_context(world, browser)
+    visitor = context.new_page()
+    requests = []
+    visitor.on("request", lambda request: requests.append(request.url))
+    visitor.goto(FEDIS + "/")
+    visitor.get_by_role("link", name="Search").click()
+    at(visitor, "/search", "Search")
+    expect(visitor.get_by_role("main")).not_to_contain_text("in:library")
+    expect(visitor.get_by_role("main")).to_contain_text("Sign in to find posts")
+    inspect(visitor)
+    look_for("bread", visitor)
+    expect(results("bread", visitor)).to_contain_text("Fedis found nothing")
+    expect(visitor.locator("[data-id]")).to_have_count(0)
+    look_for("sam", visitor)
+    results("sam", visitor)
+    person = visitor.locator(f"[data-id='{it.ids['sam']}']")
+    expect(person).to_be_visible()
+    expect(person.get_by_role("button")).to_have_count(0)
+    look_for("loaf", visitor)
+    results("loaf", visitor).get_by_role("link", name="All hashtags").click()
+    expect(visitor.locator("[data-id]")).to_have_count(40)
+    expect(visitor.get_by_role("main")).to_contain_text("Sign in to find posts")
+    look_for("@carol@peer.test", visitor)
+    at(visitor, "/@carol@peer.test", "@carol@peer.test", "Carol")
+    visitor.goto(FEDIS + "/tags/baking")
+    expect(it.row(visitor, fresh)).to_be_visible()
+    expect(visitor.get_by_role("button", name="Follow")).to_have_count(0)
+    assert not [url for url in requests if "resolve" in url]
+    # A crafted link asks nobody anything until somebody signs in.
+    requests.clear()
+    visitor.goto(FEDIS + "/authorize_interaction?uri=acct:carol@peer.test")
+    at(visitor, "/authorize_interaction?uri=acct:carol@peer.test", "Sign in")
+    visitor.wait_for_timeout(500)
+    assert not [url for url in requests if "search" in url or "carol@" in url[60:]]
+    sign_in(visitor, world.people["sam"])
+    at(visitor, "/@carol@peer.test", "@carol@peer.test", "Carol")
+    assert world.sql("SELECT count(*) FROM fedis.local_follows") == before
+    context.close()
+
+    # In German on a phone, where a profile covers the results
+    reader.set_viewport_size({"width": 390, "height": 844})
+    reader.goto(FEDIS + "/settings")
+    reader.evaluate("localStorage.setItem('fedis-language', 'de')")
+    reader.goto(FEDIS + "/search")
+    expect(reader.get_by_role("main")).to_contain_text("Beiträge genauer finden")
+    inspect(reader)
+    look_for("bread", reader)
+    results("bread", reader)
+    it.row(reader, fresh).focus()
+    reader.keyboard.press("o")
+    at(reader, f"/@sam/{fresh}", "Unterhaltung")
+    reader.go_back()
+    expect(it.row(reader, fresh)).to_be_visible()
+
+
 def befriend(world, browser):
     """Follow in both directions, here and on another server, and read the lists."""
     it = begin_with_people(world, browser)
@@ -7342,7 +7606,7 @@ def main():
     parts |= {"stray files": stray, "edits": amend}
     parts |= {"deletions": withdraw, "reactions": respond, "saved posts": collect}
     parts |= {"inbox": receive, "long inbox": sift, "requests": admit}
-    parts |= {"follows": befriend, "blocks": part_ways}
+    parts |= {"follows": befriend, "blocks": part_ways, "search": discover}
     if options.story:
         parts = {}
     parts |= {
