@@ -14,6 +14,7 @@ COPY Cargo.toml Cargo.lock build.rs ./
 COPY src/ src/
 COPY migrations/ migrations/
 COPY docs/experiments/observe.sql docs/experiments/
+COPY web/src/parts/ web/src/parts/
 COPY --from=web /build/dist/ web/dist/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --locked --release --bin fedis && strip target/release/fedis

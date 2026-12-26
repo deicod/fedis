@@ -70,7 +70,10 @@ export interface Offer {
 }
 
 /** Ask the device for a key and hand it to Fedis. */
-async function create<T>({ publicKey }: Offer, own: Protected): Promise<T> {
+export async function create<T>(
+  { publicKey }: Offer,
+  own: Protected,
+): Promise<T> {
   const created = (await navigator.credentials.create({
     publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(publicKey),
     ...(own.signal && { signal: own.signal }),

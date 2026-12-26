@@ -24,7 +24,7 @@ fn browser_page(html: &'static str) -> impl IntoResponse {
             (header::REFERRER_POLICY, "no-referrer"),
             (
                 header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+                "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
             ),
         ],
         Html(html),
@@ -38,6 +38,39 @@ pub async fn script() -> impl IntoResponse {
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         include_str!("enroll.js"),
+    )
+}
+
+/// The font face of the client's basics names this file relative to the styles.
+pub const TYPEFACE: &str = "/typeface/atkinson-hyperlegible-next-latin-wght-normal.woff2";
+
+/// These pages look like the client, even where nobody has built or wants it.
+pub async fn styles() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        concat!(
+            include_str!("../web/src/parts/tokens.css"),
+            include_str!("../web/src/parts/base.css"),
+            include_str!("pages.css")
+        ),
+    )
+}
+
+pub async fn typeface() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "font/woff2"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "public, max-age=604800"),
+        ],
+        include_bytes!(
+            "../web/src/parts/typeface/atkinson-hyperlegible-next-latin-wght-normal.woff2"
+        )
+        .as_slice(),
     )
 }
 
@@ -70,4 +103,14 @@ pub async fn inspect(
         ],
         event.ok_or(StatusCode::FORBIDDEN)?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn styles_name_the_typeface() {
+        let file = super::TYPEFACE.trim_start_matches('/');
+        let basics = include_str!("../web/src/parts/base.css");
+        assert!(basics.contains(&format!("url(\"./{file}\")")));
+    }
 }

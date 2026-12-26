@@ -407,6 +407,8 @@ async fn serve_configured(
         .route("/signup", get(enroll::signup).head(reject))
         .route("/enroll", get(enroll::page).head(reject))
         .route("/enroll.js", get(enroll::script).head(reject))
+        .route("/pages.css", get(enroll::styles).head(reject))
+        .route(enroll::TYPEFACE, get(enroll::typeface).head(reject))
         .route(
             "/admin/appointment",
             axum::routing::post(enroll::inspect).layer(axum::extract::DefaultBodyLimit::max(256)),

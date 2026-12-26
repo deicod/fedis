@@ -148,10 +148,11 @@ keep working.
 | `/publish`, `/publish?reply=42`, `/publish?edit=42`, `/share?text=…` | Composer, alone, with a post to answer or to edit or with a text. Opening it never publishes. |
 | `/search?q=…`, `/search?q=…&type=accounts` | [Search](#searching), with the best results or all of one kind |
 | `/authorize_interaction?uri=…` | [Open a person or post](#arriving-from-another-server) that another server handed over |
-| `/settings`, `/settings/…`, `/recover`, `/appeal`, `/about` | Your account and this instance |
+| `/recover` | [Recover access](#recovering-access) with an email and a recovery code |
+| `/settings`, `/settings/…`, `/appeal`, `/about` | Your account and this instance |
 | `/admin`, `/admin/…` | [Staff workspace](staff-workspace.md) |
 
-`/signup`, `/enroll` and `/oauth/consent` remain server pages.
+`/signup`, `/enroll` and `/oauth/consent` remain [server pages](web-design.md#pages-of-the-server).
 
 Every local profile and post has a permanent identity and a page. Clients and
 peers receive both, the first as `uri` or `id` and the second as `url`.
@@ -221,6 +222,7 @@ the code of its page. A test compares the list with
   has replaced the files.
 - Language, color scheme and the key switch live in `localStorage`, each
   under its own key. Until somebody chooses, the browser's settings apply.
+  A [recovery](#recovering-access) keeps its deadline there for at most five minutes.
 
 WebKit reports the state of a history entry from before its last update as
 `destination.getState()`. The router reads it from `navigation.entries()`.
@@ -318,6 +320,30 @@ Fedis adds an expiry and keeps it out of the page source.
 - After each step and each closed dialog the page reads the list again. It then shows whatever a lost answer has changed.
 
 Browsers that cannot read creation options in JSON still show and end access, but add no keys.
+
+## Recovering access
+
+Every sign-in form leads to `/recover`. [`Recovery`](../web/src/account/recovery.svelte.ts) takes the steps of
+[account recovery](authentication.md#m3-17-account-recovery) and
+[`Recover.svelte`](../web/src/account/Recover.svelte) shows them.
+
+1. Ask for the email. The page says the same for every address. Whoever has the email already goes on without asking.
+2. Enter the code from the email and a recovery code. Fedis doesn't tell which one is wrong.
+3. Create a passkey. This changes nothing yet, and "Cancel" ends the recovery.
+4. Read what ends and use the new passkey. Only this signature replaces everything else.
+5. Sign in with it. [Sign-in and access](#managing-sign-in-and-access) opens and asks for new recovery codes.
+
+- A recovery code is used up in step 2, so the page must not waste it. `fedis-recovery` in `localStorage` holds nothing
+  but the time until which step 3 is possible. The page writes it before both codes leave and goes on with step 3 if the tab was
+  closed since. The permission itself is the session cookie, which no script can read.
+- If the answer to step 2 gets lost, "Continue" compares the session first. Another one means that the codes were right. Fedis then
+  gets no second pair.
+- If step 3 is too late, the recovery is over and needs another code. A device that refuses or a lost connection ends nothing.
+- If the answer to step 4 gets lost, the new passkey may already be the only way in. The page says so and offers to sign in.
+- Codes exist only in the component and disappear once they were right.
+- Somebody who is still signed in here finds a link to [sign-in and access](#managing-sign-in-and-access) and may sign out first.
+  Recovery needs a browser that Fedis doesn't know, and signing out by itself could take the last access.
+- A browser that cannot read creation options in JSON says so before anybody uses up a code.
 
 ## Requests and state
 
@@ -1057,7 +1083,7 @@ Most tasks need [only some parts](tasks/README.md#how-much-to-check).
 Name one engine after the image to run only that. `--story` skips all but the story
 and takes about a minute and a half per engine instead of twelve to fourteen. Virtual
 passkeys exist only in Chromium, so only there the drill adds passkeys, passwords and security
-keys. The others sign in with a password and an authenticator app. All engines run in Playwright's container image, which
+keys and completes a recovery. The others sign in with a password and an authenticator app. All engines run in Playwright's container image, which
 the first run downloads (2.5 GB). The container has no network. A gateway
 leads to the instance and reports every other destination.
 

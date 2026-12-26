@@ -406,6 +406,7 @@ Redemption leaves credentials and existing authenticated sessions unchanged.
 
 ### M3-17 account recovery
 
+The web client leads through all steps at [`/recover`](web-client.md#recovering-access).
 After redemption use the rotated cookie and a new CSRF token for
 [`POST /passkeys`](#m3-08-passkeys). Complete both challenges within the
 original recovery deadline.
@@ -529,7 +530,8 @@ follow cookie rotation and disappear on logout.
 
 Open `GET /oauth/consent/{handle}` in the same session. The sign-in page
 uses the existing passkey ceremony and reloads the interaction after
-session rotation. The consent and code pages exclude scripts.
+session rotation. The consent and code pages exclude scripts. They load only
+[styles and a typeface](web-design.md#pages-of-the-server) from the same origin.
 For `prompt=login` or `force_login=true` (also `1`),
 login must follow request creation. The selector shows the app, callback,
 scopes and live profiles, 100 per page. Submit one form to the same URL
