@@ -40,6 +40,11 @@ export const home = (api: Connection, options?: Options) =>
 export const localPosts = (api: Connection, options?: Options) =>
   page(api, "/api/v1/timelines/public?local=true", options);
 
+export const hashtagPosts =
+  (name: string) =>
+  (api: Connection, options?: Options): Promise<Page> =>
+    page(api, `/api/v1/timelines/tag/${encodeURIComponent(name)}`, options);
+
 /** The newest addition first, whenever the post itself was written */
 export const savedPosts = (api: Connection, options?: Options) =>
   page(api, "/api/v1/bookmarks", options);

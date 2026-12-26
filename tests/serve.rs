@@ -3137,6 +3137,12 @@ async fn webfinger() {
                 .lines()
                 .any(|line| line.eq_ignore_ascii_case("content-type: application/jrd+json"))
         );
+        // Mastodon's page asks from the visitor's browser.
+        assert!(
+            headers
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("access-control-allow-origin: *"))
+        );
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(body).unwrap(),
             serde_json::json!({
@@ -5514,6 +5520,8 @@ async fn websocket_and_sse_subscriptions() {
 mod deletions;
 #[path = "serve/edits.rs"]
 mod edits;
+#[path = "serve/finding.rs"]
+mod finding;
 #[path = "serve/inbox.rs"]
 mod inbox;
 #[path = "serve/mutes.rs"]

@@ -226,6 +226,12 @@ export interface Revision {
   poll: Poll | null;
 }
 
+export interface Tag {
+  name: string;
+  /** Only for somebody who acts for a profile */
+  following?: boolean;
+}
+
 export interface Instance {
   domain: string;
   title: string;

@@ -137,12 +137,13 @@ keep working.
 | `/@alex`, `/@carol@peer.test`, `/@alex/42` | Profile and conversation |
 | `/@alex/with_replies`, `/@alex/media` | The other parts of a profile |
 | `/@alex/followers`, `/@alex/following` | [Lists of people](#following-muting-and-blocking), only for members who act for Alex |
-| `/home`, `/search`, `/tags/{tag}`, `/public`, `/public/local` | Reading |
+| `/home`, `/tags/{tag}`, `/public`, `/public/local` | Reading |
 | `/notifications`, `/notifications/mentions` | [Inbox](#the-inbox), with everything or mentions only |
 | `/notifications/requests`, `/settings/notifications` | [People who wait](#people-who-wait) and the rules that make them wait |
 | `/bookmarks`, `/favourites`, `/lists`, `/lists/{id}`, `/follow_requests`, `/blocks`, `/mutes` | Your own collections |
 | `/publish`, `/publish?reply=42`, `/publish?edit=42`, `/share?text=…` | Composer, alone, with a post to answer or to edit or with a text. Opening it never publishes. |
-| `/authorize_interaction?uri=…` | Open a person or post another server handed over |
+| `/search?q=…`, `/search?q=…&type=accounts` | [Search](#searching), with the best results or all of one kind |
+| `/authorize_interaction?uri=…` | [Open a person or post](#arriving-from-another-server) that another server handed over |
 | `/settings`, `/settings/…`, `/recover`, `/appeal`, `/about` | Your account and this instance |
 | `/admin`, `/admin/…` | [Staff workspace](staff-workspace.md) |
 
@@ -644,6 +645,46 @@ Whatever the [policy](notifications.md#requests-and-policy-in-m12-15) holds back
 [`Choices`](../web/src/account/choices.svelte.ts) sends the changes. A choice counts at
 once and offers an undo. Several choices are sent one after the other, and one that fails returns to what
 it was. Whoever switches to another profile meanwhile leaves the rest of them behind.
+
+## Searching
+
+One field takes names, handles, addresses, hashtags and words. [`Search.svelte`](../web/src/read/Search.svelte)
+is the page, and each search has its own address.
+
+- `/search?q=…` shows up to five people, hashtags and posts from a single request. A link leads to all
+  results of a kind if there are more. [`results`](../web/src/api/finding.ts) makes pages out of
+  the offsets of Fedis, up to the 1,040th result. The order can shift meanwhile, so the list keeps what it has.
+- Both pages read what they show again [every minute and after a gap](#live-updates). Deleted posts and those
+  that somebody may no longer read then leave. New results need another search.
+- [`target`](../web/src/read/target.ts) decides whether a text names one person or post. A whole
+  handle, the address of a page here and any HTTPS address on another server do.
+  It opens at once and takes the place of the search in the history. The found entry stays in the list next to it.
+- The page of a profile, post or hashtag here opens without a search. No other address
+  of this client does, because a link must not start anything.
+- For a handle Fedis looks among the people it knows. Only if that finds nobody it asks the other
+  server, and only for members. Somebody known opens this way even while their server is down.
+- A profile or post that merely mentions the address, or somebody whose handle begins the same way, is a result
+  and never opens by itself. Without a sign-in nothing is resolved, so the `uri` or `url` of the
+  result has to be the same address.
+- Fedis serves two searches at a time and answers 503 to others. The client then repeats the
+  request, as for [any read](#requests-and-state).
+- The operators stand below the empty field. Visitors don't see them, because posts are only
+  for members. They find people and hashtags, one page of each, and a button to sign in.
+
+### Arriving from another server
+
+Mastodon asks visitors for their handle, looks for the [template in WebFinger](federation.md#finding-an-account) and
+sends them to `/authorize_interaction?uri=…`. [`Handover.svelte`](../web/src/read/Handover.svelte) finds the person or post
+like the search does and replaces itself with that page. It never follows, likes or answers. Whoever arrives does that
+there.
+
+A visitor signs in first. Until then no request carries the address, so a crafted link makes Fedis ask nobody.
+
+## Hashtags
+
+[`Hashtag.svelte`](../web/src/read/Hashtag.svelte) shows the public posts with a hashtag to everybody. Members with `manage_follows` can
+follow it and undo that. The choice shows at once. If an answer is lost, the page
+reads the [state](timelines.md#one-hashtag-in-m12-16) again.
 
 ## Keeping the place
 

@@ -1023,13 +1023,7 @@ pub(super) async fn followed_tags(
                 .map_err(|_| ())?;
                 rows.into_iter()
                     .map(|(id, name)| {
-                        let url =
-                            url::Url::parse(&format!("https://{}/tags/{name}", instance.domain))
-                                .map_err(|_| ())?;
-                        let tag = json!({
-                            "id": name, "name": name, "url": url.as_str(),
-                            "history": [], "following": true, "featuring": false
-                        });
+                        let tag = tag_entity(&instance.domain, &name, Some(true)).ok_or(())?;
                         Ok::<_, ()>((Cursor::new(id).ok_or(())?, Some(tag)))
                     })
                     .collect()
@@ -1042,6 +1036,62 @@ pub(super) async fn followed_tags(
         .map_err(|_| unavailable())?
         .map_err(|_| unavailable())?;
     page_response(page, endpoint, false)
+}
+
+/// Only somebody who acts for a profile learns whether it follows the hashtag.
+fn tag_entity(domain: &str, name: &str, following: Option<bool>) -> Option<Value> {
+    let url = url::Url::parse(&format!("https://{domain}/tags/{name}")).ok()?;
+    let mut tag = json!({"id": name, "name": name, "url": url.as_str(), "history": []});
+    if let Some(following) = following {
+        tag["following"] = following.into();
+        tag["featuring"] = false.into();
+    }
+    Some(tag)
+}
+
+pub(super) async fn show_tag(
+    State(instance): State<Instance>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    if name.contains('\0') || name.len() > 1024 {
+        return Err(error(StatusCode::BAD_REQUEST));
+    }
+    let digest = if headers.contains_key(header::AUTHORIZATION) {
+        let scopes = ["read", "read:follows", "follow"];
+        Some(
+            verification::profile(&instance, headers, &scopes)
+                .await?
+                .digest,
+        )
+    } else {
+        None
+    };
+    let load = async {
+        let mut conn = instance.pool.acquire().await.map_err(|_| ())?;
+        crate::database::check_session(&mut conn, &instance.domain)
+            .await
+            .map_err(|_| ())?;
+        sqlx::query_as::<_, (String, bool)>("SELECT * FROM fedis.tag_state($1,$2)")
+            .bind(digest.as_ref().map(|d| d.as_slice()))
+            .bind(name)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|_| ())
+    };
+    let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
+    let (name, following) = tokio::time::timeout(Duration::from_secs(3), load)
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())?
+        .ok_or_else(|| error(StatusCode::NOT_FOUND))?;
+    let tag = tag_entity(
+        &instance.domain,
+        &name,
+        digest.is_some().then_some(following),
+    )
+    .ok_or_else(unavailable)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(tag)).into_response())
 }
 
 pub(super) fn tag_follow(adding: bool) -> axum::routing::MethodRouter<Instance> {
@@ -1081,11 +1131,9 @@ pub(super) fn tag_follow(adding: bool) -> axum::routing::MethodRouter<Instance> 
                 Ok(Ok(Some(name))) => name,
                 _ => return Err(error(StatusCode::SERVICE_UNAVAILABLE)),
             };
-            Ok((
-                [(header::CACHE_CONTROL, "no-store")],
-                Json(json!({"name":name,"following":adding})),
-            )
-                .into_response())
+            let tag = tag_entity(&instance.domain, &name, Some(adding))
+                .ok_or_else(|| error(StatusCode::SERVICE_UNAVAILABLE))?;
+            Ok(([(header::CACHE_CONTROL, "no-store")], Json(tag)).into_response())
         },
     )
 }

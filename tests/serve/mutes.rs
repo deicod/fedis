@@ -111,7 +111,12 @@ pub(super) async fn world() -> (Cluster, Server, sqlx::PgConnection, [i64; 3], [
 }
 
 /// A post from another server that names these people
-async fn remote(db: &mut sqlx::PgConnection, author: i64, text: &str, named: &[&str]) -> String {
+pub(super) async fn remote(
+    db: &mut sqlx::PgConnection,
+    author: i64,
+    text: &str,
+    named: &[&str],
+) -> String {
     let id: i64 = sqlx::query_scalar(
         "WITH post AS (INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,
                 received_at,content_html,audience)

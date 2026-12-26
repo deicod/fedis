@@ -243,12 +243,22 @@ pub(crate) fn route(
                 .map_err(|_| error(BUSY))?
                 .map_err(error)?;
                 let p = &req.page;
-                if p.resolve
+                let named = p.resolve
                     && p.offset == 0
                     && (req.wants("accounts") || req.wants("statuses"))
-                    && resolution::candidate(&p.term, &instance.domain)
-                    && let (Some(service), Some(digest)) = (federation, digest)
+                    && resolution::candidate(&p.term, &instance.domain);
+                let nothing =
+                    || json!({"collections":[],"accounts":[],"statuses":[],"hashtags":[]});
+                if p.resolve
+                    && ["https://", "http://"]
+                        .iter()
+                        .any(|s| p.term.starts_with(s))
                 {
+                    // As in the reference, whoever only mentions an address is no
+                    // answer to the question what it names.
+                    rows = nothing();
+                }
+                if named && let (Some(service), Some(digest)) = (federation, digest) {
                     let signer = service
                         .load_signer(&format!("https://{}/actor", instance.domain))
                         .await
@@ -262,7 +272,7 @@ pub(crate) fn route(
                         .fetch_profile(&digest, &p.term, false, p.following, &instance, &service)
                         .await
                         .map_err(|_| error(BUSY))?;
-                    rows = json!({"collections":[],"accounts":[],"statuses":[],"hashtags":[]});
+                    rows = nothing();
                     if let Some(hit) = hit {
                         if req.wants("accounts") && hit.get("account").is_some() {
                             rows["accounts"] = json!([hit["account"]]);
