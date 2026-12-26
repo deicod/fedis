@@ -28,6 +28,7 @@ multer = "3.1"
 openssl = "0.10"
 passwords = { version = "3.1.19", features = ["common-password"] }
 percent-encoding = "2"
+qrcodegen = "1.8.0"
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

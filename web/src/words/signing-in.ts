@@ -22,6 +22,11 @@ export const signingIn = catalog({
     noKey: "No security key was used. Try again or enter a code.",
     wrongKey: "This security key doesn't work here. Enter a code.",
     back: "Back",
+    repeat: "Confirm that it's you",
+    repeatPasskey: "Use a passkey",
+    confirm: "Confirm",
+    stranger:
+      "This login belongs to somebody else. Use your own to change something here.",
     choose: "Choose a profile",
     chooseText: "You can switch at any time in the menu.",
     roles: { owner: "Owner", manager: "Manager", editor: "Editor" },
@@ -53,6 +58,11 @@ export const signingIn = catalog({
     wrongKey:
       "Dieser Sicherheitsschlüssel funktioniert hier nicht. Gib einen Code ein.",
     back: "Zurück",
+    repeat: "Bestätige, dass du es bist",
+    repeatPasskey: "Passkey verwenden",
+    confirm: "Bestätigen",
+    stranger:
+      "Diese Anmeldung gehört jemand anderem. Nimm deine eigene, um hier etwas zu ändern.",
     choose: "Wähl ein Profil",
     chooseText: "Im Menü kannst du jederzeit wechseln.",
     roles: { owner: "Besitz", manager: "Verwaltung", editor: "Redaktion" },

@@ -19,6 +19,8 @@ use unicode_normalization::UnicodeNormalization;
 const DENIED: StatusCode = StatusCode::FORBIDDEN;
 const BUSY: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 const LIMITED: StatusCode = StatusCode::TOO_MANY_REQUESTS;
+/// Only for a new password. A login never tells what was wrong.
+const UNFIT: StatusCode = StatusCode::UNPROCESSABLE_ENTITY;
 
 #[derive(Clone)]
 pub(super) struct Service {
@@ -87,7 +89,7 @@ fn stage(value: &str) -> Result<String, StatusCode> {
             "correct horse battery staple" | "passwordpassword" | "password123456789"
         )
     {
-        return Err(DENIED);
+        return Err(UNFIT);
     }
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|_| BUSY)?;
@@ -156,10 +158,9 @@ pub(super) async fn handle(
             if email.len() > 254 || !email.is_ascii() || email.contains('\0') {
                 return Err(DENIED);
             }
+            // A signed-in person repeats only the own login. begin_mfa checks that.
             let mut connection = pool.acquire().await.map_err(|_| BUSY)?;
-            if session::current(&mut connection, &id).await?.0.is_some() {
-                return Err(DENIED);
-            }
+            session::current(&mut connection, &id).await?;
             (email.to_ascii_lowercase(), password, false)
         }
     };
@@ -169,7 +170,7 @@ pub(super) async fn handle(
         8,
         Instant::now(),
     )?;
-    let password = normalize(&password)?;
+    let password = normalize(&password).map_err(|error| if enroll { UNFIT } else { error })?;
     let permit = service.reserve()?;
     let stored = if enroll {
         None
@@ -243,7 +244,7 @@ mod tests {
                 matches!(length, 15 | 128)
             );
         }
-        assert_eq!(stage("000000000000000"), Err(DENIED));
+        assert_eq!(stage("000000000000000"), Err(UNFIT));
         let a = stage(" this is synthetic ").unwrap();
         assert!(a.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
         assert_ne!(a, stage(" this is synthetic ").unwrap());

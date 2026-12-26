@@ -104,7 +104,7 @@ async fn list(
 ) -> Result<Response, StatusCode> {
     let mut tx = pool.begin().await.map_err(|_| UNAVAILABLE)?;
     let person = session::current(&mut tx, id).await?.0.ok_or(DENIED)?;
-    let answer: String = sqlx::query_scalar("SELECT fedis.access_list($1,$2,$3)")
+    let answer: Option<String> = sqlx::query_scalar("SELECT fedis.own_access($1,$2,$3)")
         .bind(person)
         .bind(digest)
         .bind(web)
@@ -112,6 +112,10 @@ async fn list(
         .await
         .map_err(|_| UNAVAILABLE)?;
     tx.commit().await.map_err(|_| UNAVAILABLE)?;
+    // The login belonged to somebody else than the web client and has ended.
+    let Some(answer) = answer else {
+        return Ok(session::clear(DENIED));
+    };
     let headers = [
         (header::CACHE_CONTROL, "no-store"),
         (header::CONTENT_TYPE, "application/json"),

@@ -251,7 +251,17 @@ pub(super) async fn handle(
                         None,
                     )
                     .map_err(|_| DENIED)?;
-                (json!(options), SecurityState::Register(state))
+                let mut options = json!(options);
+                // Chromium refuses to protect a credential by a verification that
+                // is only preferred. A second factor needs none.
+                let extensions = &mut options["publicKey"]["extensions"];
+                for wish in [
+                    "credentialProtectionPolicy",
+                    "enforceCredentialProtectionPolicy",
+                ] {
+                    extensions.as_object_mut().ok_or(UNAVAILABLE)?.remove(wish);
+                }
+                (options, SecurityState::Register(state))
             } else {
                 if ctx.materials.is_empty() {
                     return Err(DENIED);

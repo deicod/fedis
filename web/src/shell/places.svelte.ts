@@ -69,6 +69,10 @@ export const routes: Record<string, Route> = {
   // It leads elsewhere, so nothing opens next to it.
   "/authorize_interaction": { area: handover, members: true, detail: true },
   "/settings": { area: () => import("../account/Settings.svelte") },
+  "/settings/access": {
+    area: () => import("../account/Methods.svelte"),
+    members: true,
+  },
   "/settings/notifications": {
     area: () => import("../account/Notifications.svelte"),
     members: true,
