@@ -228,12 +228,14 @@ impl Sender {
             "enroll" => (
                 "Confirm your mailbox",
                 format!(
-                    "Enter this confirmation in the same enrollment window on {domain}:\r\n\r\n{proof}"
+                    "Enter this code in the same window on {domain}. Never share the code.\r\n\r\n{proof}"
                 ),
             ),
             "recover" => (
                 "Account recovery",
-                format!("Use this proof with an unused recovery code on {domain}:\r\n\r\n{proof}"),
+                format!(
+                    "Enter this code together with one of your recovery codes on {domain} within 15 minutes. If you did not ask for it, ignore this message. Never share the code.\r\n\r\n{proof}"
+                ),
             ),
             "appeal" => (
                 "Appeal confirmation",

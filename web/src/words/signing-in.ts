@@ -22,6 +22,7 @@ export const signingIn = catalog({
     noKey: "No security key was used. Try again or enter a code.",
     wrongKey: "This security key doesn't work here. Enter a code.",
     back: "Back",
+    lost: "I can't sign in any more",
     repeat: "Confirm that it's you",
     repeatPasskey: "Use a passkey",
     confirm: "Confirm",
@@ -58,6 +59,7 @@ export const signingIn = catalog({
     wrongKey:
       "Dieser Sicherheitsschlüssel funktioniert hier nicht. Gib einen Code ein.",
     back: "Zurück",
+    lost: "Ich kann mich nicht mehr anmelden",
     repeat: "Bestätige, dass du es bist",
     repeatPasskey: "Passkey verwenden",
     confirm: "Bestätigen",

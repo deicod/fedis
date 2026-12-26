@@ -501,8 +501,10 @@ def watch(context, report):
             "policy violation", f"{directive} {blocked.partition('?')[0]}"
         ),
     )
+    # Firefox asks for an icon on each page. Those of the server have and permit none.
     context.add_init_script("""addEventListener("securitypolicyviolation",
-        event => reportViolation(event.effectiveDirective, event.blockedURI), true)""")
+        event => event.blockedURI.endsWith("/favicon.ico") ||
+            reportViolation(event.effectiveDirective, event.blockedURI), true)""")
     context.on("weberror", lambda event: report("uncaught error", str(event.error)))
     context.on("request", request)
 
@@ -7956,6 +7958,347 @@ def add_key(world, browser):
     it.keep()
 
 
+RECOVER = "/recover"
+LOST = "Recover access"
+
+
+def begin_with_recovery(world, browser):
+    """Give Sam recovery codes and an empty computer. Return the steps."""
+    sam = world.people["sam"]
+    codes = [hide(secrets.token_hex(32)) for _ in range(3)]
+    digests = ",".join(f"sha256('{code}')" for code in codes)
+    world.sql(f"""UPDATE fedis.users SET recovery_codes=ARRAY[{digests}]
+        WHERE email='{sam.email}'""")
+    context = new_context(world, browser)
+
+    def visit():
+        page = context.new_page()
+        page.goto(FEDIS + RECOVER)
+        at(page, RECOVER, LOST)
+        return page
+
+    def ask(page, email=sam.email):
+        """Ask for the email. The answer never tells who has a login."""
+        page.get_by_label("Email address").fill(email)
+        press(page, "Send me an email")
+        expect(page.get_by_label("Code from the email")).to_be_focused()
+        said = page.get_by_role("main").get_by_role("status")
+        expect(said).to_contain_text("If this address belongs")
+
+    def mailed():
+        """Let one email leave and return its code."""
+        admin.stages.put("ok")
+        return hide(admin.received.get(timeout=30)[1])
+
+    def enter(page, link, code):
+        # People copy from the email and type from paper.
+        page.get_by_label("Code from the email").fill(f" {link}")
+        page.get_by_label("Recovery code").fill(f"{code[:32]} {code[32:].upper()}")
+        press(page, "Continue")
+
+    def refused(page, link, code):
+        enter(page, link, code)
+        alert = page.get_by_role("main").get_by_role("alert")
+        expect(alert).to_contain_text("These codes don't work together.")
+        # Only then is the attempt over.
+        expect(page.get_by_role("button", name="Send me another email")).to_be_enabled()
+
+    def count(what, where=""):
+        """Count something of Sam."""
+        return world.sql(f"""SELECT count(*) FROM fedis.{what} x JOIN fedis.users u
+            ON u.email='{sam.email}' {where}""")
+
+    def left():
+        return world.sql(f"""SELECT cardinality(recovery_codes) FROM fedis.users
+            WHERE email='{sam.email}'""")
+
+    return SimpleNamespace(
+        sam=sam,
+        codes=codes,
+        context=context,
+        visit=visit,
+        ask=ask,
+        mailed=mailed,
+        enter=enter,
+        refused=refused,
+        count=count,
+        left=left,
+    )
+
+
+def ask_for_access(world, browser):
+    """Ask as somebody and as nobody, enter codes that are no longer good and give up."""
+    it = begin_with_recovery(world, browser)
+    page = it.context.new_page()
+    main = page.get_by_role("main")
+    page.goto(FEDIS)
+    page.get_by_role("link", name="I can't sign in any more").press("Enter")
+    at(page, RECOVER, LOST)
+    if not page.evaluate("'parseCreationOptionsFromJSON' in PublicKeyCredential"):
+        expect(main).to_contain_text("This browser can't create passkeys.")
+        return
+    inspect(page)
+
+    # Nobody, somebody without codes and Sam get the same answer.
+    answers = []
+    for email in ("nobody@one.test", "alex@one.test", "sam@one.test"):
+        it.ask(page, email)
+        answers.append(main.inner_text())
+        if email != it.sam.email:
+            assert world.sql("SELECT count(*) FROM fedis.mail_outbox") == "0"
+            press(page, "Send me another email")
+            expect(page.get_by_label("Email address")).to_have_value(email)
+    assert len(set(answers)) == 1, "an answer tells who has a login"
+    inspect(page)
+    first = it.mailed()
+
+    # Another tab, because the first one was closed. The second email ends the first.
+    page.close()
+    page = it.visit()
+    main = page.get_by_role("main")
+    press(page, "I have the email already")
+    expect(page.get_by_label("Email address")).to_be_focused()
+    expect(main.get_by_role("status")).to_have_count(0)
+    page.get_by_label("Email address").fill(it.sam.email)
+    it.refused(page, first, secrets.token_hex(32))
+    inspect(page)
+    press(page, "Send me another email")
+    it.ask(page)
+    second = it.mailed()
+    it.refused(page, first, it.codes[0])
+    it.refused(page, secrets.token_hex(32), it.codes[0])
+    world.sql("UPDATE fedis.users SET recovery_deadline=now()")
+    it.refused(page, second, it.codes[0])
+    assert it.left() == "3", "a refused attempt has used up a code"
+
+    # Right codes only permit the next step. Giving up ends that as well.
+    press(page, "Send me another email")
+    it.ask(page)
+    it.enter(page, it.mailed(), it.codes[0])
+    expect(main.get_by_text("Both codes are right.")).to_be_focused()
+    assert it.left() == "2"
+    inspect(page)
+    hidden.update(cookie["value"] for cookie in it.context.cookies())
+    kept = page.evaluate(KEPT)
+    assert not any(secret in kept for secret in hidden), "a secret is kept"
+    pending = "SELECT count(*) FROM fedis.recovery_interactions"
+    assert world.sql(pending) == "1"
+    press(page, "Cancel")
+    expect(page.get_by_label("Email address")).to_be_focused()
+    assert world.sql(pending) == "0"
+    page.reload()
+    expect(page.get_by_role("button", name="Send me an email")).to_be_visible()
+
+    # Somebody whose browser still knows them decides before it forgets them.
+    member = elsewhere(world, browser, "sam")[0]
+    member.goto(FEDIS + RECOVER)
+    at(member, RECOVER, LOST)
+    main = member.get_by_role("main")
+    expect(main.get_by_role("link")).to_have_attribute("href", ACCESS)
+    inspect(member)
+    press(member, "Sign out and recover access")
+    expect(notice_of(member)).to_have_text("You signed out of this browser.")
+    expect(member).to_have_url(FEDIS + RECOVER)
+    expect(member.get_by_label("Email address")).to_be_visible()
+
+
+def give_access(world, browser):
+    """Use the pages of the server, and answer an app without any script."""
+    world.sql("UPDATE fedis.instance SET public_signup=true")
+    page = new_context(world, browser).new_page()
+    lost = page.get_by_role("link", name="I can't sign in any more")
+    for path, title in (
+        ("/signup", "Create an account on one.test"),
+        ("/enroll", "Create your passkey"),
+    ):
+        page.goto(FEDIS + path)
+        expect(page.get_by_role("heading", level=1)).to_have_text(title)
+        # The hidden step has to pass as well.
+        page.evaluate("document.getElementById('verify').hidden = false")
+        inspect(page)
+    expect(lost).to_have_attribute("href", RECOVER)
+    # Somebody who has signed in there needs no link.
+    page.evaluate("document.getElementById('login').hidden = true")
+    expect(lost).to_have_count(0)
+    page.goto(FEDIS)
+    sign_in(page, world.people["sam"])
+    callback = "urn:ietf:wg:oauth:2.0:oob"
+    app = {
+        "client_name": "<b>App</b> & more",
+        "redirect_uris": callback,
+        "scopes": "read write:statuses push",
+    }
+    client = call(page, "POST", "/api/v1/apps", app)
+    hide(client["client_secret"])
+    asked = {
+        "response_type": "code",
+        "client_id": client["client_id"],
+        "redirect_uri": callback,
+        "scope": app["scopes"],
+        "code_challenge": "a" * 42 + "A",
+        "code_challenge_method": "S256",
+    }
+
+    def ask(more=None):
+        page.goto(f"{FEDIS}/oauth/authorize?{urlencode(asked | (more or {}))}")
+        hide(page.url.split("/")[-1])
+
+    ask({"prompt": "login"})
+    expect(page.get_by_role("heading", level=1)).to_have_text("Sign in")
+    inspect(page)
+    # An app opens this page, perhaps for somebody who has lost the passkey.
+    lost.press("Enter")
+    at(page, RECOVER, LOST)
+
+    for button, title in (
+        ("Deny", "The app gets no access"),
+        ("Approve", "Copy this code into the app"),
+    ):
+        ask()
+        expect(page.get_by_role("heading", level=1)).to_have_text(
+            "Give <b>App</b> & more access?"
+        )
+        expect(page.get_by_text("It can then")).to_have_text(
+            "It can then read, write and change, and receive alerts"
+            " for the profile you choose."
+        )
+        typeface = "document.fonts.ready.then(() => document.fonts.check('16px \"Atkinson Hyperlegible Next\"'))"
+        assert page.evaluate(typeface), "the typeface is missing"
+        inspect(page)
+        plain = new_context(world, browser, java_script_enabled=False)
+        plain.add_cookies(page.context.cookies())
+        still = plain.new_page()
+        still.goto(page.url)
+        if button == "Approve":
+            still.get_by_label("@sam").check()
+        still.get_by_role("button", name=button, exact=True).click()
+        expect(still.get_by_role("heading", level=1)).to_have_text(title)
+        hide(still.locator("code").inner_text())
+        plain.close()
+    codes = "SELECT count(*) FROM fedis.authorization_codes"
+    assert world.sql(codes) == "1"
+
+
+def recover(world, browser):
+    """Lose everything, close the tab at every step and come back with one passkey."""
+    it = begin_with_recovery(world, browser)
+    sam = it.sam
+    world.sql(f"""INSERT INTO fedis.oauth_applications(client_id,secret_digest,name,
+            callbacks,scopes)
+        VALUES('app',sha256('app'),'App','{{https://a.test/}}','{{read}}');
+        INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,
+            application_id,grant_generation,callback,scopes)
+        SELECT sha256('token'),sha256('used'),m.id,a.id,0,'https://a.test/','{{read}}'
+        FROM fedis.oauth_applications a, fedis.account_memberships m
+        JOIN fedis.users u ON u.id=m.user_id
+        WHERE a.name='App' AND u.email='{sam.email}'""")
+    old = elsewhere(world, browser, "sam")[0]
+    old.goto(FEDIS + "/home")
+    at(old, "/home", "Home")
+    mine = "WHERE x.user_id=u.id"
+    roles = f"""SELECT string_agg(concat_ws(':',m.account_id,m.role),','
+        ORDER BY m.id) FROM fedis.account_memberships m JOIN fedis.users u
+        ON u.id=m.user_id WHERE u.email='{sam.email}'"""
+    before = world.sql(roles)
+    browsers = it.count("browser_grants", mine)
+    old_keys = world.sql(
+        "SELECT string_agg(credential_id::text,',') FROM fedis.passkeys"
+    )
+
+    # The tab with the right codes closes. They are used up, but the next one goes on.
+    page = it.visit()
+    it.ask(page)
+    link = it.mailed()
+    it.enter(page, link, it.codes[0])
+    expect(page.get_by_text("Both codes are right.")).to_be_focused()
+    page.close()
+    stranger = new_context(world, browser).new_page()
+    stranger.goto(FEDIS + RECOVER)
+    press(stranger, "I have the email already")
+    stranger.get_by_label("Email address").fill(sam.email)
+    it.refused(stranger, link, it.codes[0])
+    it.refused(stranger, link, it.codes[1])
+    stranger.context.close()
+
+    # Whoever comes back too late begins again with another code.
+    page = it.visit()
+    admin.virtual_passkeys(page)
+    expect(page.get_by_text("Both codes are right.")).to_be_visible()
+    world.sql("UPDATE fedis.recovery_interactions SET expires_at=now()")
+    press(page, "Create passkey")
+    main = page.get_by_role("main")
+    expect(main.get_by_role("alert")).to_contain_text("This recovery has ended.")
+    it.ask(page)
+    it.enter(page, it.mailed(), it.codes[1])
+
+    # Nothing ends before the new passkey is used, even if the tab closes again.
+    ready = page.get_by_text("Your new passkey is ready.")
+    press(page, "Create passkey")
+    expect(ready).to_be_visible()
+    inspect(page)
+    page.close()
+    page = it.visit()
+    main = page.get_by_role("main")
+    # A device that has one of the old passkeys takes no second one.
+    device = Device(world, page, sam.passkey)
+    press(page, "Create passkey")
+    alert = main.get_by_role("alert")
+    expect(alert).to_contain_text("No passkey was created.")
+    device.swap()
+    press(page, "Create passkey")
+    ready = page.get_by_text("Your new passkey is ready.")
+    expect(ready).to_be_visible()
+    current = "SELECT string_agg(credential_id::text,',') FROM fedis.passkeys"
+    assert world.sql(current) == old_keys, "a passkey has changed too early"
+    assert (it.count("browser_grants", mine), it.left()) == (browsers, "1")
+    old.reload()
+    at(old, "/home", "Home")
+    press(page, "Use it and end everything else")
+    done = page.get_by_text("Everything else has ended.")
+    expect(done).to_be_focused()
+    assert it.mailed() == "notice"
+    inspect(page)
+
+    # Browsers, apps and old ways to sign in are gone. The profiles are still Sam's.
+    assert world.sql(roles) == before
+    for what in ("browser_grants", "browser_sessions"):
+        assert it.count(what, mine) == "0", what
+    apps = "WHERE x.membership_id IN (SELECT id FROM fedis.account_memberships WHERE user_id=u.id)"
+    assert it.count("user_tokens", apps) == "0"
+    assert it.count("passkeys", mine) == "1"
+    assert it.left() == "0"
+    assert (
+        world.sql(f"""SELECT active_password IS NULL AND totp IS NULL FROM fedis.users
+            WHERE email='{sam.email}'""")
+        == "t"
+    )
+    old.reload()
+    expect(old.get_by_role("form", name="Sign in")).to_be_visible()
+    enter_password(old, sam.email, sam.password)
+    expect(old.get_by_text("This email address and password don't")).to_be_visible()
+    press(old, "Use a passkey instead")
+    Device(world, old, sam.passkey)
+    press(old, "Sign in with a passkey")
+    expect(old.get_by_text("This passkey doesn't work here.")).to_be_visible()
+
+    # The new passkey leads to new recovery codes.
+    expect(main.get_by_role("link", name="I can't sign in any more")).to_have_count(0)
+    press(main, "Sign in with a passkey")
+    at(page, ACCESS, METHODS)
+    expect(main).to_contain_text("You have only one way to sign in.")
+    expect(main).to_contain_text("You have no recovery codes.")
+    press(main, "Create recovery codes")
+    window = page.get_by_role("dialog", name="Your recovery codes")
+    expect(window.locator("code")).to_have_count(10)
+    hidden.update(window.locator("code").all_inner_texts())
+    press(window, "I have saved them")
+    expect(main).to_contain_text("10 codes are left.")
+    hide(device.newest()["credentialId"])
+    hidden.update(cookie["value"] for cookie in it.context.cookies())
+    kept = page.evaluate(KEPT)
+    assert not any(secret in kept for secret in hidden), "a secret is kept"
+
+
 def photo(page):
     """Take a landscape photo with 48 megapixels that a phone has turned upright."""
     data = bytearray(base64.b64decode(page.evaluate(PHOTO)))
@@ -8915,9 +9258,13 @@ def main():
     parts |= {"follows": befriend, "blocks": part_ways, "search": discover}
     parts |= {"lists": arrange, "profile": introduce}
     parts |= {"shared profile": share_profile}
-    parts |= {"access": oversee}
+    parts |= {
+        "access": oversee,
+        "request for recovery": ask_for_access,
+        "app access": give_access,
+    }
     # Only Chromium simulates what these need.
-    keys = {"ways to sign in": add_ways, "security key": add_key}
+    keys = {"ways to sign in": add_ways, "security key": add_key, "recovery": recover}
     parts |= keys
     if options.story:
         parts = {}

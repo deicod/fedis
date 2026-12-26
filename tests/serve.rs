@@ -1145,6 +1145,14 @@ async fn authorization_tabs() {
     .unwrap();
     let page = show(first, &live);
     assert!(page.contains("@sam") && page.contains("profile"), "{page}");
+    // The page has the client's styles and works without scripts.
+    let policy = page
+        .lines()
+        .find_map(|line| line.strip_prefix("content-security-policy: "))
+        .unwrap();
+    assert!(policy.starts_with("default-src 'none'; style-src 'self'; font-src 'self';"));
+    assert!(!policy.contains("script") && !page.contains("<script"));
+    assert!(page.contains(r#"<link rel="stylesheet" href="/pages.css">"#));
     let csrf = page
         .split_once("name=\"csrf\" value=\"")
         .unwrap()

@@ -20,10 +20,16 @@
   import { shell } from "../words/shell.ts";
   import { signingIn } from "../words/signing-in.ts";
   import { Attempt } from "./attempt.svelte.ts";
+  import { RECOVER } from "./recovery.svelte.ts";
 
   type Step = "passkey" | "password" | "second";
 
-  let { repeated }: { repeated?: Repeated } = $props();
+  interface Props {
+    repeated?: Repeated;
+    /** Nothing but the new passkey is left. */
+    recovered?: boolean;
+  }
+  let { repeated, recovered = false }: Props = $props();
   const api = getApi();
   const keys = signIn.passkeys;
 
@@ -191,7 +197,7 @@
             ? words.confirm
             : shell().signIn}
     </Button>
-    {#if repeated?.passkey}
+    {#if repeated?.passkey || recovered}
       <!-- There is no other way. -->
     {:else if step === "passkey"}
       <Button onclick={() => change("password")}>
@@ -207,6 +213,7 @@
     {/if}
   </div>
   {#if attempt.running}<Loading />{/if}
+  {#if !recovered}<p><a href={RECOVER}>{words.lost}</a></p>{/if}
 </form>
 
 <style>

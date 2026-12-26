@@ -41,16 +41,16 @@ function action(id, failure, run) {
   };
 }
 
-action("send", "Check the address and handoff, then try again.", async () => {
+action("send", "Check the address and the handoff, then try again.", async () => {
   if (!field("email").reportValidity() || !field("handoff").reportValidity()) throw new Error();
   await post({action: "mail", ...data()});
   field("verify").hidden = false;
   field("confirmation").value = "";
   field("confirmation").focus();
-  statusLine.textContent = "If the details match, check your email. Keep this window open and use only the newest confirmation.";
+  statusLine.textContent = "If both are right, an email is on its way. Keep this window open. Only the newest code works.";
 });
 
-action("register", "Registration failed. Request a new confirmation. If the handoff expired, ask your operator to reissue it.", async () => {
+action("register", "No passkey was created. Request a new email. If the handoff is older than 15 minutes, ask your operator for a new one.", async () => {
   const {publicKey} = await post({action: "register", ...data(), confirmation: field("confirmation").value.trim()});
   const credential = await navigator.credentials.create({
     publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(publicKey),
@@ -58,11 +58,11 @@ action("register", "Registration failed. Request a new confirmation. If the hand
   await post({action: "finish", credential: credential.toJSON()});
   field("handoff").value = field("confirmation").value = "";
   field("setup").hidden = true;
-  statusLine.textContent = "Passkey created. Sign in to continue.";
+  statusLine.textContent = "Passkey created. Sign in with it to continue.";
   field("login").focus();
 });
 
-action("login", "Sign-in failed. Try again with your registered passkey.", async () => {
+action("login", "No passkey was used, or this one doesn't work here. Try again.", async () => {
   const {publicKey} = await post({action: "login"});
   const credential = await navigator.credentials.get({
     publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(publicKey),
@@ -74,17 +74,17 @@ action("login", "Sign-in failed. Try again with your registered passkey.", async
   }
   field("setup").hidden = field("login").hidden = true;
   field("logout").hidden = field("audit").hidden = false;
-  statusLine.textContent = "Signed in. Staff access requires a recent login.";
+  statusLine.textContent = "Signed in. Staff access needs a login of the last five minutes.";
 });
 
-action("inspect", "Appointment unavailable. Check your permissions and sign in again.", async () => {
+action("inspect", "This appointment is unavailable. Check your permissions and sign in again.", async () => {
   if (!field("user").reportValidity()) throw new Error();
   const event = await post({user: field("user").value}, "/admin/appointment");
   field("result").textContent = JSON.stringify(event, null, 2);
   statusLine.textContent = "Latest staff appointment";
 });
 
-action("logout", "Could not end the session. Try again.", async () => {
+action("logout", "That didn't go through. Try again.", async () => {
   const response = await fetch("/logout", {
     method: "POST", headers: {"Content-Type": "application/x-www-form-urlencoded"},
     body: "csrf=" + await session(),
@@ -95,16 +95,16 @@ action("logout", "Could not end the session. Try again.", async () => {
 
 if (field("signup")) field("host").textContent = location.hostname;
 
-action("signup-send", "Check your email address and make sure you are signed out. Try again later.", async () => {
+action("signup-send", "That didn't go through. Check your email address and make sure that you're signed out.", async () => {
   if (!field("email").reportValidity()) throw new Error();
   await post({action: "signup_mail", email: field("email").value.trim().toLowerCase()});
   field("verify").hidden = false;
   field("confirmation").value = "";
   field("confirmation").focus();
-  statusLine.textContent = "If this address is available, a code will arrive by email. Paste it here within 15 minutes. Wait two minutes before requesting another.";
+  statusLine.textContent = "If this address is available, an email is on its way. Its code works for 15 minutes. Wait two minutes before you request another one.";
 });
 
-action("signup-register", "Check your code, choose an available username and try again with a passkey.", async () => {
+action("signup-register", "No account was created. Check the code, choose another username and try again.", async () => {
   if (!["email", "confirmation", "username"].every(id => field(id).reportValidity())) throw new Error();
   const {publicKey} = await post({
     action: "signup_register",
@@ -118,11 +118,11 @@ action("signup-register", "Check your code, choose an available username and try
   await post({action: "finish", credential: credential.toJSON()});
   field("confirmation").value = field("email").value = "";
   field("setup").hidden = true;
-  statusLine.textContent = "Your account is active. Return to your app and sign in with your new passkey.";
+  statusLine.textContent = "Your account is active. Go back to your app and sign in with your new passkey.";
   if (location.pathname.startsWith("/oauth/consent/")) {
     field("signup").id = "consent-login";
     field("login").hidden = false;
     field("login").focus();
-    statusLine.textContent = "Your account is active. Sign in with your new passkey. If the five-minute app request has expired, restart sign-in in your app.";
+    statusLine.textContent = "Your account is active. Sign in with your new passkey to see what the app wants. If that takes longer than five minutes, begin again in the app.";
   }
 });

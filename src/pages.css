@@ -1,0 +1,125 @@
+/* Pages of the server. The client's tokens and basics come first, see enroll.rs. */
+main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
+  max-width: 26rem;
+  margin: auto;
+  padding: var(--space-8) var(--space-4);
+}
+
+[hidden],
+#login[hidden] ~ .lost,
+#status:empty {
+  display: none !important;
+}
+
+h1 {
+  font-size: var(--text-title);
+  line-height: 1.3;
+}
+
+form,
+main section {
+  display: grid;
+  gap: var(--space-4);
+}
+
+.apart {
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--rule);
+}
+
+.field {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.field label,
+legend {
+  font-weight: 600;
+}
+
+.hint {
+  color: var(--quiet);
+  font-size: var(--text-hint);
+}
+
+bdi,
+code,
+pre {
+  overflow-wrap: anywhere;
+}
+
+pre {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+fieldset,
+legend {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.choice {
+  display: flex;
+  align-items: center;
+  min-height: 2.75rem;
+}
+
+.choice input {
+  flex: none;
+  width: 1.5rem;
+  height: 1.5rem;
+  margin: 0;
+  margin-inline-end: var(--space-3);
+  accent-color: var(--pine);
+}
+
+button {
+  justify-self: start;
+}
+
+button,
+input:not([type="radio"]) {
+  min-width: 0;
+  min-height: 2.75rem;
+  padding: var(--space-2) var(--space-4);
+}
+
+/* Phones open these pages in older browsers as well. Without the colors they
+   keep their own fields and buttons, which look like what they are. */
+@supports (color: light-dark(#000000, #ffffff)) {
+  button,
+  input:not([type="radio"]) {
+    background: var(--sheet);
+    border: 1px solid var(--edge);
+    border-radius: var(--round-control);
+  }
+
+  button {
+    color: var(--pine);
+    font-weight: 600;
+  }
+
+  .main {
+    background: var(--pine);
+    border-color: var(--pine);
+    color: var(--page);
+  }
+
+  /* Another email is no longer what comes next. */
+  .main:has(~ #verify:not([hidden])) {
+    background: var(--sheet);
+    border-color: var(--edge);
+    color: var(--pine);
+  }
+
+  button:disabled {
+    background: none;
+    border-color: var(--rule);
+    color: var(--quiet);
+  }
+}

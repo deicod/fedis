@@ -183,18 +183,53 @@ fn escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// What the scopes permit, in the words of the client's list of apps
+fn rights(scopes: &[String]) -> String {
+    let words = [
+        ("read", "read"),
+        ("write", "write and change"),
+        ("follow", "manage follows"),
+        ("push", "receive alerts"),
+        ("profile", "see who you are"),
+        ("admin", "moderate"),
+    ];
+    let named: Vec<_> = words
+        .iter()
+        .filter(|(part, _)| scopes.iter().any(|s| s.split(':').next() == Some(part)))
+        .map(|(_, text)| *text)
+        .collect();
+    match named.as_slice() {
+        [first, second] => format!("{first} and {second}"),
+        [first @ .., last] if !first.is_empty() => format!("{}, and {last}", first.join(", ")),
+        _ => named.concat(),
+    }
+}
+
 fn page(body: String) -> Response {
     (
         [
             (
                 CONTENT_SECURITY_POLICY,
-                "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+                "default-src 'none'; style-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'",
             ),
             (REFERRER_POLICY, "strict-origin"),
             (CACHE_CONTROL, "no-store"),
         ],
+        // A proxy may append no-referrer, causing a native form POST to
+        // send Origin: null. Keep the origin without disclosing the handle.
         Html(format!(
-            r#"<!doctype html><meta charset=utf-8><meta name="viewport" content="width=device-width, initial-scale=1"><title>Authorize application</title>{body}"#
+            r#"<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="strict-origin">
+<title>App access · Fedis</title>
+<link rel="stylesheet" href="/pages.css">
+<main>
+{body}
+</main>
+</html>
+"#
         )),
     )
         .into_response()
@@ -295,11 +330,14 @@ async fn consent(
         // out-of-band code page script-free, including untrusted app text.
         return Ok((
             [
-                (CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),
+                (CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),
                 (CACHE_CONTROL, "no-store"),
                 (REFERRER_POLICY, "no-referrer"),
             ],
-            Html(include_str!("oauth_login.html")),
+            Html(crate::enroll::with_recovery(
+                include_str!("oauth_login.html"),
+                crate::web::offered(),
+            )),
         ).into_response());
     }
     // Roll back the provisional code unless this login can act as staff.
@@ -322,7 +360,7 @@ async fn consent(
             .bind(user).bind(after).fetch_all(&mut *tx).await.map_err(|_| UNAVAILABLE)?;
         let mut options = String::new();
         for (membership, username) in profiles.iter().take(100) {
-            options.push_str(&format!(r#"<label><input required type="radio" name="membership" value="{membership}">@{}</label><br>"#,escape(username)));
+            options.push_str(&format!(r#"<label class="choice"><input required type="radio" name="membership" value="{membership}"><bdi>@{}</bdi></label>"#,escape(username)));
         }
         if profiles.len() > 100 {
             options.push_str(&format!(
@@ -331,20 +369,20 @@ async fn consent(
             ));
         }
         let csrf = session::csrf(&id);
-        // A proxy may append no-referrer, causing a native form POST to
-        // send Origin: null. Keep the origin without disclosing the handle.
         page(format!(
-            r#"<meta name="referrer" content="strict-origin">
-<h1>Authorize <bdi>{}</bdi>?</h1>
-<p>Callback <bdi>{}</bdi></p><p>Requested scopes {}</p>
+            r#"<h1>Give <bdi>{}</bdi> access?</h1>
+<p>It can then {} for the profile you choose.</p>
 <form method="post"><input type="hidden" name="csrf" value="{csrf}">
 <fieldset><legend>Choose a profile</legend>{options}</fieldset>
-<button name="decision" value="approve">Approve</button></form>
+<button class="main" name="decision" value="approve">Approve</button></form>
 <form method="post"><input type="hidden" name="csrf" value="{csrf}">
-<button name="decision" value="deny">Deny</button></form>"#,
+<button name="decision" value="deny">Deny</button></form>
+<section class="apart hint"><p>Requested scopes: {}</p>
+<p>The answer goes to <bdi>{}</bdi></p></section>"#,
             escape(&name),
-            escape(&callback),
-            escape(&scopes.join(" "))
+            rights(&scopes),
+            escape(&scopes.join(" ")),
+            escape(&callback)
         ))
     };
     tx.commit().await.map_err(|_| UNAVAILABLE)?;
@@ -355,7 +393,12 @@ fn finish(callback: &str, state: Option<&str>, code: Option<&str>) -> Result<Res
     let result = code.map_or(("error", "access_denied"), |c| ("code", c));
     if callback == "urn:ietf:wg:oauth:2.0:oob" {
         return Ok(page(format!(
-            "<p>{} <code>{}</code></p>{}",
+            "<h1>{}</h1><p>{} <code>{}</code></p>{}",
+            if code.is_some() {
+                "Copy this code into the app"
+            } else {
+                "The app gets no access"
+            },
             result.0,
             result.1,
             state.map_or_else(String::new, |s| format!("<pre>state {}</pre>", escape(s)))

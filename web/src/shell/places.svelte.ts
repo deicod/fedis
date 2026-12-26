@@ -38,6 +38,7 @@ const composer: Area = () => import("../write/Write.svelte");
 const share: Area = () => import("../write/Share.svelte");
 const choice: Area = () => import("../account/Choice.svelte");
 const signIn: Area = () => import("../account/SignIn.svelte");
+const recover: Area = () => import("../account/Recover.svelte");
 
 /** Every address in PAGES of src/web.rs, in the same notation */
 export const routes: Record<string, Route> = {
@@ -83,7 +84,7 @@ export const routes: Record<string, Route> = {
     wide: true,
   },
   "/settings/{*page}": { area: unknown },
-  "/recover": { area: unfinished },
+  "/recover": { area: recover },
   "/appeal": { area: unfinished },
   "/about": { area: unfinished },
   "/admin": { area: unfinished, members: true },

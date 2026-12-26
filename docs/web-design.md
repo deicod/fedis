@@ -219,6 +219,25 @@ has to know what an icon or a badge means.
 - A button that cannot work stays in its place and the text below says what is missing.
 - Ask before anything is removed or ended, and name what goes with it. There is no undo for these steps.
 
+### Recovering access
+
+- "I can't sign in any more" stands below every sign-in form. The pages of the server show it only if Fedis offers the client.
+- One step at a time, each with one main button. The text above it says what the step uses up and what it leaves alone.
+- The last step lists everything that ends next to a thin resin line. Its button repeats that.
+- The title stays the same through all steps. The focus goes to the first empty field or to the text.
+
+### Pages of the server
+
+[Sign-up](../src/signup.html), [enrollment](../src/enroll.html), the [sign-in for an app](../src/oauth_login.html) and the
+question about an app come from the server and also work without the client. `/pages.css` begins with the client's
+[tokens](../web/src/parts/tokens.css) and [basics](../web/src/parts/base.css), so colors and typeface cannot drift apart. The rules in
+[`pages.css`](../src/pages.css) follow.
+
+- The question about an app names the app, says in words what it can do and shows the exact scopes and the callback below. The
+  words are those of the list of apps. It has no script.
+- Phones also open these pages in older browsers. Without `light-dark()` they keep the browser's own fields and buttons.
+- They are in English and follow the scheme of the system, because the choices of a member live in the client.
+
 ## Lists
 
 A list is a page of its own for people you follow. Say in words what makes it differ from
@@ -263,7 +282,7 @@ people at most and counts the others. An icon or the face of a single person sta
 | Resin | `#7d4c00` | `#f0c078` | Pending and warnings |
 | Clay | `#a2332a` | `#ffaea2` | Deletion and restrictions |
 
-Pine continues the [sign-up page](../src/signup.html). Every text color
+Every text color
 reaches at least 6.2:1 on page and sheet in both schemes. Edge reaches
 3.6:1. Follow the system's scheme unless the member chooses one.
 
@@ -327,6 +346,11 @@ and name the effect.
 | Second step refused after a lost answer | An answer got lost, so this may already work. Close this and check the list, or start again. |
 | Recovery codes without an answer | Fedis hasn't confirmed new codes. Create them again, because the ones you have may no longer work. |
 | Passkey cancelled, missing or already there | No passkey was created. Try again, or use another device if this one already has one for you. |
+| Recovery asked for, whoever has the address | If this address belongs to somebody with recovery codes, an email is on its way. Only the newest one works, for 15 minutes. |
+| Codes for a recovery refused | These codes don't work together. Only the newest email counts, for 15 minutes, and each recovery code works once. |
+| Before the last step of a recovery | Your new passkey is ready. Once you use it, everything else ends: |
+| Recovery too late | This recovery has ended. Request a new email and use another recovery code. |
+| Last step of a recovery without an answer | An answer got lost, so your new passkey may already be the only way in. Try to sign in with it first. |
 | Password refused, whatever the reason | This email address and password don't match. Check both. |
 | Code refused | This code doesn't work. Each one works only once, so wait for the next. |
 | Nobody has this name | Fedis can't find @dave. Check the name. |

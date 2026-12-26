@@ -56,8 +56,8 @@ export async function act(
   }
 }
 
-/** Sign this browser out, forget unsent texts and return to the front door. */
-export async function signOut(api: Connection): Promise<void> {
+/** Sign this browser out, forget unsent texts and go to the front door. */
+export async function signOut(api: Connection, next = "/"): Promise<void> {
   try {
     await api.forget();
   } catch (error) {
@@ -66,7 +66,7 @@ export async function signOut(api: Connection): Promise<void> {
   keep("");
   dropDrafts();
   await tick();
-  location.assign("/");
+  location.assign(next);
   notices.show(shell().signedOut);
 }
 
