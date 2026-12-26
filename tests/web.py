@@ -4983,7 +4983,10 @@ def respond(world, browser):
                 WHERE post_id={number} AND kind='favourite' AND {of}),
             (SELECT 'Save' FROM fedis.interactions
                 WHERE post_id={number} AND kind='bookmark' AND {of}))"""
-        admin.wait_for(lambda: world.sql(found) == " ".join(names))
+        # A route of this drill only runs while Playwright has something to do.
+        admin.wait_for(
+            lambda: page.wait_for_timeout(50) or world.sql(found) == " ".join(names)
+        )
 
     # One post stands in a list, in a boost and in its conversation.
     number = publish("Boat at nine", quote_policy="public")
@@ -7685,6 +7688,644 @@ def oversee(world, browser):
         expect(main).to_contain_text("You have only one way to sign in.")
 
 
+TEAM = "/settings/team"
+
+
+def begin_with_team(world, browser):
+    """Jo owns the team, Alex writes for it, and Sam has only an own profile."""
+    it = begin_with_access(world, browser, "jo")
+    other = begin_with_access(world, browser, "sam")
+    it.other, it.their = other, other.main
+
+    def group(name, one=it):
+        heading = one.page.get_by_role("heading", name=name, exact=True)
+        return one.main.locator(".group").filter(has=heading)
+
+    it.group, it.people = group, group("Who is in the team")
+    it.open, it.offers = group("Open invitations"), group("Invitations for you", other)
+
+    def visit(one):
+        world.sql("DELETE FROM fedis.abuse_counts")
+        one.page.goto(FEDIS + TEAM)
+
+    def enter(one):
+        visit(one)
+        sign_in(one.page, one.person)
+        at(one.page, TEAM, "Team")
+
+    def row(name):
+        return it.people.get_by_role("listitem").filter(has_text=name)
+
+    def window(name):
+        return it.page.get_by_role("dialog", name=name, exact=True)
+
+    def rights(name):
+        press(it.people, f"Change rights of {name}")
+        return window(name)
+
+    def ask(role="Manager", handle="@sam"):
+        """Choose whom to invite and compare."""
+        press(it.open, "Invite somebody")
+        form = window("Invite somebody")
+        form.get_by_label("Handle").fill(handle)
+        form.get_by_label("Role").select_option(label=role)
+        press(form, "Compare")
+        return form
+
+    def invite(role="Manager"):
+        press(ask(role), f"Invite @sam: {role}")
+        it.said(
+            "Invited for 24 hours. Fedis sends no message, so tell @sam to look "
+            "under Settings, Team."
+        )
+        it.closed()
+
+    def join(role="Manager"):
+        """Invite Sam, who accepts and then acts for the team."""
+        invite(role)
+        visit(other)
+        press(it.offers, "Accept the invitation of @team")
+        other.said("You are in the team of @team now. Switch to it in the menu.")
+        switch("team")
+
+    def switch(profile):
+        page = other.page
+        page.get_by_role("navigation").get_by_role("button", name="@").click()
+        page.get_by_role("group", name="Act for").get_by_text(f"@{profile}").click()
+        other.said(f"You now act for @{profile}.")
+
+    def seat(name="sam", profile="team"):
+        return world.sql(f"""SELECT m.role FROM fedis.account_memberships m
+            JOIN fedis.users u ON u.id=m.user_id JOIN fedis.accounts a ON a.id=m.account_id
+            WHERE u.email='{name}@one.test' AND a.username='{profile}'""")
+
+    it.visit, it.enter, it.row, it.window, it.rights = visit, enter, row, window, rights
+    it.ask, it.invite, it.join, it.switch, it.seat = ask, invite, join, switch, seat
+    return it
+
+
+def cooperate(world, browser):
+    """Invite Sam, change what Sam can do, hand the team over and leave it."""
+    it = begin_with_team(world, browser)
+    jo, sam, other = it.page, it.other.page, it.other
+    offers = "SELECT count(*) FROM fedis.team_invitations"
+    it.enter(it)
+    expect(it.people.get_by_role("listitem")).to_have_count(2)
+    # Alex has been here before Fedis kept the names.
+    alex = "Member 2 without a known profile"
+    expect(it.row("You")).to_contain_text("Owner")
+    expect(it.row(alex)).to_contain_text("Editor")
+    expect(it.open).to_contain_text("No invitation is open.")
+    inspect(jo)
+
+    # Nobody learns why a handle does not work. Alex is a member already.
+    for handle in ("@nobody", "alex@one.test", "@carol@peer.test"):
+        form = it.ask(handle=handle)
+        shown = "@" + handle.removeprefix("@")
+        expect(form.get_by_role("alert")).to_have_text(
+            f"{shown} can't be invited. The profile has to be on this server and "
+            "belong to one person alone."
+        )
+        expect(form.get_by_label("Handle")).to_have_attribute("aria-invalid", "true")
+        press(form, "Close")
+        it.closed()
+    # The comparison comes first and changes nothing.
+    form = it.ask()
+    expect(form).to_contain_text("Before: Not in the team")
+    expect(form).to_contain_text("After: Manager")
+    expect(form.locator("[data-ability=readPrivate]")).to_have_count(1)
+    expect(form).to_contain_text("This includes all private mentions so far")
+    inspect(jo)
+    press(form, "Back")
+    expect(form.get_by_label("Handle")).to_have_value("@sam")
+    form.get_by_label("Role").select_option(label="Editor")
+    press(form, "Compare")
+    expect(form.locator("[data-ability]")).to_have_count(5)
+    expect(form).not_to_contain_text("private mentions")
+    press(form, "Close")
+    it.closed()
+    assert world.sql(offers) == "0", "a comparison has invited somebody"
+
+    # Somebody types on while the comparison is on its way. It stays about @sam.
+    press(it.open, "Invite somebody")
+    form = it.window("Invite somebody")
+    form.get_by_label("Handle").fill("@sam")
+    held = []
+    jo.route("**/team", held.append)
+    press(form, "Compare")
+    admin.wait_for(lambda: jo.wait_for_timeout(50) or held)
+    form.get_by_label("Handle").fill("@bea")
+    form.get_by_label("Role").select_option(label="Manager")
+    held.pop().continue_()
+    jo.unroute_all()
+    expect(form).to_contain_text("After: Editor")
+    expect(form.get_by_role("heading", level=3)).to_have_text("@sam")
+    expect(form).not_to_contain_text("@bea")
+    press(form, "Invite @sam: Editor")
+    it.said(re.compile("^Invited for 24 hours.* tell @sam to look"))
+    it.closed()
+    expect(it.open.get_by_role("listitem")).to_contain_text("@sam")
+    press(it.open, "Withdraw the invitation of @sam")
+    it.said("Invitation withdrawn.")
+
+    # An invitation ends while Sam looks at it, and the next one is withdrawn.
+    it.invite()
+    expect(it.open.get_by_role("listitem")).to_contain_text("@sam")
+    press(it.ask(), "Close")
+    expect(jo.get_by_role("dialog")).to_have_count(0)
+    it.enter(other)
+    offer = it.offers.get_by_role("listitem")
+    expect(offer).to_contain_text("@team")
+    expect(offer).to_contain_text("As: Manager. Open until")
+    offer.get_by_text("What you could do").click()
+    expect(offer.locator("[data-ability=readPrivate]")).to_be_visible()
+    expect(offer.locator("[data-ability=invite]")).to_have_count(0)
+    inspect(sam)
+    world.sql("UPDATE fedis.team_invitations SET expires_at=clock_timestamp()")
+    press(it.offers, "Accept the invitation of @team")
+    other.said("This invitation has ended. Ask for a new one.")
+    expect(it.offers).to_contain_text("Nobody has invited you.")
+    assert it.seat() == ""
+    it.visit(it)
+    expect(it.open).to_contain_text("No invitation is open.")
+    it.invite()
+    press(it.open, "Withdraw the invitation of @sam")
+    it.said("Invitation withdrawn.")
+    expect(it.open.get_by_role("heading")).to_be_focused()
+    it.visit(other)
+    expect(it.offers).to_contain_text("Nobody has invited you.")
+
+    # An old login shows no names and accepts nothing.
+    it.invite()
+    it.visit(other)
+    it.outdate()
+    press(it.offers, "Accept the invitation of @team")
+    window = other.dialog("Confirm that it's you")
+    expect(window).to_be_visible()
+    sam.keyboard.press("Escape")
+    other.closed()
+    assert it.seat() == ""
+    press(it.offers, "Accept the invitation of @team")
+    other.confirm(other.person)
+    other.said("You are in the team of @team now. Switch to it in the menu.")
+    assert it.seat() == "manager"
+    expect(it.offers).to_contain_text("Nobody has invited you.")
+    it.visit(it)
+    expect(it.people).to_contain_text("Confirm that it's you to see who else acts")
+    expect(it.people.get_by_role("listitem")).to_have_count(0)
+    inspect(jo)
+    press(it.people, "Show the team")
+    it.confirm(it.person)
+    expect(it.row("@sam")).to_contain_text("Manager")
+    expect(it.people.get_by_role("heading")).to_be_focused()
+
+    # Sam reads what only managers see, until Jo makes an editor of Sam.
+    it.switch("team")
+    call_team = act(sam, membership(act(sam), "team"))["access_token"]
+    body = {"status": "team writes private", "visibility": "private"}
+    hidden_post = call(sam, "POST", "/api/v1/statuses", body, bearer=call_team)["id"]
+    path = f"/@team/{hidden_post}"
+    sam.goto(FEDIS + path)
+    at(sam, path, "Conversation")
+    article = sam.get_by_role("article").first
+    expect(article).to_contain_text("team writes private")
+    window = it.rights("@sam")
+    expect(window).to_contain_text("Role: Manager")
+    expect(window.locator("[data-permission]")).to_have_count(14)
+    inspect(jo)
+    press(window, "Make editor")
+    expect(window).to_contain_text("Before: Manager")
+    expect(window).to_contain_text("After: Editor")
+    gone = window.locator("[data-ability]")
+    expect(gone).to_have_count(12)
+    inspect(jo)
+    assert it.seat() == "manager"
+    expect(article).to_be_visible()
+    press(window, "Change now")
+    expect(window.get_by_role("status")).to_have_text("Changed.")
+    expect(window).to_contain_text("Role: Editor")
+    assert it.seat() == "editor"
+    # Nobody touches Sam's page.
+    other.said(
+        "Your role for @team is now: Editor. You can no longer: read posts to "
+        "followers; write, edit and delete posts to followers; read private "
+        "mentions; 9 more things. Team in the settings shows everything."
+    )
+    expect(sam.get_by_role("main")).to_contain_text(
+        "This post is gone or not visible to you."
+    )
+    expect(sam.get_by_text("team writes private")).to_have_count(0)
+
+    # An exception that does nothing alone, and one that opens earlier messages.
+    press(window, "Allow: write, edit and delete private mentions")
+    expect(window).to_contain_text("On its own this changes nothing.")
+    press(window, "Back")
+    press(window, "Allow: read private mentions")
+    expect(window).to_contain_text("This includes all private mentions so far")
+    press(window, "Change now")
+    expect(window.get_by_role("status")).to_have_text("Changed.")
+    entry = window.locator("[data-permission=read_direct]")
+    expect(entry).to_contain_text("by exception")
+    other.said(
+        "An owner has changed what you can do for @team. You can now also: "
+        "read private mentions."
+    )
+    press(window, "Close")
+    it.closed()
+    expect(it.row("@sam")).to_contain_text(
+        "Exceptions from the role: can read private mentions"
+    )
+    window = it.rights("@sam")
+    press(window, "End exception: read private mentions")
+    press(window, "Change now")
+    expect(entry).to_contain_text("can't")
+    press(window, "Close")
+    it.closed()
+
+    # Whoever hands the team over is a manager from then on.
+    it.visit(other)
+    at(sam, TEAM, "Team")
+    # Somebody closes the dialog before the comparison has arrived.
+    held = []
+    sam.route("**/team", held.append)
+    press(it.their, "Leave the team")
+    admin.wait_for(lambda: sam.wait_for_timeout(50) or held)
+    sam.keyboard.press("Escape")
+    other.closed()
+    held.pop().continue_()
+    sam.unroute_all()
+    expect(it.their.get_by_role("button", name="Leave the team")).to_be_focused()
+    press(it.their, "Leave the team")
+    expect(sam.get_by_role("dialog", name="Leave @team?")).to_contain_text(
+        "After: Not in the team"
+    )
+    press(sam.get_by_role("dialog", name="Leave @team?"), "Cancel")
+    other.closed()
+    window = it.rights("@sam")
+    press(window, "Hand over ownership")
+    expect(window.get_by_role("heading", level=3)).to_have_text(["You", "@sam"])
+    expect(window).to_contain_text("After: Owner")
+    expect(window).to_contain_text("After: Manager")
+    inspect(jo)
+    press(window, "Change now")
+    it.closed()
+    it.said(
+        "Your role for @team is now: Manager. You can no longer: invite people and "
+        "withdraw invitations; change roles and exceptions and remove members; make "
+        "others owners and change what owners can do; delete the profile once Fedis "
+        "offers that."
+    )
+    assert [it.seat("jo"), it.seat()] == ["manager", "owner"]
+    expect(it.people).to_have_count(0)
+    expect(it.main).to_contain_text("Your role: Manager")
+    expect(it.their).to_contain_text("Your role: Owner")
+
+    # The last owner stays. After another one is there, Sam can go.
+    press(it.their, "Leave the team")
+    window = sam.get_by_role("dialog", name="Leave @team?")
+    expect(window.get_by_role("alert")).to_have_text(
+        "Nobody else could manage this profile then. Make somebody an owner first."
+    )
+    press(window, "Close")
+    other.closed()
+    it.visit(other)
+    members = it.group("Who is in the team", other)
+    expect(members.get_by_role("listitem")).to_have_count(3)
+    name = "Member 1 without a known profile"
+    expect(members.get_by_role("listitem").filter(has_text=name)).to_contain_text(
+        "Manager"
+    )
+    press(members, f"Change rights of {name}")
+    window = sam.get_by_role("dialog", name=name)
+    press(window, "Make owner")
+    press(window, "Change now")
+    expect(window.get_by_role("status")).to_have_text("Changed.")
+    press(window, "Close")
+    other.closed()
+    assert it.seat("jo") == "owner"
+    it.said(re.compile("^Your role for @team is now: Owner. You can now also"))
+    expect(it.people).to_have_count(1)
+    press(it.their, "Leave the team")
+    window = sam.get_by_role("dialog", name="Leave @team?")
+    expect(window).to_contain_text("Only an owner can invite you again.")
+    press(window, "Leave the team")
+    other.said("You have left the team of @team.")
+    assert it.seat() == ""
+    expect(it.their).to_contain_text("Who can act for @sam.")
+    expect(it.their).to_contain_text("Nobody but you acts for this profile.")
+    it.keep()
+    other.keep()
+
+    # Everything also exists in German and fits a phone.
+    jo.evaluate("localStorage.setItem('fedis-language', 'de')")
+    it.visit(it)
+    at(jo, TEAM, "Team")
+    expect(it.main).to_contain_text("Deine Rolle: Besitz")
+    press(
+        it.group("Wer im Team ist"), "Rechte ändern: Mitglied 2 ohne bekanntes Profil"
+    )
+    window = jo.get_by_role("dialog")
+    press(window, "Verwaltung geben")
+    expect(window).to_contain_text("Dann auch möglich")
+    inspect(jo)
+
+
+def dismiss(world, browser):
+    """Remove Sam, who is writing. The text stays, but never goes out for the team."""
+    it = begin_with_team(world, browser)
+    sam, other, their = it.other.page, it.other, it.their
+    if browser.browser_type.name == "chromium":
+        sam.context.grant_permissions(["clipboard-read", "clipboard-write"])
+    it.enter(it)
+    it.enter(other)
+    it.join()
+    team = membership(act(sam), "team")
+    bearer = act(sam, team)["access_token"]
+    text = "The harbour closes at noon.\nBring boots."
+    posts = "SELECT count(*) FROM fedis.posts WHERE source_text LIKE '%harbour%'"
+
+    def write():
+        sam.goto(FEDIS + "/publish")
+        at(sam, "/publish", "Write")
+        letter = their.get_by_label("Text of the post").or_(
+            their.get_by_role("textbox").first
+        )
+        letter.first.fill(text)
+
+    def remove():
+        it.visit(it)
+        window = it.rights("@sam")
+        press(window, "Remove from the team")
+        expect(window).to_contain_text("After: Not in the team")
+        press(window, "Change now")
+        it.closed()
+        it.said("Changed.")
+        expect(it.row("@sam")).to_have_count(0)
+
+    def left():
+        """The text with its reason, wherever somebody chooses or writes."""
+        box = their.get_by_role("group", name="Unsent text")
+        expect(box).to_contain_text("You can no longer act for @team")
+        expect(box.locator("blockquote")).to_have_text(text)
+        return box
+
+    # Sam does nothing, and the page finds out by itself.
+    write()
+    remove()
+    at(sam, "/publish", "Choose a profile")
+    expect(their).to_contain_text("You can no longer use this profile.")
+    box = left()
+    inspect(sam)
+    press(box, "Copy")
+    expect(box.get_by_role("status")).to_have_text("Copied.")
+    # Neither the page nor the bearer from before can publish for the team.
+    call(sam, "POST", "/browser", {"action": "open", "membership": team}, status=404)
+    body = {"status": text, "visibility": "public"}
+    call(sam, "POST", "/api/v1/statuses", body, status=401, bearer=bearer)
+    sam.reload()
+    at(sam, "/publish", "Write")
+    left()
+    expect(their.locator(".letter")).to_contain_text("From @sam")
+    expect(their.locator(".letter textarea")).to_have_value("")
+    # A new membership is another one. The old text does not slip into it.
+    it.join("Editor")
+    sam.goto(FEDIS + "/publish")
+    expect(their.locator(".letter")).to_contain_text("From @team")
+    expect(their.locator(".letter textarea")).to_have_value("")
+    press(left(), "Discard draft")
+    other.said("Draft discarded.")
+    expect(their.get_by_role("group", name="Unsent text")).to_have_count(0)
+    press(sam.locator("main ~ div"), "Undo")
+    press(left(), "Discard draft")
+    sam.reload()
+    at(sam, "/publish", "Write")
+    expect(their.get_by_role("group", name="Unsent text")).to_have_count(0)
+
+    # Without a live connection only the button finds out. The first press learns that
+    # the access has ended and the second that there is no other.
+    sam.add_init_script("""window.WebSocket = class extends EventTarget {
+        close() {} send() {} }""")
+    write()
+    remove()
+    at(sam, "/publish", "Write")
+    press(their, "Post publicly")
+    expect(their).to_contain_text("That didn't go through. Try again.")
+    press(their, "Post publicly")
+    expect(their).to_contain_text("You can no longer use this profile.")
+    left()
+    assert world.sql(posts) == "0", "a text went out for a lost profile"
+
+    # Somebody who may not publish any more still finds the text.
+    press(their, re.compile("^@sam"))
+    it.visit(other)
+    it.join("Editor")
+    write()
+    seat = """(SELECT m.id FROM fedis.account_memberships m JOIN fedis.users u
+        ON u.id=m.user_id JOIN fedis.accounts a ON a.id=m.account_id
+        WHERE u.email='sam@one.test' AND a.username='team')"""
+    world.sql(f"""INSERT INTO fedis.membership_permissions
+        SELECT {seat},p,false FROM unnest('{{publish_public,publish_unlisted}}'::text[]) p""")
+    press(their, "Post publicly")
+    expect(their).to_contain_text("That didn't go through. Try again.")
+    press(their, "Post publicly")
+    other.said(
+        "An owner has changed what you can do for @team. You can no longer: "
+        "write public posts; write quiet public posts."
+    )
+    box = their.get_by_role("group", name="Unsent text").filter(
+        has_text="Your role on @team doesn't allow this."
+    )
+    expect(box.locator("blockquote")).to_have_text(text)
+    inspect(sam)
+    assert world.sql(posts) == "0", "a text went out without the right"
+
+    # The page about the team disappears with the access as well.
+    fresh = sam.context.new_page()
+    fresh.goto(FEDIS + TEAM)
+    at(fresh, TEAM, "Team")
+    expect(fresh.get_by_role("main")).to_contain_text("Who can act for @team.")
+    remove()
+    at(fresh, TEAM, "Choose a profile")
+    expect(fresh.get_by_role("main")).to_contain_text(
+        "You can no longer use this profile."
+    )
+
+    # Somebody without any profile still finds an invitation from before.
+    it.invite()
+    world.sql("""DELETE FROM fedis.account_memberships m USING fedis.users u,
+        fedis.accounts a WHERE u.id=m.user_id AND a.id=m.account_id
+        AND u.email='sam@one.test' AND a.username='sam'""")
+    fresh.reload()
+    at(fresh, TEAM, "Choose a profile")
+    main = fresh.get_by_role("main")
+    expect(main).to_contain_text("You have no profile on this server right now.")
+    fresh.route("**/session", lambda route: route.abort())
+    press(main, "Show invitations")
+    expect(notice_of(fresh)).to_have_text("Fedis isn't answering.")
+    fresh.unroute_all()
+    press(main, "Show invitations")
+    expect(main.get_by_role("listitem").first).to_contain_text("As: Manager")
+    inspect(fresh)
+    press(main, "Accept the invitation of @team")
+    at(fresh, TEAM, "Team")
+    expect(main).to_contain_text("Who can act for @team.")
+    expect(main).to_contain_text("Your role: Manager")
+
+
+# Runs in the page of the member. Each entry returns whether Fedis permitted it.
+PROBE = """async ([bearer, ids, png]) => {
+    const team = async body => {
+        const page = await (await fetch("/session")).text();
+        const token = /name="csrf" value="([^"]+)"/.exec(page)[1];
+        return fetch("/team", {method: "POST", body: JSON.stringify(body),
+            headers: {"Content-Type": "application/json", "X-CSRF-Token": token}});
+    };
+    const send = (method, path, body) => fetch("/api" + path, {method,
+        headers: {Authorization: `Bearer ${bearer}`,
+            ...(body && !(body instanceof FormData) && {"Content-Type": "application/json"})},
+        body: body instanceof FormData ? body : body && JSON.stringify(body)});
+    const write = (visibility, more) =>
+        send("POST", "/v1/statuses", {status: "A probe", visibility, ...more});
+    const change = id => send("PUT", `/v1/statuses/${id}`, {status: "Changed " + Math.random()});
+    const read = id => send("GET", `/v1/statuses/${id}`);
+    const file = new FormData();
+    file.append("file", new Blob([Uint8Array.fromBase64(png)], {type: "image/png"}));
+    const {profile, member} = ids;
+    const named = new FormData();
+    named.append("display_name", "Team");
+    const probes = {
+        public: () => write("public"),
+        editPublic: () => change(ids.public),
+        quiet: () => write("unlisted"),
+        editQuiet: () => change(ids.unlisted),
+        files: () => send("POST", "/v2/media", file),
+        readFollowers: () => read(ids.private),
+        writeFollowers: () => write("private"),
+        readPrivate: () => read(ids.direct),
+        writePrivate: () => write("direct", {recipient_ids: [ids.alex]}),
+        react: () => send("POST", `/v1/statuses/${ids.open}/favourite`),
+        boostPublic: () => send("POST", `/v1/statuses/${ids.open}/reblog`),
+        boostQuiet: () => send("POST", `/v1/statuses/${ids.quiet}/reblog`),
+        profile: () => send("PATCH", "/v1/accounts/update_credentials", named),
+        follow: () => send("POST", `/v1/accounts/${ids.alex}/follow`),
+        block: () => send("POST", `/v1/accounts/${ids.sam}/mute`),
+        inbox: () => send("PATCH", "/v2/notifications/policy", {for_new_accounts: "accept"}),
+        report: () => send("POST", "/v1/reports", {account_id: ids.sam, comment: "A probe"}),
+        invite: () => team({action: "invite", profile, handle: "bea", role: "editor", preview: true}),
+        members: () => team({action: "change", profile, membership: member,
+            operation: "manager", preview: true}),
+        owners: () => team({action: "change", profile, membership: member,
+            operation: "owner", preview: true}),
+    };
+    const found = {};
+    for (const [name, probe] of Object.entries(probes)) {
+        const {status} = await probe();
+        found[name] = status;
+    }
+    return found;
+}"""
+SAID = """() => Object.fromEntries(["can", "cannot"].map(id =>
+    [id, [...document.querySelectorAll(`#${id} [data-ability]`)].map(li => li.dataset.ability)]))"""
+
+
+def prove_rights(world, browser, roles=("editor", "manager", "owner")):
+    """Compare what the page says about each permission with what Fedis permits."""
+    world.invite("bea", "bea")
+    world.sql("""UPDATE fedis.users SET state='active',handoff_digest=NULL,
+        handoff_expires_at=NULL WHERE email='bea@one.test'""")
+    it = begin_with_team(world, browser)
+    jo, sam, other = it.page, it.other.page, it.other
+    it.enter(it)
+    it.enter(other)
+    it.join()
+
+    ids = {
+        name: world.sql(f"SELECT id FROM fedis.accounts WHERE username='{name}'")
+        for name in ("alex", "sam", "team")
+    }
+    ids["profile"] = ids["team"]
+    ids["open"], ids["quiet"] = (
+        world.posts["alex", "public"],
+        world.posts["alex", "unlisted"],
+    )
+    bearer = act(jo)["access_token"]
+    for audience in AUDIENCES:
+        body = {"status": f"team probes {audience}", "visibility": audience}
+        if audience == "direct":
+            body["recipient_ids"] = [ids["alex"]]
+        answer = call(jo, "POST", "/api/v1/statuses", body, bearer=bearer)
+        ids[audience] = answer["id"]
+    roster = post(jo, "/team", {"action": "list", "profile": ids["team"]})
+    for one in roster["members"]:
+        name = (one["invited_as"] or {}).get("username")
+        if name == "sam":
+            seat = one["membership"]
+        elif not one["current"]:
+            ids["member"] = one["membership"]
+    square = base64.b64encode(png(8, 8, (90, 120, 160))).decode()
+    team = membership(act(sam), "team")
+    tried = {}
+
+    def change(**wanted):
+        body = {"profile": ids["team"], "membership": seat} | wanted
+        return post(jo, "/team", body)
+
+    def check(situation):
+        """The page of Sam and the API have to agree about everything."""
+        world.sql("DELETE FROM fedis.abuse_counts")
+        sam.goto(FEDIS + TEAM)
+        at(sam, TEAM, "Team")
+        said = sam.evaluate(SAID)
+        assert not set(said["can"]) & set(said["cannot"])
+        assert len(said["can"]) + len(said["cannot"]) == 21, situation
+        found = sam.evaluate(PROBE, [act(sam, team)["access_token"], ids, square])
+        for ability, status in found.items():
+            assert status in (200, 202, 403, 404), (
+                f"{situation}: {ability} got {status}"
+            )
+            permitted = status in (200, 202)
+            promised = ability in said["can"]
+            assert permitted == promised, (
+                f"{situation}: {ability} is {status}, but the page says {promised}"
+            )
+            tried.setdefault(ability, set()).add(permitted)
+        return said["can"]
+
+    permissions = [
+        *("upload_media", "publish_public", "publish_unlisted", "edit_public"),
+        *("edit_unlisted", "edit_profile", "manage_interactions", "submit_reports"),
+        *("manage_notifications", "manage_follows", "manage_blocks"),
+        *("read_followers_only", "read_direct", "send_direct", "invite"),
+        *("manage_memberships", "transfer_ownership", "delete_account"),
+    ]
+    for role in roles:
+        # Only an owner can lose the last four.
+        count = 18 if role == "owner" else 14
+        if it.seat() != role:
+            change(action="change", operation=role)
+        usual = check(role)
+        for permission in permissions[:count]:
+            allowed = change(
+                action="exception", permission=permission, setting="allow", preview=True
+            )["changes"]
+            rights = allowed[0]["before"]["permissions"]
+            setting = "deny" if permission in rights else "allow"
+            change(action="exception", permission=permission, setting=setting)
+            differs = check(f"{role}, {setting} {permission}") != usual
+            # An editor cannot write in private without reading there.
+            alone = role == "editor" and permission == "send_direct"
+            assert differs != alone, f"{role}: {permission} changes nothing"
+            change(action="exception", permission=permission, setting="inherit")
+    if role != "owner":
+        return
+    assert len(tried) == 20
+    assert all(seen == {True, False} for seen in tried.values()), tried
+    # Fedis cannot delete a profile yet, and the words say so.
+    expect(other.main.locator("#can [data-ability=end]")).to_have_text(
+        "delete the profile once Fedis offers that"
+    )
+
+
 class Device:
     """What a person holds next to the computer. Only Chromium simulates it."""
 
@@ -9263,8 +9904,10 @@ def main():
         "request for recovery": ask_for_access,
         "app access": give_access,
     }
-    # Only Chromium simulates what these need.
-    keys = {"ways to sign in": add_ways, "security key": add_key, "recovery": recover}
+    parts |= {"team": cooperate, "lost profile": dismiss}
+    # Only Chromium simulates what these need. One engine is enough for the rights.
+    keys = {"rights": prove_rights}
+    keys |= {"ways to sign in": add_ways, "security key": add_key, "recovery": recover}
     parts |= keys
     if options.story:
         parts = {}

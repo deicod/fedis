@@ -31,7 +31,7 @@ export const signingIn = catalog({
     choose: "Choose a profile",
     chooseText: "You can switch at any time in the menu.",
     roles: { owner: "Owner", manager: "Manager", editor: "Editor" },
-    none: "You have no profile on this server right now. Ask an owner to invite you.",
+    none: "You have no profile on this server right now.",
   },
   de: {
     reason: "Melde dich an, um diese Seite zu sehen.",
@@ -68,6 +68,6 @@ export const signingIn = catalog({
     choose: "Wähl ein Profil",
     chooseText: "Im Menü kannst du jederzeit wechseln.",
     roles: { owner: "Besitz", manager: "Verwaltung", editor: "Redaktion" },
-    none: "Du hast gerade kein Profil auf diesem Server. Bitte eine Person mit Besitzrechten um eine Einladung.",
+    none: "Du hast gerade kein Profil auf diesem Server.",
   },
 });

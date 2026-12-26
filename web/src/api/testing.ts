@@ -1,5 +1,6 @@
 import { vi } from "vitest";
 import type { Account, Relationship, Status } from "./entities.ts";
+import type { Rights } from "./team.ts";
 
 /** Synthetic answers and people for tests. Nothing here reaches the build. */
 
@@ -122,15 +123,19 @@ export function held() {
 }
 
 /** What /browser sends for one of the two synthetic profiles */
-export function opened(bearer: string, membership = "1", expires_in = 3600) {
+export function opened(
+  bearer: string,
+  membership = "1",
+  expires_in = 3600,
+  rights: Rights = { role: "owner", permissions: [] },
+) {
   const source = { privacy: "public", sensitive: false, language: null };
   const account = { ...person(membership), source };
   const mine = { membership, account };
   return json({
     profiles: [mine, { membership: "3", account: person("3") }].map((one) => ({
       ...one,
-      role: "owner",
-      permissions: [],
+      ...rights,
     })),
     ...mine,
     access_token: bearer,

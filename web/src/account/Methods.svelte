@@ -16,7 +16,7 @@
   import { explain } from "../words/failures.ts";
   import { shell } from "../words/shell.ts";
   import { exact, when } from "../words/time.ts";
-  import { Access } from "./access.svelte.ts";
+  import { Access, Asking } from "./access.svelte.ts";
   import Codes from "./Codes.svelte";
   import Confirm from "./Confirm.svelte";
   import KeyName from "./KeyName.svelte";
@@ -25,18 +25,8 @@
 
   /** Everything about the person behind the profiles */
   const { signal } = getPlace();
-  let asking = $state.raw<{
-    passkey: boolean;
-    answer: (confirmed: boolean) => void;
-  }>();
-  const access = new Access(
-    (passkey) =>
-      new Promise((answer) => {
-        // Only one question fits on the screen.
-        asking?.answer(false);
-        asking = { passkey, answer };
-      }),
-  );
+  const asking = new Asking();
+  const access = new Access(asking.ask);
   const listed = $derived(access.listed);
 
   let failure = $state.raw<Failure>();
@@ -463,16 +453,8 @@
 {#if codes && listed}
   <Codes {codes} email={listed.email} onclose={closed} />
 {/if}
-{#if asking}
-  <Confirm
-    {access}
-    passkey={asking.passkey}
-    onclose={(confirmed) => {
-      const { answer } = asking!;
-      asking = undefined;
-      answer(confirmed);
-    }}
-  />
+{#if asking.open}
+  <Confirm {access} passkey={asking.open.passkey} onclose={asking.close} />
 {/if}
 
 <style>

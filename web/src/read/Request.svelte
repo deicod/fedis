@@ -24,7 +24,7 @@
   const api = getApi();
   const { store } = api;
   const profile = api.session!.acting!.account.acct;
-  const allowed = api.allows("manage_notifications");
+  const allowed = $derived(api.allows("manage_notifications"));
 
   const person = $derived(store.account(request.person));
   const post = $derived(request.post ? store.post(request.post) : undefined);

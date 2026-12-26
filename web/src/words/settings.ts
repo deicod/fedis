@@ -14,6 +14,7 @@ export const settings = catalog({
     keysHint:
       "Turn them off if you dictate text or often press keys by accident.",
     editor: "Profile and new posts",
+    team: "Team and invitations",
     profile: (name: string) =>
       `What follows counts for everybody who acts for @${name}.`,
   },
@@ -30,6 +31,7 @@ export const settings = catalog({
     keysHint:
       "Schalte sie aus, wenn du Text diktierst oder oft versehentlich Tasten drückst.",
     editor: "Profil und neue Beiträge",
+    team: "Team und Einladungen",
     profile: (name: string) =>
       `Das Folgende gilt für alle, die für @${name} handeln.`,
   },

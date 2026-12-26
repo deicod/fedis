@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { Connection } from "./connection.svelte.ts";
 import type { Status } from "./entities.ts";
 import { Failure } from "./failure.ts";
+import type { Rights } from "./team.ts";
 import { history, home, page, post, unread } from "./reading.ts";
 import {
   type Call,
@@ -200,6 +201,86 @@ test("losing one profile leaves the choice of the others", async () => {
   expect(await settle(home(api))).toEqual(failure("removed"));
   expect(api.session?.acting).toBeUndefined();
   expect(api.session?.profiles.map((p) => p.membership)).toEqual(["3"]);
+});
+
+test.for([
+  // Whatever was read with a right that is gone goes with it.
+  [
+    "manager",
+    ["read_direct", "edit_profile"],
+    "editor",
+    ["edit_profile"],
+    true,
+  ],
+  ["editor", ["read_followers_only"], "editor", [], true],
+  // Otherwise the page stays, and with it everything somebody has typed.
+  ["editor", ["edit_profile"], "editor", [], false],
+  ["editor", ["edit_profile"], "editor", ["manage_blocks"], false],
+  ["editor", [], "manager", ["read_direct"], false],
+  ["owner", ["invite"], "manager", ["invite"], false],
+] as const)("%s with %s becomes %s with %s", async ([...change]) => {
+  const [role, permissions, next, permitted, begins] = change;
+  let rights: Rights = { role, permissions: [...permissions] };
+  let current = "";
+  const calls = serve(({ path, bearer }) => {
+    if (path === "/browser") {
+      return opened((current = `t${calls.length}`), "1", 3600, rights);
+    }
+    return bearer === current ? json([]) : empty(401);
+  });
+  const api = new Connection();
+  const heard = vi.fn();
+  api.onrights = heard;
+  await api.open("1");
+  const { store } = api;
+  await settle(home(api));
+  expect(heard).not.toHaveBeenCalled();
+
+  rights = { role: next, permissions: [...permitted] };
+  current = "";
+  const answer = await settle(home(api));
+  expect(heard).toHaveBeenCalledOnce();
+  expect(heard.mock.calls[0]![0]).toMatchObject({
+    profile: "person1",
+    before: { role, permissions },
+    after: rights,
+  });
+  expect(api.store !== store).toBe(begins);
+  // Nothing of the old page arrives in the new one.
+  expect((answer as Error).name === "AbortError").toBe(begins);
+  expect(api.mine).toMatchObject({ membership: "1", ...rights });
+  await settle(home(api));
+  expect(heard).toHaveBeenCalledOnce();
+});
+
+test("an update finds a new profile and keeps the page", async () => {
+  const calls = serve(() => opened(`t${calls.length}`));
+  const api = new Connection();
+  await api.open("1");
+  const { store } = api;
+  await api.update();
+  expect(browser(calls).map(({ body }) => body!["membership"])).toEqual([
+    "1",
+    "1",
+  ]);
+  expect(api.store).toBe(store);
+});
+
+test("an update does not settle for a renewal from before", async () => {
+  const early = held();
+  const answers = [opened("t1"), early.reply, opened("t3")];
+  const calls = serve(({ path }) =>
+    path === "/browser" ? answers.shift()! : json([]),
+  );
+  const api = new Connection();
+  await api.open("1");
+  vi.advanceTimersByTime(3600 * 1000);
+  const reading = home(api);
+  await vi.advanceTimersByTimeAsync(0);
+  const updating = api.update();
+  early.release(opened("t2"));
+  await settle(Promise.all([reading, updating]));
+  expect(browser(calls)).toHaveLength(3);
 });
 
 test("visitors read without a bearer", async () => {

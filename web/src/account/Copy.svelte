@@ -2,14 +2,19 @@
   import Button from "../parts/Button.svelte";
   import { access as words } from "../words/access.ts";
 
-  /** Puts a secret into the clipboard, only when somebody asks for it. */
-  let { text }: { text: string } = $props();
+  /** Puts a text into the clipboard, only when somebody asks for it. */
+  interface Props {
+    text: string;
+    /** What to say then. A secret should not stay there. */
+    done?: string;
+  }
+  let { text, done = words().copied }: Props = $props();
   let said = $state("");
 
   async function copy() {
     try {
       await navigator.clipboard.writeText(text);
-      said = words().copied;
+      said = done;
     } catch {
       said = words().copyFailed;
     }

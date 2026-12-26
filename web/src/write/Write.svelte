@@ -14,6 +14,7 @@
   import { writing } from "../words/writing.ts";
   import Composer from "./Composer.svelte";
   import { getDraft } from "./draft.svelte.ts";
+  import LeftBehind from "./LeftBehind.svelte";
 
   /**
    * The address says which post to answer, to quote or to edit. Another draft stays until
@@ -92,6 +93,7 @@
 
 {#if step === "writing"}
   <Composer />
+  <LeftBehind />
 {:else}
   <Title text={shell().write} />
   {#if error}

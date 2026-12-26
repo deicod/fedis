@@ -162,6 +162,11 @@ export const writing = catalog({
       "You have an unsent text here. The post you want to edit would take its place.",
     useShared: "Replace draft",
     keepDraft: "Keep draft",
+    unsent: "Unsent text",
+    leftBehind: (profile: string) =>
+      `You can no longer act for @${profile}, so this can't be posted there. The text is still in this browser.`,
+    copied: "Copied.",
+    discarded: "Draft discarded.",
   },
   de: {
     from: "Von",
@@ -324,5 +329,10 @@ export const writing = catalog({
       "Hier steht noch ein ungesendeter Text. Der Beitrag, den du bearbeiten willst, würde ihn ersetzen.",
     useShared: "Entwurf ersetzen",
     keepDraft: "Entwurf behalten",
+    unsent: "Ungesendeter Text",
+    leftBehind: (profile: string) =>
+      `Du kannst nicht mehr für @${profile} handeln. Deshalb lässt sich das dort nicht posten. Der Text ist noch in diesem Browser.`,
+    copied: "Kopiert.",
+    discarded: "Entwurf verworfen.",
   },
 });

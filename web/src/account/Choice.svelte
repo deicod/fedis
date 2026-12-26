@@ -2,16 +2,33 @@
   import Button from "../parts/Button.svelte";
   import Empty from "../parts/Empty.svelte";
   import { act, signOut } from "../shell/acting.ts";
-  import { getApi } from "../shell/places.svelte.ts";
+  import { notices } from "../shell/notices.svelte.ts";
+  import { getApi, getPlace } from "../shell/places.svelte.ts";
   import { preferences } from "../shell/preferences.svelte.ts";
   import Title from "../shell/Title.svelte";
   import { explain } from "../words/failures.ts";
   import { shell } from "../words/shell.ts";
   import { signingIn } from "../words/signing-in.ts";
+  import LeftBehind from "../write/LeftBehind.svelte";
+  import { Access, Asking } from "./access.svelte.ts";
+  import Confirm from "./Confirm.svelte";
+  import { nearby } from "./nearby.ts";
+  import Offers from "./Offers.svelte";
+  import { Team } from "./team.svelte.ts";
 
   const api = getApi();
+  const place = getPlace();
   const words = $derived(signingIn());
   const profiles = $derived(api.session?.profiles ?? []);
+  const asking = new Asking();
+  const access = new Access(asking.ask);
+  const team = new Team(api, access);
+  const open = ({ currentTarget }: MouseEvent) =>
+    void nearby(currentTarget as Element, () =>
+      team
+        .open({ signal: place.signal })
+        .catch((error: unknown) => notices.fail(error)),
+    );
 </script>
 
 <Title text={words.choose} />
@@ -38,6 +55,11 @@
   <Empty text={words.none}>
     <Button onclick={() => signOut(api)}>{shell().signOut}</Button>
   </Empty>
+  <Offers {team} onopen={open} />
+{/if}
+<LeftBehind />
+{#if asking.open}
+  <Confirm {access} passkey={asking.open.passkey} onclose={asking.close} />
 {/if}
 
 <style>

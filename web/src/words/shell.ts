@@ -16,6 +16,8 @@ export const shell = catalog({
     people: "Followers and more",
     actFor: "Act for",
     acting: (handle: string) => `You now act for @${handle}.`,
+    rights: (handle: string) =>
+      `An owner has changed what you can do for @${handle}. Team in the settings shows it.`,
     signIn: "Sign in",
     signOut: "Sign out",
     signedOut: "You signed out of this browser.",
@@ -72,6 +74,8 @@ export const shell = catalog({
     people: "Follower und mehr",
     actFor: "Handeln für",
     acting: (handle: string) => `Du handelst jetzt für @${handle}.`,
+    rights: (handle: string) =>
+      `Jemand mit Besitzrechten hat geändert, was du für @${handle} kannst. Unter Team in den Einstellungen steht es.`,
     signIn: "Anmelden",
     signOut: "Abmelden",
     signedOut: "Du hast dich in diesem Browser abgemeldet.",

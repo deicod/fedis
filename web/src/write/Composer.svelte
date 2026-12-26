@@ -12,6 +12,7 @@
   import Menu from "../parts/Menu.svelte";
   import { postAddress } from "../read/links.ts";
   import Post from "../read/Post.svelte";
+  import { typed } from "../shell/drafts.ts";
   import { entries } from "../shell/entries.ts";
   import { leave } from "../shell/leaving.ts";
   import { notices } from "../shell/notices.svelte.ts";
@@ -29,6 +30,7 @@
   import { flaw } from "./question.ts";
   import Question from "./Question.svelte";
   import Text from "./Text.svelte";
+  import Unsent from "./Unsent.svelte";
 
   /** The rest of the text is counted from here on. */
   const SHORT = 500;
@@ -43,6 +45,12 @@
   const draft = getDraft(api);
   const { account } = api.session!.acting!;
   const words = $derived(writing());
+  /** Why nothing can be published here */
+  const denied = $derived(
+    explain(new Failure("denied"), preferences.language, {
+      profile: account.acct,
+    }),
+  );
 
   /** From the widest to the narrowest */
   const offered = $derived(draft.offered.reverse());
@@ -751,11 +759,13 @@
       </span>
     </div>
   </div>
+{:else if draft.empty}
+  <Empty text={denied} />
 {:else}
-  <Empty
-    text={explain(new Failure("denied"), preferences.language, {
-      profile: account.acct,
-    })}
+  <Unsent
+    reason={denied}
+    text={typed(draft)}
+    ondiscard={() => (asking = true)}
   />
 {/if}
 {#if asking}

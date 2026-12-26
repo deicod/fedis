@@ -17,7 +17,7 @@
   const api = getApi();
   const { signal } = getPlace();
   const profile = api.session!.acting!.account.acct;
-  const allowed = api.allows("manage_notifications");
+  const allowed = $derived(api.allows("manage_notifications"));
   const words = $derived(requests());
 
   const choices = new Choices(api);

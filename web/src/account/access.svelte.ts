@@ -13,6 +13,27 @@ interface Needs {
 
 const CANCELLED = "AbortError";
 
+/** The question for another login. `Confirm` shows it while it is open. */
+export class Asking {
+  open = $state.raw<{
+    passkey: boolean;
+    answer: (confirmed: boolean) => void;
+  }>();
+
+  readonly ask = (passkey: boolean): Promise<boolean> =>
+    new Promise((answer) => {
+      // Only one question fits on the screen.
+      this.open?.answer(false);
+      this.open = { passkey, answer };
+    });
+
+  readonly close = (confirmed: boolean): void => {
+    const { answer } = this.open!;
+    this.open = undefined;
+    answer(confirmed);
+  };
+}
+
 /**
  * What the person has and how to change it. Fedis permits changes for five
  * minutes after a complete login. `ask` repeats the login and tells whether
@@ -63,6 +84,16 @@ export class Access {
     return true;
   }
 
+  /** Whether a change is possible right now without another login */
+  get fresh(): boolean {
+    return this.#fresh({});
+  }
+
+  /** Whoever `listed` is about. For requests that need no fresh login. */
+  own(options: Options = {}): Protected {
+    return { ...options, token: this.#token };
+  }
+
   /** The number of ways to sign in that work without each other */
   get ways(): number {
     const { passkeys = [], password } = this.listed ?? {};
@@ -88,9 +119,9 @@ export class Access {
    * Repeat the login first if that is necessary, then go on. Leave out whatever
    * asks a device, because a denied request runs twice.
    */
-  async #do<T>(
+  async run<T>(
     work: (own: Protected) => Promise<T>,
-    options: Options,
+    options: Options = {},
     needs: Needs = {},
   ): Promise<T> {
     for (let again = false; ; again = true) {
@@ -113,16 +144,16 @@ export class Access {
   }
 
   change(change: api.Change, options: Options = {}): Promise<void> {
-    return this.#do((own) => api.change(change, own), options);
+    return this.run((own) => api.change(change, own), options);
   }
 
   codes(options: Options = {}): Promise<string[]> {
-    return this.#do(api.codes, options);
+    return this.run(api.codes, options);
   }
 
   /** Fails as `denied` if the device takes too long. */
   async addPasskey(name: string, options: Options = {}): Promise<void> {
-    const offer = await this.#do(
+    const offer = await this.run(
       (own) => api.offerPasskey(this.listed!.email, own),
       options,
       { seconds: 60 },
@@ -136,7 +167,7 @@ export class Access {
    * fail as `denied` once the five minutes are over. Then stage it again.
    */
   stage(password: string, options: Options = {}): Promise<void> {
-    return this.#do((own) => api.stage(password, own), options, {
+    return this.run((own) => api.stage(password, own), options, {
       seconds: 180,
       passkey: true,
     });

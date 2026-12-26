@@ -42,7 +42,9 @@
   const api = getApi();
   const { signal } = getPlace();
   const { acct: profile, username } = api.session!.acting!.account;
-  const allowed = api.allows("edit_profile");
+  /** Whoever loses this right keeps the text on screen. Saving tells why it fails. */
+  const could = api.allows("edit_profile");
+  const allowed = $derived(could || api.allows("edit_profile"));
   const words = $derived(catalog());
   const editor = new Editor(api);
   const SLOTS: Slot[] = ["avatar", "header"];
