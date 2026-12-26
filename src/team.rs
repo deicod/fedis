@@ -122,7 +122,7 @@ fn number(id: &str) -> Result<i64, StatusCode> {
 }
 
 /// Only people of this instance have a login. `@jo`, `jo` and `jo@one.test` are the same.
-fn local(handle: &str, domain: &str) -> Option<String> {
+pub(crate) fn local(handle: &str, domain: &str) -> Option<String> {
     let handle = handle.trim();
     let handle = handle.strip_prefix('@').unwrap_or(handle);
     let name = match handle.split_once('@') {

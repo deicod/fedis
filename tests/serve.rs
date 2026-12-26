@@ -119,6 +119,7 @@ fn probe_instance_response(path: &str, status: u16, uploads: bool) -> String {
                 "domain": "one.test",
                 "title": "one.test",
                 "description": "",
+                "contact": {"email": "", "account": null}, "languages": [], "rules": [],
                 "version": env!("CARGO_PKG_VERSION"),
                 "registrations": {"enabled": false, "oauth": false},
                 "configuration": {
@@ -147,6 +148,7 @@ fn probe_instance_response(path: &str, status: u16, uploads: bool) -> String {
             expected = serde_json::json!({
                 "uri": "one.test", "title": "one.test", "version": env!("CARGO_PKG_VERSION"),
                 "short_description": "", "description": "", "email": "",
+                "contact_account": null, "languages": [], "rules": [],
                 "registrations": false, "approval_required": false,
                 "urls": {"streaming_api":"wss://one.test"},
                 "configuration": limits
