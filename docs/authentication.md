@@ -44,6 +44,7 @@ permit [passkey replacement](#m3-17-account-recovery).
 | First enrollment | Operator handoff secret plus confirmation from the provisioned mailbox, then registration of a user-verified passkey | Bind both proofs to that pending user and one protected browser interaction. Activate and consume both atomically with registration. End the interaction and require a new login. |
 | Normal login | Passkey with user verification, or email and password followed by registered TOTP or security key | Rotate into an authenticated session with live membership rights. Password alone creates only a pending challenge. Consume pending state on completion. |
 | Add a method | Repeat a complete login in this session within five minutes of the change | Rotate on reauthentication. Enable a password only with a confirmed second factor. Verify possession of each new factor. Keep other sessions and grants. |
+| [Remove a method](#m13-02-access) | Repeat a complete login in this session within five minutes of the change | Refuse to remove the last complete way to sign in. The last second factor takes the password with it. Cancel logins that wait for a removed factor. Keep sessions and grants. |
 | Session ends | CSRF-protected logout, 30 minutes idle or 12 hours from login, whichever comes first | Drop that session and its pending interactions only. Logout also ends this browser's [grant](#m11-03-browser-grants). Activity extends only the idle deadline. Rotation cannot extend the absolute deadline. |
 | Lost factor | Use another complete login method to sign in normally. To replace lost credentials require both a verified mailbox link and an unused offline recovery code. | Either recovery proof alone grants nothing. Both permit only enrollment of a replacement verified passkey. Apply the reset below. Without both, deny reset. |
 | Disable login | Audited local operator action | Block all memberships immediately, even for a sole owner. Cancel pending invitations to and from this user, bootstrap and recovery proofs, sessions, pending interactions, authorization codes and user grants across profiles. Deny login and recovery. |
@@ -132,8 +133,8 @@ with a `__Host-` prefix, `Secure`, `HttpOnly`, `SameSite=Lax` and `Path=/`.
 Protect state-changing forms against CSRF, including approval and denial.
 Rotate the session ID after login or elevation. Require fresh authentication
 for changes to factors or team access. Signing out of
-one browser ends that session. Offer separate controls for connected apps
-and for revoking all access.
+one browser ends that session. [Access](#m13-02-access) has separate controls
+for connected apps and for revoking all of them.
 
 ### M3-07 session interface
 
@@ -192,6 +193,63 @@ tokens of other clients free of a deadline.
 `tests/browser.rs` covers the interface, the limits, expiry for each kind of
 reader and the races with every revocation in both orders.
 
+### M13-02 access
+
+`POST /access` answers how a person can sign in, where they are signed in and
+which apps have access. Send JSON with one `action`, the session cookie, the
+configured origin and `X-CSRF-Token`, as for [passkeys](#m3-08-passkeys).
+`list` needs a signed-in session. Everything else needs a complete login
+within the last five minutes.
+
+| Action | Effect |
+| --- | --- |
+| `list` | 200 with the lists below |
+| `name_key` with `key` and `name` | Names a passkey or security key. At most 50 characters. An empty name removes it. |
+| `remove_key` with `key` | Removes a passkey or security key |
+| `remove_authenticator` | Removes the authenticator app |
+| `remove_password` | Removes the password, a staged password, the authenticator app and all security keys |
+| `end_browser` with `browser` | Ends one other browser with its session, grant and bearers |
+| `end_browsers` | Ends all other browsers |
+| `revoke_app` with `app` and `membership` | Ends all tokens and codes of one app in one profile |
+| `revoke_apps` | Ends those of every app in every profile |
+
+Changes answer 204. A missing login, a login older than five minutes and a
+malformed request get 403. An item that is gone or belongs to somebody else
+gets 404, an unusable name 422. A 409 refuses to remove the last complete way
+to sign in or to end the browser that asks. It leaves by
+[signing out](#m11-03-browser-grants).
+
+| Field of `list` | Content |
+| --- | --- |
+| `browsers` | `id`, `name`, `used_at` and `current`. The asking browser comes first. |
+| `passkeys`, `security_keys` | `id`, `name` and `created_at`, which is null for keys from before migration 0158 |
+| `password`, `authenticator` | Whether each is active |
+| `recovery_codes` | Number of unused codes |
+| `apps` | `app`, `membership`, `name`, `username`, `scopes` and `used_at`, 500 at most with the most recently used first |
+| `more_apps` | Whether there are more |
+
+- A complete way to sign in is a passkey, or the password with an authenticator
+  app or a security key. Removing the last second factor removes the password,
+  since neither works alone.
+- A login and a removal wait for each other. A login that finishes first stays
+  signed in and appears under `browsers`. A login that finishes later fails.
+  Removing a key therefore ends no browser. End those separately.
+- `browsers` joins a [session](#m3-07-session-interface) with the grant its
+  browser got from `remember`. A session from an older page such as `/enroll`
+  has an entry of its own.
+- An app stands for one application in one profile. Several sign-ins of
+  the same app there share an entry with all their scopes and end together.
+- The name of a browser holds product and system, such as `Firefox (Linux)`,
+  or is null. Fedis stores neither the `User-Agent` header nor a network address.
+- `used_at` is exact to the hour. Browsers derive it from their deadlines.
+  Each server process writes the use of an app at most once an hour. An open stream
+  counts as use. An app unused since migration 0158 has null.
+
+[Migration 0158](../migrations/0158_access.sql) holds the rules.
+`tests/browser/access.rs` removes the credentials in every order and covers the
+races, stale logins, items of others and what an end reaches.
+`tests/session/access.rs` signs in with software keys.
+
 ### M3-08 passkeys
 
 Use `serve_with_mail` with a private `LocalMail` per isolated test. Only
@@ -245,8 +303,8 @@ Use protected JSON `POST /password` with the session cookie, origin and CSRF
 header used for passkeys. The `stage` action takes `password` and returns
 204 only after checking fresh passkey authentication before and after the
 hash. It writes only `staged_password`. Authenticator app or security key
-confirmation promotes it. Future removal of the last second factor must clear
-the active hash.
+confirmation promotes it. [Removing](#m13-02-access) the last second factor
+clears the active hash.
 
 From a signed-out session, `verify` takes `email` and `password`. Incorrect,
 disabled, staged-only and missing credentials return 403. A match against

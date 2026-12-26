@@ -1,7 +1,7 @@
 //! Keep a browser signed in. Its page holds a short-lived bearer in memory and
 //! this cookie obtains the next one. The cookie never counts as a login.
 use crate::{
-    Instance,
+    Instance, access,
     database::{self, applications, permissions},
     session::{digest, own_origin, protected, secret_cookie, single},
 };
@@ -73,11 +73,18 @@ pub(super) async fn handle(
             Request::Remember {} => {
                 let csrf = single(&headers, HeaderName::from_static("x-csrf-token"))?;
                 let session = protected(&headers, &instance.domain, csrf)?;
-                remember(&instance, &session, web.as_deref()).await
+                remember(
+                    &instance,
+                    &session,
+                    web.as_deref(),
+                    access::browser_name(&headers),
+                )
+                .await
             }
             Request::Open { membership } => {
                 let member = membership.map(|id| id.parse()).transpose();
-                open(&instance, web.as_deref(), member.map_err(|_| DENIED)?).await
+                let name = access::browser_name(&headers);
+                open(&instance, web.as_deref(), member.map_err(|_| DENIED)?, name).await
             }
             Request::Forget {} => {
                 let session = secret_cookie(&headers, &instance.domain, crate::session::NAME)?;
@@ -103,12 +110,14 @@ async fn remember(
     instance: &Instance,
     session: &str,
     previous: Option<&str>,
+    name: Option<String>,
 ) -> Result<Response, StatusCode> {
     let secret = applications::random_value().map_err(|_| UNAVAILABLE)?;
-    let remembered: bool = sqlx::query_scalar("SELECT fedis.remember_browser($1,$2,$3)")
+    let remembered: bool = sqlx::query_scalar("SELECT fedis.remember_browser($1,$2,$3,$4)")
         .bind(digest(session))
         .bind(previous.map(digest))
         .bind(digest(&secret))
+        .bind(name)
         .fetch_one(&instance.pool)
         .await
         .map_err(|_| UNAVAILABLE)?;
@@ -123,6 +132,7 @@ async fn open(
     instance: &Instance,
     web: Option<&str>,
     membership: Option<i64>,
+    name: Option<String>,
 ) -> Result<Response, StatusCode> {
     // A visitor costs neither a query nor a row.
     let Some(web) = web else {
@@ -153,6 +163,12 @@ async fn open(
     if membership.is_some() && member.is_none() {
         return Err(StatusCode::NOT_FOUND);
     }
+    sqlx::query("SELECT fedis.name_browser($1,$2)")
+        .bind(digest(web))
+        .bind(name)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| UNAVAILABLE)?;
     let mut answer = json!({"profiles": profiles(&mut tx, person, member).await?});
     if let (Some(member), Some(seconds)) = (member, seconds) {
         let (scopes, account): (Vec<String>, String) =

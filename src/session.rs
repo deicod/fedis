@@ -1,5 +1,5 @@
 //! Browser session storage. Only the authentication layer may assert a completed login.
-use crate::{Instance, browser};
+use crate::{Instance, access, browser};
 use axum::{
     body::Bytes,
     extract::State,
@@ -151,8 +151,9 @@ pub(super) async fn show(
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
         let id = generate()?;
-        sqlx::query("SELECT fedis.start_session($1)")
+        sqlx::query("SELECT fedis.start_session($1,$2)")
             .bind(digest(&id))
+            .bind(access::browser_name(&headers))
             .execute(&instance.pool)
             .await
             .map_err(|_| UNAVAILABLE)?;

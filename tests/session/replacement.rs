@@ -11,7 +11,7 @@ async fn replace_lost_passkey() {
 
 const EMAIL: &str = "jo@fedis.test";
 
-async fn enroll(
+pub(super) async fn enroll(
     clients: &mut Browsers,
     mail: &LocalMail,
     operator: &mut PgConnection,
