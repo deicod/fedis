@@ -40,6 +40,10 @@ export const home = (api: Connection, options?: Options) =>
 export const localPosts = (api: Connection, options?: Options) =>
   page(api, "/api/v1/timelines/public?local=true", options);
 
+/** Public posts of all servers that this one knows */
+export const knownPosts = (api: Connection, options?: Options) =>
+  page(api, "/api/v1/timelines/public", options);
+
 export const hashtagPosts =
   (name: string) =>
   (api: Connection, options?: Options): Promise<Page> =>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Snippet } from "svelte";
   import type { Account } from "../api/entities.ts";
   import Avatar from "../parts/Avatar.svelte";
   import { getApi } from "../shell/places.svelte.ts";
@@ -6,7 +7,12 @@
   import Relation from "./Relation.svelte";
 
   /** Somebody in a list, with what the acting profile can do about them */
-  let { account }: { account: Account } = $props();
+  interface Props {
+    account: Account;
+    /** Something else to do about them. It gets the ID of the heading. */
+    children?: Snippet<[string]>;
+  }
+  let { account, children }: Props = $props();
   const me = getApi().session?.acting?.account.id;
   const id = $props.id();
 </script>
@@ -21,7 +27,11 @@
       </span>
     </a>
   </h2>
-  {#if me && me !== account.id}<Relation {account} describedby={id} />{/if}
+  {#if children}
+    {@render children(id)}
+  {:else if me && me !== account.id}
+    <Relation {account} describedby={id} />
+  {/if}
 </article>
 
 <style>

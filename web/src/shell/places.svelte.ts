@@ -28,6 +28,9 @@ const people: Area = () => import("../read/People.svelte");
 const inbox: Area = () => import("../read/Inbox.svelte");
 const search: Area = () => import("../read/Search.svelte");
 const hashtag: Area = () => import("../read/Hashtag.svelte");
+const publicPosts: Area = () => import("../read/Public.svelte");
+const lists: Area = () => import("../read/Lists.svelte");
+const list: Area = () => import("../read/List.svelte");
 const handover: Area = () => import("../read/Handover.svelte");
 const composer: Area = () => import("../write/Write.svelte");
 const share: Area = () => import("../write/Share.svelte");
@@ -49,12 +52,13 @@ export const routes: Record<string, Route> = {
   "/notifications/requests": { area: inbox, members: true },
   "/search": { area: search },
   "/tags/{tag}": { area: hashtag },
-  "/public": { area: unfinished },
-  "/public/local": { area: unfinished },
+  "/public": { area: publicPosts },
+  "/public/local": { area: publicPosts },
   "/bookmarks": { area: saved, members: true },
   "/favourites": { area: liked, members: true },
-  "/lists": { area: unfinished, members: true },
-  "/lists/{id}": { area: unfinished, members: true },
+  "/lists": { area: lists, members: true },
+  "/lists/{id}": { area: list, members: true },
+  "/lists/{id}/members": { area: list, members: true },
   "/follow_requests": { area: people, members: true },
   "/blocks": { area: people, members: true },
   "/mutes": { area: people, members: true },
@@ -89,7 +93,9 @@ export interface Keeper {
   /** Return to the position after a detail has covered the list. */
   restore?(): void;
   /** Begin the list again with the newest posts. */
-  restart?(): void;
+  restart?(): Promise<void> | void;
+  /** Read the list again from its beginning and leave the focus alone. */
+  reload?(): Promise<void>;
 }
 
 /** An opened address with everything that ends when it is left */

@@ -8,10 +8,27 @@ use axum::{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
-    title: String,
-    #[serde(default)]
-    exclusive: bool,
+    title: Option<String>,
+    exclusive: Option<bool>,
     replies_policy: Option<String>,
+}
+
+impl Settings {
+    /// Read the settings that a request names.
+    fn read(fields: Value) -> Option<Self> {
+        if fields.as_object()?.values().any(Value::is_null) {
+            return None;
+        }
+        let settings: Self = serde_json::from_value(fields).ok()?;
+        let titled = settings.title.as_ref().is_none_or(|title| {
+            !title.trim().is_empty() && !title.contains('\0') && title.chars().count() <= 100
+        });
+        let ruled = settings
+            .replies_policy
+            .as_ref()
+            .is_none_or(|policy| matches!(policy.as_str(), "list" | "none" | "followed"));
+        (titled && ruled).then_some(settings)
+    }
 }
 
 #[derive(Deserialize)]
@@ -42,7 +59,14 @@ fn input(headers: &HeaderMap, body: &[u8]) -> Option<Value> {
         }
         match key.as_ref() {
             "account_ids[]" => ids.push(value.into_owned()),
-            "exclusive" => fields["exclusive"] = Value::Bool(value.parse().ok()?),
+            "exclusive" => {
+                fields["exclusive"] = match value.as_ref() {
+                    "true" | "1" => true,
+                    "false" | "0" => false,
+                    _ => return None,
+                }
+                .into();
+            }
             "title" | "replies_policy" => fields[key.as_ref()] = Value::String(value.into_owned()),
             _ => return None,
         }
@@ -80,18 +104,11 @@ pub(crate) async fn change(
         }
         Some(id)
     } else {
-        let settings: Settings = serde_json::from_value(fields).map_err(|_| invalid())?;
-        title = settings.title;
-        exclusive = settings.exclusive;
+        let settings = Settings::read(fields).ok_or_else(invalid)?;
+        title = settings.title.ok_or_else(invalid)?;
+        exclusive = settings.exclusive.unwrap_or_default();
         if let Some(value) = settings.replies_policy {
             policy = value;
-        }
-        if title.trim().is_empty()
-            || title.contains('\0')
-            || title.chars().count() > 100
-            || !matches!(policy.as_str(), "list" | "none" | "followed")
-        {
-            return Err(invalid());
         }
         None
     };
@@ -125,6 +142,83 @@ pub(crate) async fn change(
         json!({"id":id.to_string(),"title":title,"exclusive":exclusive,"replies_policy":policy})
     };
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response())
+}
+
+/// `PUT` changes the settings it names, `DELETE` removes the list.
+pub(crate) async fn edit(
+    State(instance): State<Instance>,
+    Path(raw): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Response> {
+    let removing = method == Method::DELETE;
+    let settings = if removing || body.is_empty() {
+        Settings::read(json!({}))
+    } else {
+        input(&headers, &body).and_then(Settings::read)
+    };
+    let profile = verification::profile(&instance, headers, &["write"]).await?;
+    let id = status_id(&raw).ok_or_else(|| error(StatusCode::NOT_FOUND))?;
+    let settings = settings.ok_or_else(|| error(StatusCode::UNPROCESSABLE_ENTITY))?;
+    let update = async {
+        let mut conn = instance.pool.acquire().await.map_err(|_| ())?;
+        crate::database::check_session(&mut conn, &instance.domain)
+            .await
+            .map_err(|_| ())?;
+        sqlx::query_scalar::<_, Option<String>>("SELECT fedis.edit_list($1,$2,$3,$4,$5,$6)")
+            .bind(profile.digest.as_slice())
+            .bind(id)
+            .bind(settings.title)
+            .bind(settings.exclusive)
+            .bind(settings.replies_policy)
+            .bind(removing)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|_| ())
+    };
+    let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
+    let body = match tokio::time::timeout(Duration::from_secs(3), update).await {
+        Ok(Ok(None)) => return Err(error(StatusCode::FORBIDDEN)),
+        Ok(Ok(Some(body))) if body.is_empty() => return Err(error(StatusCode::NOT_FOUND)),
+        Ok(Ok(Some(body))) => body,
+        _ => return Err(unavailable()),
+    };
+    let list: Value = serde_json::from_str(&body).map_err(|_| unavailable())?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(list)).into_response())
+}
+
+pub(crate) async fn show(
+    State(instance): State<Instance>,
+    Path(raw): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let profile = verification::profile(&instance, headers, &["read"]).await?;
+    let id = status_id(&raw).ok_or_else(|| error(StatusCode::NOT_FOUND))?;
+    let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
+    let load = async {
+        let mut conn = instance.pool.acquire().await.map_err(|_| ())?;
+        crate::database::check_session(&mut conn, &instance.domain)
+            .await
+            .map_err(|_| ())?;
+        // Of all own lists only this one lies between its neighbors.
+        sqlx::query_scalar::<_, String>(
+            "SELECT payload FROM fedis.account_lists($1,NULL,$2,$3,false,1)",
+        )
+        .bind(profile.digest.as_slice())
+        .bind(id - 1)
+        .bind(id.checked_add(1))
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|_| ())
+    };
+    let body = tokio::time::timeout(Duration::from_secs(3), load)
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())?
+        .ok_or_else(|| error(StatusCode::NOT_FOUND))?;
+    let list: Value = serde_json::from_str(&body).map_err(|_| unavailable())?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(list)).into_response())
 }
 
 pub(crate) async fn index(

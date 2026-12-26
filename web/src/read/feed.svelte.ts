@@ -194,7 +194,7 @@ export class Feed {
       this.#prepend(waiting);
       return;
     }
-    const page = await this.#ask();
+    const page = await this.#ask().catch((error) => this.#hide(error));
     this.above = new End();
     this.below = new End();
     this.pages = page.older ? [page] : [];
@@ -221,14 +221,19 @@ export class Feed {
           (await this.#collect((pages) => this.#reread(pages, shown(), gap)));
       }
     } catch (error) {
-      if (isFailure(error, "missing")) {
-        this.pages = this.#waiting = [];
-        this.above = new End();
-        this.below = new End();
-        this.below.error = error;
-      }
-      throw error;
+      this.#hide(error);
     }
+  }
+
+  /** Show nothing more of a list that the server hides as a whole. */
+  #hide(error: unknown): never {
+    if (isFailure(error, "missing")) {
+      this.pages = this.#waiting = [];
+      this.above = new End();
+      this.below = new End();
+      this.below.error = error;
+    }
+    throw error;
   }
 
   /**

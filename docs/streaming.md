@@ -126,6 +126,11 @@ limits are initial bounds pending load tests.
 runs out simply carries the next post. Muting sends nothing. A client removes what it shows
 itself.
 
+A list that was deleted has lost its access. Every connection that still follows it
+closes with the next event of any kind. Mastodon v5.0.4 keeps such a connection open and silent.
+Nobody can subscribe to that list again. A client therefore has to read the list before
+it subscribes anew, or each new connection ends the same way.
+
 ### Deletions in M11-14a
 
 Clients load most posts over REST, so a deletion does not depend on what a

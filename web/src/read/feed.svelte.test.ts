@@ -586,6 +586,20 @@ test("a list that is out of reach goes at once", async () => {
   expect(feed.below.error).toMatchObject({ kind: "missing" });
 });
 
+test("beginning again shows that a list is out of reach", async () => {
+  const { feed } = open();
+  await down(feed, 2);
+  calls = serve(() => empty(503, { "Retry-After": "60" }));
+  await expect(feed.restart(true)).rejects.toMatchObject({
+    kind: "unreachable",
+  });
+  expect(feed.ids).not.toEqual([]);
+  calls = serve(() => empty(404));
+  await expect(feed.restart(true)).rejects.toMatchObject({ kind: "missing" });
+  expect(feed.ids).toEqual([]);
+  expect(feed.below.error).toMatchObject({ kind: "missing" });
+});
+
 test("a list that failed tries again after a gap", async () => {
   vi.useFakeTimers();
   calls = serve(() => empty(503, { "Retry-After": "60" }));

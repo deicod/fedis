@@ -5524,6 +5524,8 @@ mod edits;
 mod finding;
 #[path = "serve/inbox.rs"]
 mod inbox;
+#[path = "serve/lists.rs"]
+mod lists;
 #[path = "serve/mutes.rs"]
 mod mutes;
 #[path = "serve/relationships.rs"]

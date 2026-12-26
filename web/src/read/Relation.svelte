@@ -9,8 +9,10 @@
   import { keepFocus } from "../shell/moving.ts";
   import { notices } from "../shell/notices.svelte.ts";
   import { getApi, getLive } from "../shell/places.svelte.ts";
+  import { lists } from "../words/lists.ts";
   import { relating as words } from "../words/relating.ts";
   import Mute from "./Mute.svelte";
+  import OnLists from "./OnLists.svelte";
   import { Relating, until } from "./relating.ts";
 
   /**
@@ -36,9 +38,9 @@
   const relation = $derived(store.relationship(account.id));
   const busy = $derived(store.changing(account.id));
   /** Only these end something that no undo brings back. */
-  let asking = $state<"unfollow" | "remove" | "block" | "mute">();
+  let asking = $state<"unfollow" | "remove" | "block" | "mute" | "lists">();
   const question = $derived(
-    asking && asking !== "mute"
+    asking && asking !== "mute" && asking !== "lists"
       ? { step: asking, ...words().question[asking] }
       : undefined,
   );
@@ -102,6 +104,11 @@
         text: notifying ? menu.quiet : menu.alert,
         right: "manage_follows",
         run: () => relating.alert(account, !notifying),
+      },
+      following && {
+        text: lists().menu,
+        right: "manage_follows",
+        run: () => (asking = "lists"),
       },
       relation.followed_by && {
         text: menu.remove(acct),
@@ -257,6 +264,8 @@
     onyes={(seconds) => go(() => relating.mute(account, seconds))}
     onclose={() => (asking = undefined)}
   />
+{:else if asking === "lists"}
+  <OnLists {account} onclose={() => (asking = undefined)} />
 {:else if question}
   {const { step, title, text, yes } = $derived(question)}
   <Ask

@@ -10,8 +10,10 @@
   import Title from "../shell/Title.svelte";
   import { explain } from "../words/failures.ts";
   import { frontDoor } from "../words/front-door.ts";
+  import { publicPosts } from "../words/public.ts";
   import { shell } from "../words/shell.ts";
   import { signingIn } from "../words/signing-in.ts";
+  import { LOCAL } from "./links.ts";
   import Posts from "./Posts.svelte";
 
   const api = getApi();
@@ -58,6 +60,7 @@
     <p class="hint"><a href={license}>{words.license}</a></p>
 
     <h2>{words.recent}</h2>
+    <p><a href={LOCAL}>{publicPosts().title}</a></p>
     <Posts first={localPosts}>
       {#snippet empty()}<Empty text={words.quiet} />{/snippet}
     </Posts>

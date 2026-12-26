@@ -5979,7 +5979,9 @@ def discover(world, browser):
     page, reader, main, detail = it.page, it.reader, it.main, it.detail
     told, undo, publish = it.told, it.undo, it.publish
     lists = page.locator("#list")
-    world.sql("UPDATE fedis.accounts SET indexable=true WHERE username IN ('sam','alex')")
+    world.sql(
+        "UPDATE fedis.accounts SET indexable=true WHERE username IN ('sam','alex')"
+    )
     fresh = publish("Fresh bread #baking", it.sam)
     secret = publish("Secret bread", it.sam, visibility="private")
     mine = publish("My bread")
@@ -6251,6 +6253,309 @@ def discover(world, browser):
     at(reader, f"/@sam/{fresh}", "Unterhaltung")
     reader.go_back()
     expect(it.row(reader, fresh)).to_be_visible()
+
+
+def arrange(world, browser):
+    """Browse public posts and sort followed people into lists, up to their end."""
+    it = begin_with_people(world, browser)
+    page, reader, main, detail = it.page, it.reader, it.main, it.detail
+    ids, told, undo, visit, publish = it.ids, it.told, it.undo, it.visit, it.publish
+    lists = page.locator("#list")
+    fresh = publish("Fresh bread", it.sam)
+    # Somebody on another server, whom nobody follows
+    dave = world.sql("""SELECT fedis.cache_actor('https://peer.test/users/dave','dave',
+        'peer.test','https://peer.test/users/dave#key','unused','https://peer.test/d',NULL)""")
+    afar = world.sql(f"""WITH post AS (INSERT INTO fedis.posts(id,author_id,object_uri,url,
+            published_at,received_at,content_html,audience)
+        SELECT max(id)+1,{dave},'https://peer.test/users/dave/statuses/9',
+            'https://peer.test/@dave/9',now(),now(),'<p>From afar</p>','public'
+        FROM fedis.posts RETURNING id) SELECT id FROM post""")
+
+    # Public pages. New posts wait until somebody asks for them.
+    visitor = new_context(world, browser).new_page()
+    visitor.goto(FEDIS + "/search")
+    visitor.get_by_role("link", name="Public posts by people on this server.").click()
+    page.goto(FEDIS + "/public/local")
+    for tab in (visitor, page):
+        at(tab, "/public/local", "Public posts")
+        expect(it.row(tab, fresh)).to_be_visible()
+        expect(it.row(tab, afar)).to_have_count(0)
+        inspect(tab)
+        tab.get_by_role("link", name="All known servers").click()
+        at(tab, "/public", "Public posts")
+        expect(it.row(tab, afar)).to_be_visible()
+        expect(it.row(tab, fresh)).to_be_visible()
+    later = publish("Later bread", it.sam)
+    for tab in (visitor, page):
+        tab.wait_for_timeout(300)
+        expect(it.row(tab, later)).to_have_count(0)
+        press(tab.get_by_role("main"), "Refresh")
+        expect(it.row(tab, later)).to_be_visible()
+        expect(tab.get_by_role("heading", level=1)).to_be_focused()
+    # Only followers find limited people here, and blocked people are nowhere.
+    limit = f"""INSERT INTO fedis.account_decisions(account_id,actor_id,action,reason)
+        VALUES ({ids["sam"]},{ids["alex"]},'silence','drill')"""
+    world.sql(limit)
+    for tab in (visitor, page):
+        press(tab.get_by_role("main"), "Refresh")
+        expect(it.row(tab, later)).to_have_count(0)
+        expect(it.row(tab, afar)).to_be_visible()
+    world.sql(f"""INSERT INTO fedis.local_follows(follower,followed,active)
+        VALUES ({ids["alex"]},{ids["sam"]},true)""")
+    for tab, count in ((visitor, 0), (page, 1)):
+        press(tab.get_by_role("main"), "Refresh")
+        expect(it.row(tab, afar)).to_be_visible()
+        expect(it.row(tab, later)).to_have_count(count)
+    world.sql(f"""UPDATE fedis.account_decisions SET reversed_at=now(),
+        reversed_by=actor_id WHERE account_id={ids["sam"]}""")
+    it.choose(it.row(page, afar), "Block @dave@peer.test")
+    dialog = page.get_by_role("dialog")
+    press(dialog, "Block")
+    expect(it.row(page, afar)).to_have_count(0)
+    press(main, "Refresh")
+    expect(it.row(page, later)).to_be_visible()
+    expect(it.row(page, afar)).to_have_count(0)
+    visitor.context.close()
+
+    # A first list. Without a name there is none.
+    page.goto(FEDIS + "/home")
+    page.get_by_role("navigation").first.get_by_role("link", name="Lists").click()
+    at(page, "/lists", "Lists")
+    expect(main).to_contain_text("There are no lists yet.")
+    press(main, "New list")
+    dialog = page.get_by_role("dialog", name="New list")
+    press(dialog, "Save")
+    expect(dialog.get_by_role("alert")).to_have_text("Give the list a name.")
+    expect(dialog.get_by_label("Name")).to_be_focused()
+    inspect(page)
+    dialog.get_by_label("Name").fill("  Bakers  ")
+    page.route("**/api/v1/lists", lambda route: route.abort())
+    press(dialog, "Save")
+    expect(dialog.get_by_role("alert")).to_have_text("Fedis isn't answering.")
+    expect(dialog.get_by_label("Name")).to_have_value("  Bakers  ")
+    page.unroute_all()
+    dialog.get_by_label("Name").press("Enter")
+    expect(page).to_have_url(re.compile(r"/lists/\d+/members$"))
+    number = page.url.split("/")[-2]
+    path = f"/lists/{number}"
+    at(page, path + "/members", "Bakers")
+    expect(main).to_contain_text("Nobody is on this list yet.")
+
+    def members():
+        return world.sql(
+            f"SELECT count(*) FROM fedis.list_members WHERE list_id={number}"
+        )
+
+    # Only people whom Alex follows are offered.
+    find = main.get_by_label("Add somebody you follow")
+    find.fill("team")
+    expect(main).to_contain_text("You follow nobody with this name.")
+    find.fill("@sa")
+    found = main.locator("section section li")
+    expect(found).to_have_count(1)
+    press(found, "Add")
+    told("@sam is on “Bakers” now.")
+    expect(found.get_by_role("button", name="Take off")).to_be_focused()
+    expect(it.person("sam")).to_be_visible()
+    assert members() == "1"
+    inspect(page)
+    undo("@sam is no longer on “Bakers”.")
+    expect(it.person("sam")).to_have_count(0)
+    assert members() == "0"
+    undo("@sam is on “Bakers” now.")
+    expect(it.person("sam")).to_be_visible()
+    find.fill("")
+    expect(found).to_have_count(0)
+
+    # A hundred people more, across pages. Whoever is taken off stays in place.
+    world.sql("""SELECT fedis.cache_actor('https://peer.test/users/b'||n,'b'||n,'peer.test',
+            'https://peer.test/users/b'||n||'#key','unused','https://peer.test/b'||n,NULL)
+        FROM generate_series(1,100) n""")
+    world.sql(f"""INSERT INTO fedis.local_follows(follower,followed,active)
+        SELECT {ids["alex"]},account_id,true FROM fedis.remote_actors
+        WHERE handle ~ '^b[0-9]+@peer.test$'""")
+    world.sql(f"""INSERT INTO fedis.list_members SELECT {ids["alex"]},{number},account_id
+        FROM fedis.remote_actors WHERE handle ~ '^b[0-9]+@peer.test$'""")
+    visit(path + "/members", "Bakers")
+    rows = lists.locator("[data-id]")
+    expect(rows).to_have_count(80)
+    # Sam stands on a page that nobody has loaded yet.
+    expect(it.person("sam")).to_have_count(0)
+    find.fill("sam")
+    expect(found.get_by_role("button", name="Take off")).to_be_visible()
+    find.fill("")
+    for _ in range(20):
+        if "No more people" in main.inner_text():
+            break
+        wheel(page, 4000)
+        page.wait_for_timeout(100)
+    expect(rows).to_have_count(101)
+    expect(main).to_contain_text("No more people")
+    names = rows.locator(".handle").all_inner_texts()
+    assert len(set(names)) == 101, "a person stands in the list twice"
+    middle = rows.filter(has_text=re.compile(r"@b50@peer\.test"))
+    middle.scroll_into_view_if_needed()
+    press(middle, "Take off")
+    told("@b50@peer.test is no longer on “Bakers”.")
+    expect(middle.get_by_role("button", name="Add")).to_be_focused()
+    expect(rows).to_have_count(101)
+    assert members() == "100"
+
+    # Posts arrive while somebody reads, and only those of the list.
+    page.get_by_role("link", name="Posts", exact=True).click()
+    at(page, path, "Bakers")
+    expect(it.row(page, later)).to_be_visible()
+    inspect(page)
+    publish("Not for this list")
+    live = publish("Live bread", it.sam)
+    began = time.monotonic()
+    press(lists, "Show 1 new post")
+    assert time.monotonic() - began < 5, "the list waited for the look every minute"
+    expect(it.row(page, live)).to_be_visible()
+    it.sam("DELETE", f"/statuses/{live}")
+    expect(it.row(page, live)).to_have_count(0)
+
+    # The rule decides about replies.
+    parent = world.sql(
+        f"SELECT id FROM fedis.posts WHERE author_id={ids['alex']} LIMIT 1"
+    )
+    own = publish("More bread", it.sam, in_reply_to_id=later)
+    other = publish("A question", it.sam, in_reply_to_id=publish("Which bread?"))
+    followed = world.sql("""SELECT account_id FROM fedis.remote_actors
+        WHERE handle='b50@peer.test'""")
+    crumbs = world.sql(f"""WITH post AS (INSERT INTO fedis.posts(id,author_id,object_uri,url,
+            published_at,received_at,content_html,audience)
+        SELECT max(id)+1,{followed},'https://peer.test/b50/1','https://peer.test/b50/1',
+            now(),now(),'<p>Crumbs</p>','public' FROM fedis.posts RETURNING id)
+        SELECT id FROM post""")
+    outside = publish("Crumbs of whom?", it.sam, in_reply_to_id=crumbs)
+    assert parent
+    for rule, text, shown in (
+        ("To people on this list", "Replies only to people on this list", {own}),
+        ("To anyone you follow", "Replies only to people you follow", {own, outside}),
+        ("None", "No replies", set()),
+    ):
+        world.sql("DELETE FROM fedis.abuse_counts")
+        press(main, "Change")
+        dialog = page.get_by_role("dialog", name="Change list")
+        dialog.get_by_label("Replies to show").select_option(label=rule)
+        press(dialog, "Save")
+        expect(dialog).to_have_count(0)
+        expect(main).to_contain_text(text)
+        page.reload()
+        at(page, path, "Bakers")
+        expect(it.row(page, later)).to_be_visible()
+        for reply in (own, other, outside):
+            expect(it.row(page, reply)).to_have_count(int(reply in shown))
+
+    # An exclusive list takes its people out of home, at once and in all tabs.
+    second = page.context.new_page()
+    second.goto(FEDIS + "/home")
+    expect(it.row(second, later)).to_be_visible()
+    press(main, "Change")
+    dialog = page.get_by_role("dialog", name="Change list")
+    dialog.get_by_label("Name").fill("Night bakers")
+    dialog.get_by_label("Keep these people out of Home").check()
+    press(dialog, "Save")
+    at(page, path, "Night bakers")
+    expect(main).to_contain_text("Not in Home")
+    expect(it.row(page, later)).to_be_visible()
+    expect(it.row(second, later)).to_have_count(0)
+    quiet = publish("Quiet bread", it.sam)
+    press(lists, "Show 1 new post")
+    expect(it.row(page, quiet)).to_be_visible()
+    expect(second.get_by_role("button", name=re.compile("new post"))).to_have_count(0)
+
+    # From the profile next to it. The list follows.
+    page.evaluate("location.assign('/@sam')")
+    at(page, "/@sam", "@sam", "sam")
+    it.choose(detail.locator("header").first, "Choose lists")
+    dialog = page.get_by_role("dialog", name="Lists with @sam")
+    box = dialog.get_by_label("Night bakers")
+    expect(box).to_be_checked()
+    inspect(page)
+    page.route("**/accounts", lambda route: route.abort())
+    box.click()
+    expect(dialog.get_by_role("alert")).to_have_text("Fedis isn't answering.")
+    expect(box).to_be_checked()
+    page.unroute_all()
+    box.click()
+    expect(box).not_to_be_checked()
+    expect(it.row(second, later)).to_be_visible()
+    box.click()
+    expect(box).to_be_checked()
+    press(dialog, "Done")
+    expect(it.row(page, quiet)).to_be_visible()
+    expect(it.row(second, later)).to_have_count(0)
+
+    # Whoever is unfollowed leaves, also if they are followed again.
+    press(detail, "Unfollow")
+    expect(lists.locator(f"[data-id='{quiet}']")).to_have_count(0)
+    undo("You follow @sam now. New posts appear in Home.")
+    expect(it.row(second, later)).to_be_visible()
+    assert members() == "99"
+    it.alex("POST", f"/lists/{number}/accounts", {"account_ids": [ids["sam"]]})
+
+    # The list ends while it is open here, on another computer and by its people.
+    far, _ = elsewhere(world, browser, "alex")
+    far.goto(FEDIS + path)
+    far.get_by_role("main").get_by_role("button", name="@alex").click()
+    at(far, path, "Night bakers")
+    expect(it.row(far, quiet)).to_be_visible()
+    second.goto(FEDIS + path + "/members")
+    expect(second.locator("[data-id]").first).to_be_visible()
+    # Nobody else learns that it exists.
+    reader.goto(FEDIS + path)
+    at(reader, path, "List")
+    gone = "This list is gone, or it belongs to another profile."
+    expect(reader.get_by_role("main")).to_contain_text(gone)
+    visit(path, "Night bakers")
+    far.wait_for_timeout(1500)
+    press(main, "Delete list")
+    dialog = page.get_by_role("dialog", name="Delete “Night bakers”?")
+    expect(dialog).to_contain_text("their posts return to Home")
+    press(dialog, "Cancel")
+    assert members() == "100"
+    press(main, "Delete list")
+    press(dialog, "Delete list")
+    at(page, "/lists", "Lists")
+    expect(main).to_contain_text("There are no lists yet.")
+    expect(second.get_by_role("main")).to_contain_text(gone)
+    assert members() == "0"
+    # Fedis ends the connection with the next event, so the client reads again.
+    publish("After the list", it.sam)
+    expect(far.get_by_role("main")).to_contain_text(gone)
+    expect(it.row(far, quiet)).to_have_count(0)
+    inspect(far)
+    far.get_by_role("link", name="All lists").click()
+    at(far, "/lists", "Lists")
+    far.context.close()
+
+    # An editor of the team reads why nothing can change.
+    it.act_for("team")
+    visit("/lists", "Lists")
+    refusal = "Your role on @team doesn't allow this. Ask an owner."
+    expect(main).to_contain_text(refusal)
+    expect(main.get_by_role("button", name="New list")).to_have_attribute(
+        "aria-disabled", "true"
+    )
+    it.act_for("alex")
+
+    # In German on a phone
+    reader.set_viewport_size({"width": 390, "height": 844})
+    reader.goto(FEDIS + "/settings")
+    reader.evaluate("localStorage.setItem('fedis-language', 'de')")
+    reader.goto(FEDIS + "/lists")
+    at(reader, "/lists", "Listen")
+    press(reader.get_by_role("main"), "Neue Liste")
+    dialog = reader.get_by_role("dialog", name="Neue Liste")
+    dialog.get_by_label("Name").fill("Bäckereien " + "x" * 80)
+    inspect(reader)
+    press(dialog, "Speichern")
+    expect(reader.get_by_role("main")).to_contain_text(
+        "Auf dieser Liste steht noch niemand."
+    )
+    inspect(reader)
 
 
 def befriend(world, browser):
@@ -7626,6 +7931,7 @@ def main():
     parts |= {"deletions": withdraw, "reactions": respond, "saved posts": collect}
     parts |= {"inbox": receive, "long inbox": sift, "requests": admit}
     parts |= {"follows": befriend, "blocks": part_ways, "search": discover}
+    parts |= {"lists": arrange}
     if options.story:
         parts = {}
     parts |= {
