@@ -34,7 +34,7 @@ pub(crate) fn document(path: &str) -> Option<String> {
     })
 }
 
-fn handle(name: &str) -> bool {
+pub(crate) fn handle(name: &str) -> bool {
     (1..=30).contains(&name.len())
         && name
             .bytes()

@@ -5,13 +5,13 @@ use super::*;
 const FIREFOX: &str =
     "User-Agent: Mozilla/5.0 (X11; Linux x86_64; rv:146.0) Gecko/20100101 Firefox/146.0";
 
-struct Seat {
-    cookies: String,
-    csrf: String,
+pub(super) struct Seat {
+    pub(super) cookies: String,
+    pub(super) csrf: String,
 }
 
 impl Fixture {
-    async fn session(&mut self, agent: &str, user: i64) -> Seat {
+    pub(super) async fn session(&mut self, agent: &str, user: i64) -> Seat {
         let page = self.send("GET", "/session", &[agent], "").await;
         let (_, value) = page.cookies[0].split_once('=').unwrap();
         let id = authenticate(&mut self.admin, &value[..64], user, VerifiedPasskey)
@@ -28,7 +28,7 @@ impl Fixture {
     }
 
     /// Sign in and keep the browser signed in, as the web client does.
-    async fn seat(&mut self, agent: &str, user: i64) -> (Seat, String) {
+    pub(super) async fn seat(&mut self, agent: &str, user: i64) -> (Seat, String) {
         let mut seat = self.session(agent, user).await;
         let headers = [ORIGIN, JSON, agent, &seat.cookies, &seat.csrf];
         let body = r#"{"action":"remember"}"#;
@@ -60,7 +60,7 @@ impl Fixture {
         answer.body
     }
 
-    async fn stream(&self, bearer: &str) -> Stream {
+    pub(super) async fn stream(&self, bearer: &str) -> Stream {
         let port = self.port;
         tokio_tungstenite::connect_async(format!(
             "ws://127.0.0.1:{port}/api/v1/streaming?stream=user&access_token={bearer}"
@@ -71,15 +71,15 @@ impl Fixture {
     }
 }
 
-type Stream =
+pub(super) type Stream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-async fn closed(stream: &mut Stream) {
+pub(super) async fn closed(stream: &mut Stream) {
     let end = tokio::time::timeout(LIMIT, stream.next()).await.unwrap();
     assert!(!matches!(end, Some(Ok(m)) if m.is_text() || m.is_ping()));
 }
 
-async fn open(streams: &mut [Stream]) {
+pub(super) async fn open(streams: &mut [Stream]) {
     // Longer than the second after which a stream checks its bearer again.
     let quiet = streams.iter_mut().map(|s| async {
         let next = tokio::time::timeout(Duration::from_millis(1500), s.next()).await;

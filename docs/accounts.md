@@ -91,7 +91,7 @@ through `fedis.permission_inputs`. Call
 authenticated user and membership IDs, the target account ID and the
 action. Missing or inactive memberships deny access. An explicit denial
 can restrict an owner, but an allow cannot give another role owner powers.
-The owner workflow for changing exceptions is still pending.
+Owners change exceptions with [`POST /team`](#m13-05-team-access).
 
 [Migration 0025](../migrations/0025_relationship_withdrawal.sql) checks
 `manage_follows` inside the write using `permission_inputs` while holding
@@ -217,8 +217,10 @@ Suspended people are missing, and they return with the end of the suspension. Mu
   [Read Committed](https://www.postgresql.org/docs/19/transaction-iso.html),
   [lock the account row](https://www.postgresql.org/docs/19/explicit-locking.html)
   with `SELECT ... FOR UPDATE`. In a subsequent statement, recheck the
-  initiating user's authority and remaining owners. Reject removal or
-  demotion of the last owner. Promote the successor before demoting the
+  initiating user's authority and remaining owners. Reject removal,
+  demotion or departure of the last owner. An owner with a disabled login, or
+  one denied `invite`, `manage_memberships` or `transfer_ownership`, does not
+  count as remaining. Promote the successor before demoting the
   previous owner in the same transaction.
 - Clear previous overrides on a role change. Show the resulting permissions
   before saving. Apply changes and revoke grants and pending codes for the
@@ -283,16 +285,62 @@ Use the authenticated user ID for `person` in the inbox and
 offer and records the granting owner and new member in `membership_history`
 with a null previous role.
 
+### M13-05 team access
+
 `POST /team` uses the [same protected JSON requests](authentication.md#m3-08-passkeys)
-with a 2 KiB body limit. All IDs are decimal strings. The session supplies
-the actor. Changes require fresh authentication.
+with a 2 KiB body limit. All IDs are decimal strings. The session supplies the
+actor. `inbox` needs a signed-in session. Everything else, the roster included,
+needs a complete login within the last five minutes.
 
 | Action | Fields | Result |
 | --- | --- | --- |
 | `inbox` | Optional `after` invitation ID | Up to 100 offers in ascending ID order |
-| `invite` | `profile`, `recipient` user ID, `role` | Invitation `id` |
-| `accept` | `invitation` ID | New `membership` ID |
-| `change` | `profile`, `membership`, `operation` | Target membership `id` |
+| `accept` | `invitation` | New `membership` ID |
+| `list` | `profile` | The roster below, only for its owners |
+| `invite` | `profile`, `handle`, `role` (`editor` or `manager`) | Offer `id` and its effect |
+| `withdraw` | `profile`, `invitation` | Offer `id` |
+| `change` | `profile`, `membership`, `operation` (`editor`, `manager`, `owner`, `transfer` or `remove`) | Membership `id` and effect |
+| `exception` | `profile`, `membership`, `permission`, `setting` (`allow`, `deny` or `inherit`) | Membership `id` and effect |
+| `leave` | `profile` | Own membership `id` and effect |
+
+| Field of `list` | Content |
+| --- | --- |
+| `members` | `membership`, `role`, effective `permissions`, `exceptions` such as `{"read_direct":false}`, `invited_as`, `active` and `current`. The asking owner comes first, then the other owners. |
+| `invitations` | `id`, `account`, `username`, `role` and `expires_at` of every open offer |
+| `more` | Whether there are more than the 500 members or offers shown |
+
+- **Effect.** `changes` lists each member whose role or exceptions change, with `role` and
+  `permissions` as `before` and `after`. An offer has no `before`, a departure no `after`.
+  `opens_private_messages` is true if somebody gains `read_direct`, because that includes all
+  earlier messages. A manager gets it with the role, and a new role ends an exception that denied it.
+- **Preview.** `invite`, `change`, `exception` and `leave` take `"preview":true`. Fedis then makes the
+  change, answers and undoes it. The answer holds for that moment, since another owner may
+  change the same member before the confirmation. The answer to the change tells what it did.
+- **Handles.** `@jo`, `jo` and `jo@one.test` name the login that alone owns the local profile Jo. The
+  roster shows this profile as `invited_as` for good, even if Jo gives it away later. It shows no user
+  ID, address or other profile. Whoever set the team up, or joined before migration 0160, has null.
+- **Who counts.** `active` is false while a login is disabled. Its `permissions` are those it would have.
+- **Exceptions.** Owners set them for others, never for themselves. An exception for another owner also
+  requires `transfer_ownership`. The four powers of an owner accept one only on an owner. Setting the
+  same exception again changes nothing and ends no grant.
+- **Leaving.** Every member can leave, whatever the exceptions say, except the last owner.
+
+| Status | Meaning |
+| --- | --- |
+| 403 | No login, an old one, a malformed request or no right to do this. A stranger, a member who is no owner, a suspended profile and an unknown one look the same. |
+| 404 | The member or offer is not part of this team or is gone. For `invite`, nobody can be invited by this handle. |
+| 409 | The last owner would go, the member has that role already, the successor's login is disabled, or the roster already shows this handle |
+| 422 | No such permission, or this role cannot have an exception for it |
+| 503 | Try again |
+
+For `invite`, 404 has one meaning for an unknown or remote handle, a shared or suspended profile, a disabled
+login and a person who is known to the team by another profile. The owner learns none of these.
+
+[Migration 0160](../migrations/0160_team.sql) keeps these rules in `fedis.team_roster` and
+`fedis.team_change`. Every change locks the profile first. A request that uses a right either finishes
+before the change or is refused after it. `membership_history` records the actor, the person and both sides
+of each role and exception. `tests/browser/team.rs` covers the examples above, the refusals, the races in
+both orders and what a change ends.
 
 ## What a Mastodon client sees
 
