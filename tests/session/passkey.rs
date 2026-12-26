@@ -319,7 +319,8 @@ async fn exercise_passkeys(
     member.login(&mut clients, 1);
     let swapped = owner.assertion(&mut clients, 1, ORIGIN, "fedis.test", true);
     clients.finish(1, &swapped, 403);
-    let invite = json!({"action":"invite","profile":profile,"recipient":jo.user_id.to_string(),"role":"editor"});
+    let invite =
+        json!({"action":"invite","profile":profile,"handle":"@jo@fedis.test","role":"editor"});
     clients.post(1, invite.clone(), 403);
     sqlx::query("UPDATE fedis.browser_sessions SET authenticated_at=clock_timestamp()-interval '5 minutes' WHERE user_id=$1").bind(alex.user_id).execute(&mut admin).await.unwrap();
     clients.post(
@@ -337,9 +338,9 @@ async fn exercise_passkeys(
     let more = clients.post(1, json!({"action":"inbox","after":issued["id"]}), 200);
     assert_eq!(more, json!([]));
     let accept = json!({"action":"accept","invitation":issued["id"]});
-    clients.post(0, accept.clone(), 403);
+    clients.post(0, accept.clone(), 404);
     let joined = clients.post(1, accept.clone(), 200);
-    clients.post(1, accept, 403);
+    clients.post(1, accept, 404);
     let change = json!({"action":"change","profile":profile,"membership":joined["membership"],"operation":"manager"});
     clients.post(1, change.clone(), 403);
     clients.post(0, change, 200);

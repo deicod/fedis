@@ -133,7 +133,7 @@ impl Fixture {
             .unwrap()
             .unwrap();
         let (head, body) = response.split_once("\r\n\r\n").unwrap();
-        if matches!(path, "/browser" | "/access") && head[9..12].starts_with('2') {
+        if matches!(path, "/browser" | "/access" | "/team") && head[9..12].starts_with('2') {
             assert!(head.contains("cache-control: no-store"), "{head}");
         }
         Answer {
@@ -893,3 +893,6 @@ async fn parallel_sign_ins_respect_the_limit() {
 
 #[path = "browser/access.rs"]
 mod access;
+
+#[path = "browser/team.rs"]
+mod team;

@@ -30,6 +30,12 @@ pub(crate) fn effective(role: &str, exceptions: &HashMap<String, bool>) -> Vec<&
         .collect()
 }
 
+/// Whether an exception for this action changes anything in this role. Nobody but
+/// an owner can receive the powers of one.
+pub(crate) fn adjustable(role: &str, action: &str) -> bool {
+    evaluate(role, action, Some(true)) != evaluate(role, action, Some(false))
+}
+
 /// Check only the membership part of authorization. Supply authenticated user
 /// and membership IDs and the resource's account. Scopes and resource rules
 /// still apply, and a positive result must not be cached across requests.
@@ -103,6 +109,7 @@ mod tests {
                 "{role} {action} {exception:?}"
             );
         }
+        assert!(adjustable("editor", "read_direct") && !adjustable("owner", "moderate_server"));
     }
 
     #[test]
@@ -137,6 +144,8 @@ mod tests {
                     exception != Some(false)
                 );
             }
+            assert!(adjustable("owner", action));
+            assert!(!adjustable("editor", action) && !adjustable("manager", action));
         }
     }
 }
