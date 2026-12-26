@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { Connection } from "../api/connection.svelte.ts";
   import Loading from "../parts/Loading.svelte";
   import { comeBack, enter, follow, last } from "./acting.ts";
@@ -10,10 +11,21 @@
   import Pages from "./Pages.svelte";
   import { open, setApi } from "./places.svelte.ts";
   import { preferences } from "./preferences.svelte.ts";
+  import { shell } from "../words/shell.ts";
   import Shortcuts from "./Shortcuts.svelte";
   import { listen, type Shortcut } from "./shortcuts.ts";
 
   const api = setApi(new Connection());
+  api.onrights = async (changed) => {
+    // The words are only needed now. Without them the settings still tell.
+    const text = await import("../words/rights.ts").then(
+      ({ explainRights }) => explainRights(changed),
+      () => shell().rights(changed.profile),
+    );
+    // The page may begin again and close every notice.
+    await tick();
+    notices.show(text);
+  };
   // Fetch the code of the page while the server says who is asking.
   open(location.pathname + location.search, last() ? "member" : "visitor");
   // Pages wait for the answer. A read before it would be a visitor's.

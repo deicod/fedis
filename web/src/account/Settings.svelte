@@ -63,6 +63,7 @@
     <a href="/settings/profile">{words.editor}</a>
     <p>{words.profile(acting.account.acct)}</p>
     <a href="/settings/notifications">{requests().policy}</a>
+    <a href="/settings/team">{words.team}</a>
   {/if}
 </div>
 

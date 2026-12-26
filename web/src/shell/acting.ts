@@ -56,6 +56,18 @@ export async function act(
   }
 }
 
+/** The person has just left the team of the acting profile. */
+export async function goOn(api: Connection, said: string): Promise<void> {
+  try {
+    const session = await api.open();
+    keep(session?.acting?.membership ?? UNDECIDED);
+  } catch (error) {
+    return notices.fail(error);
+  }
+  await tick();
+  notices.show(said);
+}
+
 /** Sign this browser out, forget unsent texts and go to the front door. */
 export async function signOut(api: Connection, next = "/"): Promise<void> {
   try {

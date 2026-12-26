@@ -2,15 +2,25 @@ import type { Credentials, Profile } from "./entities.ts";
 import { Failure, isFailure } from "./failure.ts";
 import { type Answer, type Attempt, send } from "./send.ts";
 import { Store } from "./store.ts";
+import type { Rights } from "./team.ts";
 
 const ATTEMPTS = 3;
 /** Wait at most this many seconds before a read reports the server's limit. */
 const PATIENCE = 5;
+/** Without one of these a member must not see what has been read before. */
+const READING = ["read_followers_only", "read_direct"];
 
 /** Who uses this browser. Without `acting` the person has to choose. */
 export interface Session {
   profiles: Profile[];
   acting?: { membership: string; account: Credentials };
+}
+
+/** An owner has changed what the person can do for the acting profile. */
+export interface Changed {
+  profile: string;
+  before: Rights;
+  after: Rights;
 }
 
 export interface Options {
@@ -65,6 +75,14 @@ class Scope {
     this.bearer = { token: access_token, renewAt };
   }
 
+  /** The acting profile with the role of this member */
+  get mine(): Profile | undefined {
+    const { profiles, acting } = this.session ?? {};
+    return profiles?.find(
+      ({ membership }) => membership === acting?.membership,
+    );
+  }
+
   adopt(account: Credentials): void {
     const { profiles, acting } = this.session!;
     this.session = {
@@ -83,19 +101,22 @@ class Scope {
 export class Connection {
   #scope = $state.raw(new Scope());
   #changing: AbortController | undefined;
+  /** Hears of a change that somebody else has made */
+  onrights: ((changed: Changed) => void) | undefined;
 
   /** Undefined for visitors */
   get session(): Session | undefined {
     return this.#scope.session;
   }
 
+  /** The acting profile with the role and the permissions of this member */
+  get mine(): Profile | undefined {
+    return this.#scope.mine;
+  }
+
   /** Whether the role of this member allows it. Fedis checks each request again. */
   allows(permission: string): boolean {
-    const { profiles, acting } = this.session ?? {};
-    const mine = profiles?.find(
-      ({ membership }) => membership === acting?.membership,
-    );
-    return mine?.permissions.includes(permission) ?? false;
+    return this.mine?.permissions.includes(permission) ?? false;
   }
 
   /** Another profile, a sign-in and a sign-out each bring a new one. */
@@ -130,6 +151,14 @@ export class Connection {
         return this.#replace(undefined, new Failure("signed-out"));
       }
     });
+  }
+
+  /** Ask again which profiles there are and what this member can do. */
+  async update(): Promise<void> {
+    const scope = this.#scope;
+    if (!scope.membership) return void (await this.open());
+    scope.bearer = undefined;
+    await this.#bearer(scope);
   }
 
   /** Discard everything because this browser was signed out elsewhere. */
@@ -256,7 +285,9 @@ export class Connection {
         ({ body }) => {
           if (!body) throw new Failure("denied");
           if (!body.access_token) throw new Failure("missing");
+          const before = scope.mine;
           scope.accept(body);
+          this.#compare(before, scope.mine, body);
           return body.access_token;
         },
       );
@@ -273,6 +304,30 @@ export class Connection {
       // Waiting requests report the reason instead of the renewal's answer.
       throw signal.aborted ? signal.reason : error;
     }
+  }
+
+  /**
+   * Every change of the rights ends the bearer, so its renewal finds out. What
+   * was read with a right that is gone goes at once. Drafts have their own place.
+   */
+  #compare(
+    before: Profile | undefined,
+    after: Profile | undefined,
+    opened: Opened,
+  ) {
+    if (!before || !after) return;
+    const lost = before.permissions.filter(
+      (one) => !after.permissions.includes(one),
+    );
+    if (
+      !lost.length &&
+      before.role === after.role &&
+      before.permissions.length === after.permissions.length
+    ) {
+      return;
+    }
+    if (READING.some((one) => lost.includes(one))) this.#replace(opened);
+    this.onrights?.({ profile: after.account.acct, before, after });
   }
 
   /** Let only the last choice of a profile count. */

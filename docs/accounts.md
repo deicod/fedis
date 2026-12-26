@@ -294,7 +294,7 @@ needs a complete login within the last five minutes.
 
 | Action | Fields | Result |
 | --- | --- | --- |
-| `inbox` | Optional `after` invitation ID | Up to 100 offers in ascending ID order |
+| `inbox` | Optional `after` invitation ID | Up to 100 offers in ascending ID order, each with `profile`, `username`, `role`, `permissions` and `expires_at` |
 | `accept` | `invitation` | New `membership` ID |
 | `list` | `profile` | The roster below, only for its owners |
 | `invite` | `profile`, `handle`, `role` (`editor` or `manager`) | Offer `id` and its effect |
@@ -340,7 +340,8 @@ login and a person who is known to the team by another profile. The owner learns
 `fedis.team_change`. Every change locks the profile first. A request that uses a right either finishes
 before the change or is refused after it. `membership_history` records the actor, the person and both sides
 of each role and exception. `tests/browser/team.rs` covers the examples above, the refusals, the races in
-both orders and what a change ends.
+both orders and what a change ends. The page for all this is `/settings/team` in the
+[web client](web-client.md#working-as-a-team).
 
 ## What a Mastodon client sees
 

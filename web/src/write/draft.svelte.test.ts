@@ -13,7 +13,7 @@ import {
   status,
 } from "../api/testing.ts";
 import { audiences, type Letter } from "../api/writing.ts";
-import { dropDrafts, hasDrafts } from "../shell/drafts.ts";
+import { dropDrafts, hasDrafts, leftBehind } from "../shell/drafts.ts";
 import { type Draft, getDraft, likeness } from "./draft.svelte.ts";
 import type { KeptFile } from "./files.svelte.ts";
 
@@ -180,6 +180,17 @@ test("a draft survives a reload but no other profile sees it", async () => {
   getDraft(api).text = " \n";
   getDraft(api).save();
   expect(hasDrafts()).toBe(false);
+});
+
+test("a draft tells who wrote it and for which profile", async () => {
+  const { draft } = await write([]);
+  draft.save();
+  // The person has lost profile 1 and still acts for 3.
+  const left = [{ membership: "1", profile: "person1", text: "Rain by noon." }];
+  dropDrafts(["3"]);
+  expect(leftBehind(["3"])).toEqual(left);
+  dropDrafts(["9"]);
+  expect(leftBehind([])).toEqual([]);
 });
 
 test("a browser that stores nothing keeps the texts of this page", async () => {

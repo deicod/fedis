@@ -44,6 +44,7 @@ const PAGES: &[&str] = &[
     "/settings/access",
     "/settings/notifications",
     "/settings/profile",
+    "/settings/team",
     "/settings/{*page}",
     "/recover",
     "/appeal",

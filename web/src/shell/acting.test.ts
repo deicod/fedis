@@ -9,8 +9,8 @@ import {
   opened,
   serve,
 } from "../api/testing.ts";
-import { act, comeBack, enter, follow, signOut } from "./acting.ts";
-import { draftOf, hasDrafts, keepDraft } from "./drafts.ts";
+import { act, comeBack, enter, follow, goOn, signOut } from "./acting.ts";
+import { draftOf, hasDrafts, keepDraft, leftBehind } from "./drafts.ts";
 import { notices } from "./notices.svelte.ts";
 
 const KEY = "fedis-profile";
@@ -317,4 +317,41 @@ test("a text waits for the next sign-in, but not for another person", async () =
   await enter(new Connection());
   expect(draftOf("1")).toEqual({ text: "Rain" });
   expect(draftOf("8")).toBeUndefined();
+});
+
+test("a text for a lost profile stays with the person who wrote it", async () => {
+  const writer = { profile: "team", memberships: ["8", "3"] };
+  const draft = { text: "Rain", warned: true, warning: "Wet", writer };
+  const left = [{ membership: "8", profile: "team", text: "Wet\n\nRain" }];
+  keepDraft("8", draft);
+  expect(leftBehind(["8", "3"])).toEqual([]);
+  serve(() => opened("one"));
+  await enter(new Connection());
+  expect(leftBehind(["1", "3"])).toEqual(left);
+
+  // Somebody else has signed in after this sign-in had ended by itself.
+  keepDraft("8", { ...draft, writer: { ...writer, memberships: ["8", "9"] } });
+  await enter(new Connection());
+  expect(hasDrafts()).toBe(false);
+});
+
+test("a draft lists whatever somebody has typed", () => {
+  const writer = { profile: "team", memberships: ["8"] };
+  const question = { choices: ["Tea", " ", "Milk"] };
+  keepDraft("8", { ...{ writer, question, text: "", warning: "Old" } });
+  expect(leftBehind([])[0]!.text).toBe("");
+  keepDraft("8", { ...{ writer, question, text: "Drink?", asked: true } });
+  expect(leftBehind([])[0]!.text).toBe("Drink?\n\nTea\n\nMilk");
+});
+
+test("whoever leaves a team goes on with what is left", async () => {
+  const api = new Connection();
+  const calls = twoProfiles();
+  browser.set(KEY, "1");
+  await enter(api);
+  expect(api.session?.acting?.membership).toBe("1");
+  await goOn(api, "You have left.");
+  expect(asked(calls)).toEqual(["1", undefined]);
+  expect(browser.get(KEY)).toBe("undecided");
+  expect(notices.current?.text).toBe("You have left.");
 });

@@ -24,7 +24,7 @@ import {
   type QuotePolicy,
   revise,
 } from "../api/writing.ts";
-import { draftOf, keepDraft } from "../shell/drafts.ts";
+import { draftOf, keepDraft, type Writer } from "../shell/drafts.ts";
 import { Files, type KeptFile } from "./files.svelte.ts";
 import { spoken } from "./languages.ts";
 import { blank } from "./length.ts";
@@ -99,6 +99,7 @@ interface Kept {
   asked: boolean;
   question: Question;
   sent: Sent | undefined;
+  writer: Writer;
 }
 
 export interface Published {
@@ -114,7 +115,7 @@ const SKEW = 5 * 60_000;
 const KEPT = 55 * 60_000;
 
 /** One unsent text per profile and tab. It outlives its page and a reload. */
-export class Draft implements Omit<Kept, "files"> {
+export class Draft implements Omit<Kept, "files" | "writer"> {
   text = $state("");
   warning = $state("");
   warned = $state(false);
@@ -349,10 +350,15 @@ export class Draft implements Omit<Kept, "files"> {
     const { quotes, reply, quoted, recipients, asked, question, sent } = this;
     const { edits } = this;
     const { kept: files } = this.files;
+    const { profiles, acting } = this.#api.session!;
+    const writer = {
+      profile: acting!.account.acct,
+      memberships: profiles.map(({ membership }) => membership),
+    };
     const kept: Kept = {
       ...{ text, warning, warned, audience, language, sensitive },
       ...{ quotes, reply, quoted, recipients, files, asked, question, sent },
-      edits,
+      ...{ edits, writer },
     };
     keepDraft(this.#membership, this.empty ? undefined : kept);
   }

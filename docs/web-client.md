@@ -35,7 +35,7 @@ those in mutes, so their rows are gone.
 
 | Area | Observation | Task |
 | --- | --- | --- |
-| Credentials | Recovery, invitations and appeals exist only as JSON endpoints without a page. | [M13](tasks/m13.md), [M14-12](tasks/m14.md#m14-12) |
+| Appeals | They exist only as JSON endpoints without a page. | [M14-12](tasks/m14.md#m14-12) |
 | Staff | Reports, accounts and appeals cannot be listed. No operation removes a single post. | [M14](tasks/m14.md) |
 
 ## Stack and layout
@@ -143,6 +143,7 @@ keep working.
 | `/notifications/requests`, `/settings/notifications` | [People who wait](#people-who-wait) and the rules that make them wait |
 | `/settings/access` | [How you sign in](#managing-sign-in-and-access), where you are signed in and which apps have access |
 | `/settings/profile` | [The profile and the habits](#editing-the-profile) of a member |
+| `/settings/team` | [What you can do](#working-as-a-team), your invitations and, for owners, the team |
 | `/lists`, `/lists/7`, `/lists/7/members` | [Your lists](#public-posts-and-lists), the posts of one and the people on it |
 | `/bookmarks`, `/favourites`, `/follow_requests`, `/blocks`, `/mutes` | Your own collections |
 | `/publish`, `/publish?reply=42`, `/publish?edit=42`, `/share?text=…` | Composer, alone, with a post to answer or to edit or with a text. Opening it never publishes. |
@@ -345,6 +346,42 @@ Every sign-in form leads to `/recover`, also the one for an app and that of `/en
   Recovery needs a browser that Fedis doesn't know, and signing out by itself could take the last access.
 - A browser that cannot read creation options in JSON says so before anybody uses up a code.
 
+## Working as a team
+
+`/settings/team` shows all members of a profile what they can do and lets them leave. The person finds invitations
+there, whichever profile they act for, and owners find the whole team. [`Team`](../web/src/account/team.svelte.ts) reads
+[`POST /team`](accounts.md#m13-05-team-access) and [`Change.svelte`](../web/src/account/Change.svelte) leads through every change.
+
+- **Words.** [`rights.ts`](../web/src/account/rights.ts) turns a role and its permissions into 21 abilities, and the
+  [texts](../web/src/words/rights.ts) name these. An ability can need two permissions. Writing in private also needs reading
+  there, and a boost also needs the right to publish. An exception lets an editor read posts to followers but never write them.
+  Nothing deletes a profile yet, and the text says so.
+- **Compare first.** Each step asks Fedis for a preview, shows it as before and after and only then makes the change. It
+  names whoever gains access to all earlier private mentions. If somebody else has changed something in between, the dialog shows what has
+  really happened.
+- **Login.** The roster and every change need a login of the last five minutes. It is repeated as for
+  [sign-in and access](#managing-sign-in-and-access). The page asks `/access` first, which ends the login of anybody
+  else. An older login still shows invitations, but accepts none.
+- **Up to date.** The page reads the team again every minute for as long as that needs no login. Invitations disappear when they expire.
+- Whoever accepts keeps the acting profile and finds the new one in the menu. Whoever leaves goes on with what remains.
+
+An invitation causes no message, so the page asks the owner to tell the person where to look. Nobody can decline one. It ends after
+24 hours.
+
+### Changed rights
+
+Every change ends the bearers of that member, and Fedis closes the stream. The client then renews its bearer within
+seconds. [`Connection`](../web/src/api/connection.svelte.ts) compares the permissions before and after.
+
+| What has happened | What the open client does |
+| --- | --- |
+| Reading posts to followers or private mentions is over | Discards everything it has read and begins the page again |
+| Any other change | Keeps the page. Buttons and audiences follow at once, and nothing that somebody has typed is lost. |
+| The membership is over | Discards everything and offers the remaining profiles |
+
+A notice says what is gone and what is new. Without a connection the next request finds out. The [draft](#unsent-texts) stays in
+each case.
+
 ## Requests and state
 
 - Send every request through one module. It adds the bearer, reads `Link`
@@ -407,6 +444,11 @@ publishes it. A new page that writes shares it through `getDraft`.
 - `sessionStorage` holds the drafts of a tab under the
   [membership](../web/src/shell/drafts.ts) that wrote them. They survive a reload,
   and no other profile or person sees them. A duplicated tab has its own copy.
+- A draft for a lost profile stays as well. It appears where the person chooses a profile or writes, and can only be
+  copied or discarded. A returning member has another membership, so it never becomes a draft of that profile again. Each draft
+  names all memberships of its writer. After a reload it stays only if the person still has one of them. Whoever has lost
+  the last profile keeps it until then.
+- A member who may not publish any more finds the text in place of the composer.
 - Signing out removes them in all tabs, because the computer can be shared. The
   tab somebody uses for it asks first if it holds one. A sign-in that ends by itself
   keeps them for the same person. Closing a tab asks nothing, because a browser
@@ -1076,14 +1118,14 @@ violation, an uncaught error, a request to another origin or a finding of
 The drill visits Chromium, Firefox and WebKit in turn. In each it rehearses
 every part of the client, writes, edits and deletes posts, votes, likes, boosts
 and saves, adds files, answers others, reads the inbox, decides who gets through, follows, mutes and blocks
-people, sorts them into lists, edits a profile, manages sign-in and access and then tells one story twice, by keyboard alone and in German at
+people, sorts them into lists, edits a profile, manages sign-in and access, changes a team and then tells one story twice, by keyboard alone and in German at
 the width of a phone. A visitor follows a
 shared link, signs in, reads for the team and loses access while reading. Each part begins with an empty database.
 Most tasks need [only some parts](tasks/README.md#how-much-to-check).
 Name one engine after the image to run only that. `--story` skips all but the story
 and takes about a minute and a half per engine instead of twelve to fourteen. Virtual
 passkeys exist only in Chromium, so only there the drill adds passkeys, passwords and security
-keys and completes a recovery. The others sign in with a password and an authenticator app. All engines run in Playwright's container image, which
+keys and completes a recovery. There it also tries every permission of each role with and without an exception and compares the words of the page with the answers of the API. The others sign in with a password and an authenticator app. All engines run in Playwright's container image, which
 the first run downloads (2.5 GB). The container has no network. A gateway
 leads to the instance and reports every other destination.
 

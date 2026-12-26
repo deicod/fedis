@@ -270,6 +270,8 @@ async fn jo_and_sam() {
         roster["invitations"][0]["expires_at"]
     );
     assert!(inbox[0]["expires_at"].as_str().unwrap().contains('T'));
+    // The invited person learns the same as the owner before the offer.
+    assert_eq!(inbox[0]["permissions"], effect(&offer).1["permissions"]);
     let accept = json!({"action":"accept", "invitation":offer["id"]});
     let joined = c.f.agreed(&c.jo, accept).await;
     let jo = joined["membership"].as_str().unwrap().to_owned();

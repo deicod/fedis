@@ -387,6 +387,7 @@ async fn inbox(
         .map(|(id, profile, username, role, expires_at)| {
             json!({
                 "id":id, "profile":profile, "username":username,
+                "permissions":permissions::effective(&role, &HashMap::new()),
                 "role":role, "expires_at":expires_at
             })
         });

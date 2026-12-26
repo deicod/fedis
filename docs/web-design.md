@@ -226,6 +226,16 @@ has to know what an icon or a badge means.
 - The last step lists everything that ends next to a thin resin line. Its button repeats that.
 - The title stays the same through all steps. The focus goes to the first empty field or to the text.
 
+### The team
+
+- Describe a role and an exception by what the person can do, never by the name of a permission. Every line completes "can".
+- Compare before and after ahead of each change, with the losses first. Lost and new abilities stand in separate lists. Access to
+  earlier private mentions stands next to a thin resin line.
+- A button names its step, such as "Make editor" or "Take away". "Change now" only follows the comparison.
+- Members appear by the profile they were invited by. Without one they are "Member 2 without a known profile", numbered by the age of
+  their membership.
+- The rows of a member show role and exceptions. Everything else is in the dialog.
+
 ### Pages of the server
 
 [Sign-up](../src/signup.html), [enrollment](../src/enroll.html), the [sign-in for an app](../src/oauth_login.html) and the
@@ -383,6 +393,14 @@ and name the effect.
 | Image taken off the profile, but not saved yet | Removed as soon as you save the profile. |
 | Another profile chosen | You now act for @project. |
 | Access to the profile lost | You can no longer use this profile. Choose another one. |
+| Unsent text for a lost profile | You can no longer act for @project, so this can't be posted there. The text is still in this browser. |
+| Rights changed by an owner | An owner has changed what you can do for @project. You can no longer: read private mentions. |
+| Role changed by an owner | Your role for @project is now: Editor. You can no longer: read posts to followers; read private mentions; 9 more things. Team in the settings shows everything. |
+| Before somebody gains private mentions | This includes all private mentions so far, not only new ones. You can't take back what has been read. |
+| Nobody can be invited by a handle | @dave can't be invited. The profile has to be on this server and belong to one person alone. |
+| After an invitation | Invited for 24 hours. Fedis sends no message, so tell @dave to look under Settings, Team. |
+| Invitation expired, withdrawn or used | This invitation has ended. Ask for a new one. |
+| Last owner wants to leave | Nobody else could manage this profile then. Make somebody an owner first. |
 | No live connection for 15 seconds | There is no live connection. New posts can take longer to appear. |
 | Nothing found | Fedis found nothing for “rust”. |
 | Person or address not found | Fedis can't find @dave@peer.test. Check it for mistakes. The other server may also be out of reach or blocked here. |

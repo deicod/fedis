@@ -4,8 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { brotliCompressSync, brotliDecompressSync } from "node:zlib";
 import { build, type Rolldown } from "vite";
-import { expect, test } from "vitest";
+import { beforeAll, expect, test, vi } from "vitest";
 import { budget } from "./budget.ts";
+
+beforeAll(() => {
+  // Measure what is shipped. Vitest says "test", and Svelte then adds its own
+  // code for development.
+  vi.stubEnv("NODE_ENV", "production");
+  return () => vi.unstubAllEnvs();
+});
 
 test("the page contains no inline script, style or data address", async () => {
   const { output } = (await build({

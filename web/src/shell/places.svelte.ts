@@ -83,6 +83,10 @@ export const routes: Record<string, Route> = {
     members: true,
     wide: true,
   },
+  "/settings/team": {
+    area: () => import("../account/Team.svelte"),
+    members: true,
+  },
   "/settings/{*page}": { area: unknown },
   "/recover": { area: recover },
   "/appeal": { area: unfinished },
