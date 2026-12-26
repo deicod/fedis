@@ -271,6 +271,8 @@ export interface Instance {
     media_attachments?: FileLimits;
     polls: PollLimits;
     urls: { streaming: string };
+    /** Absent on a server that sends no alerts to devices */
+    vapid?: { public_key: string };
   };
 }
 

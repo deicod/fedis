@@ -338,7 +338,9 @@ so does a decision about a quote. Both kinds therefore leave a row in `notificat
 
 Follow [`/api/v1/push/subscription`](https://docs.joinmastodon.org/methods/push/)
 with a user token carrying `push`. Keep a unique row per token ID, linked
-to its membership through the grant. `POST` replaces the subscription under
+to its membership through the grant. The bearer of the web client lasts only
+an hour, so its row belongs to the [browser grant](authentication.md#m11-03-browser-grants) and
+the membership instead. Any later bearer of both finds it again. `POST` replaces the subscription under
 the token lock, `GET` reads it, `PUT` changes preferences and `DELETE` cancels
 it. Preserve the [response fields](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/rest/web_push_subscription_serializer.rb#L3-L18).
 Treat endpoints as secrets. Protect endpoint URLs and subscription keys at
@@ -353,6 +355,17 @@ the grant digest. Missing or invalid configuration leaves cancellation
 available. Registration screens DNS without sending to the provider.
 The subscription ID is its revision. Preference updates replace the
 settings without changing that revision.
+
+Since [M13-07](tasks/m13.md#m13-07) `/api/v2/instance` publishes the public key as
+`configuration.vapid.public_key`, without padding. It is absent as long as the
+two keys above are missing or invalid.
+
+`fedis.push_receiver` in [migration 0161](../migrations/0161_browser_alerts.sql) decides who
+receives alerts through a row. The queue, the cleanup and both checks before
+sending use it. A row of the web client counts while its browser is signed in, the
+person is active, the membership exists and the profile is not suspended.
+Changed rights end the token of an app and its row, but a browser stays signed
+in. Its row stays as well, and each alert is still checked against the new rights.
 
 M9-22 accepts `policy` at the top level or under `data` (`data[policy]`
 in forms). If both appear they must agree. Conflicts, repeated policy
@@ -440,6 +453,8 @@ sender, message, attachments, report details and OAuth token even inside
 the encrypted payload. The [reference payload](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/web/notification_serializer.rb#L8-L37)
 includes the access token. Fedis stores [token digests](authentication.md#mastodon-5-client-contract).
 Clients can load details using their locally stored authorization.
+The web client also gets `membership`, because one browser can act for several
+profiles. It is the ID that [`open`](authentication.md#m11-03-browser-grants) takes and means nothing to anybody else.
 The `push` scope alone grants no permission to fetch notification details.
 The client and operating system control what appears on a locked screen.
 

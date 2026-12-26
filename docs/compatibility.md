@@ -170,10 +170,11 @@ Remaining differences against the v5.0.4 serializers keep C01 partial.
   is present. Configured upload storage also enables
   [`configuration.media_attachments`](media.md#audio-processing).
   [Composer limits](#m10-03-composer-limits) include statuses and polls.
+  `vapid` appears once [push](notifications.md#web-push) is configured.
   Fedis omits `statuses.characters_reserved_per_url` because short URLs
   keep their actual length. Poll expiry ranges from one second to 30 days
   versus Mastodon's five minutes to one month. Fedis also omits other
-  URLs, `vapid`, `accounts`, `translation`, `timelines_access`,
+  URLs, `accounts`, `translation`, `timelines_access`,
   `limited_federation` and `collections`.
 - [OAuth](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/oauth_metadata_serializer.rb)
   lacks `service_documentation` in Fedis. The [advertised subset](authentication.md#authorization-server-discovery)

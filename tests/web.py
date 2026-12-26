@@ -24,7 +24,7 @@ import time
 import traceback
 import wave
 import zlib
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -49,6 +49,9 @@ CONNECTION = "connection to another origin"
 AUDIENCES = ("public", "unlisted", "private", "direct")
 # Where the browsers' container finds the gateway.
 PORT = 8080
+# It has the same path in there.
+DRIVER = Path(playwright.__file__).parent / "driver"
+CONTROLLED = "() => !!navigator.serviceWorker.controller"
 
 # Run in the page and thus under its policy, like the client's own requests.
 CALL = """async ([method, path, body, headers]) => {
@@ -477,12 +480,19 @@ class Gateway(http.server.BaseHTTPRequestHandler):
             self.server.report(CONNECTION, self.path)
             self.send_error(403)
             return
+        if self.server.cut:
+            self.close_connection = True
+            return
         with socket.create_connection(
             (admin.HOST, self.server.instance), timeout=5
         ) as peer:
-            self.send_response(200)
-            self.end_headers()
-            admin.tunnel(self.connection, peer)
+            self.server.peers.add(peer)
+            try:
+                self.send_response(200)
+                self.end_headers()
+                admin.tunnel(self.connection, peer)
+            finally:
+                self.server.peers.discard(peer)
 
     do_GET = do_POST = do_CONNECT
 
@@ -522,7 +532,7 @@ def listening(port):
 
 def start_browsers(stack, gateway):
     """Run Playwright's driver next to the engines, with no network but the gateway."""
-    driver = Path(playwright.__file__).parent / "driver"
+    driver = DRIVER
     container = admin.docker(
         "run",
         "-d",
@@ -569,6 +579,15 @@ def start_vite(stack):
     return port
 
 
+def public_key():
+    """The public half of a new P-256 key, as Fedis and browsers expect it"""
+    command = ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout"]
+    key = subprocess.run(command, check=True, capture_output=True).stdout
+    command = ["openssl", "ec", "-pubout", "-outform", "DER"]
+    pair = subprocess.run(command, check=True, capture_output=True, input=key)
+    return base64.urlsafe_b64encode(pair.stdout[-65:]).decode().rstrip("=")
+
+
 def start(stack, report, develop):
     """Start an empty instance with its members and the browser's gateway."""
     volume = admin.docker("volume", "create")
@@ -585,10 +604,17 @@ def start(stack, report, develop):
         lifetime="infinity" if develop else "600",
     )
     config["FEDIS_TOTP_KEY"] = secrets.token_hex(32)
+    config["FEDIS_PUSH_KEY"] = secrets.token_hex(32)
+    config["FEDIS_VAPID_PUBLIC_KEY"] = public_key()
     browsers = None
     hidden.update(
         config[key]
-        for key in ("FEDIS_MAIL_KEY", "FEDIS_SMTP_PASSWORD", "FEDIS_TOTP_KEY")
+        for key in (
+            "FEDIS_MAIL_KEY",
+            "FEDIS_PUSH_KEY",
+            "FEDIS_SMTP_PASSWORD",
+            "FEDIS_TOTP_KEY",
+        )
     )
     if develop:
         gateway = http.server.ThreadingHTTPServer((admin.HOST, 0), Gateway)
@@ -602,6 +628,7 @@ def start(stack, report, develop):
         browsers = start_browsers(stack, path)
     gateway.instance = proxy.server_port
     gateway.report = report
+    gateway.cut, gateway.peers = False, set()
     for server in (proxy, gateway):
         # A browser may drop any connection. Never print a traceback for it.
         server.handle_error = lambda *args: None
@@ -641,7 +668,23 @@ def start(stack, report, develop):
     )
 
 
+@contextmanager
+def disconnected(world):
+    """Cut the browser off. Its own switch would leave the worker connected."""
+    world.gateway.cut = True
+    try:
+        for peer in list(world.gateway.peers):
+            with suppress(OSError):
+                peer.shutdown(socket.SHUT_RDWR)
+        yield
+    finally:
+        world.gateway.cut = False
+
+
 def new_context(world, browser, **options):
+    # Behind a worker Playwright cannot answer in place of the server. Only the
+    # part about alerts needs it, and the worker touches no more than page loads.
+    options = {"service_workers": "block"} | options
     context = browser.new_context(
         ignore_https_errors=True, proxy={"server": world.proxy}, **options
     )
@@ -2735,14 +2778,14 @@ def lose_connection(page):
         at(page, "/settings", "Settings")
 
 
-def elsewhere(world, browser, name):
+def elsewhere(world, browser, name, **options):
     """Sign somebody in on another computer. Return a page and the calls of a profile."""
     secret = hide(secrets.token_hex(32))
     digest = hashlib.sha256(secret.encode()).hexdigest()
     world.sql(f"""INSERT INTO fedis.browser_grants(digest,user_id,idle_until,ends_at)
         SELECT decode('{digest}','hex'),id,now()+interval '1 day',now()+interval '1 day'
         FROM fedis.users WHERE email='{world.people[name].email}'""")
-    context = new_context(world, browser)
+    context = new_context(world, browser, **options)
     cookie = {"name": "__Host-fedis-web", "value": secret, "url": FEDIS + "/"}
     flags = {"secure": True, "httpOnly": True, "sameSite": "Strict"}
     context.add_cookies([cookie | flags])
@@ -9813,6 +9856,405 @@ def tell(world, browser, language):
     page.context.close()
 
 
+# A push service for Firefox on the loopback of the browsers' container. It
+# speaks the protocol of Mozilla's and encrypts each message for one device.
+PROVIDER = r"""
+const crypto = require("node:crypto");
+const devices = {};
+const frame = message => {
+    const data = Buffer.from(JSON.stringify(message));
+    const size = data.length < 126 ? [data.length] : [126, data.length >> 8, data.length & 255];
+    return Buffer.concat([Buffer.from([0x81, ...size]), data]);
+};
+const encrypt = ({p256dh, auth}, text) => {
+    const [theirs, secret] = [p256dh, auth].map(key => Buffer.from(key, "base64url"));
+    const pair = crypto.createECDH("prime256v1");
+    const ours = pair.generateKeys();
+    const salt = crypto.randomBytes(16);
+    const derive = (key, salt, info, size) =>
+        Buffer.from(crypto.hkdfSync("sha256", key, salt, info, size));
+    const shared = derive(pair.computeSecret(theirs), secret,
+        Buffer.concat([Buffer.from("WebPush: info\0"), theirs, ours]), 32);
+    const cipher = crypto.createCipheriv("aes-128-gcm",
+        derive(shared, salt, "Content-Encoding: aes128gcm\0", 16),
+        derive(shared, salt, "Content-Encoding: nonce\0", 12));
+    return Buffer.concat([salt, Buffer.from([0, 0, 16, 0, ours.length]), ours,
+        cipher.update(text), cipher.update(Buffer.from([2])), cipher.final(), cipher.getAuthTag()]);
+};
+const server = require("node:http").createServer(async (request, response) => {
+    let body = "";
+    for await (const part of request) body += part;
+    const {endpoint, keys, text} = JSON.parse(body);
+    const device = devices[endpoint];
+    device?.socket.write(frame({
+        messageType: "notification", channelID: device.channelID, version: crypto.randomUUID(),
+        data: encrypt(keys, text).toString("base64url"), headers: {encoding: "aes128gcm"},
+    }));
+    response.writeHead(device ? 201 : 410).end();
+});
+server.on("upgrade", (request, socket) => {
+    const accept = crypto.createHash("sha1").update(request.headers["sec-websocket-key"] +
+        "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+    socket.write(["HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade",
+        `Sec-WebSocket-Accept: ${accept}`, "Sec-WebSocket-Protocol: push-notification", "", ""]
+        .join("\r\n"));
+    let rest = Buffer.alloc(0);
+    socket.on("error", () => {});
+    socket.on("data", data => {
+        rest = Buffer.concat([rest, data]);
+        while (rest.length > 5) {
+            const long = (rest[1] & 127) === 126;
+            const size = long ? rest.readUInt16BE(2) : rest[1] & 127;
+            const start = long ? 8 : 6;
+            if (rest.length < start + size) return;
+            const mask = rest.subarray(start - 4, start);
+            const text = rest.subarray(start, start + size).map((byte, n) => byte ^ mask[n % 4]);
+            const opcode = rest[0] & 15;
+            rest = rest.subarray(start + size);
+            if (opcode !== 1) continue;
+            const {messageType, channelID} = JSON.parse(Buffer.from(text).toString());
+            if (messageType === "hello") socket.write(frame({
+                messageType, status: 200, uaid: "0".repeat(32), use_webpush: true, broadcasts: {}}));
+            else if (messageType === "register") {
+                const pushEndpoint = `https://push.test/${crypto.randomUUID()}`;
+                devices[pushEndpoint] = {channelID, socket};
+                socket.write(frame({messageType, channelID, status: 200, pushEndpoint}));
+            } else if (messageType === "unregister") {
+                for (const name in devices)
+                    if (devices[name].channelID === channelID) delete devices[name];
+                socket.write(frame({messageType, channelID, status: 200}));
+            }
+        }
+    });
+});
+server.listen(8090, "127.0.0.1");
+"""
+# Chromium registers with Google, which the drill never reaches. This device
+# takes its place. CDP then delivers what the provider would have decrypted.
+DEVICE = """(() => {
+    const name = "drill-device";
+    const device = () => {
+        const saved = JSON.parse(localStorage.getItem(name));
+        return saved && {
+            endpoint: saved.endpoint,
+            options: {applicationServerKey: Uint8Array.from(
+                atob(saved.key.replaceAll("-", "+").replaceAll("_", "/")), one => one.charCodeAt(0)).buffer},
+            toJSON: () => ({endpoint: saved.endpoint, expirationTime: null,
+                keys: {p256dh: saved.key, auth: "AAAAAAAAAAAAAAAAAAAAAA"}}),
+            unsubscribe: async () => { localStorage.removeItem(name); return true; },
+        };
+    };
+    PushManager.prototype.getSubscription = async () => device();
+    PushManager.prototype.subscribe = async ({userVisibleOnly, applicationServerKey: key}) => {
+        if (!userVisibleOnly) throw new DOMException("silent", "NotAllowedError");
+        const endpoint = `https://push.test/${crypto.randomUUID()}`;
+        localStorage.setItem(name, JSON.stringify({endpoint, key}));
+        return device();
+    };
+})()"""
+SHOWN = """async () => {
+    const registration = await navigator.serviceWorker.getRegistration();
+    const device = await registration.pushManager.getSubscription();
+    const alerts = await registration.getNotifications();
+    return {device: device && device.toJSON(), alerts: alerts.map(
+        ({title, body, lang, data}) => ({title, body, lang, data}))};
+}"""
+# Nobody can click on an alert without a desktop. Hand it to the worker, which is
+# not allowed to open or show a window without a click.
+TAP = """async () => {
+    const opened = [];
+    Object.defineProperty(self.clients, "openWindow",
+        {configurable: true, value: async address => void opened.push(address)});
+    WindowClient.prototype.focus = async function () { return this; };
+    const [notification] = await self.registration.getNotifications();
+    self.dispatchEvent(new NotificationEvent("notificationclick", {notification}));
+    await new Promise(done => setTimeout(done, 600));
+    return {opened, left: (await self.registration.getNotifications()).length};
+}"""
+
+
+def ring(world, browser):
+    """Alex lets this device show alerts, receives some and switches them off."""
+    engine = browser.browser_type.name
+    if engine == "chromium":
+        # The smaller browser for tests never shows an alert.
+        browser = browser.browser_type.launch(
+            channel="chromium",
+            # A context forgives the certificate of a page, but not of a worker.
+            args=["--ignore-certificate-errors"],
+        )
+    elif engine == "firefox":
+        command = ("exec", "-d", world.browsers, f"{DRIVER}/node", "-e", PROVIDER)
+        admin.docker(*command)
+        browser = browser.browser_type.launch(
+            firefox_user_prefs={
+                "alerts.useSystemBackend": False,
+                "dom.push.connection.enabled": True,
+                "dom.push.serverURL": "ws://127.0.0.1:8090/",
+                "dom.push.testing.allowInsecureServerURL": True,
+            }
+        )
+    it = begin_with_inbox(world, browser)
+    page, _ = elsewhere(world, browser, "alex", service_workers="allow")
+    context = page.context
+    if engine == "chromium":
+        context.add_init_script(DEVICE)
+    choice = act(page)
+    alex, team = (membership(choice, name) for name in ("alex", "team"))
+    world.sql("DELETE FROM fedis.abuse_counts")
+    main = page.get_by_role("main")
+    switch = main.get_by_role("checkbox", name="Show alerts", exact=True)
+
+    def visit(path, title, name=None, act_for=alex, tab=page):
+        tab.evaluate(
+            "id => ['local', 'session'].forEach(one =>"
+            " globalThis[`${one}Storage`].setItem('fedis-profile', id))",
+            act_for,
+        )
+        tab.goto(FEDIS + path)
+        at(tab, path, title, name)
+
+    def devices():
+        """The memberships with alerts in this browser and none bound to a bearer"""
+        return world.sql("""SELECT coalesce(string_agg(membership_id::text,' '
+            ORDER BY membership_id),'') FROM fedis.push_subscriptions
+            WHERE grant_id IS NOT NULL AND token_digest IS NULL""").split()
+
+    def queued(event):
+        """Let something happen and return what Fedis wants to tell devices about it."""
+        before = world.sql("SELECT coalesce(max(id),0) FROM fedis.notifications")
+        event()
+        newer = f"FROM fedis.notifications WHERE id>{before}"
+        admin.wait_for(lambda: world.sql(f"SELECT count(*) {newer}") == "1")
+        return world.sql(f"""SELECT coalesce(jsonb_agg(jsonb_build_object(
+            'notification_id',n.id,'notification_type',n.kind,'preferred_locale','en',
+            'title','Not from here','body','Not from here',
+            'membership',s.membership_id::text)),'[]') FROM fedis.push_attempts w
+            JOIN fedis.notifications n ON n.id=w.notification_id
+            JOIN fedis.push_subscriptions s USING(revision) WHERE n.id>{before}""")
+
+    # Without a click nobody is asked, and a worker is there for the next page.
+    visit("/settings", "Settings")
+    main.get_by_role("link", name="Alerts on this device").click()
+    at(page, "/settings/alerts", "Alerts on this device")
+    expect(switch).not_to_be_checked()
+    expect(main).to_contain_text("inbox of @alex")
+    expect(main).not_to_contain_text("Your browser")
+    admin.wait_for(lambda: page.wait_for_timeout(50) or page.evaluate(CONTROLLED))
+    inspect(page)
+
+    def lose_and_return():
+        """Without a connection a page says so and shows nothing of anybody."""
+        with disconnected(world):
+            page.goto(FEDIS + "/notifications")
+            expect(page).to_have_title("No connection · Fedis")
+            expect(main).to_have_text(
+                re.compile("^\\s*No connection.*Try again\\s*$", re.DOTALL)
+            )
+            page.evaluate("document.fonts.ready")
+            inspect(page)
+        page.keyboard.press("Tab")
+        expect(page.get_by_role("link", name="Try again")).to_be_focused()
+        page.keyboard.press("Enter")
+        at(page, "/notifications", "Inbox")
+        kept = "async () => [await caches.keys(), await indexedDB.databases()]"
+        assert page.evaluate(kept) == [[], []], "the worker keeps something"
+
+    blocked = "Your browser blocks alerts from one.test."
+    if engine == "webkit":
+        # Playwright's WebKit refuses for good, like a person who has said no.
+        switch.click()
+        expect(main.get_by_role("alert")).to_contain_text(blocked)
+        expect(switch).not_to_be_checked()
+        expect(switch).to_be_enabled()
+        inspect(page)
+        assert devices() == []
+        lose_and_return()
+        return
+
+    if engine == "chromium":
+        cdp = browser.new_browser_cdp_session()
+        where = {"origin": FEDIS, "browserContextId": context_id(cdp, context)}
+
+        def permit(setting):
+            rule = {"permission": {"name": "notifications"}, "setting": setting}
+            cdp.send("Browser.setPermission", where | rule)
+
+        permit("denied")
+        expect(main.get_by_text(blocked)).to_be_visible()
+        switch.click()
+        expect(main.get_by_role("alert")).to_contain_text(blocked)
+        expect(switch).not_to_be_checked()
+        inspect(page)
+        # Changing the settings of the browser is enough to go on.
+        permit("granted")
+        expect(main.get_by_text(blocked)).to_have_count(0)
+    else:
+        context.grant_permissions(["notifications"], origin=FEDIS)
+    assert devices() == []
+    switch.focus()
+    page.keyboard.press("Space")
+    expect(notice_of(page)).to_have_text("Alerts are on.")
+    expect(switch).to_be_checked()
+    assert devices() == [alex]
+    inspect(page)
+    likes = main.get_by_role("checkbox", name="Likes", exact=True)
+    expect(likes).not_to_be_checked()
+    likes.click()
+    main.get_by_role("checkbox", name="New followers").click()
+    chosen = "SELECT preferences->'alerts' FROM fedis.push_subscriptions"
+    wanted = {"favourite": True, "follow": False, "mention": True}
+    admin.wait_for(lambda: wanted.items() <= json.loads(world.sql(chosen)).items())
+    page.reload()
+    expect(switch).to_be_checked()
+    expect(likes).to_be_checked()
+
+    # The team is another profile with a choice of its own on the same device.
+    visit("/settings/alerts", "Alerts on this device", act_for=team)
+    expect(main).to_contain_text("inbox of @team")
+    expect(switch).not_to_be_checked()
+    switch.click()
+    expect(notice_of(page)).to_have_text("Alerts are on.")
+    assert devices() == sorted([alex, team], key=int)
+    switch.click()
+    expect(notice_of(page)).to_have_text("Alerts are off.")
+    assert devices() == [alex]
+
+    # Received with an open page, and then without any
+    device = page.evaluate(SHOWN)["device"]
+    blank = context.new_page()
+    if engine == "chromium":
+        control = context.new_cdp_session(blank)
+        found = []
+        control.on(
+            "ServiceWorker.workerRegistrationUpdated",
+            lambda event: found.extend(event["registrations"]),
+        )
+        control.send("ServiceWorker.enable")
+        admin.wait_for(lambda: blank.wait_for_timeout(50) or found)
+
+    def deliver(message):
+        text = json.dumps(message)
+        if engine == "chromium":
+            number = found[-1]["registrationId"]
+            push = {"origin": FEDIS, "registrationId": number, "data": text}
+            control.send("ServiceWorker.deliverPushMessage", push)
+        else:
+            body = json.dumps(device | {"text": text})
+            send = "fetch('http://127.0.0.1:8090', {method: 'POST', body: process.argv[1]})"
+            send += ".then(({status}) => process.exit(status === 201 ? 0 : 1))"
+            admin.docker("exec", world.browsers, f"{DRIVER}/node", "-e", send, body)
+
+    def shows(tab, number):
+        """One generic alert about the latest event"""
+        title, body = "New notification", "Open Fedis to view it."
+        data = {"alert": str(number), "profile": alex}
+        alert = {"title": title, "body": body, "lang": "en", "data": data}
+        admin.wait_for(
+            lambda: tab.wait_for_timeout(50) or tab.evaluate(SHOWN)["alerts"] == [alert]
+        )
+
+    def write(words):
+        return it.publish(words, it.sam)
+
+    visit("/settings/alerts", "Alerts on this device")
+    (first,) = json.loads(queued(lambda: write("Lunch, @alex?")))
+    assert first["membership"] == alex
+    deliver(first)
+    shows(page, first["notification_id"])
+    page.goto("about:blank")
+    (second,) = json.loads(queued(lambda: write("Or dinner, @alex?")))
+    deliver(second)
+    blank.wait_for_timeout(500)
+    page.goto(FEDIS + "/settings")
+    at(page, "/settings", "Settings")
+    shows(page, second["notification_id"])
+    # A push that comes twice or late changes nothing.
+    deliver(first)
+    page.wait_for_timeout(500)
+    shows(page, second["notification_id"])
+
+    # The entry has the focus, wherever the tap leads.
+    address = f"/notifications?alert={second['notification_id']}&profile={alex}"
+    asked = main.locator("article:focus")
+
+    def lands(tab=page):
+        at(tab, address, "Inbox")
+        focused = tab.locator("#list article:focus")
+        expect(focused).to_contain_text("Or dinner, @alex?")
+
+    if engine == "chromium":
+        (worker,) = context.service_workers
+        # A page listens as soon as it has shown what it is about.
+        page.wait_for_timeout(2500)
+        result = worker.evaluate(TAP)
+        assert result == {"opened": [], "left": 0}, "the open page was not used"
+        lands()
+        deliver(second)
+        shows(page, second["notification_id"])
+        page.goto("about:blank")
+        assert worker.evaluate(TAP) == {"opened": [address], "left": 0}
+    page.goto(FEDIS + address)
+    lands()
+    # Fedis never changes the profile by itself.
+    visit(address, "Inbox", act_for=team)
+    expect(asked).to_have_count(0)
+    expect(main).to_contain_text("This alert is for @alex.")
+    inspect(page)
+    main.get_by_role("button", name="Act for @alex").click()
+    lands()
+    world.sql(f"DELETE FROM fedis.notifications WHERE id={second['notification_id']}")
+    page.goto(FEDIS + address)
+    expect(notice_of(page)).to_contain_text("no longer here")
+
+    # Switched off, there is nothing to send any more.
+    visit("/settings/alerts", "Alerts on this device")
+    switch.click()
+    expect(notice_of(page)).to_have_text("Alerts are off.")
+    assert devices() == []
+    assert json.loads(queued(lambda: write("Nobody rings, @alex"))) == []
+    lose_and_return()
+
+    # A sign-out ends the alerts and takes away what is still on the screen.
+    visit("/settings/alerts", "Alerts on this device")
+    switch.click()
+    expect(notice_of(page)).to_have_text("Alerts are on.")
+    device = page.evaluate(SHOWN)["device"]
+    (last,) = json.loads(queued(lambda: write("Still there, @alex?")))
+    deliver(last)
+    shows(page, last["notification_id"])
+    sign_out(page)
+    assert devices() == []
+    left = {"device": None, "alerts": []}
+    admin.wait_for(lambda: page.wait_for_timeout(100) or page.evaluate(SHOWN) == left)
+    assert json.loads(queued(lambda: write("Good night, @alex"))) == []
+
+    if engine == "chromium":
+        prove_installable(context, page)
+    browser.close()
+
+
+def prove_installable(context, page):
+    """Chromium offers to install the client, but never in a private window."""
+    cdp = context.new_cdp_session(page)
+    manifest = cdp.send("Page.getAppManifest")
+    assert manifest["url"] == FEDIS + "/manifest.webmanifest" and not manifest["errors"]
+    errors = cdp.send("Page.getInstallabilityErrors")["installabilityErrors"]
+    # The certificate of the drill has no known issuer.
+    ours = {"in-incognito", "not-from-secure-origin"}
+    assert {error["errorId"] for error in errors} <= ours, errors
+
+
+def context_id(cdp, context):
+    """The name of a context in CDP"""
+    page = context.new_page()
+    page.goto("about:blank#drill")
+    targets = cdp.send("Target.getTargets")["targetInfos"]
+    (found,) = (one for one in targets if one["url"] == "about:blank#drill")
+    page.close()
+    return found["browserContextId"]
+
+
 def search_logs(world):
     logs = "".join(admin.docker("logs", container) for container in world.services)
     assert not any(secret in logs for secret in hidden), "a log contains a secret"
@@ -9904,7 +10346,7 @@ def main():
         "request for recovery": ask_for_access,
         "app access": give_access,
     }
-    parts |= {"team": cooperate, "lost profile": dismiss}
+    parts |= {"team": cooperate, "lost profile": dismiss, "alerts": ring}
     # Only Chromium simulates what these need. One engine is enough for the rights.
     keys = {"rights": prove_rights}
     keys |= {"ways to sign in": add_ways, "security key": add_key, "recovery": recover}

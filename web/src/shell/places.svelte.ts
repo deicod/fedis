@@ -74,6 +74,10 @@ export const routes: Record<string, Route> = {
     area: () => import("../account/Methods.svelte"),
     members: true,
   },
+  "/settings/alerts": {
+    area: () => import("../account/Alerts.svelte"),
+    members: true,
+  },
   "/settings/notifications": {
     area: () => import("../account/Notifications.svelte"),
     members: true,

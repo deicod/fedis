@@ -58,6 +58,14 @@ export const alerts = (
     return { ids: found.map(({ id }) => id), partial, older, newer };
   });
 
+/** A single event. It fails as `missing` if this member has it no more. */
+export const event = (api: Connection, id: string, options: Options = {}) =>
+  api.read<{ type: AlertType; status?: Status }, Pick<Alert, "type" | "post">>(
+    `/api/v1/notifications/${encodeURIComponent(id)}`,
+    options,
+    ({ body: { type, status } }) => ({ type, post: status?.id }),
+  );
+
 /** Remove an entry for this member. One that is gone already is a success. */
 export async function dismiss(api: Connection, key: string): Promise<void> {
   try {

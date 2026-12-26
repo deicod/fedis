@@ -185,7 +185,8 @@ for that profile and keep the grant.
 
 Tokens live in `fedis.issued_tokens`. Everything reads them through the view
 `fedis.user_tokens`, which hides expired rows, or through `fedis.verify_token`.
-API requests, streams and push thus share one deadline. A request that
+API requests, streams and the push subscriptions of apps thus share one deadline.
+A [subscription of a browser](notifications.md#web-push) belongs to the grant instead. A request that
 passed its last check before the deadline may finish. Streams close within
 about a second. Only bearers of application 0 expire. A constraint keeps the
 tokens of other clients free of a deadline.

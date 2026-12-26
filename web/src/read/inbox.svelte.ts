@@ -2,6 +2,7 @@ import { SvelteMap } from "svelte/reactivity";
 import {
   type Alert,
   alerts,
+  event,
   clear,
   dismiss,
   later,
@@ -37,6 +38,9 @@ export class Inbox implements Kind {
   readonly #path: string;
   readonly #alerts = new SvelteMap<string, Alert>();
   #arrived: string[] = [];
+  /** The first page, for whoever looks for an entry */
+  #arrive!: (ids: string[]) => void;
+  readonly #newest = new Promise<string[]>((done) => (this.#arrive = done));
   /** Groups that somebody has dismissed or answered, and until when */
   readonly #settled = new SvelteMap<string, number>();
   /** The whole inbox was emptied then. */
@@ -69,8 +73,25 @@ export class Inbox implements Kind {
     this.#arrived = page.ids;
     await known;
     this.#arrived = [];
+    this.#arrive(page.ids);
     return page;
   };
+
+  /**
+   * The entry that a device was told about. Others can have joined its group
+   * since. Undefined if it is further down. Fails as `missing` if it is gone.
+   */
+  async find(id: string): Promise<string | undefined> {
+    const page = await this.#newest;
+    if (page.includes(id)) return id;
+    const one = await event(this.#api, id, { signal: this.#signal });
+    return page.findLast((entry) => {
+      const found = this.get(entry);
+      return (
+        found?.type === one.type && found.post === one.post && later(entry, id)
+      );
+    });
+  }
 
   readonly page = (
     api: Connection,

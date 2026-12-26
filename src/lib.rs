@@ -148,6 +148,7 @@ async fn legacy_discovery(
 async fn discovery(
     State(instance): State<Instance>,
     axum::Extension(limit): axum::Extension<statuses::ComposerLimits>,
+    axum::Extension(alerts): axum::Extension<push::Offer>,
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, Json<Value>)> {
     discovery_ready(&instance).await?;
@@ -159,6 +160,7 @@ async fn discovery(
     };
     let mut configuration = limit.configuration();
     configuration["urls"] = json!({"streaming": instance.streaming_url()});
+    alerts.describe(&mut configuration);
     // Android gates S256 on level 3. This is a response format hint only,
     // never a client identity or an exception to OAuth validation.
     let android = headers
@@ -273,7 +275,10 @@ async fn serve_configured(
     let reject = || async { (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]) };
     let health = get(|| async { "OK" }).head(reject).fallback(reject);
     let ready = get(readiness).head(reject).fallback(reject);
-    let instance = get(discovery).head(reject).fallback(reject);
+    let instance = get(discovery)
+        .head(reject)
+        .fallback(reject)
+        .layer(axum::Extension(push::Offer::configured()));
     let (federation, _verifier) = incoming::routes(pool.clone(), domain.clone())?;
     let actor_enabled = _verifier.is_some();
     let (stop, stopping) = tokio::sync::watch::channel(());

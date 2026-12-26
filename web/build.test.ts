@@ -35,6 +35,31 @@ test("the page contains no inline script, style or data address", async () => {
   expect(text(/OFL.*\.txt$/)).toHaveLength(1);
 });
 
+test("the worker is one file that keeps nothing", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fedis-web-"));
+  try {
+    await build({ logLevel: "silent", build: { outDir: dir } });
+    const worker = await readFile(join(dir, "worker.js"), "utf8");
+    // An old page or somebody else's data can only come out of such a store.
+    expect(worker).not.toMatch(/\bcaches\b|indexedDB|cookieStore/);
+    expect(worker).not.toMatch(/\bimport\b|importScripts|\/assets\//);
+
+    const read = (name: string) => readFile(join(dir, name));
+    const manifest = JSON.parse(String(await read("manifest.webmanifest")));
+    const page = String(await read("index.html"));
+    const icons = manifest.icons.map(({ src }: { src: string }) => src);
+    const named = [
+      ...icons,
+      ...[...page.matchAll(/href="(\/[^/"]+)"/g)].map(([, path]) => path),
+      ...[...worker.matchAll(/`(\/[\w-]+\.png)`/g)].map(([, path]) => path),
+    ];
+    expect(named.length).toBeGreaterThan(8);
+    for (const path of named) expect((await read(path)).length).toBeTruthy();
+  } finally {
+    await rm(dir, { recursive: true });
+  }
+});
+
 test("every text file that shrinks has a Brotli copy with the same content", async () => {
   const dir = await mkdtemp(join(tmpdir(), "fedis-web-"));
   try {

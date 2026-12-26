@@ -5,6 +5,7 @@
   import { type Language, preferences } from "../shell/preferences.svelte.ts";
   import Title from "../shell/Title.svelte";
   import { access } from "../words/access.ts";
+  import { alerts } from "../words/alerts.ts";
   import { requests } from "../words/requests.ts";
   import { settings } from "../words/settings.ts";
 
@@ -60,6 +61,7 @@
   </Field>
   {#if acting}
     <a href="/settings/access">{access().title}</a>
+    <a href="/settings/alerts">{alerts().title}</a>
     <a href="/settings/profile">{words.editor}</a>
     <p>{words.profile(acting.account.acct)}</p>
     <a href="/settings/notifications">{requests().policy}</a>

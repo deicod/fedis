@@ -102,8 +102,11 @@ and the client always matches its server.
 - Compute ETags from the content and the headers sent with it. A changed
   policy then replaces a cached page. Answer a missing file under `/assets/`
   with `no-store`, because another release may have it.
-- Stop the Rust build at any file in `web/dist` that has no address or
-  content type yet, such as a [service worker](tasks/m13.md#m13-07).
+- `/worker.js`, `/manifest.webmanifest` and the icons in [`web/public`](../web/public) keep their
+  names, so they have `no-cache` and an ETag as well. The worker gets a policy of its own that
+  allows nothing but requests to Fedis.
+- Stop the Rust build at any other file in `web/dist` that has no address or
+  content type yet.
 - Leave personal data out of the page. It arrives through the API.
 
 Send this policy and `Referrer-Policy: no-referrer` with the page. Fedis
@@ -122,7 +125,7 @@ A throwaway prototype with Svelte 5.63.0 and Vite 8.4.5 ran under
 equivalent policies in Chromium 161, Firefox 162 and WebKit 27.2. Lazy
 pages, transitions, images from memory and a WebSocket to the page's own
 origin worked. Each engine refused to register a service worker by a plain
-address, so the `fedis-worker` policy admits exactly that address. Runtime
+address, so the `fedis-worker` policy admits exactly [that address](#alerts-on-a-device). Runtime
 and router took 16 KiB of Brotli-compressed script.
 
 ## Addresses
@@ -142,6 +145,8 @@ keep working.
 | `/notifications`, `/notifications/mentions` | [Inbox](#the-inbox), with everything or mentions only |
 | `/notifications/requests`, `/settings/notifications` | [People who wait](#people-who-wait) and the rules that make them wait |
 | `/settings/access` | [How you sign in](#managing-sign-in-and-access), where you are signed in and which apps have access |
+| `/settings/alerts` | [Alerts on this device](#alerts-on-a-device) for one profile |
+| `/notifications?alert=7&profile=2` | The inbox at the entry of an [alert](#alerts-on-a-device) that somebody has tapped |
 | `/settings/profile` | [The profile and the habits](#editing-the-profile) of a member |
 | `/settings/team` | [What you can do](#working-as-a-team), your invitations and, for owners, the team |
 | `/lists`, `/lists/7`, `/lists/7/members` | [Your lists](#public-posts-and-lists), the posts of one and the people on it |
@@ -749,6 +754,52 @@ Whatever the [policy](notifications.md#requests-and-policy-in-m12-15) holds back
 once and offers an undo. Several choices are sent one after the other, and one that fails returns to what
 it was. Whoever switches to another profile meanwhile leaves the rest of them behind.
 
+## Alerts on a device
+
+The client can be installed and shows alerts while it is closed. Both need no store and no
+other server than the push service of the browser.
+
+[`worker.ts`](../web/src/worker/worker.ts) is the service worker. It becomes one file without
+imports. [`Pages`](../web/src/shell/Pages.svelte) registers it two seconds after the first page
+of somebody who is signed in. Visitors get none.
+
+- **It stores nothing.** Each page and file comes from the server or the ordinary browser
+  cache, so no page mixes two releases. A new worker takes over at once.
+- **Without a connection** it answers page loads with a page of its own, which has no script and
+  names nobody. It leaves all other requests to the browser.
+- **An alert is generic.** The worker takes only the number of the event and of the membership
+  from the [message](notifications.md#push-privacy-and-client-compatibility) and uses its own words. It cannot see the language chosen in the settings and
+  takes that of the browser. As all alerts read the same, the latest one of a profile replaces the
+  one before. A repeated or late one makes no sound.
+- **A tap** goes to an open window that acts for the profile. If none answers within 0.3
+  seconds, it opens another one. Firefox allows that only for a second after the tap. The inbox
+  puts the focus on the entry, even if others have joined its group. If the window acts for another
+  profile, the page names the right one and offers to change. It never changes by itself.
+
+[`Alerts.svelte`](../web/src/account/Alerts.svelte) switches alerts on for one profile in one browser.
+
+- The browser asks for permission right after somebody has switched them on, never before.
+- "On" means that Fedis knows this device and the browser may show alerts. If the browser has
+  replaced its address, the page says "off" and the switch registers the new one.
+- Whoever has refused learns where to allow it. The page notices the new permission by itself.
+- Everything but boosts and likes is chosen at first. The rules for
+  [who can notify you](#people-who-wait) apply before that.
+- All profiles share the device but not the choice. Switching off tells only Fedis,
+  because another profile may still need the device.
+- A subscription belongs to the [browser grant and the membership](notifications.md#web-push). It outlives the
+  bearer and ends with either of them. After a sign-out the client also ends the registration
+  with the push service and removes alerts that are still on the screen.
+
+The drill cannot check everything a browser offers. The rest comes from the documentation of
+[installing](https://developer.mozilla.org/en-US/docs/Web/Progressive_web_apps/Guides/Making_PWAs_installable)
+and of [alerts in Safari](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/).
+
+| Engine | Install | Alerts | What we have checked |
+| --- | --- | --- | --- |
+| Chromium 161 | Yes, in a window of its own | Yes | Installed and started. Simulated messages and taps, because the drill never contacts Google. |
+| Firefox 162 | Not on a computer. On Android a shortcut on the home screen opens the browser. | Yes | Encrypted messages from a local push service, with Fedis open and closed |
+| WebKit 27.2 | Safari adds it to the Dock or the home screen. | Safari on a Mac, and on an iPhone or iPad from the home screen only | The test build always refuses the permission. So we checked the explanation and the page without a connection. |
+
 ## Searching
 
 One field takes names, handles, addresses, hashtags and words. [`Search.svelte`](../web/src/read/Search.svelte)
@@ -1118,7 +1169,7 @@ violation, an uncaught error, a request to another origin or a finding of
 The drill visits Chromium, Firefox and WebKit in turn. In each it rehearses
 every part of the client, writes, edits and deletes posts, votes, likes, boosts
 and saves, adds files, answers others, reads the inbox, decides who gets through, follows, mutes and blocks
-people, sorts them into lists, edits a profile, manages sign-in and access, changes a team and then tells one story twice, by keyboard alone and in German at
+people, sorts them into lists, edits a profile, manages sign-in and access, changes a team, receives alerts and then tells one story twice, by keyboard alone and in German at
 the width of a phone. A visitor follows a
 shared link, signs in, reads for the team and loses access while reading. Each part begins with an empty database.
 Most tasks need [only some parts](tasks/README.md#how-much-to-check).
@@ -1128,6 +1179,9 @@ passkeys exist only in Chromium, so only there the drill adds passkeys, password
 keys and completes a recovery. There it also tries every permission of each role with and without an exception and compares the words of the page with the answers of the API. The others sign in with a password and an authenticator app. All engines run in Playwright's container image, which
 the first run downloads (2.5 GB). The container has no network. A gateway
 leads to the instance and reports every other destination.
+
+The part about alerts brings a push service for Firefox. Only this part allows the worker, because
+Playwright cannot replace answers behind one.
 
 The drill has no other server. This tells [a whole day](compatibility.md#m12-18-a-day-with-a-peer-and-elk) with one:
 

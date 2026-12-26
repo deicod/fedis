@@ -10160,7 +10160,8 @@ async fn freeze_login() -> Result<(), sqlx::Error> {
         FROM member m JOIN fedis.oauth_applications a ON a.id>0")
         .bind(bob).bind(person).bind(digest(5).as_slice()).bind(vec![5u8;32]).execute(&mut db).await?;
     sqlx::query(
-        "INSERT INTO fedis.push_subscriptions(token_digest,sealed,preferences) VALUES($1,$2,'{}')",
+        "INSERT INTO fedis.push_subscriptions(token_digest,membership_id,sealed,preferences)
+         SELECT $1,membership_id,$2,'{}' FROM fedis.user_tokens WHERE token_digest=$1",
     )
     .bind(digest(5).as_slice())
     .bind(vec![0u8; 41])
@@ -10329,7 +10330,8 @@ async fn suspend_profile() -> Result<(), sqlx::Error> {
         FROM member m JOIN fedis.oauth_applications a ON a.id>0")
         .bind(bob).bind(alice).bind(digest(6).as_slice()).bind(vec![6u8;32]).execute(&mut db).await?;
     sqlx::query(
-        "INSERT INTO fedis.push_subscriptions(token_digest,sealed,preferences) VALUES($1,$2,'{}')",
+        "INSERT INTO fedis.push_subscriptions(token_digest,membership_id,sealed,preferences)
+         SELECT $1,membership_id,$2,'{}' FROM fedis.user_tokens WHERE token_digest=$1",
     )
     .bind(digest(6).as_slice())
     .bind(vec![0u8; 41])

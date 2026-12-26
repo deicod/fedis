@@ -7,7 +7,7 @@
   },
   "scripts": {
     "dev": "vite",
-    "check": "svelte-check --fail-on-warnings && eslint --max-warnings 0 . && prettier --check .",
+    "check": "svelte-check --fail-on-warnings && tsc -p src/worker && eslint --max-warnings 0 . && prettier --check .",
     "test": "vitest run",
     "build": "vite build"
   },

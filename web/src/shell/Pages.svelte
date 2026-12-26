@@ -42,13 +42,28 @@
     return live?.badge ? `(${live.badge}) ${name}` : name;
   });
 
+  /** Visitors get no worker. One that is left from a sign-in gives up its alerts. */
+  async function watch() {
+    const { serviceWorker } = navigator;
+    if (!serviceWorker || !(session || serviceWorker.controller)) return;
+    try {
+      const { retire, start } = await import("./worker.ts");
+      await (session ? start(api, end.signal) : retire());
+    } catch {
+      // The next page tries again.
+    }
+  }
+
   onMount(() => {
     if (changed) {
       notices.close();
       scrollTo(0, 0);
       void router.focus();
     }
+    // The first page comes first. Nobody waits for alerts.
+    const patience = setTimeout(() => void watch(), 2000);
     return () => {
+      clearTimeout(patience);
       router.stop();
       end.abort();
     };

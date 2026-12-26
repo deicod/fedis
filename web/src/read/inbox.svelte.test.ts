@@ -72,6 +72,15 @@ function respond({ method, path, body }: Call): Response {
         : {},
     );
   }
+  const alone = /^\/api\/v1\/notifications\/(\d+)$/.exec(pathname);
+  if (alone) {
+    const one = events.find(({ id }) => id === Number(alone[1]));
+    if (!one) return empty(404);
+    return json({
+      type: one.key.startsWith("favourite") ? "favourite" : "mention",
+      ...(one.post !== undefined && { status: status(String(one.post)) }),
+    });
+  }
   const dismissed = /^\/api\/v2\/notifications\/(.+)\/dismiss$/.exec(pathname);
   if (dismissed) {
     const rest = events.filter(({ key }) => key !== dismissed[1]);
@@ -516,4 +525,22 @@ test("an approval whose answer was lost counts when it is repeated", async () =>
   await expect(
     answer(api, entry.people[0]!, "authorize", entry),
   ).rejects.toThrow("missing");
+});
+
+test("an alert finds its entry, even if others have joined the group", async () => {
+  events = [liked(9, 8), liked(6), single(5, 3), liked(4), liked(2, 8)];
+  const { inbox, feed } = open();
+  await feed.older();
+  const asked = () =>
+    calls.filter(({ path }) => path.startsWith("/api/v1/notifications/"));
+  expect(feed.ids).toEqual(["9", "6", "5"]);
+  expect(await inbox.find("5")).toBe("5");
+  expect(asked()).toHaveLength(0);
+  expect(await inbox.find("4")).toBe("6");
+  expect(await inbox.find("2")).toBe("9");
+  // Withdrawn, dismissed or for another profile
+  await expect(inbox.find("3")).rejects.toThrow("missing");
+  // Further down, so nobody is led to another entry
+  events.push(single(1, 7));
+  expect(await inbox.find("1")).toBeUndefined();
 });

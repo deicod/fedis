@@ -38,7 +38,12 @@ fn embed(dist: &Path, prefix: &str, files: &mut String) {
         }
         let media = match name.rsplit_once('.').map(|(_, extension)| extension) {
             Some("html") if path == "/index.html" => "text/html; charset=utf-8",
-            Some("js") if prefix == "/assets" => "text/javascript; charset=utf-8",
+            Some("js") if prefix == "/assets" || path == "/worker.js" => {
+                "text/javascript; charset=utf-8"
+            }
+            Some("webmanifest") => "application/manifest+json",
+            Some("svg") => "image/svg+xml",
+            Some("png") => "image/png",
             Some("css") if prefix == "/assets" => "text/css; charset=utf-8",
             Some("txt") if prefix == "/assets" => "text/plain; charset=utf-8",
             Some("woff2") if prefix == "/assets" => "font/woff2",
