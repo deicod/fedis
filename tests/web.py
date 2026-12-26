@@ -7357,6 +7357,10 @@ def share_profile(world, browser):
     expect(it.name).to_have_value("Jo's team")
     their.get_by_label("Name", exact=True).fill("Sam's own team")
     save_profile(other)
+    # Another section brings the news along and must not hide it.
+    main.get_by_label("Order").select_option("original")
+    save("Home", "Save order", "Order saved.")
+    expect(it.name).to_have_value("Jo's team")
     press(form("Profile"), "Save profile")
     expect(alert).to_contain_text("Someone else has changed the name")
     save("Profile", "Save anyway", "Profile saved.")

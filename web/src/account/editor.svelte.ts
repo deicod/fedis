@@ -53,6 +53,8 @@ export class Editor {
   #saved = $state.raw<Values>();
   /** Changed here, but not confirmed yet */
   #mine = $state.raw<Partial<Values>>({});
+  /** What stood there when somebody began to change it or has last read about it */
+  #seen: Partial<Values> = {};
   /**
    * What somebody else has changed as well since this page has seen it. Two people
    * who change a rule agree, because it is on or off.
@@ -68,7 +70,7 @@ export class Editor {
   }
 
   async load(options: Options): Promise<void> {
-    this.#saved = valuesOf(await credentials(this.#api, options));
+    this.#learn(await credentials(this.#api, options));
   }
 
   get loaded(): boolean {
@@ -80,7 +82,12 @@ export class Editor {
   }
 
   set<K extends Key>(key: K, value: Values[K]): void {
-    this.#mine = { ...this.#mine, [key]: value };
+    if (this.#mine[key] === undefined) this.#seen[key] = this.#saved![key];
+    // A request on its way can still replace what stood there.
+    this.#mine =
+      value === this.#seen[key] && !this.busy
+        ? without(this.#mine, [key])
+        : { ...this.#mine, [key]: value };
   }
 
   /** What a section still has to save */
@@ -97,26 +104,27 @@ export class Editor {
   drop(keys: Shown[]): Partial<Values> {
     const given = this.#mine;
     this.#mine = without(given, keys);
-    this.newer = [];
+    this.newer = this.newer.filter((key) => !keys.includes(key));
     return pick(given, keys);
   }
 
   restore(values: Partial<Values>): void {
-    this.#mine = { ...this.#mine, ...values };
+    for (const key of Object.keys(values) as Key[]) {
+      this.set(key, values[key]!);
+    }
   }
 
   /**
    * Send only what somebody has changed here, so that everything else stays as
-   * others have left it. If they have changed the same, `newer` names it and
-   * nothing is sent. Whoever saves again has seen that. True once all is saved.
+   * others have left it. If they have changed the same part of the profile,
+   * `newer` names it and nothing is sent. Whoever saves again has seen that.
+   * True once all is saved.
    */
   async save(section: Section): Promise<boolean> {
     this.busy = section;
-    this.newer = [];
+    if (section === "profile") this.newer = [];
     try {
-      const before = this.#saved!;
-      const now = valuesOf(await credentials(this.#api, {}));
-      this.#saved = now;
+      this.#learn(await credentials(this.#api, {}));
       if (section !== "profile") {
         const keys = this.changed(section);
         if (keys.length) await this.#choose(keys);
@@ -125,10 +133,11 @@ export class Editor {
       const keys = this.changed(section);
       this.newer = keys.filter(
         (key) =>
-          !same(now[key], before[key]) &&
+          !same(this.#saved![key], this.#seen[key]) &&
           // Its answer got lost, so this is probably the own image.
           this.#lost[key] !== this.#mine[key],
       );
+      Object.assign(this.#seen, pick(this.#saved!, this.newer));
       if (this.newer.length) return false;
       const removed = keys.filter(isSlot).filter((key) => !this.#mine[key]);
       await this.#present(
@@ -186,11 +195,28 @@ export class Editor {
 
   /** Whatever has changed since it was sent still waits. */
   #settle(sent: Partial<Values>, answer: Credentials): void {
-    this.#saved = valuesOf(answer);
-    const mine = this.#mine;
+    const keys = Object.keys(sent) as Key[];
     this.#mine = without(
-      mine,
-      (Object.keys(sent) as Key[]).filter((key) => mine[key] === sent[key]),
+      this.#mine,
+      keys.filter((key) => this.#mine[key] === sent[key]),
+    );
+    this.#learn(answer, keys);
+  }
+
+  /**
+   * What somebody has typed and taken back follows the others again. The own
+   * values that Fedis has just saved are what stands there now.
+   */
+  #learn(account: Credentials, own: Key[] = []): void {
+    this.#saved = valuesOf(account);
+    Object.assign(this.#seen, pick(this.#saved, own));
+    this.#mine = without(
+      this.#mine,
+      (Object.keys(this.#mine) as Key[]).filter((key) =>
+        [this.#seen, this.#saved!].some((one) =>
+          same(this.#mine[key], one[key]),
+        ),
+      ),
     );
   }
 }

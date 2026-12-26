@@ -270,6 +270,53 @@ test("nobody replaces the change of a colleague unseen", async () => {
   expect(account.display_name).toBe("Alexa");
 });
 
+test("another section does not hide the change of a colleague", async () => {
+  const { editor } = await start();
+  editor.set("name", "Alexa");
+  editor.set("privacy", "unlisted");
+  elsewhere({ display_name: "Alexis" });
+  expect(await editor.save("posts")).toBe(true);
+  // This time it arrives with the answer to a change.
+  editor.set("note", "Mine");
+  editor.set("order", "original");
+  instead = ({ method }) => {
+    if (method === "PATCH") elsewhere({}, { note: "Theirs" });
+    return undefined;
+  };
+  expect(await editor.save("home")).toBe(true);
+  instead = () => undefined;
+  expect(await editor.save("profile")).toBe(false);
+  expect(editor.newer).toEqual(["name", "note"]);
+  expect(forms().filter(Boolean)).toEqual([]);
+  // Whoever has read that can save something else first.
+  editor.set("locked", true);
+  expect(await editor.save("reach")).toBe(true);
+  expect(editor.newer).toEqual(["name", "note"]);
+  expect(await editor.save("profile")).toBe(true);
+  expect(editor.newer).toEqual([]);
+  expect(account.source.note).toBe("Mine");
+});
+
+test("what somebody has taken back follows the others", async () => {
+  const { editor } = await start();
+  editor.set("name", "Alexa");
+  editor.set("name", "Alex");
+  editor.set("fields", [{ name: "Site", value: "b.test" }]);
+  editor.set("fields", [{ name: "Site", value: "a.test" }]);
+  editor.set("avatar", "");
+  editor.set("order", "original");
+  elsewhere(
+    { display_name: "Alexis", avatar_static: "/media/theirs" },
+    { fields: [] },
+  );
+  await editor.save("home");
+  editor.set("avatar", "/media/0");
+  expect(editor.changed("profile")).toEqual([]);
+  expect(editor.get("name")).toBe("Alexis");
+  expect(editor.get("fields")).toEqual([]);
+  expect(editor.get("avatar")).toBe("/media/theirs");
+});
+
 test("a lost answer is no change of somebody else", async () => {
   const { editor } = await start();
   editor.set("name", "Alexa");
@@ -302,6 +349,48 @@ test("what somebody types during a request is not lost", async () => {
   expect(await editor.save("profile")).toBe(true);
   expect(editor.get("note")).toBe("Three and four");
   expect(editor.changed("profile")).toEqual(["note"]);
+  // Nobody else has changed it.
+  instead = () => undefined;
+  expect(await editor.save("profile")).toBe(true);
+  expect(account.source.note).toBe("Three and four");
+});
+
+test("going back to the old text during a request is a change again", async () => {
+  const { editor } = await start();
+  editor.set("name", "Alexa");
+  instead = ({ method }) => {
+    if (method === "PATCH") editor.set("name", "Alex");
+    return undefined;
+  };
+  expect(await editor.save("profile")).toBe(true);
+  expect(editor.get("name")).toBe("Alex");
+  expect(editor.changed("profile")).toEqual(["name"]);
+  instead = () => undefined;
+  expect(await editor.save("profile")).toBe(true);
+  expect(account.display_name).toBe("Alex");
+  // The same after a failure is none.
+  editor.set("name", "Alexa");
+  instead = ({ method }) => {
+    if (method !== "PATCH") return undefined;
+    editor.set("name", "Alex");
+    return lost();
+  };
+  await expect(editor.save("profile")).rejects.toMatchObject({
+    kind: "unreachable",
+  });
+  expect(editor.changed("profile")).toEqual([]);
+});
+
+test("giving up one change leaves the others", async () => {
+  const { editor } = await start();
+  editor.set("name", "Alexa");
+  editor.set("avatar", "");
+  elsewhere({ display_name: "Alexis", avatar_static: "/media/theirs" });
+  expect(await editor.save("profile")).toBe(false);
+  editor.drop(["avatar"]);
+  expect(editor.newer).toEqual(["name"]);
+  expect(editor.get("avatar")).toBe("/media/theirs");
+  expect(editor.changed("profile")).toEqual(["name"]);
 });
 
 test("without a look at the profile nothing is sent", async () => {

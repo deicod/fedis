@@ -7,7 +7,7 @@
   import { preferences } from "../shell/preferences.svelte.ts";
   import { editor as words } from "../words/editor.ts";
   import { explain } from "../words/failures.ts";
-  import type { Editor, Section } from "./editor.svelte.ts";
+  import type { Editor, Key, Section } from "./editor.svelte.ts";
 
   /** Choices that are saved together. A failure keeps all of them. */
   interface Props {
@@ -30,8 +30,12 @@
   const profile = getApi().session!.acting!.account.acct;
   const id = $props.id();
   const shared = $derived(section === "profile" || section === "reach");
-  const newer = $derived(section === "profile" ? editor.newer : []);
-  const idle = $derived(!!editor.busy || !editor.changed(section).length);
+  const changed = $derived(editor.changed(section));
+  /** Somebody can have taken back one of these since. */
+  const newer = $derived(
+    editor.newer.filter((key) => (changed as Key[]).includes(key)),
+  );
+  const idle = $derived(!!editor.busy || !changed.length);
   let failure = $state.raw<Failure>();
   let form: HTMLFormElement;
 

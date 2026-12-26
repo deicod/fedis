@@ -724,7 +724,8 @@ everybody who acts for it, the defaults for new posts and the order of home only
 
 - Send only what somebody has changed. Everything else stays as others have left it.
 - Read the profile again before each save. If a colleague has changed the same text or image since, name it and send
-  nothing. A second press replaces that version, or somebody takes it over. PATCH takes no expected version, so a change in
+  nothing. A second press replaces that version, or somebody takes it over. Each change remembers what stood there when
+  it began, because saving another section also brings news. A text that somebody has typed and taken back is no change. PATCH takes no expected version, so a change in
   the moment between both requests still goes unnoticed. All fields count as one value.
 - After a lost answer the own texts are already there and count as saved. An unknown image is then probably the own one,
   so it is sent again without a question.

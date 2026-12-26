@@ -146,7 +146,10 @@
   async function remove(slot: Slot) {
     const before = editor.get(slot);
     editor.set(slot, "");
-    notices.show(words.removed, () => editor.set(slot, before));
+    notices.show(words.removed, () => {
+      if (typeof before === "string") editor.drop([slot]);
+      else editor.set(slot, before);
+    });
     // The button that had the focus is gone.
     await tick();
     choosers[slot]?.querySelector("button")?.focus();
