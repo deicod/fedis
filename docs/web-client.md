@@ -136,6 +136,7 @@ keep working.
 | `/` | Front door for visitors, home after sign-in |
 | `/@alex`, `/@carol@peer.test`, `/@alex/42` | Profile and conversation |
 | `/@alex/with_replies`, `/@alex/media` | The other parts of a profile |
+| `/@alex/followers`, `/@alex/following` | [Lists of people](#following-muting-and-blocking), only for members who act for Alex |
 | `/home`, `/search`, `/tags/{tag}`, `/public`, `/public/local` | Reading |
 | `/notifications`, `/notifications/mentions` | [Inbox](#the-inbox), with everything or mentions only |
 | `/bookmarks`, `/favourites`, `/lists`, `/lists/{id}`, `/follow_requests`, `/blocks`, `/mutes` | Your own collections |
@@ -532,6 +533,51 @@ its list. For members without this right Fedis sends an empty one, and the page 
 - A post out of reach is missing without a word, and the list goes on below it. Its entry
   remains and returns with the access.
 
+## Following, muting and blocking
+
+[`Relation.svelte`](../web/src/read/Relation.svelte) says what somebody and the acting profile are
+to each other and holds the commands. A profile and a list of people show the most likely one as a
+button and the others in a menu. A post offers all of them in "More", for its author. The
+relationship is read when that menu opens.
+[`Relating`](../web/src/read/relating.ts) sends the commands with
+[`relate`](../web/src/api/relating.ts), reports the result and offers the undo.
+
+- The [store](../web/src/api/store.ts) shows a change above the last answer until Fedis has
+  confirmed it. For each person only one command is on its way, and the buttons wait for it.
+- After a failure the relationship itself tells within five seconds what counts. If the
+  command has arrived after all, nobody hears of the failure.
+- A block in either direction hides all posts and boosts of that person in the store, so they are
+  missing on every page before Fedis has answered. They return if the block fails. A post that a
+  later request brings shows that the block has ended elsewhere.
+- Follows, mutes and blocks decide what belongs to home, to the inbox and to a conversation, and
+  no event says so. After each command `Live.related` therefore treats all pages like after a
+  [gap](#live-updates), also in the other tabs of the member. Other devices follow within a minute,
+  and so does the end of a mute.
+- Another server often accepts a request within seconds. The client looks after two and after
+  eight more seconds, unless that person approves followers by hand.
+
+| Command | Undo |
+| --- | --- |
+| Follow, ask to follow | Unfollow or withdraw |
+| Unfollow | Follow again, with the alerts from before. Not offered if the person approves followers, because only they could restore it. The page asks first in that case. |
+| Withdraw | Ask again, as a new request |
+| Alerts about new posts | The other choice |
+| Mute | Unmute |
+| Unmute | Mute with the remaining time and the earlier choice about alerts, which other clients can set. A mute that would have ended by now does not return. |
+| Block, after a question | Unblock. Both follows stay ended, and question and notice say so. |
+| Unblock | Block |
+| Remove a follower, after a question | None |
+
+[`People.svelte`](../web/src/read/People.svelte) shows followers, following, requests, muted and
+blocked people. They are lists like those of posts. Whoever leaves such a list by a command stays
+in its place until the page is left or the connection was interrupted, so the same button puts them back. Fedis tells
+[only the profile itself](accounts.md#lists-of-people) who its followers are, and
+members without the permission read why they see nothing.
+
+Fedis answers 404 for the profile of a blocked person. As long as the client knows the
+person it shows the name, the block and "Unblock". After a reload the page looks like any other
+missing profile and leads to the list of blocked people.
+
 ## The inbox
 
 [`Inbox.svelte`](../web/src/read/Inbox.svelte) shows the
@@ -544,6 +590,8 @@ its list. For members without this right Fedis sends an empty one, and the page 
   The list shows only the latest entry, as long as that is among the 400 it keeps.
 - An entry disappears together with its post. If its latest event is withdrawn, the next look
   corrects it. That also reads the entries that wait, because nothing announces a withdrawal.
+- An entry that names a person goes with a block at once. Without them a group returns with the
+  next answer.
 - The unread number counts entries, up to 100. It stands in the navigation and in front of
   the title of the window. Beyond 99 both say "99+".
 - [Markers](notifications.md#reading-and-grouping) are shared by all devices of a member. As
@@ -839,12 +887,13 @@ violation, an uncaught error, a request to another origin or a finding of
 
 The drill visits Chromium, Firefox and WebKit in turn. In each it rehearses
 every part of the client, writes, edits and deletes posts, votes, likes, boosts
-and saves, adds files, answers others, reads the inbox and then tells one story twice, by keyboard alone and in German at
+and saves, adds files, answers others, reads the inbox, follows, mutes and blocks
+people and then tells one story twice, by keyboard alone and in German at
 the width of a phone. A visitor follows a
 shared link, signs in, reads for the team and loses access while reading. Each part begins with an empty database.
 Most tasks need [only some parts](tasks/README.md#how-much-to-check).
 Name one engine after the image to run only that. `--story` skips all but the story
-and takes about a minute and a half per engine instead of eleven to thirteen. Virtual
+and takes about a minute and a half per engine instead of twelve to fourteen. Virtual
 passkeys exist only in Chromium. The others sign in with a password and an
 authenticator app. All engines run in Playwright's container image, which
 the first run downloads (2.5 GB). The container has no network. A gateway

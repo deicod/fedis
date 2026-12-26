@@ -90,9 +90,12 @@ export class Inbox implements Kind {
   get(id: string): Alert | undefined {
     const alert = this.#alerts.get(id);
     if (!alert) return undefined;
-    const { asOf, key, post } = alert;
+    const { asOf, key, people, post } = alert;
     const settled = Math.max(this.#cleared, this.#settled.get(key) ?? 0);
-    return asOf > settled && (post === undefined || this.#store.post(post))
+    return asOf > settled &&
+      (post === undefined || this.#store.post(post)) &&
+      // Without the blocked person a group comes with the next answer.
+      !people.some((person) => this.#store.blocked(person))
       ? alert
       : undefined;
   }

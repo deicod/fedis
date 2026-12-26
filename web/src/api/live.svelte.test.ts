@@ -38,15 +38,15 @@ class Socket {
 
 /** Reaches the other tabs at once */
 class Channel {
-  onmessage?: () => void;
+  onmessage?: (event: { data: unknown }) => void;
   readonly name: string;
   constructor(name: string) {
     this.name = name;
     channels.push(this);
   }
-  postMessage(): void {
+  postMessage(data: unknown): void {
     for (const one of channels) {
-      if (one !== this && one.name === this.name) one.onmessage?.();
+      if (one !== this && one.name === this.name) one.onmessage?.({ data });
     }
   }
   close(): void {
@@ -207,6 +207,59 @@ test("all tabs of one member count again when one of them has read", async () =>
   );
   end.abort();
   expect(channels).toEqual([]);
+});
+
+test("a follow, mute or block is like a gap in all tabs of a member", async () => {
+  const { live, refresh } = await start();
+  newest().onopen!();
+  const other = await start();
+  newest().onopen!();
+  // This page has everything as it should be and only looks at it again.
+  const steady = vi.fn(() => Promise.resolve());
+  live.follow({ refresh: steady, steady: true }, end.signal);
+  await pass(1250);
+  const pages = [refresh, other.refresh, steady];
+  pages.forEach((page) => page.mockClear());
+  const before = calls.length;
+  live.related();
+  await settle();
+  expect(pages.map((page) => page.mock.calls)).toEqual([
+    [[true]],
+    [[true]],
+    [[false]],
+  ]);
+  // Each tab counts what is left in the inbox.
+  expect(calls.length).toBe(before + 2);
+  // It is made up for now.
+  await pass(70_000);
+  expect(refresh.mock.calls).toEqual([[true], [false]]);
+  expect(steady.mock.calls).toEqual([[false], [false]]);
+});
+
+test("a page that failed after a block tries again", async () => {
+  const { live, refresh } = await start();
+  newest().onopen!();
+  await pass(1250);
+  refresh.mockClear();
+  refresh.mockRejectedValueOnce(new Error("lost"));
+  live.related();
+  await pass(70_000);
+  expect(refresh.mock.calls).toEqual([[true], [true]]);
+});
+
+test("a gap before a block still counts on a steady page", async () => {
+  const { live } = await start();
+  newest().onopen!();
+  const steady = vi.fn(() => Promise.reject(new Error("lost")));
+  live.follow({ refresh: steady, steady: true }, end.signal);
+  await pass(1250);
+  newest().onclose!();
+  await pass(1000);
+  newest().onopen!();
+  await settle();
+  live.related();
+  await settle();
+  expect(steady.mock.calls.at(-1)).toEqual([true]);
 });
 
 test("each failure doubles the pause up to a minute", async () => {

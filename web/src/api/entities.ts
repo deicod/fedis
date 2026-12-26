@@ -46,6 +46,11 @@ export interface Relationship {
   blocking: boolean;
   blocked_by: boolean;
   muting: boolean;
+  /** Whether the mute covers alerts as well */
+  muting_notifications: boolean;
+  /** Without an end the mute lasts until somebody takes it back. */
+  muting_expires_at: string | null;
+  /** The acting profile gets an alert about each new post. */
   notifying: boolean;
   showing_reblogs: boolean;
 }
@@ -158,7 +163,13 @@ interface StatusCore {
 export type Reaction = "favourited" | "reblogged" | "bookmarked";
 
 type QuoteState =
-  "pending" | "accepted" | "rejected" | "revoked" | "unauthorized";
+  | "pending"
+  | "accepted"
+  | "rejected"
+  | "revoked"
+  | "unauthorized"
+  /** It comes along, but the reader has muted its author. */
+  | "muted_account";
 export type Decision = "approve" | "deny" | "revoke";
 
 /** Before an approval only somebody who can decide sees the quoted post. */

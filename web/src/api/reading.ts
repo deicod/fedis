@@ -194,6 +194,33 @@ export const relationships = (
       body.forEach((one) => store.keepRelationship(one, asOf)),
   );
 
+/**
+ * One page of the people who have something to do with the acting profile, with
+ * their relationships. Its IDs name people.
+ */
+export async function peoplePage(
+  api: Connection,
+  path: string,
+  options: Options = {},
+): Promise<Page> {
+  const { store } = api;
+  // Until the list has them, only this page needs these people.
+  const arriving = new AbortController();
+  try {
+    const page = await api.read<Account[], Page>(path, options, (received) => {
+      const { body, asOf, partial, older, newer } = received;
+      for (const account of body) store.keepAccount(account, asOf);
+      const ids = body.map(({ id }) => id);
+      store.hold(() => ({ people: ids }), arriving.signal);
+      return { ids, partial, older, newer };
+    });
+    if (page.ids.length) await relationships(api, page.ids, options);
+    return page;
+  } finally {
+    arriving.abort();
+  }
+}
+
 export const instance = (api: Connection, options: Options = {}) =>
   api.read<Instance, Instance>("/api/v2/instance", options, body);
 

@@ -1,5 +1,5 @@
 import { vi } from "vitest";
-import type { Account, Status } from "./entities.ts";
+import type { Account, Relationship, Status } from "./entities.ts";
 
 /** Synthetic answers and people for tests. Nothing here reaches the build. */
 
@@ -158,6 +158,25 @@ export function person(id: string, more: Partial<Account> = {}): Account {
     ...more,
   };
 }
+
+export const related = (
+  id: string,
+  more: Partial<Relationship> = {},
+): Relationship => ({
+  id,
+  following: false,
+  requested: false,
+  followed_by: false,
+  requested_by: false,
+  blocking: false,
+  blocked_by: false,
+  muting: false,
+  muting_notifications: false,
+  muting_expires_at: null,
+  notifying: false,
+  showing_reblogs: false,
+  ...more,
+});
 
 export function status(id: string, more: Partial<Status> = {}): Status {
   return {

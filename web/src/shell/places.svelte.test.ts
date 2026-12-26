@@ -30,6 +30,8 @@ test.for<[string, Record<string, string>, boolean]>([
   ["/@alex", { name: "alex" }, true],
   ["/@carol@peer.test/42", { name: "carol@peer.test", id: "42" }, true],
   ["/@alex/media", { name: "alex" }, true],
+  ["/@alex/followers", { name: "alex" }, false],
+  ["/@alex/following", { name: "alex" }, false],
   ["/tags/caf%C3%A9", { tag: "café" }, false],
   ["/lists/a%2Fb", { id: "a/b" }, false],
   ["/settings/a/b", { page: "a/b" }, false],

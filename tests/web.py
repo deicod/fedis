@@ -1132,7 +1132,9 @@ def at(page, path, title, name=None):
     expect(page).to_have_url(FEDIS + path)
     whole = title if title == "Fedis" else f"{title} · Fedis"
     expect(page).to_have_title(re.compile(rf"^(\(\d+\+?\) )?{re.escape(whole)}$"))
-    column = page.locator("#detail" if path.startswith("/@") else "#list")
+    # Followers are a list, although their address begins like a profile.
+    detail = re.fullmatch(r"/@[^/]+(/(?!follow)[^/]+)?", path.partition("?")[0])
+    column = page.locator("#detail" if detail else "#list")
     heading = column.get_by_role("heading", level=1)
     expect(heading).to_have_text(name or title)
     expect(heading).to_be_visible()
@@ -4847,10 +4849,13 @@ def withdraw(world, browser):
     expect(main).to_contain_text("Your role on @team doesn't allow this. Ask an owner.")
     world.sql("DELETE FROM fedis.membership_permissions")
     act_for("alex")
-    # Nobody else's post offers them either.
+    # Nobody else's post offers them either. The menu is about its author.
     page.goto(FEDIS + f"/@team/{number}")
-    expect(article.get_by_role("link", name="Reply")).to_be_visible()
-    expect(article.get_by_role("button", name="More")).to_have_count(0)
+    press(article, "More")
+    expect(article.get_by_role("button", name="Block @team")).to_be_visible()
+    expect(article.get_by_role("link", name="Edit post")).to_have_count(0)
+    expect(article.get_by_role("button", name="Delete post")).to_have_count(0)
+    page.keyboard.press("Escape")
 
     # A deletion reaches boosts, replies, quotes and pages that are open.
     number = publish("Boat at nine", quote_policy="public")
@@ -5642,6 +5647,474 @@ def sift(world, browser):
     expect(page.locator("#list h2").first).to_have_text("sam mentioned you")
     counted("Inbox")
     assert world.sql(marker) == world.sql("SELECT max(id) FROM fedis.notifications")
+
+
+def begin_with_people(world, browser):
+    """Let Alex and Sam change what they are to each other."""
+    it = begin_with_posts(world, browser)
+    page = it.page
+    it.ids = {
+        name: world.sql(f"SELECT id FROM fedis.accounts WHERE username='{name}'")
+        for name in ("alex", "sam", "team")
+    }
+    it.ids["carol"] = world.sql(
+        "SELECT account_id FROM fedis.remote_actors WHERE handle='carol@peer.test'"
+    )
+
+    def follow(one, other):
+        """t is a follow and f a request"""
+        return world.sql(f"""SELECT active FROM fedis.local_follows
+            WHERE follower={it.ids[one]} AND followed={it.ids[other]}""")
+
+    def row(name, tab=page):
+        """Somebody in a list of people"""
+        return tab.locator(f"#list [data-id='{it.ids[name]}'] > article")
+
+    def told(text, tab=page):
+        expect(notice_of(tab)).to_have_text(text)
+
+    def undo(text, tab=page):
+        press(tab.locator("main ~ div"), "Undo")
+        told(text, tab)
+
+    def visit(path, title, name=None, tab=page):
+        world.sql("DELETE FROM fedis.abuse_counts")
+        tab.goto(FEDIS + path)
+        at(tab, path, title, name)
+
+    def agree(place, question, *effects):
+        """Read what a step ends for good and agree to it."""
+        dialog = place.get_by_role("dialog", name=question)
+        for effect in effects:
+            expect(dialog).to_contain_text(effect)
+        press(dialog, re.sub(r" @\S+\?$", "", question))
+        expect(dialog).to_have_count(0)
+
+    it.follow, it.person, it.told, it.undo = follow, row, told, undo
+    it.visit, it.agree, it.detail = visit, agree, page.locator("#detail")
+    return it
+
+
+def befriend(world, browser):
+    """Follow in both directions, here and on another server, and read the lists."""
+    it = begin_with_people(world, browser)
+    page, reader, main, detail = it.page, it.reader, it.main, it.detail
+    follow, person, told, undo = it.follow, it.person, it.told, it.undo
+    ids, visit, agree, choose = it.ids, it.visit, it.agree, it.choose
+    news = it.publish("Fresh bread", it.sam)
+    followed = "You follow @sam now. New posts appear in Home."
+    unfollowed = "You no longer follow @sam. Their posts leave Home."
+    asked = "Request sent. You follow @{} as soon as it is approved.".format
+
+    # Somebody who approves nobody, next to home
+    page.goto(FEDIS + "/home")
+    expect(page.locator("#list article").first).to_be_visible()
+    page.evaluate("location.assign('/@sam')")
+    at(page, "/@sam", "@sam", "sam")
+    expect(detail).to_contain_text("Follows you.")
+    inspect(page)
+    press(detail, "Follow")
+    told(followed)
+    expect(detail).to_contain_text("You follow each other.")
+    expect(detail.get_by_role("button", name="Unfollow")).to_be_focused()
+    assert follow("alex", "sam") == "t"
+    here = page.locator(f"#list [data-id='{news}']")
+    press(page.locator("#list"), "Show 1 new post")
+    expect(here).to_be_visible()
+    press(detail, "Unfollow")
+    told(unfollowed)
+    expect(here).to_have_count(0)
+    assert follow("alex", "sam") == ""
+
+    # An undo also brings the alerts back.
+    undo(followed)
+    choose(detail.locator("header").first, "Alert me about new posts")
+    told("You get an alert when @sam posts.")
+    expect(detail).to_contain_text("You get an alert about each new post.")
+    alerted = f"""SELECT notify FROM fedis.local_follows
+        WHERE follower={ids["alex"]} AND followed={ids["sam"]}"""
+    assert world.sql(alerted) == "t"
+    press(detail, "Unfollow")
+    told(unfollowed)
+    expect(detail).not_to_contain_text("You get an alert")
+    undo(followed)
+    assert world.sql(alerted) == "t"
+    undo(unfollowed)
+    assert follow("alex", "sam") == ""
+
+    # Too often. Nothing changes and the page says when to go on.
+    world.sql("UPDATE fedis.abuse_counts SET hits=1000000")
+    press(detail, "Follow")
+    expect(notice_of(page)).to_have_text(
+        re.compile(r"^That was a lot in one minute\. Try again in \d+ (sec|min)")
+    )
+    expect(detail.get_by_role("button", name="Follow", exact=True)).to_be_focused()
+    expect(detail).to_contain_text("Follows you.")
+    world.sql("DELETE FROM fedis.abuse_counts")
+
+    # The menu of a post, and an answer that got lost
+    visit(f"/@sam/{news}", "Conversation")
+    post = it.row(page, news)
+
+    def lose(route):
+        route.fetch()
+        route.abort()
+
+    page.route("**/follow", lose)
+    choose(post, "Follow @sam")
+    told(followed)
+    page.unroute_all()
+    choose(post, "Unfollow @sam")
+    told(unfollowed)
+    page.route("**/follow", lambda route: route.abort())
+    choose(post, "Follow @sam")
+    told("Fedis isn't answering.")
+    page.unroute_all()
+    assert follow("alex", "sam") == ""
+
+    # Sam approves each follower from now on.
+    world.sql("UPDATE fedis.accounts SET locked=true WHERE username='sam'")
+    visit("/@sam", "@sam", "sam")
+    press(detail, "Ask to follow")
+    told(asked("sam"))
+    expect(detail).to_contain_text("You asked to follow. There is no answer yet.")
+    assert follow("alex", "sam") == "f"
+    press(detail, "Withdraw request")
+    told("Request to @sam withdrawn.")
+    assert follow("alex", "sam") == ""
+    undo(asked("sam"))
+    assert follow("alex", "sam") == "f"
+
+    # Sam answers from the list, too late, and then from the profile.
+    asks = "Wants to follow you."
+    visit("/follow_requests", "Follow requests", tab=reader)
+    alex = person("alex", reader)
+    expect(alex).to_contain_text(asks)
+    inspect(reader)
+    press(alex, "Reject")
+    told("Request rejected. @alex can ask again.", reader)
+    expect(alex).not_to_contain_text(asks)
+    expect(alex.get_by_role("button", name="Approve")).to_have_count(0)
+    page.reload()
+    press(detail, "Ask to follow")
+    told(asked("sam"))
+    reader.reload()
+    expect(alex).to_contain_text(asks)
+    # Sam's page could learn of it by itself. Hold that back until the answer.
+    late = []
+    reader.route("**/relationships?*", late.append)
+    press(detail, "Withdraw request")
+    told("Request to @sam withdrawn.")
+    known = len(late)
+    press(alex, "Approve")
+    # Requests only arrive here while the page is asked for something.
+    admin.wait_for(lambda: reader.evaluate("0") == 0 and len(late) > known)
+    for route in late:
+        route.continue_()
+    reader.unroute_all()
+    told("This request from @alex is no longer open.", reader)
+    expect(alex).not_to_contain_text(asks)
+    assert follow("alex", "sam") == ""
+    press(detail, "Ask to follow")
+    told(asked("sam"))
+    visit("/@alex", "@alex", "alex", tab=reader)
+    theirs = reader.locator("#detail")
+    expect(theirs).to_contain_text(asks)
+    press(theirs, "Approve")
+    told("@alex follows you now and can read your posts to followers.", reader)
+    expect(theirs).to_contain_text("You follow each other.")
+    assert follow("alex", "sam") == "t"
+    page.reload()
+    expect(detail).to_contain_text("You follow each other.")
+    # Nobody but Sam could undo this, so the page asks first.
+    press(detail, "Unfollow")
+    agree(detail, "Unfollow @sam?", "To follow again you have to ask @sam.")
+    told(unfollowed)
+    expect(page.get_by_role("button", name="Undo")).to_have_count(0)
+    assert follow("alex", "sam") == ""
+
+    # Carol's server answers after a while, or refuses.
+    pair = f"follower={ids['alex']} AND followed={ids['carol']}"
+    world.sql(f"DELETE FROM fedis.local_follows WHERE {pair}")
+    visit("/@carol@peer.test", "@carol@peer.test", "Carol")
+    press(detail, "Follow")
+    told(asked("carol@peer.test"))
+    expect(detail).to_contain_text("You asked to follow.")
+    accept = f"UPDATE fedis.local_follows SET active=true WHERE {pair}"
+    world.sql(accept)
+    expect(detail).to_contain_text("You follow this person.", timeout=15_000)
+    press(detail, "Unfollow")
+    told("You no longer follow @carol@peer.test. Their posts leave Home.")
+    assert follow("alex", "carol") == ""
+    undo(asked("carol@peer.test"))
+    assert follow("alex", "carol") == "f"
+    world.sql(f"DELETE FROM fedis.local_follows WHERE {pair}")
+    expect(detail.get_by_role("button", name="Follow", exact=True)).to_be_visible(
+        timeout=15_000
+    )
+
+    # She asks as well, and Alex reads all lists.
+    world.sql(f"""UPDATE fedis.accounts SET locked=true WHERE username='alex';
+        INSERT INTO fedis.local_follow_versions
+            VALUES ({ids["carol"]},{ids["alex"]},1);
+        INSERT INTO fedis.incoming_activities(uri,fingerprint)
+            VALUES ('https://peer.test/follows/1','x');
+        INSERT INTO fedis.incoming_follows(uri,follower,followed,generation)
+            VALUES ('https://peer.test/follows/1',{ids["carol"]},{ids["alex"]},1);
+        INSERT INTO fedis.local_follows(follower,followed,active)
+            VALUES ({ids["carol"]},{ids["alex"]},false)""")
+    page.goto(FEDIS + "/home")
+    press(page.get_by_role("navigation"), "@alex")
+    page.get_by_role("link", name="Followers and more").press("Enter")
+    at(page, "/@alex/followers", "Followers")
+    lists = main.get_by_role("navigation", name="Lists of people")
+    expect(person("sam")).to_contain_text("Follows you.")
+    expect(person("carol")).to_have_count(0)
+    lists.get_by_role("link", name="Requests").press("Enter")
+    at(page, "/follow_requests", "Follow requests")
+    press(person("carol"), "Approve")
+    told("@carol@peer.test follows you now and can read your posts to followers.")
+    lists.get_by_role("link", name="Followers").press("Enter")
+    at(page, "/@alex/followers", "Followers")
+    expect(page.locator("#list h2")).to_have_text(
+        [re.compile("@carol@peer.test"), re.compile("@sam")]
+    )
+    inspect(page)
+    choose(person("carol"), "Remove follower @carol@peer.test")
+    agree(person("carol"), "Remove follower @carol@peer.test?", "You can't undo this.")
+    told("@carol@peer.test no longer follows you.")
+    expect(page.get_by_role("button", name="Undo")).to_have_count(0)
+    assert follow("carol", "alex") == ""
+    # She stays on the list until the page is left. Sam opens beside it.
+    expect(person("carol")).to_be_visible()
+    person("sam").get_by_role("link").press("Enter")
+    at(page, "/@sam", "@sam", "sam")
+    expect(person("sam")).to_be_visible()
+    visit("/@alex", "@alex", "alex")
+    detail.get_by_role("link", name="1 follower").press("Enter")
+    at(page, "/@alex/followers", "Followers")
+    expect(page.locator("#list [data-id]")).to_have_count(1)
+    lists.get_by_role("link", name="Following").press("Enter")
+    at(page, "/@alex/following", "Following")
+    expect(main).to_contain_text("@alex doesn't follow anybody yet.")
+    visit("/@sam/followers", "Followers")
+    expect(main).to_contain_text("Only people who act for @sam see this.")
+
+    # An editor of the team may read, but not change whom it follows.
+    it.act_for("team")
+    denied = "Your role on @team doesn't allow this. Ask an owner."
+    visit("/@sam", "@sam", "sam")
+    button = detail.get_by_role("button", name="Ask to follow")
+    expect(button).to_have_attribute("aria-disabled", "true")
+    button.press("Enter")
+    told(denied)
+    choose(detail.locator("header").first, "Block @sam")
+    told(denied)
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    assert follow("team", "sam") == ""
+    for path, title in (
+        ("/blocks", "Blocked people"),
+        ("/@team/followers", "Followers"),
+    ):
+        visit(path, title)
+        expect(main).to_contain_text(denied)
+
+
+def part_ways(world, browser):
+    """Mute and block Sam while several pages show what he has written."""
+    it = begin_with_people(world, browser)
+    page, main, detail, sam = it.page, it.main, it.detail, it.sam
+    follow, person, told, undo = it.follow, it.person, it.told, it.undo
+    ids, visit, agree, choose = it.ids, it.visit, it.agree, it.choose
+    team = elsewhere(world, browser, "jo")[1]("team")
+    both = f"({ids['alex']},{ids['sam']},true),({ids['alex']},{ids['team']},true)"
+    world.sql(f"""INSERT INTO fedis.local_follows(follower,followed,active)
+        VALUES {both}""")
+    own = it.publish("Who has a ladder?")
+    bread = it.publish("Fresh bread", sam, quote_approval_policy="public")
+    reply = it.publish("I have one", sam, in_reply_to_id=own)
+    named = it.publish("Thanks to @sam", team)
+    world.sql("DELETE FROM fedis.abuse_counts")
+    boost = team("POST", f"/statuses/{bread}/reblog")["id"]
+    quote = it.publish("Smells good", team, quoted_status_id=bread)
+    sam("POST", f"/statuses/{own}/favourite")
+
+    def shows(tab, *numbers, pane="#list"):
+        for number in (bread, reply, named, boost, quote):
+            found = tab.locator(f"{pane} [data-id='{number}']")
+            expect(found).to_have_count(1 if number in numbers else 0)
+
+    def open_all(tab=page):
+        """Home with a conversation next to it"""
+        world.sql("DELETE FROM fedis.abuse_counts")
+        tab.goto(FEDIS + "/home")
+        expect(tab.locator(f"#list [data-id='{own}']")).to_be_visible()
+        tab.evaluate("path => location.assign(path)", f"/@alex/{own}")
+        at(tab, f"/@alex/{own}", "Conversation")
+        expect(tab.locator(f"#detail [data-id='{own}']")).to_be_visible()
+
+    # Sam's boosted post stands in home once, as the boost or as the post.
+    open_all()
+    everything = [
+        number
+        for number in (bread, reply, named, boost, quote)
+        if page.locator(f"#list [data-id='{number}']").count()
+    ]
+    assert {named, quote} < set(everything) and {bread, boost} & set(everything)
+    shows(page, reply, pane="#detail")
+    folded = page.locator(f"#list [data-id='{quote}'] .quote")
+    expect(folded).to_contain_text("Fresh bread")
+
+    # A mute says what it does and leaves the follow alone.
+    choose(it.row(detail, reply), "Mute @sam")
+    dialog = page.get_by_role("dialog", name="Mute @sam?")
+    expect(dialog).to_contain_text("Follows stay as they are")
+    dialog.get_by_label("Duration").select_option(label="1 hour")
+    press(dialog, "Mute")
+    expect(notice_of(page)).to_have_text(re.compile(r"^@sam is muted until \w+ \d"))
+    shows(page, quote)
+    shows(page, pane="#detail")
+    expect(folded).to_contain_text("You muted @sam, who wrote this.")
+    expect(folded).not_to_contain_text("Fresh bread")
+    press(folded, "Show post")
+    expect(folded).to_contain_text("Fresh bread")
+    assert follow("alex", "sam") == "t"
+    undo("@sam is no longer muted.")
+    shows(page, *everything)
+    shows(page, reply, pane="#detail")
+
+    # An undo of the undo keeps the end and lets alerts through as before.
+    ends = f"""SELECT round(extract(epoch FROM expires_at)/10),hide_alerts
+        FROM fedis.mutes WHERE muter={ids["alex"]}"""
+    it.alex(
+        "POST",
+        f"/accounts/{ids['sam']}/mute",
+        {"duration": 86400, "notifications": False},
+    )
+    before = world.sql(ends)
+    visit("/mutes", "Muted people")
+    expect(person("sam")).to_contain_text("You muted this person until ")
+    inspect(page)
+    press(person("sam"), "Unmute")
+    told("@sam is no longer muted.")
+    expect(person("sam").get_by_role("button", name="Unmute")).to_have_count(0)
+    assert world.sql(ends) == ""
+    undo(re.compile("^@sam is muted until "))
+    after = world.sql(ends)
+    assert after.split("|")[1] == before.split("|")[1] == "f", "alerts are hidden"
+    assert abs(int(after.split("|")[0]) - int(before.split("|")[0])) <= 1
+    press(person("sam"), "Unmute")
+    told("@sam is no longer muted.")
+
+    # Three pages in two tabs. The block hides Sam before Fedis has answered.
+    inbox = page.context.new_page()
+    inbox.goto(FEDIS + "/notifications")
+    liked = inbox.locator("#list h2").filter(has_text="liked your post")
+    expect(liked).to_have_count(1)
+    open_all()
+    held = []
+    page.route("**/block", held.append)
+    choose(it.row(detail, reply), "Block @sam")
+    agree(
+        it.row(detail, reply),
+        "Block @sam?",
+        "Follows end in both directions and don't return if you unblock @sam later.",
+    )
+    shows(page, named, quote)
+    shows(page, pane="#detail")
+    expect(folded).not_to_contain_text("Fresh bread")
+    expect(it.row(detail, own)).to_be_focused()
+    expect(liked).to_have_count(1)
+    # Without an answer everything is as before.
+    admin.wait_for(lambda: held)
+    held.pop().abort()
+    told("Fedis isn't answering.")
+    shows(page, *everything)
+    shows(page, reply, pane="#detail")
+    page.unroute_all()
+    choose(it.row(detail, reply), "Block @sam")
+    agree(it.row(detail, reply), "Block @sam?")
+    blocked = "@sam is blocked. Undo ends the block, but follows don't return."
+    unblocked = "@sam is no longer blocked. Earlier follows don't return."
+    told(blocked)
+    # Home also leaves out what names a blocked person.
+    shows(page, quote)
+    shows(page, pane="#detail")
+    expect(liked).to_have_count(0)
+    assert follow("alex", "sam") == follow("sam", "alex") == ""
+    undo(unblocked)
+    # Without the follow the boost by the team is all that is left of the post.
+    shows(page, named, quote, boost)
+    shows(page, reply, pane="#detail")
+    # The like is back as well. If it is the latest entry, it waits like a new one.
+    waiting = inbox.get_by_role("button", name="Show 1 new entry")
+    expect(liked.or_(waiting)).to_have_count(1)
+    if waiting.count():
+        waiting.click()
+    expect(liked).to_have_count(1)
+    assert follow("alex", "sam") == follow("sam", "alex") == ""
+    inbox.close()
+
+    # The profile says who has blocked whom, as long as the page knows.
+    visit("/@sam", "@sam", "sam")
+    expect(detail.locator("article").first).to_be_visible()
+    choose(detail.locator("header").first, "Block @sam")
+    agree(detail, "Block @sam?")
+    told(blocked)
+    expect(detail).to_contain_text("You blocked this person.")
+    expect(detail).to_contain_text("You see no posts of people you blocked.")
+    expect(detail.get_by_role("article")).to_have_count(0)
+    inspect(page)
+    press(detail, "Unblock")
+    told(unblocked)
+    expect(detail.get_by_role("button", name="Follow", exact=True)).to_be_focused()
+    expect(detail.locator("article").first).to_be_visible()
+    undo(blocked)
+    # Afterwards it looks like any missing profile, but it leads to the list.
+    nobody(page, "sam")
+    main.get_by_role("link", name="People you blocked").press("Enter")
+    at(page, "/blocks", "Blocked people")
+    expect(person("sam")).to_contain_text("You blocked this person.")
+    inspect(page)
+    press(person("sam"), "Unblock")
+    told(unblocked)
+    expect(person("sam").get_by_role("button", name="Follow")).to_be_visible()
+    undo(blocked)
+
+    # Both have blocked each other. Alex can only take back the own block.
+    world.sql(f"INSERT INTO fedis.local_blocks VALUES ({ids['sam']},{ids['alex']})")
+    press(person("sam"), "Unblock")
+    told(unblocked)
+    expect(person("sam").get_by_role("button", name="More")).to_be_visible()
+    expect(person("sam").get_by_role("button", name="Follow")).to_have_count(0)
+    nobody(page, "sam")
+
+    # Sam blocks while Alex is looking at him.
+    world.sql("DELETE FROM fedis.local_blocks")
+    visit("/@sam", "@sam", "sam")
+    expect(detail.locator("article").first).to_be_visible()
+    world.sql(f"INSERT INTO fedis.local_blocks VALUES ({ids['sam']},{ids['alex']})")
+    press(detail, "Follow")
+    told("This profile is gone or not visible to you.")
+    expect(detail.get_by_role("article")).to_have_count(0)
+    assert follow("alex", "sam") == ""
+
+    # In German on a phone, by touch as by keyboard
+    world.sql("DELETE FROM fedis.local_blocks")
+    page.set_viewport_size({"width": 320, "height": 640})
+    page.evaluate("localStorage.setItem('fedis-language', 'de')")
+    page.goto(FEDIS + "/@sam")
+    choose_german = detail.locator("header").first
+    press(choose_german, "Mehr")
+    press(choose_german, "@sam blockieren")
+    dialog = page.get_by_role("dialog", name="@sam blockieren?")
+    expect(dialog).to_contain_text("Follows enden in beide Richtungen")
+    press(dialog, "Blockieren")
+    told(re.compile("^@sam ist blockiert"))
+    page.goto(FEDIS + "/blocks")
+    at(page, "/blocks", "Blockierte Personen")
+    expect(person("sam")).to_contain_text("Du hast diese Person blockiert.")
+    inspect(page)
 
 
 def photo(page):
@@ -6594,6 +7067,7 @@ def main():
     parts |= {"stray files": stray, "edits": amend}
     parts |= {"deletions": withdraw, "reactions": respond, "saved posts": collect}
     parts |= {"inbox": receive, "long inbox": sift}
+    parts |= {"follows": befriend, "blocks": part_ways}
     if options.story:
         parts = {}
     parts |= {

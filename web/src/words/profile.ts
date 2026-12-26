@@ -16,11 +16,6 @@ export const profile = catalog({
       followers: (count: number) =>
         count === 1 ? "1 follower" : `${en.format(count)} followers`,
     },
-    mutual: "You follow each other.",
-    following: "You follow this person.",
-    followed: "Follows you.",
-    requested: "You asked to follow. There is no answer yet.",
-    asks: "Wants to follow you.",
     locked: "Approves each new follower.",
     limited:
       "Moderators limited the reach of this profile. Only followers find it in searches and public lists.",
@@ -30,6 +25,8 @@ export const profile = catalog({
     noPosts: "There are no posts you can see.",
     noMedia: "There are no media you can see.",
     search: "Search for",
+    blocks: "People you blocked",
+    blocked: "You see no posts of people you blocked.",
   },
   de: {
     posts: "Beiträge",
@@ -42,11 +39,6 @@ export const profile = catalog({
       following: (count: number) => `Folgt ${de.format(count)}`,
       followers: (count: number) => `${de.format(count)} Follower`,
     },
-    mutual: "Ihr folgt euch gegenseitig.",
-    following: "Du folgst dieser Person.",
-    followed: "Folgt dir.",
-    requested: "Du möchtest folgen. Es gibt noch keine Antwort.",
-    asks: "Möchte dir folgen.",
     locked: "Bestätigt neue Follower einzeln.",
     limited:
       "Die Moderation hat die Reichweite dieses Profils begrenzt. Nur Follower finden es in Suchen und öffentlichen Listen.",
@@ -56,5 +48,7 @@ export const profile = catalog({
     noPosts: "Es gibt keine Beiträge, die du sehen kannst.",
     noMedia: "Es gibt keine Medien, die du sehen kannst.",
     search: "Suchen nach",
+    blocks: "Personen, die du blockiert hast",
+    blocked: "Beiträge von blockierten Personen siehst du nicht.",
   },
 });

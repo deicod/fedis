@@ -1251,6 +1251,15 @@ home while the original is near. The others are these.
 | Muting a conversation with `write:mutes` alone | 200 | 403, the answer needs `read` or `read:statuses` |
 | `limit` of the list above 40 | Up to 80 | 400 |
 
+### M12-14 Posts that name a blocked person
+
+Mastodon v5.0.4 [leaves out](https://github.com/mastodon/mastodon/blob/v5.0.4/app/lib/feed_manager.rb#L510-L518)
+of home and lists what names somebody the reader has blocked or muted, and it sends no alert about a
+mention in such a post. Fedis did so only for a mute and now does it for a block as well. As with
+a mute, these posts return after the block has ended, while Mastodon does not restore them.
+`posts_that_name_a_blocked_person` and `alerts_that_name_a_blocked_person` in
+`tests/serve/mutes.rs` cover it. The comparison with Mastodon was made in its source, not with a running instance.
+
 ### M12-01 Local mentions
 
 On 2026-12-24 four synthetic people wrote to each other through the services of an

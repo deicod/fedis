@@ -1,4 +1,4 @@
-import { SvelteMap } from "svelte/reactivity";
+import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import type {
   Account,
   Poll,
@@ -43,6 +43,11 @@ interface KeptPost extends Kept<Post> {
   wishes?: Wishes | undefined;
 }
 
+interface KeptRelationship extends Kept<Relationship> {
+  /** What a command is about to change. The server has not answered yet. */
+  change?: Partial<Relationship> | undefined;
+}
+
 /** The ID of a person or of a post with its author */
 interface Known {
   account: string;
@@ -71,7 +76,9 @@ export interface Needs {
 export class Store {
   #posts = new SvelteMap<string, KeptPost>();
   #accounts = new SvelteMap<string, Kept<Account>>();
-  #relationships = new SvelteMap<string, Kept<Relationship>>();
+  #relationships = new SvelteMap<string, KeptRelationship>();
+  /** Those of them with a block in either direction */
+  #blocked = new SvelteSet<string>();
   #removed = new Map<string, number>();
   #addresses = new Map<string, Known>();
   readonly #pages = new Set<() => Needs>();
@@ -79,9 +86,11 @@ export class Store {
   readonly #open = new Set<number>();
   #sweeping: ReturnType<typeof setTimeout> | undefined;
 
+  /** Undefined as well while a block keeps the author out of sight */
   post(id: string): Post | undefined {
     const kept = this.#posts.get(id);
-    return kept?.wishes ? fulfilled(kept.value, kept.wishes) : kept?.value;
+    if (!kept || this.#hides(kept.value)) return undefined;
+    return kept.wishes ? fulfilled(kept.value, kept.wishes) : kept.value;
   }
 
   /** The boosts of a post by somebody. There is only one unless it was undone. */
@@ -104,7 +113,18 @@ export class Store {
   }
 
   relationship(id: string): Relationship | undefined {
-    return this.#relationships.get(id)?.value;
+    const kept = this.#relationships.get(id);
+    return kept?.change ? { ...kept.value, ...kept.change } : kept?.value;
+  }
+
+  /** Whether a block in either direction keeps this person out of sight */
+  blocked(id: string): boolean {
+    return this.#blocked.has(id);
+  }
+
+  #hides({ account, reblog }: Post): boolean {
+    const original = reblog && this.#posts.get(reblog)?.value.account;
+    return this.blocked(account) || (!!original && this.blocked(original));
   }
 
   /** Whom or what an address elsewhere names, if this store has seen it */
@@ -147,12 +167,23 @@ export class Store {
       this.keepPost(quote.quoted_status, asOf, { ...origin, quoted: true });
     }
     this.keepAccount(account, asOf);
+    const relationship = this.#relationships.get(account.id);
+    if (
+      relationship &&
+      relationship.asOf < asOf &&
+      !relationship.change &&
+      !origin.event &&
+      this.blocked(account.id)
+    ) {
+      // Fedis shows no post despite a block, so it has ended somewhere else.
+      this.#relate(account.id);
+    }
 
     this.#remember(status, { account: account.id, post: status.id });
 
     const value: Post = {
       ...core,
-      poll: withVote(core.poll, this.post(status.id)?.poll),
+      poll: withVote(core.poll, this.#posts.get(status.id)?.value.poll),
       account: account.id,
       reblog: reblog?.id ?? null,
       ...(quote && {
@@ -263,20 +294,50 @@ export class Store {
     );
   }
 
+  /** What a command is about to change stays above any other answer. */
   keepRelationship(relationship: Relationship, asOf: number): void {
     const kept = this.#relationships.get(relationship.id);
     if (kept && asOf < kept.asOf) return;
-    this.#relationships.set(relationship.id, {
-      asOf,
-      arrived: ticks,
-      value: relationship,
+    this.#relate(relationship.id, {
+      ...{ asOf, arrived: ticks, value: relationship, change: kept?.change },
     });
+  }
+
+  /** Whether a command for this person has no answer yet */
+  changing(id: string): boolean {
+    return !!this.#relationships.get(id)?.change;
+  }
+
+  /**
+   * Show what a command is about to change. Without `change` the last answer
+   * counts again.
+   */
+  expect(id: string, change?: Partial<Relationship>): void {
+    const kept = this.#relationships.get(id);
+    if (kept) this.#relate(id, { ...kept, change });
+  }
+
+  /** The answer to a command. No request sent before knows about it. */
+  settle(relationship: Relationship): void {
+    const asOf = tick();
+    this.#relate(relationship.id, {
+      ...{ asOf, arrived: asOf, value: relationship },
+    });
+  }
+
+  #relate(id: string, kept?: KeptRelationship): void {
+    if (kept) this.#relationships.set(id, kept);
+    else this.#relationships.delete(id);
+    const now = this.relationship(id);
+    if (now?.blocking || now?.blocked_by) this.#blocked.add(id);
+    else this.#blocked.delete(id);
   }
 
   clear(): void {
     this.#posts.clear();
     this.#accounts.clear();
     this.#relationships.clear();
+    this.#blocked.clear();
     this.#removed.clear();
     this.#addresses.clear();
   }
@@ -307,7 +368,8 @@ export class Store {
     const quoted = new Set<string>();
     const people = new Set<string>();
     const show = (id: string) => {
-      const post = this.post(id);
+      // One that a block hides can return as long as its page is open.
+      const post = this.#posts.get(id)?.value;
       if (!post || shown.has(id)) return;
       shown.add(id);
       if (post.reblog) show(post.reblog);
@@ -341,7 +403,13 @@ export class Store {
 
     for (const { value } of this.#posts.values()) people.add(value.account);
     drop(this.#accounts, people);
+    for (const [id, { change }] of this.#relationships) {
+      if (change) people.add(id);
+    }
     drop(this.#relationships, people);
+    for (const id of this.#blocked) {
+      if (!this.#relationships.has(id)) this.#blocked.delete(id);
+    }
     for (const [address, { account, post }] of this.#addresses) {
       if (post ? !this.#posts.has(post) : !this.#accounts.has(account)) {
         this.#addresses.delete(address);

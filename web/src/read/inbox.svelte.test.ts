@@ -8,6 +8,7 @@ import {
   held,
   json,
   person,
+  related,
   serve,
   status,
 } from "../api/testing.ts";
@@ -169,6 +170,19 @@ test("a group that continues on the next page appears once", async () => {
     "100",
     ...events.slice(1, 31).map((e) => `${e.id}`),
   ]);
+});
+
+test("an entry goes at once with the person it names", async () => {
+  events = [single(3, 7), single(2), liked(1, 8)];
+  const { api, feed, inbox } = open();
+  await feed.older();
+  expect(feed.ids).toEqual(["3", "2", "1"]);
+  api.store.keepRelationship(related("5", { blocking: true }), 1000);
+  expect(feed.ids).toEqual(["3", "2", "1"]);
+  // All of these name persons 9 and 8.
+  api.store.keepRelationship(related("8", { blocking: true }), 1000);
+  expect(feed.ids).toEqual([]);
+  expect(inbox.get("2")).toBeUndefined();
 });
 
 test("a group that grows waits and then replaces its old entry", async () => {
@@ -456,7 +470,7 @@ test("an answer belongs to the request on screen", async () => {
     if (!path.startsWith("/api/v1/follow_requests/")) return undefined;
     return json({ id: "2", requested_by_id: "3", followed_by: true });
   };
-  await answer(api, entry, "authorize");
+  await answer(api, entry.people[0]!, "authorize", entry);
   expect(calls.map(({ method, path }) => `${method} ${path}`)).toEqual([
     "GET /api/v1/follow_requests/2",
     "GET /api/v1/notifications/12",
@@ -465,7 +479,9 @@ test("an answer belongs to the request on screen", async () => {
   expect(api.store.relationship("2")?.followed_by).toBe(true);
   // Somebody withdrew the request and has asked again since.
   there = false;
-  await expect(answer(api, entry, "reject")).rejects.toThrow("missing");
+  await expect(answer(api, entry.people[0]!, "reject", entry)).rejects.toThrow(
+    "missing",
+  );
   expect(paths("POST", "reject")).toHaveLength(0);
 });
 
@@ -482,14 +498,22 @@ test("an approval whose answer was lost counts when it is repeated", async () =>
       ? json([{ id: "2", followed_by: followed }])
       : empty(relations);
   };
-  await answer(api, entry, "authorize");
-  await expect(answer(api, entry, "reject")).rejects.toThrow("missing");
+  await answer(api, entry.people[0]!, "authorize", entry);
+  await expect(answer(api, entry.people[0]!, "reject", entry)).rejects.toThrow(
+    "missing",
+  );
   request = 403;
-  await expect(answer(api, entry, "authorize")).rejects.toThrow("denied");
+  await expect(
+    answer(api, entry.people[0]!, "authorize", entry),
+  ).rejects.toThrow("denied");
   request = 404;
   relations = 403;
-  await expect(answer(api, entry, "authorize")).rejects.toThrow("missing");
+  await expect(
+    answer(api, entry.people[0]!, "authorize", entry),
+  ).rejects.toThrow("missing");
   relations = 200;
   followed = false;
-  await expect(answer(api, entry, "authorize")).rejects.toThrow("missing");
+  await expect(
+    answer(api, entry.people[0]!, "authorize", entry),
+  ).rejects.toThrow("missing");
 });

@@ -24,6 +24,7 @@ const conversation: Area = () => import("../read/Conversation.svelte");
 /** Two pages, not parts of the same one */
 const saved: Area = () => import("../read/Saved.svelte");
 const liked: Area = () => import("../read/Saved.svelte");
+const people: Area = () => import("../read/People.svelte");
 const inbox: Area = () => import("../read/Inbox.svelte");
 const composer: Area = () => import("../write/Write.svelte");
 const share: Area = () => import("../write/Share.svelte");
@@ -36,6 +37,8 @@ export const routes: Record<string, Route> = {
   "/@{name}": { area: profile, detail: true },
   "/@{name}/with_replies": { area: profile, detail: true },
   "/@{name}/media": { area: profile, detail: true },
+  "/@{name}/followers": { area: people, members: true },
+  "/@{name}/following": { area: people, members: true },
   "/@{name}/{id}": { area: conversation, detail: true },
   "/home": { area: home, members: true },
   "/notifications": { area: inbox, members: true },
@@ -48,9 +51,9 @@ export const routes: Record<string, Route> = {
   "/favourites": { area: liked, members: true },
   "/lists": { area: unfinished, members: true },
   "/lists/{id}": { area: unfinished, members: true },
-  "/follow_requests": { area: unfinished, members: true },
-  "/blocks": { area: unfinished, members: true },
-  "/mutes": { area: unfinished, members: true },
+  "/follow_requests": { area: people, members: true },
+  "/blocks": { area: people, members: true },
+  "/mutes": { area: people, members: true },
   "/publish": { area: composer, members: true },
   "/share": { area: share, members: true },
   "/authorize_interaction": { area: unfinished, members: true },

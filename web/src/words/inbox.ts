@@ -21,10 +21,6 @@ interface Texts {
   new: string;
   wordless: string;
   dismiss: string;
-  approve: string;
-  reject: string;
-  approved: (name: string) => string;
-  rejected: (name: string) => string;
   /** Withdrawn, replaced or answered by somebody else */
   answered: (name: string) => string;
   clear: string;
@@ -62,11 +58,6 @@ export const inbox = catalog<Texts>({
     new: "New",
     wordless: "Your post without text",
     dismiss: "Dismiss",
-    approve: "Approve",
-    reject: "Reject",
-    approved: (name) =>
-      `@${name} follows you now and can read your posts to followers.`,
-    rejected: (name) => `Request rejected. @${name} can ask again.`,
     answered: (name) =>
       `This request from @${name} is no longer open. A new one appears as a new entry.`,
     clear: "Clear inbox",
@@ -105,11 +96,6 @@ export const inbox = catalog<Texts>({
     new: "Neu",
     wordless: "Dein Beitrag ohne Text",
     dismiss: "Entfernen",
-    approve: "Annehmen",
-    reject: "Ablehnen",
-    approved: (name) =>
-      `@${name} folgt dir jetzt und kann deine Beiträge an Follower lesen.`,
-    rejected: (name) => `Anfrage abgelehnt. @${name} kann erneut fragen.`,
     answered: (name) =>
       `Diese Anfrage von @${name} ist nicht mehr offen. Eine neue erscheint als neuer Eintrag.`,
     clear: "Eingang leeren",

@@ -30,6 +30,8 @@ export interface Kind {
   keep(ids: string[]): Needs;
   /** What waits can end without an event, so each look reads all of it again. */
   fleeting?: boolean;
+  /** Read single ones of these again, whether or not they still belong here. */
+  review?(api: Connection, ids: string[], options: Options): Promise<unknown>;
   /** Whether it is news to the reader */
   news?(api: Connection, id: string): boolean;
 }
@@ -38,6 +40,8 @@ const POSTS: Kind = {
   page,
   existing: ({ store }, ids) => ids.filter((id) => store.post(id)),
   keep: (posts) => ({ posts }),
+  review: (api, ids, options) =>
+    Promise.allSettled(ids.map((id) => post(api, id, options))),
   /** An own boost is no news. */
   news({ store, session }, id) {
     const { reblog, account } = store.post(id)!;
@@ -233,8 +237,8 @@ export class Feed {
    */
   async review(ids: string[]): Promise<void> {
     await this.check();
-    const options = { signal: this.#signal };
-    await Promise.allSettled(ids.map((id) => post(this.#api, id, options)));
+    if (!ids.length) return;
+    await this.#kind.review?.(this.#api, ids, { signal: this.#signal });
   }
 
   /** False if the list has changed in the meantime */

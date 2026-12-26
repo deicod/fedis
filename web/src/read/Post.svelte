@@ -24,6 +24,7 @@
   import Preview from "./Preview.svelte";
   import Quote from "./Quote.svelte";
   import Reactions from "./Reactions.svelte";
+  import Relation from "./Relation.svelte";
   import Versions from "./Versions.svelte";
 
   interface Props {
@@ -162,7 +163,11 @@
           </a>
         {/if}
         <Reactions {post} />
-        {#if changeable}<More {post} chosen={!!details} />{/if}
+        {#if changeable}
+          <More {post} chosen={!!details} />
+        {:else if !own}
+          <Relation account={author} post />
+        {/if}
       </footer>
     {/if}
     {#if comparing}

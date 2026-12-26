@@ -147,6 +147,9 @@ of the mute. What happens during the mute never becomes an alert.
 - the alert about a new post that [home](timelines.md#mutes-in-m12-12) leaves out
 - everything about a post in a muted conversation, except for quotes, which begin their own
 
+The first two apply to somebody the reader has blocked as well, with
+[migration 0153](../migrations/0153_blocked_names.sql) since M12-14.
+
 An alert that was there before stays in the inbox. A device that has not heard of it yet does not
 ring any more.
 

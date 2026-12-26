@@ -581,6 +581,108 @@ async fn muted_people_in_pages() {
     }
 }
 
+/// A block takes the same posts out of home as a mute, but it knows no exceptions.
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn posts_that_name_a_blocked_person() {
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, [_, bob, carol], [sam, pat]) = world().await;
+    defer_home(&mut db).await;
+    const CAROL: &str = "https://one.test/users/carol";
+    let list = id(&send(
+        "/api/v1/lists",
+        1,
+        "title=L&replies_policy=followed",
+        "list",
+    ));
+    let members = format!("account_ids[]={bob}&account_ids[]={sam}");
+    let path = format!("/api/v1/lists/{list}/accounts");
+    send(&path, 1, &members, "members");
+
+    let far = remote(&mut db, pat, "stranger-names", &[CAROL]).await;
+    remote(&mut db, sam, "sam", &[]).await;
+    remote(&mut db, sam, "sam-names", &[CAROL]).await;
+    publish(1, "alice @carol", "");
+    publish(2, "bob", "");
+    publish(2, "bob-names @carol", "");
+    publish(3, "carol", "");
+    mutate("POST", &format!("{far}/reblog"), 2, "", &[200]);
+    let look = |key: u8| -> Places {
+        [
+            ("home", "/api/v1/timelines/home?limit=40".to_owned()),
+            ("list", format!("/api/v1/timelines/list/{list}?limit=40")),
+            ("public", "/api/v1/timelines/public?limit=40".into()),
+            ("bob", format!("/api/v1/accounts/{bob}/statuses?limit=40")),
+        ]
+        .into_iter()
+        .filter(|(place, _)| key == 1 || *place != "list")
+        .map(|(place, path)| (place, words(&page(&path, key).1)))
+        .collect()
+    };
+    let block = |op: &str| {
+        let path = format!("/api/v1/accounts/{carol}/{op}");
+        assert_eq!(act(&path, "", "", 1).0, 200);
+    };
+    let [before, bobs, carols] = [1, 2, 3].map(look);
+    assert_eq!(before["home"].len(), 7, "{:?}", before["home"]);
+    block("block");
+    let now = look(1);
+    let named = ["bob-names", "bob>stranger-names", "sam-names"];
+    assert_eq!(
+        gone(&before, &now, "home"),
+        [&named[..2], &["carol"], &named[2..]].concat()
+    );
+    assert_eq!(gone(&before, &now, "list"), named);
+    // Everywhere else only the posts of that person are missing.
+    assert_eq!(gone(&before, &now, "public"), ["carol"]);
+    assert_eq!(gone(&before, &now, "bob"), [""; 0]);
+    // It is a matter of whoever blocks. Bob sees what he has seen before.
+    assert_eq!(look(2), bobs);
+    assert_eq!(gone(&carols, &look(3), "bob"), [""; 0]);
+
+    block("unblock");
+    // The follow does not return, but whatever others wrote does.
+    let now = look(1);
+    let rest: Vec<_> = before["home"]
+        .iter()
+        .filter(|word| *word != "carol")
+        .collect();
+    assert_eq!(now["home"].iter().collect::<Vec<_>>(), rest);
+}
+
+/// What home leaves out is no news either, also without any mute.
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn alerts_that_name_a_blocked_person() {
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, _server, mut db, [_, _, carol], _) = world().await;
+    let mut watch = <sqlx::PgConnection as sqlx::Connection>::connect_with(&cluster.primary())
+        .await
+        .unwrap();
+    sql(&mut db, "UPDATE fedis.local_follows SET notify=true").await;
+    let block = |op: &str| {
+        let path = format!("/api/v1/accounts/{carol}/{op}");
+        assert_eq!(act(&path, "", "", 1).0, 200);
+    };
+    let mut told = async |n: u8| {
+        publish(2, &format!("news{n}"), "");
+        publish(2, &format!("names{n} @carol"), "");
+        publish(2, &format!("both{n} @alice @carol"), "");
+        settle(&mut watch).await;
+        let mut found = inbox(1);
+        found.retain(|alert| alert.ends_with(&n.to_string()));
+        found
+    };
+    let all = |n: u8| {
+        ["mention both", "status names", "status news"].map(|alert| format!("bob {alert}{n}"))
+    };
+    assert_eq!(told(1).await, all(1));
+    block("block");
+    assert_eq!(told(2).await, ["bob status news2"]);
+    block("unblock");
+    assert_eq!(told(3).await, all(3));
+}
+
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
 async fn muted_people_in_threads() {
