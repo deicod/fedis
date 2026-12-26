@@ -102,7 +102,8 @@ export function keepFocus(element: Element): () => Promise<void> {
   return async () => {
     await tick();
     if (document.activeElement !== document.body) return;
-    const target = next() ?? title;
+    const found = next();
+    const target = found?.isConnected ? found : title;
     if (target instanceof HTMLElement) target.focus({ preventScroll: true });
   };
 }

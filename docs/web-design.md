@@ -134,7 +134,8 @@ and handle, time and audience, then text, media, quote and actions.
 - An image opens in a window of its own, first fitted and then pixel by pixel.
   Animations stand still until then. Sound loads when somebody plays it.
 - A line at the side marks a quoted post, because a frame would say that its
-  audience is limited. Say why a quote is missing.
+  audience is limited. Say why a quote is missing. If you muted its author, say so and
+  offer "Show post".
 - "Quote" stands next to "Reply" where the author allows it. Elsewhere it is absent.
 - A request to quote your post shows that post with "Allow quote" and "Refuse quote"
   wherever the quoting post appears. "Withdraw quote" stands only in the opened
@@ -153,7 +154,8 @@ and handle, time and audience, then text, media, quote and actions.
 - "Edited" stands next to the audience and opens the earlier versions. In a post that is
   part of another it is only a word.
 - "More" stands behind the other actions and only if it has something to offer. For an own
-  post that is "Edit post" and "Delete post".
+  post that is "Edit post" and "Delete post", for others what you can do about the author.
+  "Follow @dave", "Mute @dave" and "Block @dave" say who that is, because a boost shows two people.
 - New posts wait behind a button next to the title of a list. It stays in view,
   covers no title and takes no space.
 - Counts appear only in the opened conversation. A list says only whether
@@ -192,6 +194,10 @@ has to know what an icon or a badge means.
   continues alone stays in "Posts". Below the last post of a remote person stands
   that Fedis knows only some of them.
 - An image that does not load leaves a quiet area of the same size.
+- Below the relationship stands one button, such as "Follow" or "Unfollow", next to "More". An open
+  request adds "Approve" and "Reject", a mute "Unmute".
+- Say until when somebody is muted and that you get an alert about each new post.
+- The numbers of your own profile lead to the lists of these people.
 
 ## The inbox
 
@@ -259,7 +265,8 @@ people with "du".
 
 A button says what happens and the confirmation repeats it. "Post to
 followers" becomes "Posted to followers". Prefer undo to a question. Ask
-first only before a deletion or a staff decision and name the effect.
+first only before a deletion, a staff decision or a step that ends a follow for good,
+and name the effect.
 
 | Situation | Text |
 | --- | --- |
@@ -287,6 +294,14 @@ first only before a deletion or a staff decision and name the effect.
 | Boost of a restricted post | Only a post that everyone can read can be boosted. |
 | Follow request approved | @dave follows you now and can read your posts to followers. |
 | Follow request rejected | Request rejected. @dave can ask again. |
+| Following | You follow @dave now. New posts appear in Home. |
+| Asked to follow | Request sent. You follow @dave as soon as it is approved. |
+| Unfollowed | You no longer follow @dave. Their posts leave Home. |
+| Before unfollowing somebody who approves followers | Their posts leave Home, and you lose access to their posts to followers. To follow again you have to ask @dave. |
+| Before a mute | Their posts leave Home, lists and public pages, and you get no alerts about them. You still find them on their profile. Follows stay as they are, and nobody tells @dave. |
+| Before a block | You no longer see each other's profiles and posts here. Follows end in both directions and don't return if you unblock @dave later. |
+| Blocked | @dave is blocked. Undo ends the block, but follows don't return. |
+| Before a follower is removed | They no longer see your new posts in Home or read your posts to followers. You can't undo this. @dave can follow you again. |
 | Follow request withdrawn, replaced or answered | This request from @dave is no longer open. A new one appears as a new entry. |
 | Before the inbox is cleared | All entries go for good, also those you haven't seen yet. Posts and follow requests stay. Nothing changes for others who act for @project. |
 | Before a deletion | It will be gone here for good, together with its boosts, likes and votes. Copies on other servers can remain. |

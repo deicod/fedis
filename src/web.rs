@@ -18,6 +18,8 @@ const PAGES: &[&str] = &[
     "/@{name}",
     "/@{name}/with_replies",
     "/@{name}/media",
+    "/@{name}/followers",
+    "/@{name}/following",
     "/@{name}/{id}",
     "/home",
     "/notifications",

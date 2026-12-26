@@ -21,12 +21,15 @@
     kind?: Kind;
     row?: Snippet<[string]>;
     /** The event that announces something new for this list */
-    live?: "published" | "notified";
+    live?: "published" | "notified" | undefined;
     /** How to offer what is new */
     news?: (count: number, more: boolean) => string;
     /** Somebody has asked for what is new. */
     onrestart?: () => void;
-    /** Whatever leaves this list stays in its place until the page is left. */
+    /**
+     * Whatever leaves this list stays in its place until the page is left or
+     * the live connection was interrupted.
+     */
     fixed?: boolean;
     /** Above the posts */
     children?: Snippet;
@@ -231,7 +234,7 @@
     {
       refresh: (gap) =>
         fixed && !gap ? feed.review(shown()) : feed.refresh(shown, gap),
-      ...untrack(() => live && { [live]: check }),
+      ...untrack(() => ({ steady: fixed, ...(live && { [live]: check }) })),
     },
     place.signal,
   );

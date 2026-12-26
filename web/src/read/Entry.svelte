@@ -9,10 +9,11 @@
   import { now } from "../shell/clock.ts";
   import { keepFocus } from "../shell/moving.ts";
   import { notices } from "../shell/notices.svelte.ts";
-  import { getApi } from "../shell/places.svelte.ts";
+  import { getApi, getLive } from "../shell/places.svelte.ts";
   import { preferences } from "../shell/preferences.svelte.ts";
   import { explain } from "../words/failures.ts";
   import { inbox as words } from "../words/inbox.ts";
+  import { relating } from "../words/relating.ts";
   import { exact, when } from "../words/time.ts";
   import { excerpt } from "./content.ts";
   import type { Inbox } from "./inbox.svelte.ts";
@@ -28,6 +29,7 @@
   let { inbox, alert, watch }: Props = $props();
   const uid = $props.id();
   const api = getApi();
+  const live = getLive();
   const { store, session } = api;
   const me = session!.acting!.account;
 
@@ -98,8 +100,9 @@
     const { key } = alert;
     const { acct } = people[0]!;
     try {
-      await answer(api, alert, decision);
+      await answer(api, alert.people[0]!, decision, alert);
       inbox.settle(key);
+      live?.related();
       notices.show(said(acct));
     } catch (reason) {
       if (isFailure(reason, "missing")) {
@@ -183,17 +186,17 @@
           aria-disabled={answering}
           aria-describedby={uid}
           onclick={({ currentTarget }) =>
-            decide(currentTarget, "authorize", words().approved)}
+            decide(currentTarget, "authorize", relating().approved)}
         >
-          {words().approve}
+          {relating().approve}
         </Button>
         <Button
           aria-disabled={answering}
           aria-describedby={uid}
           onclick={({ currentTarget }) =>
-            decide(currentTarget, "reject", words().rejected)}
+            decide(currentTarget, "reject", relating().rejected)}
         >
-          {words().reject}
+          {relating().reject}
         </Button>
       </div>
     {/if}

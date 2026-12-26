@@ -30,6 +30,7 @@
   import type { First } from "./feed.svelte.ts";
   import { nameOf, web } from "./links.ts";
   import Posts from "./Posts.svelte";
+  import Relation from "./Relation.svelte";
 
   const api = getApi();
   const { store } = api;
@@ -56,9 +57,11 @@
   let broken = $state<string>();
 
   const account = $derived(gone || !id ? undefined : store.account(id));
-  const relation = $derived(
-    id && id !== reader ? store.relationship(id) : undefined,
-  );
+  /**
+   * Fedis hides whoever we block. As long as we know the person, the page says
+   * so instead, and the profile is not gone.
+   */
+  const blocked = $derived(!!id && !!store.relationship(id)?.blocking);
   /** The server of a remote person */
   const host = $derived(account?.acct.split("@")[1]);
   const original = $derived(host ? web(account!.url) : undefined);
@@ -70,22 +73,9 @@
         ["followers", account?.followers_count],
       ] as const
     ).flatMap(([name, count]) =>
-      count === undefined ? [] : [words().counts[name](count)],
+      count === undefined ? [] : [{ name, text: words().counts[name](count) }],
     ),
   );
-  const facts = $derived.by(() => {
-    if (!relation) return [];
-    const { following, followed_by, requested, requested_by } = relation;
-    const both = following && followed_by;
-    return [
-      both && words().mutual,
-      following && !both && words().following,
-      requested && words().requested,
-      followed_by && !both && words().followed,
-      requested_by && words().asks,
-    ].filter((fact) => fact !== false);
-  });
-
   store.hold(() => ({ people: id ? [id] : [] }), signal);
 
   let finding: Promise<string> | undefined;
@@ -99,7 +89,7 @@
       },
       (error) => {
         finding = undefined;
-        gone = isFailure(error, "missing");
+        gone = isFailure(error, "missing") && !blocked;
         throw error;
       },
     ));
@@ -117,7 +107,7 @@
       complete = true;
       if (current()) gone = false;
     } catch (error) {
-      if (isFailure(error, "missing") && current()) gone = true;
+      if (isFailure(error, "missing") && current()) gone = !blocked;
       throw error;
     }
   }
@@ -165,7 +155,11 @@
 
 {#snippet about(account: Account)}
   <p class="handle">@{account.acct}</p>
-  {#each facts as fact (fact)}<p>{fact}</p>{/each}
+  {#if reader && id !== reader}<Relation {account} />{/if}
+  {#if !blocked}{@render bio(account)}{/if}
+{/snippet}
+
+{#snippet bio(account: Account)}
   {#if account.locked}
     <p class="hint"><Icon name="private" />{words().locked}</p>
   {/if}
@@ -183,7 +177,16 @@
   {/if}
   {#if counts.length}
     <ul>
-      {#each counts as count (count)}<li>{count}</li>{/each}
+      {#each counts as { name, text } (name)}
+        <li>
+          <!-- Fedis tells only the profile itself who they are. -->
+          {#if id === reader && name !== "posts"}
+            <a href="{base}/{name}">{text}</a>
+          {:else}
+            {text}
+          {/if}
+        </li>
+      {/each}
     </ul>
   {/if}
   {#if failure}
@@ -228,7 +231,7 @@
     </Title>
     {#if account}{@render about(account)}{/if}
   </header>
-  {#if !gone}
+  {#if !gone && !blocked}
     <Parts
       bind:element={nav}
       label={words().parts}
@@ -254,6 +257,15 @@
 {/snippet}
 
 {#snippet missing()}
+  <!-- Right after a block has ended the posts are still on their way. -->
+  {#if gone || !reader}
+    {@render nobody()}
+  {:else}
+    <Empty text={words().blocked} />
+  {/if}
+{/snippet}
+
+{#snippet nobody()}
   <Empty
     text={explain(new Failure("missing"), preferences.language, {
       about: "profile",
@@ -265,6 +277,7 @@
       <a href="{entries.search}?{new URLSearchParams({ q: `@${name}` })}">
         {words().search} <bdi>@{name}</bdi>
       </a>
+      {#if reader}<a href="/blocks">{words().blocks}</a>{/if}
     {/if}
   </Empty>
 {/snippet}

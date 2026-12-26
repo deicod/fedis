@@ -4,7 +4,7 @@ import { Connection } from "./connection.svelte.ts";
 import { Store, tick } from "./store.ts";
 import { home } from "./reading.ts";
 import type { Poll, Status } from "./entities.ts";
-import { json, opened, person, serve, status } from "./testing.ts";
+import { json, opened, person, related, serve, status } from "./testing.ts";
 import { vote } from "./writing.ts";
 
 afterEach(() => {
@@ -387,6 +387,115 @@ test("the latest relationship stays", () => {
   store.keepRelationship({ id: "2", following: true } as never, late);
   store.keepRelationship({ id: "2", following: false } as never, early);
   expect(store.relationship("2")?.following).toBe(true);
+});
+
+test("what a command changes stands above every answer until its own", () => {
+  const { store } = reading();
+  store.expect("2", { following: true });
+  expect(store.relationship("2")).toBeUndefined();
+  store.keepRelationship(related("2"), tick());
+  expect(store.changing("2")).toBe(false);
+  store.expect("2", { following: true });
+  expect(store.changing("2")).toBe(true);
+  store.keepRelationship(related("2", { followed_by: true }), tick());
+  expect(store.relationship("2")).toMatchObject({
+    following: true,
+    followed_by: true,
+  });
+  const early = store.begin();
+  store.settle(related("2", { requested: true }));
+  expect(store.changing("2")).toBe(false);
+  expect(store.relationship("2")).toEqual(related("2", { requested: true }));
+  // Fedis can have read this before the command.
+  store.keepRelationship(related("2"), early);
+  expect(store.relationship("2")?.requested).toBe(true);
+  store.expect("2", { requested: false });
+  store.expect("2");
+  expect(store.relationship("2")?.requested).toBe(true);
+});
+
+test("a block hides all posts of somebody at once and brings them back", () => {
+  const { store, page, load, held } = reading("7", "8", "9", "10");
+  const theirs = status("7", by("2"));
+  load(
+    theirs,
+    status("8", { ...by("3"), reblog: theirs }),
+    status("9", { ...by("2"), reblog: status("6", by("3")) }),
+    quoting("10", theirs),
+  );
+  page.people = ["2", "3"];
+  store.keepRelationship(related("2"), tick());
+  const seen: string[][] = [];
+  const stop = $effect.root(() => {
+    $effect(() => void seen.push(held("7", "8", "9", "10")));
+  });
+  flushSync();
+  store.expect("2", { blocking: true });
+  flushSync();
+  expect([store.blocked("2"), store.blocked("3")]).toEqual([true, false]);
+  // The quote knows that its target is out of sight.
+  expect(store.post(store.post("10")!.quote!.quoted_status!)).toBeUndefined();
+  // Other answers let the store tidy up meanwhile. Somebody can come back.
+  load(status("11", by("3")));
+  store.expect("2");
+  flushSync();
+  stop();
+  const all = ["7", "8", "9", "10"];
+  expect(seen).toEqual([all, ["10"], all]);
+});
+
+test("a block by the other side hides as much", () => {
+  const { store, load, held } = reading("7");
+  load(status("7", by("2")));
+  store.keepRelationship(related("2", { blocked_by: true }), tick());
+  expect(held("7")).toEqual([]);
+});
+
+test("only a later answer shows that a block has ended", () => {
+  const { store, page, load, held } = reading("7");
+  page.people = ["2"];
+  store.keepRelationship(related("2"), tick());
+  const before = store.begin();
+  store.settle(related("2", { blocking: true }));
+  // These are from before the block, whenever they arrive.
+  store.keepPost(status("7", by("2")), before);
+  store.keepPost(status("7", by("2")), tick(), { event: true });
+  expect(held("7")).toEqual([]);
+  store.end(before);
+  // Somebody has ended it on another device.
+  load(status("7", by("2")));
+  expect(held("7")).toEqual(["7"]);
+  expect(store.relationship("2")).toBeUndefined();
+});
+
+test("a page that is left keeps what is under way", () => {
+  const { store, page, load } = reading();
+  page.people = ["2"];
+  store.keepRelationship(related("2"), tick());
+  store.expect("2", { blocking: true });
+  page.people = [];
+  load();
+  expect([store.changing("2"), store.blocked("2")]).toEqual([true, true]);
+  store.expect("2");
+  load();
+  expect(store.relationship("2")).toBeUndefined();
+});
+
+test("a block that is under way survives a tidy store and an old answer", () => {
+  const { store, load, held } = reading("7");
+  store.keepRelationship(related("2"), tick());
+  store.expect("2", { blocking: true });
+  load(status("7", by("2")));
+  expect(store.changing("2")).toBe(true);
+  expect(held("7")).toEqual([]);
+  store.settle(related("2", { blocking: true }));
+  store.removePost("7");
+  load();
+  // Nothing on any page is by this person any more.
+  expect([store.relationship("2"), store.blocked("2")]).toEqual([
+    undefined,
+    false,
+  ]);
 });
 
 test("a renewal does not repeat the effects that load a page", async () => {

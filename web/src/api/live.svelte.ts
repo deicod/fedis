@@ -20,6 +20,8 @@ const HELD = 10 * SECOND;
 const BEAT = 10 * SECOND;
 /** The computer slept if the last beat was this long ago. */
 const LATE = 3 * BEAT;
+/** Tells other tabs to read again. Anything else only makes them count. */
+const RELATED = "related";
 
 /** A page that is kept up to date */
 export interface Follower {
@@ -32,6 +34,8 @@ export interface Follower {
   published?: (() => void) | undefined;
   /** Something has arrived in the inbox. */
   notified?: (() => void) | undefined;
+  /** Nothing leaves this page or joins it because of a follow, mute or block. */
+  steady?: boolean;
 }
 
 interface Followed extends Follower {
@@ -84,7 +88,8 @@ export class Live {
     addEventListener("online", this.#turn, options);
     const { membership = "" } = api.session?.acting ?? {};
     this.#tabs = new BroadcastChannel(`fedis-inbox-${membership}`);
-    this.#tabs.onmessage = this.#recount;
+    this.#tabs.onmessage = ({ data }) =>
+      data === RELATED ? this.#relate() : this.#recount();
     this.#beat = this.#looked = Date.now();
     const beat = setInterval(this.#check, BEAT);
     signal.addEventListener("abort", () => {
@@ -105,6 +110,25 @@ export class Live {
     this.#recount();
     this.#tabs.postMessage(null);
   }
+
+  /**
+   * The acting profile follows, mutes or blocks somebody, or no more. Posts and
+   * alerts leave or return for it, and no event says which. This is like a gap,
+   * in all tabs of this member.
+   */
+  related(): void {
+    this.#relate();
+    this.#tabs.postMessage(RELATED);
+  }
+
+  readonly #relate = (): void => {
+    this.#gaps++;
+    for (const page of this.#followed) {
+      if (page.steady && page.gap === this.#gaps - 1) page.gap = this.#gaps;
+    }
+    this.#look();
+    this.#recount();
+  };
 
   /** Keep a page up to date until it is left. */
   follow(page: Follower, signal: AbortSignal): void {

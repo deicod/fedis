@@ -361,6 +361,10 @@ One's own posts always stay.
 | Profiles | Boosts of their posts. Their own profile shows everything |
 | Context of a post | Their answers, but not what others wrote below |
 
+A block goes further, because all posts of that person are out of reach. Since
+[migration 0153](../migrations/0153_blocked_names.sql) home and lists also leave out what names
+somebody the reader has blocked.
+
 A post that quotes a muted person stays. Its `quote.state` is `muted_account`, with the
 quoted post, so that a client can fold it. Numbers on posts count everybody. If the first boost
 of a post is missing, the next one takes its place.

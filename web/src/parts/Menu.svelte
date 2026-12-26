@@ -7,8 +7,10 @@
     trigger: Snippet;
     /** Links and buttons, alone or in groups. Each choice closes the menu. */
     children: Snippet;
+    /** It is on screen. */
+    open?: boolean;
   }
-  let { label, trigger, children }: Props = $props();
+  let { label, trigger, children, open = $bindable(false) }: Props = $props();
   const id = $props.id();
 </script>
 
@@ -19,6 +21,7 @@
   popover
   role="group"
   aria-label={label}
+  onbeforetoggle={({ newState }) => (open = newState === "open")}
   {@attach (menu) => on(menu, "click", () => menu.hidePopover())}
 >
   {@render children()}

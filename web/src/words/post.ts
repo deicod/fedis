@@ -41,6 +41,7 @@ export const words = catalog({
     pollOver: "This poll has ended.",
     pollChanged: "The author has changed this poll.",
     quote: "Quoted post",
+    mutedQuote: (name: string) => `You muted @${name}, who wrote this.`,
     answered: "The post you answer",
     reply: "Reply",
     quoteThis: "Quote",
@@ -145,6 +146,8 @@ export const words = catalog({
     pollOver: "Diese Umfrage ist beendet.",
     pollChanged: "Diese Umfrage wurde geändert.",
     quote: "Zitierter Beitrag",
+    mutedQuote: (name: string) =>
+      `Du hast @${name} stummgeschaltet und siehst diesen Beitrag deshalb nicht.`,
     answered: "Der Beitrag, auf den du antwortest",
     reply: "Antworten",
     quoteThis: "Zitieren",

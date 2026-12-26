@@ -30,6 +30,9 @@
   /** Fedis names only decisions that this member can make now. */
   const open = $derived(quote.decisions ?? []);
   const own = $derived(post.account === session?.acting?.account.id);
+  /** The reader has muted the author and may look anyway. */
+  const folded = $derived(quote.state === "muted_account" && !!target);
+  let opened = $state(false);
   let asking = $state<"deny" | "revoke">();
   let deciding = $state(false);
   let place: HTMLElement;
@@ -60,12 +63,22 @@
 </script>
 
 <div class="quote" tabindex="-1" bind:this={place}>
-  {#if target}
+  {#if folded}
+    <p class="hint">
+      {words().mutedQuote(store.account(store.post(target!)!.account)!.acct)}
+    </p>
+    <Button aria-expanded={opened} onclick={() => (opened = !opened)}>
+      {opened ? words().hidePost : words().showPost}
+    </Button>
+  {/if}
+  {#if target && (opened || !folded)}
     <Post id={target} part="quote" />
-  {:else}
+  {:else if !folded}
     <p class={["hint", { pending: quote.state === "pending" }]}>
       {words().quotes[
-        quote.state === "accepted" || quote.state === "unauthorized"
+        quote.state === "accepted" ||
+        quote.state === "unauthorized" ||
+        quote.state === "muted_account"
           ? "unavailable"
           : quote.state
       ]}
@@ -104,8 +117,16 @@
 
 <style>
   .quote {
+    display: grid;
+    /* A long word or an image must not widen the page. */
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-2);
     padding-inline-start: var(--space-4);
     border-inline-start: 3px solid var(--rule);
+  }
+
+  .quote > :global(button) {
+    justify-self: start;
   }
 
   .hint {

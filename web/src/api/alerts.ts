@@ -125,37 +125,42 @@ export async function mark(
 }
 
 /**
- * Approve or reject the follow request that an entry shows. Fedis numbers the
- * requests of a person, and the entry goes together with its request. If it is
- * still there after the number was read, that number belongs to it. Everything
- * else fails as `missing`, so nobody approves another request by accident.
+ * Approve or reject the follow request of a person. An entry of the inbox shows
+ * one certain request. Fedis numbers them, and the entry goes together with its
+ * request. If it is still there after the number was read, that number belongs
+ * to it. Everything else fails as `missing`, so nobody approves another request
+ * by accident. Without an entry the one that is open now counts.
  * It succeeds if the person follows by now, for example after a lost answer.
  */
 export async function answer(
   api: Connection,
-  { id, people: [person] }: Pick<Alert, "id" | "people">,
+  person: string,
   decision: "authorize" | "reject",
+  entry?: Pick<Alert, "id">,
 ): Promise<void> {
-  const path = `/api/v1/follow_requests/${encodeURIComponent(person!)}`;
+  const path = `/api/v1/follow_requests/${encodeURIComponent(person)}`;
   try {
     const request = await api.read<{ requested_by_id: string }, string>(
       path,
       {},
       ({ body }) => body.requested_by_id,
     );
-    await api.read<unknown, void>(`/api/v1/notifications/${id}`, {}, () => {});
+    if (entry) {
+      const alert = `/api/v1/notifications/${entry.id}`;
+      await api.read<unknown, void>(alert, {}, () => {});
+    }
     await api.write<Relationship, void>(
       `${path}/${decision}?${new URLSearchParams({ request_id: request })}`,
       { method: "POST" },
-      ({ body, store, asOf }) => store.keepRelationship(body, asOf),
+      ({ body, store }) => store.settle(body),
     );
   } catch (error) {
     if (decision === "reject" || !isFailure(error, "missing")) throw error;
     const { store } = api;
-    await relationships(api, [person!]).catch(() => {
+    await relationships(api, [person]).catch(() => {
       throw error;
     });
-    if (!store.relationship(person!)?.followed_by) throw error;
+    if (!store.relationship(person)?.followed_by) throw error;
   }
 }
 
