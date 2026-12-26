@@ -75,6 +75,20 @@ export const putOnList = (
     () => {},
   );
 
+/** Whether somebody is on a list, wherever they stand among its people */
+export const isOnList = (
+  api: Connection,
+  id: string,
+  person: string,
+  options: Options = {},
+) =>
+  // The first list with this person below the next ID can only be this one.
+  api.read<List[], boolean>(
+    `/api/v1/accounts/${encodeURIComponent(person)}/lists?limit=1&max_id=${BigInt(id) + 1n}`,
+    options,
+    ({ body }) => body[0]?.id === id,
+  );
+
 /** Find people whom the acting profile follows by the beginning of a name. */
 export const followedPeople = (
   api: Connection,

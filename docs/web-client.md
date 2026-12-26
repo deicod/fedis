@@ -701,7 +701,8 @@ shows the posts of one or the people on it, and
 [`lists.ts`](../web/src/api/lists.ts) sends the requests.
 
 - A new list opens with its people, because it has no posts yet. The field there finds
-  [people one follows](timelines.md#account-lists-in-m6-06). Nobody else can be on a list.
+  [people one follows](timelines.md#account-lists-in-m6-06). Nobody else can be on a list. For each of them
+  one request tells whether they are on it, because they can stand on a page that is not loaded.
 - Whoever is taken off stays in place with "Add", as on the other
   [lists of people](#following-muting-and-blocking).
 - "Choose lists" in the menu of a followed person opens a box for each list. Every choice counts

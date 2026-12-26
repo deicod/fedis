@@ -12,7 +12,12 @@
   import { lists as words } from "../words/lists.ts";
 
   /** Find people whom the acting profile follows, while somebody types. */
-  let { row }: { row: Snippet<[Account]> } = $props();
+  interface Props {
+    /** Learn what the rows need to know about these people. */
+    prepare: (people: Account[]) => Promise<unknown>;
+    row: Snippet<[Account]>;
+  }
+  let { prepare, row }: Props = $props();
   const api = getApi();
   const { signal } = getPlace();
   /** Wait until somebody has stopped typing. */
@@ -34,6 +39,7 @@
       const current = asking();
       try {
         const people = await followedPeople(api, q, { signal });
+        await prepare(people);
         if (!current()) return;
         found = people;
         failure = undefined;

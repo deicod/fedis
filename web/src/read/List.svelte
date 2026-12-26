@@ -5,6 +5,7 @@
   import { latest } from "../api/latest.ts";
   import {
     deleteList,
+    isOnList,
     type List,
     list as readList,
     listPosts,
@@ -87,6 +88,8 @@
   /** Whom this page knows to be on the list or has taken off it */
   const members = new SvelteSet<string>();
   const busy = new SvelteSet<string>();
+  /** Grows with each command and each answer to one */
+  let steps = 0;
   const kind: Kind = {
     async page(api, path, options) {
       const page = await peoplePage(api, path, options);
@@ -98,10 +101,24 @@
     review: relationships,
   };
 
+  /** Somebody can stand on a page of the list that nobody has loaded. */
+  async function recognize(found: Account[]) {
+    for (let before = -1; before !== steps;) {
+      before = steps;
+      const answers = await Promise.all(
+        found.map((one) => isOnList(api, id, one.id, { signal })),
+      );
+      // Somebody was added or taken off meanwhile, so ask again.
+      if (before !== steps) continue;
+      found.forEach((one, n) => members[answers[n] ? "add" : "delete"](one.id));
+    }
+  }
+
   async function put(person: Account, on: boolean, found = false) {
     if (refusal) return notices.show(refusal);
     if (busy.has(person.id)) return;
     busy.add(person.id);
+    steps++;
     try {
       await putOnList(api, id, person.id, on);
       members[on ? "add" : "delete"](person.id);
@@ -123,6 +140,7 @@
       }
     } finally {
       busy.delete(person.id);
+      steps++;
     }
   }
 </script>
@@ -197,7 +215,7 @@
 {#if people}
   {@render head()}
   {#if list && !gone && !refusal}
-    <FindFollowed>
+    <FindFollowed prepare={recognize}>
       {#snippet row(person: Account)}{@render membership(
           person,
           true,

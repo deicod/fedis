@@ -6379,6 +6379,11 @@ def arrange(world, browser):
     visit(path + "/members", "Bakers")
     rows = lists.locator("[data-id]")
     expect(rows).to_have_count(80)
+    # Sam stands on a page that nobody has loaded yet.
+    expect(it.person("sam")).to_have_count(0)
+    find.fill("sam")
+    expect(found.get_by_role("button", name="Take off")).to_be_visible()
+    find.fill("")
     for _ in range(20):
         if "No more people" in main.inner_text():
             break

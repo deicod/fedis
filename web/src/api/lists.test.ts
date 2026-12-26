@@ -3,6 +3,7 @@ import { Connection } from "./connection.svelte.ts";
 import {
   deleteList,
   followedPeople,
+  isOnList,
   list,
   listPosts,
   lists,
@@ -97,6 +98,34 @@ test("only followed people are offered, and a list has pages of its own", async 
     "/api/v1/accounts/search?q=a%26b&following=true&limit=5",
     "/api/v1/timelines/list/7",
   ]);
+});
+
+test("one request tells whether somebody is on a list", async () => {
+  // Fedis answers with the newest list below the ID that contains the person.
+  const theirs = ["9", "9007199254740993", "5"];
+  const { api, calls } = await connect(({ path }) => {
+    const below = BigInt(
+      new URL(path, "https://a.test").searchParams.get("max_id")!,
+    );
+    const [first] = theirs
+      .map(BigInt)
+      .filter((id) => id < below)
+      .sort((a, b) => (a < b ? 1 : -1));
+    return json(first === undefined ? [] : [named(String(first))]);
+  });
+  const answers: boolean[] = [];
+  for (const id of [
+    "9",
+    "7",
+    "5",
+    "4",
+    "9007199254740993",
+    "9007199254740992",
+  ]) {
+    answers.push(await isOnList(api, id, "42"));
+  }
+  expect(answers).toEqual([true, false, true, false, true, false]);
+  expect(calls[0]!.path).toBe("/api/v1/accounts/42/lists?limit=1&max_id=10");
 });
 
 test("a list that is gone is missing", async () => {
