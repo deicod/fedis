@@ -34,7 +34,16 @@ export interface Credentials extends Account {
     sensitive: boolean;
     language: string | null;
     quote_policy: "public" | "nobody" | null;
+    /** Fedis extension: which time sorts a boost in home */
+    home_order: "activity" | "original";
+    /** The bio as somebody wrote it */
+    note: string;
+    fields: { name: string; value: string }[];
+    /** Whether searches find the public posts */
+    indexable: boolean;
   };
+  /** Whether searches find words of the bio */
+  discoverable: boolean;
 }
 
 export interface Relationship {
@@ -88,6 +97,15 @@ export interface FileLimits {
   video_duration_limit: number;
   /** Fedis extension */
   video_frame_limit: number;
+}
+
+/** How much text a profile can hold, in characters */
+export interface ProfileLimits {
+  max_display_name_length: number;
+  max_note_length: number;
+  max_profile_fields: number;
+  profile_field_name_limit: number;
+  profile_field_value_limit: number;
 }
 
 /** What Fedis accepts as a poll. Durations are seconds. */
@@ -239,6 +257,7 @@ export interface Instance {
   version: string;
   registrations: { enabled: boolean; url?: string };
   configuration: {
+    accounts: ProfileLimits;
     statuses: {
       max_characters: number;
       /** The length of a longer link */

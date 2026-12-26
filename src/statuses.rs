@@ -42,6 +42,7 @@ impl ComposerLimits {
 
     pub(super) fn configuration(self) -> Value {
         let config = json!({
+            "accounts": crate::verification::limits(),
             "statuses": {
                 "max_characters": MAX_CHARACTERS,
                 "characters_reserved_per_url": URL_LENGTH,

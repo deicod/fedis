@@ -516,7 +516,9 @@ and return `iss`, `sub`, `preferred_username` and `profile`.
 
 `PATCH /api/v1/accounts/update_credentials` accepts multipart or JSON up to
 32 KiB. UTF-8 text parts include `display_name` (256 characters) and
-`note` (4096 characters). An empty name or bio clears it. Omission
+`note` (4096 characters). `configuration.accounts` in both instance documents names
+all text limits like Mastodon v5.0.4. Browsers send a line break in a form as CRLF, so
+`note` keeps it as LF and counts it once. An empty name or bio clears it. Omission
 preserves it. Duplicate and unsupported parts reject the whole request.
 [Migration 0113](../migrations/0113_profile_text.sql) locks the grant and
 membership, rechecks `write` or `write:accounts` and `edit_profile`, and
@@ -546,9 +548,9 @@ JSON `source` saves draft defaults for the token's membership only.
 `privacy` accepts `public`, `unlisted`, `private` or `direct`. An explicit
 choice survives lock changes. `language` uses the status language syntax
 up to 64 bytes. JSON null clears it. `quote_policy` accepts `public` or
-`nobody`. Unsupported policies such as `followers` return 422. Null
-privacy or quote policy returns 400. Omitted keys, null flags and a null
-source preserve values. False explicitly disables a flag.
+`nobody`. Since [migration 0157](../migrations/0157_profile_editor.sql) null forgets it, so
+that the member decides about each quote again. Unsupported policies such as `followers` return 422. Null
+privacy returns 400. Omitted keys, null flags and a null source preserve values. False explicitly disables a flag.
 
 Account verification adds draft defaults to the private `source` object.
 `GET /api/v1/preferences` requires a user bearer with `read` or

@@ -158,15 +158,9 @@ export async function convert(
   let image: Opened | undefined;
   try {
     image = await open(file);
-    const { source, width, height } = image;
     let area = limits.image_matrix_limit;
     for (;;) {
-      const scale = Math.min(
-        1,
-        Math.sqrt(area / (width * height)),
-        limits.image_max_dimension / Math.max(width, height),
-      );
-      const canvas = shrink(source, width, height, scale);
+      const canvas = fit(image, limits, area);
       const type = isOpaque(canvas) ? "image/jpeg" : "image/png";
       const copy = await encode(canvas, type);
       const { width: w, height: h } = canvas;
@@ -183,6 +177,73 @@ export async function convert(
     image?.close();
   }
 }
+
+/** Draw an image upright and no larger than a file may be. */
+export async function trace(
+  file: Blob,
+  limits: FileLimits,
+): Promise<HTMLCanvasElement> {
+  if (!isFaithful()) throw new Refused("blocked");
+  let image: Opened | undefined;
+  try {
+    image = await open(file);
+    return fit(image, limits, limits.image_matrix_limit);
+  } catch {
+    throw new Refused("unreadable");
+  } finally {
+    image?.close();
+  }
+}
+
+/** A part of an image in its own pixels */
+export interface Area {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Draw one part of an image, at most this wide and never larger than it is. */
+export function cut(
+  image: HTMLCanvasElement,
+  target: HTMLCanvasElement,
+  { x, y, width, height }: Area,
+  widest: number,
+): void {
+  const scale = Math.min(1, widest / width);
+  target.width = Math.max(1, Math.round(width * scale));
+  target.height = Math.max(1, Math.round(height * scale));
+  const context = pencil(target);
+  context.imageSmoothingQuality = "medium";
+  const size = [target.width, target.height] as const;
+  if (scale > 0.5) {
+    return context.drawImage(image, x, y, width, height, 0, 0, ...size);
+  }
+  const between = document.createElement("canvas");
+  cut(image, between, { x, y, width, height }, 2 * target.width);
+  context.drawImage(between, 0, 0, ...size);
+  release(between);
+}
+
+/** A file with the pixels of an image, as a PNG if something shines through */
+export const save = (canvas: HTMLCanvasElement) =>
+  encode(canvas, isOpaque(canvas) ? "image/jpeg" : "image/png");
+
+const fit = (
+  { source, width, height }: Opened,
+  limits: FileLimits,
+  area: number,
+) =>
+  shrink(
+    source,
+    width,
+    height,
+    Math.min(
+      1,
+      Math.sqrt(area / (width * height)),
+      limits.image_max_dimension / Math.max(width, height),
+    ),
+  );
 
 /** A decoded image. A photo takes up to 200 MB until it is closed. */
 interface Opened {
@@ -275,7 +336,7 @@ const pencil = (canvas: HTMLCanvasElement) =>
   canvas.getContext("2d", { willReadFrequently: true })!;
 
 /** Browsers otherwise keep the memory until they tidy up. */
-const release = (canvas: HTMLCanvasElement) =>
+export const release = (canvas: HTMLCanvasElement) =>
   (canvas.width = canvas.height = 0);
 
 function isOpaque(canvas: HTMLCanvasElement): boolean {

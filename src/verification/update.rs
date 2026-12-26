@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
-use serde_json::{json, value::RawValue};
+use serde_json::{Value, json, value::RawValue};
 use std::time::Duration;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -16,6 +16,21 @@ mod pictures;
 
 const TEXT_LIMIT: usize = 32 * 1024;
 const FILE_LIMIT: usize = 8 * 1024 * 1024;
+const MAX_NAME: usize = 256;
+const MAX_NOTE: usize = 4096;
+const MAX_FIELDS: usize = 4;
+const MAX_FIELD_TEXT: usize = 255;
+
+/// What a profile can hold, under the names of Mastodon v5.0.4
+pub(crate) fn limits() -> Value {
+    json!({
+        "max_display_name_length": MAX_NAME,
+        "max_note_length": MAX_NOTE,
+        "max_profile_fields": MAX_FIELDS,
+        "profile_field_name_limit": MAX_FIELD_TEXT,
+        "profile_field_value_limit": MAX_FIELD_TEXT,
+    })
+}
 
 #[derive(Default)]
 struct Changes<'a> {
@@ -25,7 +40,7 @@ struct Changes<'a> {
     indexable: Option<bool>,
     source: Defaults,
     name: Option<&'a str>,
-    note: Option<&'a str>,
+    note: Option<String>,
     fields: Option<(Vec<&'a str>, Vec<&'a str>)>,
 }
 
@@ -47,7 +62,7 @@ struct Defaults {
     #[serde(default, deserialize_with = "present")]
     privacy: Option<String>,
     #[serde(default, deserialize_with = "present")]
-    quote_policy: Option<String>,
+    quote_policy: Option<Option<String>>,
     #[serde(default, deserialize_with = "present")]
     language: Option<Option<String>>,
 }
@@ -194,7 +209,7 @@ fn parse<'a>(headers: &HeaderMap, body: &'a [u8]) -> Option<Changes<'a>> {
     let delimiter = format!("\r\n{marker}");
     let mut changes = Changes::default();
     // Bound storage before looking at client indexes. Parts may arrive in any order.
-    let mut pairs = [(None, None); 4];
+    let mut pairs = [(None, None); MAX_FIELDS];
     let mut count = 0;
     loop {
         let (part, tail) = split(rest.strip_prefix(b"\r\n")?, delimiter.as_bytes())?;
@@ -214,11 +229,16 @@ fn parse<'a>(headers: &HeaderMap, body: &'a [u8]) -> Option<Changes<'a>> {
                 return None;
             }
             match name.as_str() {
-                "display_name" if changes.name.is_none() && value.chars().count() <= 256 => {
+                "display_name" if changes.name.is_none() && value.chars().count() <= MAX_NAME => {
                     changes.name = Some(value)
                 }
-                "note" if changes.note.is_none() && value.chars().count() <= 4096 => {
-                    changes.note = Some(value)
+                "note" if changes.note.is_none() => {
+                    // Browsers send each line break of a form as CRLF.
+                    let note = value.replace("\r\n", "\n");
+                    if note.chars().count() > MAX_NOTE {
+                        return None;
+                    }
+                    changes.note = Some(note)
                 }
                 "discoverable" if changes.discoverable.is_none() => {
                     changes.discoverable = Some(value.parse().ok()?)
@@ -226,7 +246,7 @@ fn parse<'a>(headers: &HeaderMap, body: &'a [u8]) -> Option<Changes<'a>> {
                 "indexable" if changes.indexable.is_none() => {
                     changes.indexable = Some(value.parse().ok()?)
                 }
-                part if value.chars().count() <= 255 => {
+                part if value.chars().count() <= MAX_FIELD_TEXT => {
                     let (index, key) = part.strip_prefix("fields_attributes[")?.split_once("][")?;
                     let [digit @ b'0'..=b'3'] = index.as_bytes() else {
                         return None;
@@ -320,37 +340,46 @@ pub(crate) async fn update(
         return Err(unavailable());
     }
     if !matches!(
-        changes.source.quote_policy.as_deref(),
-        None | Some("public" | "nobody")
+        changes.source.quote_policy.as_ref().map(Option::as_deref),
+        None | Some(None | Some("public" | "nobody"))
     ) {
         return Err(error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Unsupported quote_policy",
         ));
     }
+    let command =
+        sqlx::query_scalar("SELECT fedis.update_profile($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
+            .bind(actor.digest.as_slice())
+            .bind(changes.name)
+            .bind(changes.note)
+            .bind(changes.fields.as_ref().map(|(names, _)| names.as_slice()))
+            .bind(changes.fields.as_ref().map(|(_, values)| values.as_slice()))
+            .bind(changes.locked)
+            .bind(changes.discoverable)
+            .bind(changes.indexable)
+            .bind(changes.source.privacy)
+            .bind(changes.source.language.map(Option::unwrap_or_default))
+            .bind(changes.source.quote_policy.map(Option::unwrap_or_default))
+            .bind(changes.source.home_order);
+    save(&instance, command).await
+}
+
+type Command<'q> =
+    sqlx::query::QueryScalar<'q, sqlx::Postgres, Option<String>, sqlx::postgres::PgArguments>;
+
+/// Change the profile and answer with its credentials.
+async fn save(instance: &Instance, command: Command<'_>) -> Result<Response, Response> {
+    let cache = [(header::CACHE_CONTROL, "no-store")];
+    let error = |status, message: &str| {
+        (status, cache.clone(), Json(json!({"error":message}))).into_response()
+    };
     let save = async {
         let mut conn = instance.pool.acquire().await.map_err(|_| unavailable())?;
         database::check_session(&mut conn, &instance.domain)
             .await
             .map_err(|_| unavailable())?;
-        sqlx::query_scalar::<_, Option<String>>(
-            "SELECT fedis.update_profile($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
-        )
-        .bind(actor.digest.as_slice())
-        .bind(changes.name)
-        .bind(changes.note)
-        .bind(changes.fields.as_ref().map(|(names, _)| names.as_slice()))
-        .bind(changes.fields.as_ref().map(|(_, values)| values.as_slice()))
-        .bind(changes.locked)
-        .bind(changes.discoverable)
-        .bind(changes.indexable)
-        .bind(changes.source.privacy)
-        .bind(changes.source.language.map(Option::unwrap_or_default))
-        .bind(changes.source.quote_policy)
-        .bind(changes.source.home_order)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|e| {
+        command.fetch_one(&mut *conn).await.map_err(|e| {
             if e.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501") {
                 error(StatusCode::FORBIDDEN, "This action is not allowed")
             } else {
@@ -363,4 +392,17 @@ pub(crate) async fn update(
         .map_err(|_| unavailable())??
         .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "invalid_token"))?;
     Ok((cache, Json(credential_details(Some(&details))?)).into_response())
+}
+
+/// Take an image off the profile, as in Mastodon v5.0.4.
+pub(crate) fn clear(slot: &'static str) -> axum::routing::MethodRouter<Instance> {
+    axum::routing::delete(
+        move |State(instance): State<Instance>, headers: HeaderMap| async move {
+            let actor = profile(&instance, headers, &["write", "write:accounts"]).await?;
+            let command = sqlx::query_scalar("SELECT fedis.clear_profile_image($1,$2)")
+                .bind(actor.digest.as_slice())
+                .bind(slot);
+            save(&instance, command).await
+        },
+    )
 }

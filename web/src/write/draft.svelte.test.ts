@@ -995,3 +995,29 @@ test("a poll changed after a lost answer stays here", async () => {
   expect(await draft.publish("public")).toMatchObject({ earlier: true });
   expect(draft.letter("public").poll).toMatchObject({ expires_in: 604_800 });
 });
+
+test("only an empty draft follows a new habit", async () => {
+  const { api, draft } = await write([]);
+  draft.clear();
+  const { account } = api.session!.acting!;
+  const choose = (source: Partial<typeof account.source>) =>
+    api.adopt({ ...account, source: { ...account.source, ...source } });
+  expect(draft.outdated).toBe(false);
+  // What somebody chooses for one post is no habit.
+  draft.address("private");
+  expect(draft.outdated).toBe(false);
+  for (const change of [
+    { privacy: "unlisted" },
+    { language: "de" },
+    { quote_policy: "nobody" },
+  ] as const) {
+    choose(change);
+    expect(draft.outdated).toBe(true);
+    draft.text = "Not yet";
+    expect(draft.outdated).toBe(false);
+    draft.text = "";
+    draft.clear();
+    expect(draft.outdated).toBe(false);
+  }
+  expect(draft).toMatchObject({ audience: "public", quotes: "nobody" });
+});

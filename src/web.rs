@@ -42,6 +42,7 @@ const PAGES: &[&str] = &[
     "/authorize_interaction",
     "/settings",
     "/settings/notifications",
+    "/settings/profile",
     "/settings/{*page}",
     "/recover",
     "/appeal",

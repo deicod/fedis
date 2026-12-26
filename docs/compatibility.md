@@ -536,6 +536,24 @@ with JDK 17 and `./gradlew :mastodon:assembleGithubDebug` (version code 199).
    preference and Bob profile JSON matched the saved state exactly, as
    did both image digests.
 
+### M13-01 One profile in the web client and the app
+
+On 2026-12-26 the web client and Mastodon for Android v2.13.8 changed the same profile on one Fedis with PostgreSQL 19,
+set up as for M10-18. The client ran in Chromium 161 and the app on an Android 10 emulator.
+
+| Step | Result |
+| --- | --- |
+| Name, a bio with two lines, two fields, both images and approval of followers saved in the client | The app shows all of them. Its editor has the line break, its profile shows a space instead. |
+| "Quiet public" and German saved in the client | A new post in the app begins as "Quiet public", and its posting defaults show both. |
+| Name, bio and visibility "Followers" saved in the app | The client shows them after a reload. Fields, language, quote policy and rules stay. |
+| Discovery on in the client | The app keeps it when it saves other settings. |
+| Texts, fields and images cleared in the client | After a refresh the app shows the handle, no bio and no fields. |
+| Language set back to that of the browser | The app shows no posting language. |
+
+The app reads the posting defaults only when its composer or its main settings [open](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/fragments/settings/SettingsMainFragment.java#L88-L90).
+"Account settings" on the profile shows the ones from before until then.
+The app offers no quote policy, because Fedis announces API version 3 to it. The order of home exists only in Fedis.
+
 ### C02 app verification
 
 Run both commands at `b17a3dd` with Docker and loopback port 8080 free.

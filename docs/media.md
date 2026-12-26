@@ -173,6 +173,11 @@ serving immediately and follow normal retirement and backup holds.
 Failed attempts delete written files only after successful reservation
 cancellation. Orphan reconciliation handles uncertain outcomes.
 
+`DELETE /api/v1/profile/avatar` and `DELETE /api/v1/profile/header` take an image off
+the profile, as in Mastodon v5.0.4, and return the credential account. They need `write` or
+`write:accounts` and `edit_profile`, but no storage. Without an image nothing changes.
+Migration 0157 checks the grant and the permission under the same locks as an update.
+
 ### Audio processing
 
 Migration 0069 replaces `publish_image` with `publish_media`. Upgrade
