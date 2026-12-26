@@ -256,21 +256,22 @@ Every API route keeps its single authorization path, the bearer.
 `POST /browser` takes JSON actions like the existing
 [session endpoints](authentication.md#m3-08-passkeys) and requires the
 configured `Origin` on each. The [interface](authentication.md#m11-03-browser-grants)
-lists answers and limits. `elevate` follows in [M14-01](tasks/m14.md#m14-01).
+lists answers and limits.
 
 | Action | Needs | Result |
 | --- | --- | --- |
 | `remember` | Signed-in session and CSRF header | Sets the grant cookie for this browser |
 | `open`, optional `membership` | Grant cookie | Client bearer, that profile's credential account and all profiles with role and effective permissions |
-| `elevate` | Session, CSRF header, a login verified within five minutes and a live [appointment](moderation.md#who-can-act) | Staff bearer |
+| `elevate` with `membership` | Session, CSRF header, a login verified within five minutes and a live [appointment](moderation.md#who-can-act) of that profile | [Staff bearer](authentication.md#m14-01-staff-bearers) |
 | `forget` | Nothing | Signs this browser out. Ends the grant, all its bearers and an open session |
 
 - The instance's own pages are the first party and need no consent screen.
   Application 0 is reserved for them. No other client can use it.
 - Store digests only. End the grant and its bearers on sign-out, login
   disablement and [account recovery](authentication.md#m3-17-account-recovery).
-  Losing a membership ends the bearers for that profile. Removing a staff
-  appointment ends the staff bearer.
+  Losing a membership ends the bearers for that profile.
+- The staff bearer belongs to the login and not to the browser grant. It ends
+  with either the login or the appointment, and the grant never yields one.
 - Sign out of both cookies at once. A session left open could otherwise
   create the next grant on a shared computer.
 - Ask people with several profiles which one to use. Never pick one for them.

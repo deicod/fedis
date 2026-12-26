@@ -1272,6 +1272,26 @@ home while the original is near. The others are these.
 | Muting a conversation with `write:mutes` alone | 200 | 403, the answer needs `read` or `read:statuses` |
 | `limit` of the list above 40 | Up to 80 | 400 |
 
+### M14-01 The role on credentials
+
+`REST::CredentialAccountSerializer` of Mastodon v5.0.4 and `verify_credentials` of Fedis return
+the same six fields with the same types in `role`. `permissions` is a decimal string in both.
+
+| Person | Mastodon v5.0.4 | Fedis |
+| --- | --- | --- |
+| Without a role | `-99`, `"65536"` | `-99`, `"0"` |
+| With all the work Fedis supports | `"71412"` | `"5876"` |
+| Owner | `"8388607"` | Never. The highest value is `"5876"`. |
+
+The difference of 65536 is `invite_users`, which the reference gives to everybody. `collection_limit` is 10
+there and 0 here. `highlighted` is false for staff in Fedis. The reference's own roles set it and show a badge.
+
+Elk 1.0.1 and Mastodon for Android 2.13.8 still sign in as an administrator and as an ordinary person.
+`tests/elk.py` ran once with the administrator from `admin create` and once after `admin revoke`. The app signed in
+twice in an emulator and stored `5876` and `0` as numbers. With the bits for reports or people it offers filters for
+the alerts `admin.report` and `admin.sign_up` in its settings. Fedis accepts these names and
+[sends such alerts later](tasks/m14.md#m14-16).
+
 ### M13-08 A team changes hands
 
 On 2026-12-26 the drill told [a story](../tests/web.py) about a shared profile, twice in Chromium 161 and once each in Firefox 162 and

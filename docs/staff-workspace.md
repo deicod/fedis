@@ -32,12 +32,22 @@ only for work Fedis supports.
 | `manage_domain` | `manage_federation` |
 | `review_appeal` | `manage_appeals` |
 | `read_audit` | `view_audit_log` |
-| `manage_instance` (new) | `manage_settings`, `manage_rules`, `manage_blocks` |
+| `manage_instance` | `manage_settings`, `manage_rules`, `manage_blocks` |
 
 An instance administrator gets all of these bits. Never set
 `administrator`, because clients would infer rights Fedis lacks. Staff
 with [scoped grants](moderation.md#who-can-act) get the bit and see only
 their targets.
+
+| Appointment | `id` | `name` | `permissions` |
+| --- | --- | --- | --- |
+| None | `-99` | Empty | `0` |
+| `instance_admin` | `1` | Administrator | `5876` |
+| Scoped grants | `2` | Staff | The bits above |
+
+`color` stays empty and `highlighted` false, because a profile shows nobody that
+staff act for it. `collection_limit` is 0 without collections. In the reference
+everybody also has `invite_users`. Fedis has no such invitations.
 
 ## Five places
 
