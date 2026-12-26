@@ -1,8 +1,7 @@
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { Connection } from "../api/connection.svelte.ts";
 import { json, opened, person, serve, status } from "../api/testing.ts";
-import { Store } from "../api/store.ts";
-import { find, leads, target } from "./target.ts";
+import { find, target } from "./target.ts";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -66,42 +65,79 @@ test.for([
   expect(target(text, here)).toBeUndefined();
 });
 
-test("only what was named opens", () => {
-  const store = new Store();
-  store.hold(() => ({ people: ["1", "2", "3"], posts: ["7", "8"] }));
-  const add = (id: string, acct: string, uri: string) => {
-    const account = person(id, { acct, uri });
-    store.keepAccount(account, store.begin());
-    return account;
-  };
-  const alex = add("1", "alex", "https://fedis.test/users/alex");
-  const carol = add("2", "carol@peer.test", "https://peer.test/users/carol");
-  add("3", "carol@peer.test.evil.test", "https://peer.test.evil.test/carol");
-  const write = (id: string, uri: string, account = carol) =>
-    store.keepPost(status(id, { uri, account }), store.begin());
-  write("7", "https://peer.test/users/carol/statuses/9");
-  write("8", "https://fedis.test/users/alex/statuses/8", alex);
-
-  const found = (accounts: string[], statuses: string[] = []) => ({
-    ...{ accounts, statuses, hashtags: [] },
+describe("only what was named opens", () => {
+  const alex = person("1", {
+    ...{ acct: "alex", uri: "https://fedis.test/users/alex" },
   });
-  const go = (text: string, answer = found([])) =>
-    leads(target(text, here), answer, store, here);
+  const carol = person("2", {
+    acct: "carol@peer.test",
+    uri: "https://peer.test/users/carol",
+    url: "https://peer.test/@carol",
+  });
+  /** On the same server, with a link to Carol in the bio */
+  const bob = person("3", {
+    ...{ acct: "bob@peer.test", uri: "https://peer.test/users/bob" },
+  });
+  const alike = person("4", {
+    acct: "carol@peer.test.evil.test",
+    uri: "https://peer.test.evil.test/carol",
+  });
+  const post = status("7", {
+    uri: "https://peer.test/users/carol/statuses/9",
+    url: "https://peer.test/@carol/9",
+    account: carol,
+  });
 
-  expect(go("carol", found(["2"]))).toBeUndefined();
-  expect(go("@carol@peer.test", found(["3", "2"]))).toBe("/@carol@peer.test");
-  expect(go("@carol@peer.test", found(["3"]))).toBeUndefined();
-  expect(go("@Alex@fedis.test", found(["1"]))).toBe("/@alex");
-  expect(go("@alex@peer.test", found(["1"]))).toBeUndefined();
-  expect(go("https://fedis.test/@alex")).toBe("/@alex");
-  expect(go("https://peer.test/@carol", found(["2"]))).toBe(
-    "/@carol@peer.test",
-  );
-  const post = "https://peer.test/@carol/9";
-  expect(go(post, found([], ["7"]))).toBe("/@carol@peer.test/7");
-  // Alex has only written about it.
-  expect(go(post, found([], ["8"]))).toBeUndefined();
-  expect(go(post)).toBeUndefined();
+  /** Search and tell which page opens. The answers depend on `resolve`. */
+  async function go(
+    text: string,
+    member: boolean,
+    known: (typeof alex | typeof post)[],
+    resolved: typeof known = [],
+  ) {
+    vi.stubGlobal("location", { ...here });
+    serve(({ path }) => {
+      if (path === "/browser") return opened("a");
+      if (!path.startsWith("/api/v2/search")) return json([]);
+      const hits = path.includes("resolve=true") ? resolved : known;
+      return json({
+        accounts: hits.filter((one) => "acct" in one),
+        statuses: hits.filter((one) => "account" in one),
+        hashtags: [],
+      });
+    });
+    const api = new Connection();
+    if (member) await api.open("1");
+    return (await find(api, text, target(text, here), 6, {})).page;
+  }
+
+  test.for([true, false])("a handle, member: %s", async (member) => {
+    expect(await go("carol", member, [carol])).toBeUndefined();
+    const handle = "@carol@peer.test";
+    expect(await go(handle, member, [alike, carol])).toBe(`/${handle}`);
+    expect(await go(handle, member, [alike], [alike])).toBeUndefined();
+    expect(await go("@Alex@fedis.test", member, [alex])).toBe("/@alex");
+    expect(await go("@alex@peer.test", member, [alex])).toBeUndefined();
+  });
+
+  test("an address of a visitor needs the same address", async () => {
+    const [profile, page] = [carol.url, post.url!];
+    expect(await go(profile, false, [bob, carol])).toBe("/@carol@peer.test");
+    expect(await go(carol.uri, false, [carol])).toBe("/@carol@peer.test");
+    expect(await go(profile, false, [bob])).toBeUndefined();
+    expect(await go(page, false, [carol])).toBeUndefined();
+    expect(await go("https://fedis.test/@alex", false, [])).toBe("/@alex");
+  });
+
+  test("Fedis resolves the address of a member", async () => {
+    // It can have more names than the two that Fedis knows.
+    const other = "https://peer.test/users/carol?a=1";
+    expect(await go(other, true, [bob], [carol])).toBe("/@carol@peer.test");
+    expect(await go(post.url!, true, [bob], [post])).toBe(
+      "/@carol@peer.test/7",
+    );
+    expect(await go(carol.url, true, [bob, carol])).toBeUndefined();
+  });
 });
 
 test.for<[string, boolean, string[], string[]]>([
@@ -144,7 +180,7 @@ test.for<[string, boolean, string[], string[]]>([
     });
     const api = new Connection();
     if (member) await api.open("1");
-    const found = await find(api, text, target(text, here), 6, {});
+    const { found } = await find(api, text, target(text, here), 6, {});
     expect(found.accounts).toEqual(known);
     const searches = calls.filter(({ path }) =>
       path.startsWith("/api/v2/search"),

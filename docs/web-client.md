@@ -661,8 +661,9 @@ is the page, and each search has its own address.
   of this client does, because a link must not start anything.
 - For a handle Fedis looks among the people it knows. Only if that finds nobody it asks the other
   server, and only for members. Somebody known opens this way even while their server is down.
-- A post that merely mentions the address, or somebody whose handle begins the same way, is a result
-  and never opens by itself.
+- A profile or post that merely mentions the address, or somebody whose handle begins the same way, is a result
+  and never opens by itself. Without a sign-in nothing is resolved, so the `uri` or `url` of the
+  result has to be the same address.
 - Fedis serves two searches at a time and answers 503 to others. The client then repeats the
   request, as for [any read](#requests-and-state).
 - The operators stand below the empty field. Visitors don't see them, because posts are only

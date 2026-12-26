@@ -1,5 +1,6 @@
 import type { Connection, Options } from "../api/connection.svelte.ts";
 import { type Found, search } from "../api/finding.ts";
+import type { Account, Post } from "../api/entities.ts";
 import type { Store } from "../api/store.ts";
 import { personAddress, postAddress } from "./links.ts";
 
@@ -46,17 +47,25 @@ const question = (text: string, aim: Target | undefined) =>
       ? `@${aim.handle}`
       : aim.address;
 
+/** What a search found and the page of whoever or whatever the text named */
+export interface Answer {
+  found: Found;
+  page?: string | undefined;
+}
+
+type Named = Pick<Account | Post, "uri" | "url">;
+
 /**
- * The page of whoever or whatever the text named. A post that only mentions
- * the address or somebody with a similar handle does not count.
+ * Somebody with a similar handle or a profile that only mentions the address
+ * does not count. Once Fedis has resolved an address, it returns nothing else.
  */
-export function leads(
-  aim: Target | undefined,
+function leads(
+  aim: Target,
   { accounts, statuses }: Found,
   store: Store,
   here: Here,
+  resolved: boolean,
 ): string | undefined {
-  if (!aim) return undefined;
   if ("page" in aim) return aim.page;
   const people = accounts.flatMap((id) => store.account(id) ?? []);
   if ("handle" in aim) {
@@ -67,11 +76,11 @@ export function leads(
       }) ?? {};
     return acct && personAddress(acct);
   }
-  const { host } = new URL(aim.address);
-  const there = ({ uri }: { uri: string }) => URL.parse(uri)?.host === host;
-  const [person] = people.filter(there);
+  const same = ({ uri, url }: Named) =>
+    resolved || [uri, url].includes(aim.address);
+  const person = people.find(same);
   if (person) return personAddress(person.acct);
-  const [post] = statuses.flatMap((id) => store.post(id) ?? []).filter(there);
+  const post = statuses.flatMap((id) => store.post(id) ?? []).find(same);
   const author = post && store.account(post.account);
   return author && postAddress(author.acct, post.id);
 }
@@ -86,13 +95,18 @@ export async function find(
   aim: Target | undefined,
   limit: number,
   options: Options,
-): Promise<Found> {
+): Promise<Answer> {
   const q = question(text, aim);
+  if (!aim) return { found: await search(api, { q, limit }, options) };
   const member = !!api.session?.acting;
-  const handle = !!aim && "handle" in aim;
-  if (!aim || !member || handle) {
-    const found = await search(api, { q, limit }, options);
-    if (!aim || !member || leads(aim, found, api.store, location)) return found;
+  const ask = async (resolve?: true): Promise<Answer> => {
+    const found = await search(api, { q, limit, resolve }, options);
+    const page = leads(aim, found, api.store, location, !!resolve);
+    return { found, page };
+  };
+  if (!member || "handle" in aim) {
+    const known = await ask();
+    if (!member || known.page) return known;
   }
-  return search(api, { q, limit, resolve: true }, options);
+  return ask(true);
 }

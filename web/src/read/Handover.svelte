@@ -10,7 +10,7 @@
   import { search as words } from "../words/search.ts";
   import { shell } from "../words/shell.ts";
   import { resultsAddress } from "./links.ts";
-  import { find, leads, target } from "./target.ts";
+  import { find, target } from "./target.ts";
 
   /**
    * Another server sends people here with a person or post from there. This only
@@ -29,15 +29,9 @@
     if (!aim) return;
     failure = undefined;
     try {
-      const page =
-        "page" in aim
-          ? aim.page
-          : leads(
-              aim,
-              await find(api, uri, aim, 1, { signal }),
-              api.store,
-              location,
-            );
+      // Nobody has to look for a page of this client.
+      const { page } =
+        "page" in aim ? aim : await find(api, uri, aim, 1, { signal });
       if (signal.aborted) return;
       if (page) location.replace(page);
       else unknown = true;

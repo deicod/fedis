@@ -161,6 +161,8 @@ Since [M12-16](tasks/m12.md#m12-16) the pages here that show somebody from anoth
 that post and asks nobody. `fedis.copied_post` compares the author and then applies
 the same checks as for the post's own address. Whatever takes longer than the deadline
 is not found, like a server that cannot be reached. Clients would repeat a 503.
+As in the reference, v2 search with `resolve=true` answers an address only with what it names. Profiles and posts that
+mention the address are left out, whether Fedis can resolve it or not.
 
 `search::Resolver::search` provides the single optional account or status
 for M8-06. A signed GET can identify a Note or Question by exact object URI.

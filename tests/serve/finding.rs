@@ -1,6 +1,6 @@
 //! Hashtags with their state and posts of other servers by their address here
 use super::{
-    mutes::{remote, world},
+    mutes::{publish, remote, world},
     relationships::sql,
     status_http::send,
     *,
@@ -70,6 +70,24 @@ async fn copies_by_their_address() {
         ),
     )
     .await;
+    // A profile and a post that only mention an address are not what it names. That
+    // holds without federation and for addresses that nobody can resolve.
+    sql(
+        &mut db,
+        "UPDATE fedis.accounts SET discoverable=true,bio='See https://peer.test/@pat and http://peer.test/@pat'
+            WHERE username='bob'",
+    )
+    .await;
+    publish(1, "Read https://peer.test/@pat", "");
+    let mentions = |address: &str, more: &str| {
+        let answer = feed(&format!("/api/v2/search?q={address}{more}"), 1, 200).1;
+        ["accounts", "statuses", "hashtags"].map(|kind| answer[kind].as_array().unwrap().len())
+    };
+    let named = "https://peer.test/@pat";
+    assert_eq!(mentions(named, ""), [1, 1, 0]);
+    for address in [named, "http://peer.test/@pat"] {
+        assert_eq!(mentions(address, "&resolve=true"), [0, 0, 0], "{address}");
+    }
     drop(server);
     let start = || {
         wait_for_server(configured(

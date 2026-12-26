@@ -13,7 +13,7 @@
   import { shell } from "../words/shell.ts";
   import { resultsAddress } from "./links.ts";
   import Result from "./Result.svelte";
-  import { find, leads, target } from "./target.ts";
+  import { find, target } from "./target.ts";
 
   /** The best results of every kind. Whatever the text names opens at once. */
   let { q }: { q: string } = $props();
@@ -53,12 +53,13 @@
       const { signal } = place;
       const answer = await find(api, q, aim, SHOWN + 1, { signal });
       if (!newest()) return;
-      found = answer;
-      const address = leads(aim, answer, store, location);
+      found = answer.found;
       // It opens next to this page or on top of it. A reload keeps it there, so
       // this page must not open it again.
       const here = location.pathname + location.search;
-      if (address && here === place.address) location.replace(address);
+      if (answer.page && here === place.address) {
+        location.replace(answer.page);
+      }
     } catch (error) {
       if (!place.signal.aborted && newest()) failure = error;
     }
