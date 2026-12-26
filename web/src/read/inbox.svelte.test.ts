@@ -84,7 +84,7 @@ function respond({ method, path, body }: Call): Response {
     return json({});
   }
   const below = Number(query.get("max_id") ?? Infinity);
-  const above = Number(query.get("min_id") ?? 0);
+  const above = Number(query.get("min_id") ?? query.get("since_id") ?? 0);
   const eligible = events.filter(({ id }) => id < below);
   const found = eligible.filter(({ id }) => id > above);
   const keys = [...new Set(found.map(({ key }) => key))];
@@ -516,4 +516,23 @@ test("an approval whose answer was lost counts when it is repeated", async () =>
   await expect(
     answer(api, entry.people[0]!, "authorize", entry),
   ).rejects.toThrow("missing");
+});
+
+test("an alert finds its entry, even if others have joined the group", async () => {
+  // Much later likes of the same post make another group.
+  const newer = { ...liked(12, 8), key: "favourite-8-2" };
+  events = [newer, liked(9, 8), liked(6), single(5, 3), liked(4), liked(2, 8)];
+  const { inbox, feed } = open();
+  await feed.older();
+  const asked = () => calls.filter(({ path }) => path.includes("since_id"));
+  expect(feed.ids).toEqual(["12", "9", "6", "5"]);
+  expect(await inbox.find("5")).toBe("5");
+  expect(asked()).toHaveLength(0);
+  expect(await inbox.find("4")).toBe("6");
+  expect(await inbox.find("2")).toBe("9");
+  // Withdrawn, dismissed or for another profile
+  await expect(inbox.find("3")).rejects.toThrow("missing");
+  // Further down, so nobody is led to another entry
+  events.push({ ...liked(1, 8), key: "favourite-8-0" });
+  expect(await inbox.find("1")).toBeUndefined();
 });

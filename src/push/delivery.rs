@@ -8,7 +8,9 @@ pub(crate) struct Sender {
     pub(super) signing: SigningKey,
 }
 
-type Attempt = (Vec<u8>, Vec<u8>, i64, String, i32);
+/// Owner, sealed device, alert, its type, remaining seconds and the membership
+/// if a browser of the web client receives it
+type Attempt = (Vec<u8>, Vec<u8>, i64, String, i32, Option<i64>);
 async fn attempt(pool: &PgPool, job: i64, generation: i64) -> Result<Option<Attempt>, Error> {
     sqlx::query_as("SELECT * FROM fedis.push_attempt($1,$2)")
         .bind(job)
@@ -99,7 +101,8 @@ impl Sender {
         job: i64,
         generation: i64,
     ) -> Result<(&'static str, i32), Error> {
-        let Some((digest, ciphertext, alert, kind, _)) = attempt(pool, job, generation).await?
+        let Some((digest, ciphertext, alert, kind, _, member)) =
+            attempt(pool, job, generation).await?
         else {
             return Ok(("skip", 0));
         };
@@ -118,9 +121,13 @@ impl Sender {
         {
             return Ok(("moved", 0));
         }
-        let payload = json!({"notification_id":alert,"notification_type":kind,
+        let mut payload = json!({"notification_id":alert,"notification_type":kind,
             "preferred_locale":"en","title":"New notification","body":"Open Fedis to view it.",
             "icon":format!("https://{domain}/push/icon.svg")});
+        // Somebody can act for several profiles in one browser.
+        if let Some(member) = member {
+            payload["membership"] = json!(member.to_string());
+        }
         let body = ece::encrypt(
             &decode(&device.keys.p256dh).map_err(|_| Error::Encoding)?,
             &decode(&device.keys.auth).map_err(|_| Error::Encoding)?,

@@ -649,7 +649,9 @@ async fn ending_reaches_one_grant() {
         assert_eq!(code, 200);
         streams.push(f.stream(bearer).await);
     }
-    const PUSH: &str = "SELECT token_digest FROM fedis.push_subscriptions";
+    const PUSH: &str = "SELECT t.token_digest FROM fedis.push_subscriptions s
+        JOIN fedis.issued_tokens t ON t.token_digest=s.token_digest
+            OR (t.grant_id=s.grant_id AND t.membership_id=s.membership_id)";
     async fn devices(f: &mut Fixture, bearers: &[String]) -> Vec<usize> {
         let left: Vec<Vec<u8>> = sqlx::query_scalar(PUSH)
             .fetch_all(&mut f.admin)

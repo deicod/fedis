@@ -39,7 +39,27 @@ fn configured_keys() -> Option<(XChaCha20Poly1305, String)> {
     crate::totp::parse_key(std::env::var("FEDIS_PUSH_KEY").ok())
         .zip(std::env::var("FEDIS_VAPID_PUBLIC_KEY").ok())
         .filter(|(_, key)| valid_key(key, &[0; 16]))
-        .map(|(key, public)| (XChaCha20Poly1305::new(&key.into()), public))
+        .map(|(key, public)| {
+            // Browsers refuse the padding that some generators add.
+            let public = public.trim_end_matches('=').to_owned();
+            (XChaCha20Poly1305::new(&key.into()), public)
+        })
+}
+
+/// What instance discovery says about alerts. Empty as long as none can be sent.
+#[derive(Clone)]
+pub(super) struct Offer(Option<String>);
+
+impl Offer {
+    pub(super) fn configured() -> Self {
+        Self(configured_keys().map(|(_, public)| public))
+    }
+
+    pub(super) fn describe(&self, configuration: &mut Value) {
+        if let Some(public) = &self.0 {
+            configuration["vapid"] = json!({"public_key": public});
+        }
+    }
 }
 
 const ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
@@ -296,6 +316,13 @@ async fn handle(
     } else {
         method.as_str()
     };
+    // A browser keeps its subscription longer than the bearer that made it.
+    let owner: Vec<u8> = sqlx::query_scalar::<_, Option<_>>("SELECT fedis.push_owner($1)")
+        .bind(profile.digest.as_slice())
+        .fetch_one(&instance.pool)
+        .await
+        .map_err(|_| error(BUSY))?
+        .ok_or_else(|| error(Status::UNAUTHORIZED))?;
     let mut device = None;
     let mut prefs = None;
     if matches!(op, "POST" | "PUT") {
@@ -304,7 +331,7 @@ async fn handle(
         if op == "POST" {
             device = Some(
                 service
-                    .seal(&profile.digest, value["subscription"].take())
+                    .seal(&owner, value["subscription"].take())
                     .await
                     .map_err(error)?,
             );
@@ -344,7 +371,7 @@ async fn handle(
     } else {
         service
             .response(
-                &profile.digest,
+                &owner,
                 id.ok_or_else(|| error(BUSY))?,
                 &sealed.ok_or_else(|| error(BUSY))?,
                 &settings.ok_or_else(|| error(BUSY))?,

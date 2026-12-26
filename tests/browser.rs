@@ -635,7 +635,8 @@ async fn expiry_reaches_every_reader() {
         .unwrap();
         assert_eq!(code, 200);
     }
-    // A colleague's follow reaches all three devices while they are live.
+    // Both bearers of the browser stand for one device. A colleague's follow reaches
+    // it and the app.
     const FOLLOW: &str = "WITH edge AS (
             INSERT INTO fedis.local_follows(follower,followed,active)
             SELECT s.account_id,r.account_id,true FROM fedis.account_memberships s, fedis.account_memberships r
@@ -655,7 +656,7 @@ async fn expiry_reaches_every_reader() {
         .fetch_one(&mut f.admin)
         .await
         .unwrap();
-    assert_eq!(count, 3);
+    assert_eq!(count, 2);
 
     // Expire one bearer during its stream. Nothing announces it.
     sqlx::query("UPDATE fedis.issued_tokens SET expires_at=clock_timestamp()+interval '1 second' WHERE token_digest=$1")
@@ -694,6 +695,7 @@ async fn expiry_reaches_every_reader() {
         .fetch_one(&mut f.admin)
         .await
         .unwrap();
+    // The browser is still signed in, so its alerts go on.
     assert_eq!(count, 2);
     let queued = "SELECT count(*) FROM fedis.push_attempts";
     let before: i64 = sqlx::query_scalar(queued)

@@ -904,10 +904,13 @@ async fn ends_grants(exceptions: bool) {
             let status = c.f.identity(bearer).await.status;
             assert_eq!(status, if n < 2 { 401 } else { 200 }, "{step} {n}");
         }
-        assert!(
-            c.f.check("SELECT count(*)=3 FROM fedis.push_subscriptions")
-                .await
-        );
+        // The app has to ask again. The browser keeps its alerts with the profile.
+        let devices = if left {
+            "SELECT count(*)=4 AND count(grant_id)=2 FROM fedis.push_subscriptions"
+        } else {
+            "SELECT count(*)=3 AND count(grant_id)=1 FROM fedis.push_subscriptions"
+        };
+        assert!(c.f.check(devices).await, "{step}");
         assert!(c.f.check("SELECT count(*)=2 AND NOT bool_or(digest=sha256('code0')) FROM fedis.authorization_codes").await);
         // The browser stays signed in and gets the new rights, unless the profile is gone.
         let body = json!({"action":"open", "membership":jo});

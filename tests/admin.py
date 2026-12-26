@@ -613,6 +613,13 @@ pg_ctl -o "-k /tmp -h 0.0.0.0" -l /tmp/server.log -w start""",
                 *(["--log-driver=none"] if origin else []),
                 "--add-host",
                 "smtp.test:127.0.0.1",
+                # Fedis looks this name up when a device registers. Nothing is
+                # sent there, because no worker has the private VAPID key.
+                *(
+                    ["--add-host", "push.test.:93.184.216.34"]
+                    if "FEDIS_PUSH_KEY" in config
+                    else []
+                ),
                 "-v",
                 f"{ca}:/ca.pem:ro",
                 *(["-v", f"{media_volume}:/media"] if media_volume else []),

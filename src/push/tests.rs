@@ -247,6 +247,18 @@ async fn grant_and_revision() -> Result<(), sqlx::Error> {
 }
 
 #[test]
+fn offer_in_instance_discovery() {
+    let mut configuration = json!({"urls":{}});
+    Offer(None).describe(&mut configuration);
+    assert_eq!(configuration, json!({"urls":{}}));
+    Offer(Some("key".into())).describe(&mut configuration);
+    assert_eq!(
+        configuration,
+        json!({"urls":{},"vapid":{"public_key":"key"}})
+    );
+}
+
+#[test]
 fn ambiguous_json_policy() {
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
@@ -437,6 +449,237 @@ async fn private_alert() -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+/// A bearer of the web client lasts an hour. The signed-in browser and the
+/// chosen profile own the subscription.
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
+async fn browser_subscription() -> Result<(), sqlx::Error> {
+    let (_cluster, mut db, instance) = database_fixture().await?;
+    let receiver = crate::outbound::tests::Fixture::start().await;
+    let signing = p256::ecdsa::SigningKey::from_slice(&[42; 32]).unwrap();
+    let public = URL_SAFE_NO_PAD.encode(signing.verifying_key().to_sec1_point(false).as_bytes());
+    let service = || Service {
+        keys: Some((XChaCha20Poly1305::new(&[1; 32].into()), public.clone())),
+        transport: receiver.transport.clone(),
+    };
+    let sender = delivery::Sender {
+        service: service(),
+        signing,
+    };
+    let service = Arc::new(service());
+    let (key, auth) = ece::generate_keypair_and_auth_secret().unwrap();
+    let p256dh = URL_SAFE_NO_PAD.encode(key.pub_as_raw().unwrap());
+    let auth_key = URL_SAFE_NO_PAD.encode(auth);
+
+    // Bob acts for his own profile and, as an editor, for Alice.
+    sqlx::raw_sql(
+        "INSERT INTO fedis.browser_grants(digest,user_id,idle_until,ends_at)
+        SELECT sha256(web),m.user_id,now()+interval '1 day',now()+interval '1 day'
+        FROM fedis.account_memberships m, unnest(ARRAY['laptop','phone']::bytea[]) web
+        WHERE role='editor'",
+    )
+    .execute(&mut db)
+    .await?;
+    let [team, own]: [i64; 2] = sqlx::query_scalar(
+        "SELECT m.id FROM fedis.account_memberships m WHERE user_id=(SELECT user_id
+            FROM fedis.account_memberships WHERE role='editor') ORDER BY role",
+    )
+    .fetch_all(&mut db)
+    .await?
+    .try_into()
+    .unwrap();
+    let count = std::cell::Cell::new(100);
+    let open = async |web: &str, member: i64| {
+        count.set(count.get() + 1);
+        let bearer = format!("{:064x}", count.get());
+        sqlx::query("SELECT * FROM fedis.open_browser($1,$2,$3)")
+            .bind(Sha256::digest(web).as_slice())
+            .bind(member)
+            .bind(Sha256::digest(&bearer).as_slice())
+            .execute(&instance.pool)
+            .await
+            .unwrap();
+        bearer
+    };
+    let call = async |bearer: &str, method: Method, body: Value, status: u16| {
+        let headers = [
+            (header::AUTHORIZATION, format!("Bearer {bearer}")),
+            (header::CONTENT_TYPE, "application/json".into()),
+        ];
+        let headers = headers.map(|(name, value)| (name, value.parse().unwrap()));
+        let reply = handle(
+            State(instance.clone()),
+            Extension(service.clone()),
+            method,
+            headers.into_iter().collect(),
+            body.to_string().into(),
+        )
+        .await
+        .unwrap_or_else(|e| e);
+        assert_eq!(reply.status(), status);
+        let body = axum::body::to_bytes(reply.into_body(), 16384)
+            .await
+            .unwrap();
+        serde_json::from_slice::<Value>(&body).unwrap()["id"]
+            .as_str()
+            .map(|id| id.parse::<i64>().unwrap())
+    };
+    let device = |path: &str| {
+        json!({"data":{"policy":"all","alerts":{"mention":true}},
+            "subscription":{"standard":true,"endpoint":format!("https://peer.test/{path}"),
+                "expirationTime":null,"keys":{"auth":auth_key,"p256dh":p256dh}}})
+    };
+
+    // Each profile and each browser has its own. The next bearer finds it again.
+    let first = open("laptop", team).await;
+    let laptop = call(&first, Method::POST, device("laptop"), 200).await;
+    call(&open("laptop", own).await, Method::GET, json!({}), 404).await;
+    let other = call(
+        &open("laptop", own).await,
+        Method::POST,
+        device("laptop"),
+        200,
+    )
+    .await;
+    call(&open("phone", team).await, Method::GET, json!({}), 404).await;
+    let phone = call(
+        &open("phone", team).await,
+        Method::POST,
+        device("phone"),
+        200,
+    )
+    .await;
+    sqlx::query("UPDATE fedis.issued_tokens SET expires_at=now() WHERE grant_id IS NOT NULL")
+        .execute(&mut db)
+        .await?;
+    call(&first, Method::GET, json!({}), 401).await;
+    let next = open("laptop", team).await;
+    assert_eq!(call(&next, Method::GET, json!({}), 200).await, laptop);
+    assert_eq!(
+        call(
+            &open("laptop", own).await,
+            Method::PUT,
+            json!({"data":{"policy":"none"}}),
+            200
+        )
+        .await,
+        other
+    );
+    assert_eq!(call(&next, Method::GET, json!({}), 200).await, laptop);
+
+    // Nobody has a bearer by now, as if every tab had been closed for long.
+    sqlx::raw_sql("DELETE FROM fedis.issued_tokens WHERE grant_id IS NOT NULL;
+        INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,source_text,content_html,audience)
+        SELECT 65536,id,'https://one.test/secret','https://one.test/secret',now(),now(),'private text','attachment','direct'
+        FROM fedis.accounts WHERE username='bob';
+        INSERT INTO fedis.post_recipients(post_id,account_id,mentioned) SELECT 65536,id,true FROM fedis.accounts WHERE username='alice';")
+        .execute(&mut db).await?;
+    const ALERT: &str = "INSERT INTO fedis.notifications(recipient_id,kind,source_event_id,sender_id,post_id)
+        SELECT r.account_id,'mention',r.mention_event+(SELECT count(*) FROM fedis.notifications),p.author_id,p.id
+        FROM fedis.posts p JOIN fedis.post_recipients r ON r.post_id=p.id;
+        UPDATE fedis.jobs SET generation=1,lease_until=now()+interval '1 minute' WHERE kind='push';";
+    // Which subscriptions the last alert was queued for, and which may still get the first
+    const READY: &str = "SELECT ARRAY(SELECT w.revision FROM fedis.push_attempts w
+            WHERE w.notification_id=(SELECT max(id) FROM fedis.notifications) ORDER BY 1),
+        ARRAY(SELECT w.revision FROM fedis.push_attempts w,fedis.push_attempt(w.job_id,1)
+            WHERE w.notification_id=(SELECT min(id) FROM fedis.notifications) ORDER BY 1)";
+    sqlx::raw_sql(ALERT).execute(&mut db).await?;
+    let [laptop, phone] = [laptop, phone].map(Option::unwrap);
+    let both = vec![laptop, phone];
+    let ready: (Vec<i64>, Vec<i64>) = sqlx::query_as(READY).fetch_one(&mut db).await?;
+    assert_eq!(ready, (both.clone(), both.clone()));
+
+    // The browser learns which profile the alert is for and nothing about it.
+    let job: i64 = sqlx::query_scalar("SELECT job_id FROM fedis.push_attempts WHERE revision=$1")
+        .bind(laptop)
+        .fetch_one(&mut db)
+        .await?;
+    sender
+        .run(&instance.pool, "one.test", job, 1)
+        .await
+        .unwrap();
+    {
+        let requests = receiver.log.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].uri(), "/laptop");
+        let body = ece::decrypt(&key.raw_components().unwrap(), &auth, requests[0].body());
+        let mut alert: Value = serde_json::from_str(include_str!(
+            "../../docs/experiments/notification-mention.json"
+        ))
+        .unwrap();
+        alert["membership"] = json!(team.to_string());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body.unwrap()).unwrap(),
+            alert
+        );
+    }
+
+    // Whatever ends the sign-in or the membership also stops what already waits.
+    for (change, left) in [
+        ("SELECT", both.clone()),
+        ("SELECT fedis.sign_out(NULL,sha256('laptop'))", vec![phone]),
+        (
+            "UPDATE fedis.browser_grants SET idle_until=now() WHERE digest=sha256('phone')",
+            vec![laptop],
+        ),
+        (
+            "UPDATE fedis.browser_grants SET ends_at=now() WHERE digest=sha256('laptop')",
+            vec![phone],
+        ),
+        (
+            "DELETE FROM fedis.account_memberships WHERE role='editor'",
+            vec![],
+        ),
+        (
+            "UPDATE fedis.accounts SET suspended=true WHERE username='alice'",
+            vec![],
+        ),
+        (
+            "UPDATE fedis.users SET state='disabled' WHERE email='bob@one.test'",
+            vec![],
+        ),
+        // The browser stays signed in, but this alert is about a private mention.
+        (
+            "UPDATE fedis.membership_permissions SET allowed=false",
+            vec![],
+        ),
+    ] {
+        use sqlx::Connection;
+        let mut tx = db.begin().await?;
+        sqlx::raw_sql(change).execute(&mut *tx).await?;
+        sqlx::raw_sql(ALERT).execute(&mut *tx).await?;
+        let ready: (Vec<i64>, Vec<i64>) = sqlx::query_as(READY).fetch_one(&mut *tx).await?;
+        assert_eq!(ready, (left.clone(), left), "{change}");
+        tx.rollback().await?;
+    }
+
+    // Another subscription of the same browser replaces the first.
+    let replaced = call(
+        &open("laptop", team).await,
+        Method::POST,
+        device("new"),
+        200,
+    )
+    .await;
+    sqlx::raw_sql(ALERT).execute(&mut db).await?;
+    let ready: (Vec<i64>, Vec<i64>) = sqlx::query_as(READY).fetch_one(&mut db).await?;
+    assert_eq!(ready, (vec![phone, replaced.unwrap()], vec![phone]));
+    call(&open("phone", team).await, Method::DELETE, json!({}), 200).await;
+    let ready: (Vec<i64>, Vec<i64>) = sqlx::query_as(READY).fetch_one(&mut db).await?;
+    // What was queued before is dropped later.
+    assert_eq!(ready, (vec![phone, replaced.unwrap()], vec![]));
+
+    // A sign-out also deletes the sealed addresses of the device.
+    sqlx::query("SELECT fedis.sign_out(NULL,sha256('laptop'))")
+        .execute(&mut db)
+        .await?;
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.push_subscriptions")
+        .fetch_one(&mut db)
+        .await?;
+    assert_eq!(left, 0);
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19"]
 async fn provider_limits() -> Result<(), sqlx::Error> {
@@ -447,8 +690,8 @@ async fn provider_limits() -> Result<(), sqlx::Error> {
         a.grant_generation,'https://app.test',ARRAY['push']
         FROM fedis.account_memberships m JOIN fedis.oauth_applications a ON a.id>0 CROSS JOIN generate_series(4,19) i WHERE m.role='editor';
         INSERT INTO fedis.push_providers VALUES(sha256('slow')),(sha256('fast'));
-        INSERT INTO fedis.push_subscriptions(token_digest,sealed,preferences,provider)
-        SELECT token_digest,repeat('x',64)::bytea,'{"policy":"all","alerts":{"mention":true}}',
+        INSERT INTO fedis.push_subscriptions(token_digest,membership_id,sealed,preferences,provider)
+        SELECT token_digest,membership_id,repeat('x',64)::bytea,'{"policy":"all","alerts":{"mention":true}}',
             CASE WHEN code_digest=sha256('1') THEN sha256('fast') ELSE sha256('slow') END
         FROM fedis.user_tokens WHERE 'push'=ANY(scopes);
     "#).execute(&mut db).await?;

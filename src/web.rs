@@ -42,6 +42,7 @@ const PAGES: &[&str] = &[
     "/authorize_interaction",
     "/settings",
     "/settings/access",
+    "/settings/alerts",
     "/settings/notifications",
     "/settings/profile",
     "/settings/team",
@@ -67,6 +68,15 @@ const PAGE: Headers = &[
     (header::REFERRER_POLICY, "no-referrer"),
 ];
 const ASSET: Headers = &[(header::CACHE_CONTROL, "public, max-age=31536000, immutable")];
+/// These keep their address, so browsers have to ask for a newer version.
+const FIXED: Headers = &[(header::CACHE_CONTROL, "no-cache")];
+const WORKER: Headers = &[
+    (header::CACHE_CONTROL, "no-cache"),
+    (
+        header::CONTENT_SECURITY_POLICY,
+        "default-src 'none'; connect-src 'self'",
+    ),
+];
 
 struct File {
     path: &'static str,
@@ -95,19 +105,24 @@ fn build(files: &[File]) -> Router {
     let mut assets: HashMap<_, _> = files
         .iter()
         .map(|file| {
-            let page = file.path == "/index.html";
-            (
-                file.path,
-                Served::new(file, if page { PAGE } else { ASSET }),
-            )
+            let headers = match file.path {
+                "/index.html" => PAGE,
+                "/worker.js" => WORKER,
+                path if path.starts_with("/assets/") => ASSET,
+                _ => FIXED,
+            };
+            (file.path, Served::new(file, headers))
         })
         .collect();
     let Some(page) = assets.remove("/index.html") else {
         return Router::new();
     };
+    // The worker, the manifest and its icons
+    let fixed = assets.keys().filter(|path| !path.starts_with("/assets/"));
+    let router = fixed.fold(Router::new(), |router, path| router.route(path, get(asset)));
     PAGES
         .iter()
-        .fold(Router::new(), |router, path| router.route(path, get(show)))
+        .fold(router, |router, path| router.route(path, get(show)))
         .route("/assets/{file}", get(asset))
         .with_state(Arc::new(Client { page, assets }))
 }
@@ -243,6 +258,18 @@ mod tests {
             plain: b"typeface",
             brotli: None,
         },
+        File {
+            path: "/worker.js",
+            media: "text/javascript; charset=utf-8",
+            plain: b"wait()",
+            brotli: Some(b"brotli worker"),
+        },
+        File {
+            path: "/icon.svg",
+            media: "image/svg+xml",
+            plain: b"<svg>",
+            brotli: Some(b"brotli icon"),
+        },
     ];
 
     struct Site(std::net::SocketAddr);
@@ -353,7 +380,10 @@ mod tests {
         ] {
             assert_eq!(site.status("GET", path).await, 404, "{path}");
         }
-        assert_eq!(empty.status("GET", "/assets/index-1.js").await, 404);
+        for path in ["/assets/index-1.js", "/worker.js", "/icon.svg"] {
+            assert_eq!(site.status("GET", path).await, 200, "{path}");
+            assert_eq!(empty.status("GET", path).await, 404, "{path}");
+        }
     }
 
     #[tokio::test]
@@ -395,6 +425,13 @@ mod tests {
                 "public, max-age=31536000, immutable",
                 "",
             ),
+            (
+                "/worker.js",
+                "text/javascript; charset=utf-8",
+                "no-cache",
+                "default-src 'none'; connect-src 'self'",
+            ),
+            ("/icon.svg", "image/svg+xml", "no-cache", ""),
         ] {
             let plain = site.send("GET", path, "").await;
             let brotli = site
