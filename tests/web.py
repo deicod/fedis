@@ -7878,8 +7878,13 @@ def cooperate(world, browser):
     # An invitation ends while Sam looks at it, and the next one is withdrawn.
     it.invite()
     expect(it.open.get_by_role("listitem")).to_contain_text("@sam")
-    press(it.ask(), "Close")
-    expect(jo.get_by_role("dialog")).to_have_count(0)
+    # The answer moves the focus to the field, so wait for it before closing.
+    form = it.ask()
+    expect(form.get_by_role("alert")).to_have_text(
+        "@sam is in this team already or has an open invitation."
+    )
+    press(form, "Close")
+    it.closed()
     it.enter(other)
     offer = it.offers.get_by_role("listitem")
     expect(offer).to_contain_text("@team")
