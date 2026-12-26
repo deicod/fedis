@@ -6043,6 +6043,25 @@ def discover(world, browser):
     expect(it.row(page, fresh)).to_be_visible()
     expect(it.row(page, mine)).to_have_count(0)
 
+    # A post can go or become private while no event arrives. The next look every
+    # minute finds out, in the mixed results as well.
+    gone, closed, open_ = (publish(f"Stale {n}", it.sam) for n in ("a", "b", "c"))
+    tab = page.context.new_page()
+    tab.clock.install()
+    for more in ("", "&type=statuses"):
+        tab.goto(f"{FEDIS}/search?q=stale{more}")
+        for number in (gone, closed, open_):
+            expect(it.row(tab, number)).to_be_visible()
+    tab.go_back()
+    expect(it.row(tab, gone)).to_be_visible()
+    world.sql(f"UPDATE fedis.posts SET audience='followers' WHERE id={closed}")
+    delete(world, gone)
+    tab.clock.run_for(75_000)
+    for number in (gone, closed):
+        expect(it.row(tab, number)).to_have_count(0)
+    expect(it.row(tab, open_)).to_be_visible()
+    tab.close()
+
     # What Fedis cannot read or find
     for words, answer in (
         ('"bread', "doesn't understand this search"),

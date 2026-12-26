@@ -2,15 +2,17 @@
   import { type Found, KINDS } from "../api/finding.ts";
   import { Failure, isFailure } from "../api/failure.ts";
   import { latest } from "../api/latest.ts";
+  import { relationships } from "../api/reading.ts";
   import Button from "../parts/Button.svelte";
   import Empty from "../parts/Empty.svelte";
   import Loading from "../parts/Loading.svelte";
   import { scroller } from "../shell/moving.ts";
-  import { getApi, getPlace } from "../shell/places.svelte.ts";
+  import { getApi, getLive, getPlace } from "../shell/places.svelte.ts";
   import { preferences } from "../shell/preferences.svelte.ts";
   import { explain } from "../words/failures.ts";
   import { search as words } from "../words/search.ts";
   import { shell } from "../words/shell.ts";
+  import { POSTS } from "./feed.svelte.ts";
   import { resultsAddress } from "./links.ts";
   import Result from "./Result.svelte";
   import { find, target } from "./target.ts";
@@ -66,6 +68,17 @@
   }
   // Another search is another page. An effect would repeat it with each session.
   void ask();
+
+  /** What was found stays, unless it is gone or out of sight. Events can get lost. */
+  async function review() {
+    const { accounts = [], statuses = [] } = found ?? {};
+    const options = { signal: place.signal };
+    await Promise.all([
+      POSTS.review!(api, statuses.filter(exists.statuses), options),
+      accounts.length && relationships(api, accounts, options),
+    ]);
+  }
+  getLive()?.follow({ refresh: review, steady: true }, place.signal);
 
   let y = 0;
   place.keeper = {

@@ -654,6 +654,8 @@ is the page, and each search has its own address.
 - `/search?q=…` shows up to five people, hashtags and posts from a single request. A link leads to all
   results of a kind if there are more. [`results`](../web/src/api/finding.ts) makes pages out of
   the offsets of Fedis, up to the 1,040th result. The order can shift meanwhile, so the list keeps what it has.
+- Both pages read what they show again [every minute and after a gap](#live-updates). Deleted posts and those
+  that somebody may no longer read then leave. New results need another search.
 - [`target`](../web/src/read/target.ts) decides whether a text names one person or post. A whole
   handle, the address of a page here and any HTTPS address on another server do.
   It opens at once and takes the place of the search in the history. The found entry stays in the list next to it.
