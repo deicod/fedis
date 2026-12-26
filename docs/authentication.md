@@ -194,6 +194,40 @@ tokens of other clients free of a deadline.
 `tests/browser.rs` covers the interface, the limits, expiry for each kind of
 reader and the races with every revocation in both orders.
 
+### M14-01 staff bearers
+
+`{"action":"elevate","membership":"1"}` at `POST /browser` asks for the bearer of
+the [staff workspace](staff-workspace.md#getting-in). Send the session cookie,
+the configured origin and `X-CSRF-Token`, as for `remember`. The browser grant
+plays no part. `membership` names the profile the page acts for.
+
+The answer has status 200 with `access_token`, `token_type`, `scope`, `expires_in` and
+`membership`. The scopes are always `admin:read admin:write`. Reading and writing as
+a member stays with the bearer from `open`. Everything else gets 403 and
+issues nothing:
+
+- no login, one without its form token or one older than five minutes
+- a login from before the [appointment](moderation.md#who-can-act)
+- any profile but the one designated in the appointment, even as its owner
+
+`fedis.elevate_browser` in [migration 0162](../migrations/0162_staff_bearers.sql)
+calls `use_session` and `staff_session` like the consent to admin scopes. The
+bearer lasts 30 minutes, or as long as the login if that ends sooner.
+It cannot be extended. A fresh login gets another one, and 32 fit into one login.
+
+| End | Reaches the staff bearer |
+| --- | --- |
+| Signing out, [ending the browser](#m13-02-access), recovery or disablement | At once, through the deleted session |
+| Withdrawing or replacing the appointment | At once. Bearers from `open` go on. |
+| A lost membership or a suspended profile | At once, with all bearers of that profile |
+| Signing in again in the same browser | No. It is the same session. |
+
+A withdrawal that meets a running request waits until it is complete. Otherwise the
+request waits and gets nothing. The constraint `token_origin` ties client
+scopes to a grant and admin scopes to a session, so that neither bearer can turn
+into the other although application 0 holds both kinds of scopes.
+`tests/browser/staff.rs` covers this section.
+
 ### M13-02 access
 
 `POST /access` answers how a person can sign in, where they are signed in and
@@ -598,6 +632,12 @@ preserves it. Duplicate and unsupported parts reject the whole request.
 membership, rechecks `write` or `write:accounts` and `edit_profile`, and
 returns the updated credential account with escaped `note` and raw
 `source.note`. The narrow write scope alone cannot call account verification.
+
+Every credential account has the `role` of the reference with `id`, `name`, `color`,
+`permissions`, `highlighted` and `collection_limit`. It tells what the
+[staff appointment](staff-workspace.md#getting-in) of this member covers. Anybody
+else gets ID `-99` with the permissions `"0"`, including colleagues
+on the same profile.
 
 [Migration 0114](../migrations/0114_profile_fields.sql) extends the same
 locked update to ordered profile fields. Send both `fields_attributes[i][name]`

@@ -614,7 +614,10 @@ async fn expiry_reaches_every_reader() {
     .fetch_all(&mut f.admin)
     .await
     .unwrap();
-    assert_eq!(unchecked, ["open_browser", "revoke_app_token"]);
+    assert_eq!(
+        unchecked,
+        ["elevate_browser", "open_browser", "revoke_app_token"]
+    );
 
     let port = f.port;
     let stream = |bearer: String| {
@@ -895,6 +898,9 @@ async fn parallel_sign_ins_respect_the_limit() {
 
 #[path = "browser/access.rs"]
 mod access;
+
+#[path = "browser/staff.rs"]
+mod staff;
 
 #[path = "browser/team.rs"]
 mod team;

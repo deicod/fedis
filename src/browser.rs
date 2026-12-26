@@ -30,6 +30,7 @@ const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 enum Request {
     Remember {},
     Open { membership: Option<String> },
+    Elevate { membership: String },
     Forget {},
 }
 
@@ -85,6 +86,11 @@ pub(super) async fn handle(
                 let member = membership.map(|id| id.parse()).transpose();
                 let name = access::browser_name(&headers);
                 open(&instance, web.as_deref(), member.map_err(|_| DENIED)?, name).await
+            }
+            Request::Elevate { membership } => {
+                let csrf = single(&headers, HeaderName::from_static("x-csrf-token"))?;
+                let session = protected(&headers, &instance.domain, csrf)?;
+                elevate(&instance, &session, membership.parse().map_err(|_| DENIED)?).await
             }
             Request::Forget {} => {
                 let session = secret_cookie(&headers, &instance.domain, crate::session::NAME)?;
@@ -186,6 +192,37 @@ async fn open(
     }
     tx.commit().await.map_err(|_| UNAVAILABLE)?;
     Ok(Json(answer).into_response())
+}
+
+/// Issue a bearer for staff work. It belongs to the login and not to the grant,
+/// so nothing but another login can follow it.
+async fn elevate(
+    instance: &Instance,
+    session: &str,
+    membership: i64,
+) -> Result<Response, StatusCode> {
+    let bearer = applications::random_value().map_err(|_| UNAVAILABLE)?;
+    let mut connection = instance.pool.acquire().await.map_err(|_| UNAVAILABLE)?;
+    database::check_session(&mut connection, &instance.domain)
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    let (scopes, seconds): (Vec<String>, i32) =
+        sqlx::query_as("SELECT granted, seconds FROM fedis.elevate_browser($1,$2,$3)")
+            .bind(digest(session))
+            .bind(membership)
+            .bind(digest(&bearer))
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(|_| UNAVAILABLE)?
+            .ok_or(DENIED)?;
+    Ok(Json(json!({
+        "access_token": bearer,
+        "token_type": "Bearer",
+        "scope": scopes.join(" "),
+        "expires_in": seconds,
+        "membership": membership.to_string(),
+    }))
+    .into_response())
 }
 
 async fn profiles(
