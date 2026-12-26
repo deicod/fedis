@@ -221,7 +221,7 @@ has to know what an icon or a badge means.
 
 ### Recovering access
 
-- "I can't sign in any more" stands below every sign-in form.
+- "I can't sign in any more" stands below every sign-in form. The pages of the server show it only if Fedis offers the client.
 - One step at a time, each with one main button. The text above it says what the step uses up and what it leaves alone.
 - The last step lists everything that ends next to a thin resin line. Its button repeats that.
 - The title stays the same through all steps. The focus goes to the first empty field or to the text.

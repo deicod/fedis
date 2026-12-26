@@ -323,7 +323,7 @@ Browsers that cannot read creation options in JSON still show and end access, bu
 
 ## Recovering access
 
-Every sign-in form leads to `/recover`. [`Recovery`](../web/src/account/recovery.svelte.ts) takes the steps of
+Every sign-in form leads to `/recover`, also the one for an app and that of `/enroll`. [`Recovery`](../web/src/account/recovery.svelte.ts) takes the steps of
 [account recovery](authentication.md#m3-17-account-recovery) and
 [`Recover.svelte`](../web/src/account/Recover.svelte) shows them.
 

@@ -1,4 +1,4 @@
-use crate::{Instance, session};
+use crate::{Instance, session, web};
 use axum::{
     body::Bytes,
     extract::State,
@@ -10,14 +10,20 @@ pub async fn signup(State(instance): State<Instance>) -> Result<Response, Status
     if !instance.signup_enabled().await {
         return Err(StatusCode::NOT_FOUND);
     }
-    Ok(browser_page(include_str!("signup.html")).into_response())
+    Ok(browser_page(include_str!("signup.html").into()).into_response())
 }
 
 pub async fn page() -> impl IntoResponse {
-    browser_page(include_str!("enroll.html"))
+    browser_page(with_recovery(include_str!("enroll.html"), web::offered()))
 }
 
-fn browser_page(html: &'static str) -> impl IntoResponse {
+/// Lead whoever lost the passkey on. The page for that belongs to the client.
+pub(super) fn with_recovery(html: &str, offered: bool) -> String {
+    let link = r#"<p class="lost"><a href="/recover">I can't sign in any more</a></p>"#;
+    html.replace("<!-- recovery -->", if offered { link } else { "" })
+}
+
+fn browser_page(html: String) -> impl IntoResponse {
     (
         [
             (header::CACHE_CONTROL, "no-store"),
@@ -107,6 +113,18 @@ pub async fn inspect(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sign_in_leads_to_recovery_only_with_the_client() {
+        for html in [
+            include_str!("enroll.html"),
+            include_str!("oauth_login.html"),
+        ] {
+            let link = r#"href="/recover""#;
+            assert!(super::with_recovery(html, true).contains(link));
+            assert!(!super::with_recovery(html, false).contains(link));
+        }
+    }
+
     #[test]
     fn styles_name_the_typeface() {
         let file = super::TYPEFACE.trim_start_matches('/');

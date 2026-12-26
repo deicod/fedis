@@ -8106,6 +8106,7 @@ def give_access(world, browser):
     """Use the pages of the server, and answer an app without any script."""
     world.sql("UPDATE fedis.instance SET public_signup=true")
     page = new_context(world, browser).new_page()
+    lost = page.get_by_role("link", name="I can't sign in any more")
     for path, title in (
         ("/signup", "Create an account on one.test"),
         ("/enroll", "Create your passkey"),
@@ -8115,6 +8116,10 @@ def give_access(world, browser):
         # The hidden step has to pass as well.
         page.evaluate("document.getElementById('verify').hidden = false")
         inspect(page)
+    expect(lost).to_have_attribute("href", RECOVER)
+    # Somebody who has signed in there needs no link.
+    page.evaluate("document.getElementById('login').hidden = true")
+    expect(lost).to_have_count(0)
     page.goto(FEDIS)
     sign_in(page, world.people["sam"])
     callback = "urn:ietf:wg:oauth:2.0:oob"
@@ -8141,6 +8146,9 @@ def give_access(world, browser):
     ask({"prompt": "login"})
     expect(page.get_by_role("heading", level=1)).to_have_text("Sign in")
     inspect(page)
+    # An app opens this page, perhaps for somebody who has lost the passkey.
+    lost.press("Enter")
+    at(page, RECOVER, LOST)
 
     for button, title in (
         ("Deny", "The app gets no access"),

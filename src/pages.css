@@ -9,6 +9,7 @@ main {
 }
 
 [hidden],
+#login[hidden] ~ .lost,
 #status:empty {
   display: none !important;
 }

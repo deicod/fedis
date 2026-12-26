@@ -334,7 +334,10 @@ async fn consent(
                 (CACHE_CONTROL, "no-store"),
                 (REFERRER_POLICY, "no-referrer"),
             ],
-            Html(include_str!("oauth_login.html")),
+            Html(crate::enroll::with_recovery(
+                include_str!("oauth_login.html"),
+                crate::web::offered(),
+            )),
         ).into_response());
     }
     // Roll back the provisional code unless this login can act as staff.
