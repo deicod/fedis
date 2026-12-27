@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { exact, span, when } from "./time.ts";
+import { ago, exact, span, when } from "./time.ts";
 
 const now = new Date(2026, 11, 24, 12).getTime();
 const at = (...date: [number, number, number, number, number?]) =>
@@ -17,6 +17,17 @@ test.for([
 ] as const)("%s is %s", ([time, english, german]) => {
   expect(when(time, now, "en")).toBe(english);
   expect(when(time, now, "de")).toBe(german);
+});
+
+test.for([
+  [at(2026, 11, 24, 12, 1), "now", "jetzt"],
+  [at(2026, 11, 24, 11, 1), "59 minutes ago", "vor 59 Minuten"],
+  [at(2026, 11, 23, 12, 1), "23 hours ago", "vor 23 Stunden"],
+  [at(2026, 11, 23, 12), "1 day ago", "vor 1 Tag"],
+  [at(2026, 10, 14, 12), "40 days ago", "vor 40 Tagen"],
+] as const)("%s has waited since %s", ([time, english, german]) => {
+  expect(ago(time, now, "en")).toBe(english);
+  expect(ago(time, now, "de")).toBe(german);
 });
 
 test("the opened post names its day and minute", () => {

@@ -404,6 +404,12 @@ async fn review(
         .bind(category)
         .bind(rules);
     let mut case = run(&instance, change).await?;
+    // Like every other ID. JavaScript would round the number and ask for another post.
+    if let Some(original) = case.pointer_mut("/evidence/boost_of_id")
+        && let Some(id) = original.as_i64()
+    {
+        *original = id.to_string().into();
+    }
     finish(&instance, &service, std::slice::from_mut(&mut case)).await;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(case)).into_response())
 }

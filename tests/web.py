@@ -1189,7 +1189,9 @@ def at(page, path, title, name=None):
     whole = title if title == "Fedis" else f"{title} · Fedis"
     expect(page).to_have_title(re.compile(rf"^(\(\d+\+?\) )?{re.escape(whole)}$"))
     # Followers are a list, although their address begins like a profile.
-    detail = re.fullmatch(r"/@[^/]+(/(?!follow)[^/]+)?", path.partition("?")[0])
+    detail = re.fullmatch(
+        r"/@[^/]+(/(?!follow)[^/]+)?|/admin/reports/\d+", path.partition("?")[0]
+    )
     column = page.locator("#detail" if detail else "#list")
     heading = column.get_by_role("heading", level=1)
     expect(heading).to_have_text(name or title)
@@ -8012,6 +8014,7 @@ def oversee(world, browser):
 
 
 WORKSPACE = "/admin/instance"
+CASES = "/admin/reports"
 ADMIN = "/api/v1/admin"
 DOCUMENTS = {
     "one": "/api/v1/instance",
@@ -8119,6 +8122,8 @@ def govern(world, browser):
     page.get_by_role("group", name="Act for").get_by_text("@alex").click()
     it.said("You now act for @alex.")
     entry.click()
+    at(page, CASES, "Moderation")
+    main.get_by_role("link", name="Instance").press("Enter")
     at(page, WORKSPACE, "Moderation")
     expect(entry).to_have_attribute("aria-current", "page")
     expect(main).to_contain_text("Nobody has changed a setting yet.")
@@ -8322,9 +8327,13 @@ def govern_together(world, browser):
     second.goto(FEDIS + "/admin")
     sign_in(second, jo)
     at(second, "/admin", "Moderation")
+    # The workspace opens on the queue.
+    expect(desk).to_contain_text("No case is waiting.")
     second.get_by_role("navigation", name="Main").get_by_role(
         "link", name="Moderation"
     ).click()
+    at(second, CASES, "Moderation")
+    desk.get_by_role("link", name="Instance").click()
     at(second, WORKSPACE, "Moderation")
     expect(desk.get_by_label("Name", exact=True)).to_have_value("Ours")
     title.fill("Alex's garden")
@@ -8398,6 +8407,8 @@ def govern_together(world, browser):
     phone.goto(FEDIS + "/settings")
     phone.get_by_role("navigation").get_by_role("button", name="@team").click()
     phone.get_by_role("link", name="Moderation").click()
+    at(phone, CASES, "Moderation")
+    desk.get_by_role("link", name="Instanz").click()
     at(phone, WORKSPACE, "Moderation")
     expect(desk.get_by_role("button", name="Texte speichern")).to_be_visible()
     inspect(phone)
@@ -8491,6 +8502,627 @@ def govern_together(world, browser):
 
 
 TEAM = "/settings/team"
+
+
+def begin_with_cases(world, browser):
+    """Alex and Jo are administrators. Collect every answer about cases."""
+    it = begin_with_staff(world, browser)
+    world.sql("""INSERT INTO fedis.report_rules(description)
+        VALUES ('Be kind'),('No advertising \u202eevil <b>bold</b>')""")
+    it.ids = {
+        name: world.sql(f"SELECT id FROM fedis.accounts WHERE username='{name}'")
+        for name in ("alex", "sam", "team")
+    }
+    it.ids["a1ex"] = world.sql(
+        "SELECT account_id FROM fedis.remote_actors WHERE handle='a1ex@peer.test'"
+    )
+    it.answers = {}
+
+    _page, caller = elsewhere(world, browser, "sam")
+    publish = caller("sam")
+
+    def write(text, visibility="public", **more):
+        """A post by Sam"""
+        body = {"status": text, "visibility": visibility} | more
+        return publish("POST", "/statuses", body)["id"]
+
+    def file(target, comment="", posts=(), hours=0, category="other", rules=()):
+        """A case from another server, with the evidence that Fedis keeps"""
+        chosen = ",".join(map(str, rules)) or "0"
+        case = world.sql(f"""INSERT INTO fedis.reports(flag_uri,flag_sender,target,comment,
+                category,rules,created_at)
+            SELECT 'https://peer.test/flags/'||gen_random_uuid(),'https://peer.test/actor',
+                {it.ids[target]},$body${comment}$body$,'{category}',
+                (SELECT coalesce(jsonb_agg(to_jsonb(r)-'retired_at' ORDER BY id),'[]')
+                    FROM fedis.report_rules r WHERE id IN ({chosen})),
+                now()-interval '{hours} hours' RETURNING id""")
+        if posts:
+            world.sql(f"""INSERT INTO fedis.report_posts
+                SELECT {case},id,version,true,jsonb_build_object('uri',object_uri,'content',
+                    content_html,'warning',spoiler_text,'audience',audience,'poll',NULL,
+                    'documents',NULL,'boost_of_id',boost_of_id)
+                FROM fedis.posts WHERE id IN ({",".join(posts)})""")
+        return case
+
+    def watch(name, tab):
+        """Remember what Fedis has answered about cases."""
+        kept = it.answers[name] = []
+
+        def note(response):
+            path = urlsplit(response.url).path
+            if path.startswith("/api/v1/admin/reports") and response.ok:
+                kept.append((response.request.method, path.split("/")[5:]))
+
+        tab.on("response", note)
+
+    def recorded(name):
+        """Expect one audit event for each answer and nothing else."""
+        words = []
+        for method, parts in it.answers[name]:
+            case, step, post = (*parts, None, None, None)[:3]
+            action = (
+                "list_reports"
+                if case is None
+                else "update_report"
+                if method == "PUT"
+                else "read_evidence"
+                if step == "evidence"
+                else step or "read_report"
+            )
+            words.append([action, case, post])
+        email = world.people[name].email
+        events = json.loads(
+            world.sql(f"""SELECT coalesce(json_agg(json_build_array(e.action,
+                    e.case_id::text,e.inspected_id::text) ORDER BY e.id),'[]')
+                FROM fedis.audit_events e JOIN fedis.users u ON u.id=e.actor_user_id
+                WHERE u.email='{email}' AND (e.case_id IS NOT NULL OR e.action='list_reports')""")
+        )
+        # Two requests at once can arrive in either order.
+        key = json.dumps
+        assert sorted(events, key=key) == sorted(words, key=key), (events, words)
+        return words
+
+    def rows(tab):
+        return tab.locator("#list [data-id]")
+
+    def enter(tab, person, profile=None):
+        """Sign in at the queue."""
+        tab.goto(FEDIS + CASES)
+        sign_in(tab, world.people[person])
+        if profile:
+            tab.get_by_role("main").get_by_role("button", name=profile).click()
+        at(tab, CASES, "Moderation")
+
+    it.write, it.file, it.watch, it.recorded = write, file, watch, recorded
+    it.publish = publish
+    it.rows, it.enter = rows, enter
+    return it
+
+
+def case_of(tab, case, name):
+    """Expect a case next to the queue and return it."""
+    at(tab, f"{CASES}/{case}", f"Case about @{name}")
+    detail = tab.locator("#detail")
+    expect(detail.get_by_role("heading", name="Reason", exact=True)).to_be_visible()
+    return detail
+
+
+def work_through(world, browser):
+    """Read hostile cases, open evidence one by one and finish 50 cases by keyboard."""
+    it = begin_with_cases(world, browser)
+    page, main, rows = it.page, it.main, it.rows
+    lists, detail = page.locator("#list"), page.locator("#detail")
+    it.watch("alex", page)
+    places = lists.get_by_role("navigation", name="Parts of the workspace")
+
+    # Nothing to do yet
+    page.goto(FEDIS)
+    sign_in(page, world.people["alex"])
+    main.get_by_role("button", name="@alex").click()
+    at(page, "/", "Home")
+    page.get_by_role("navigation", name="Main").get_by_role(
+        "link", name="Moderation"
+    ).press("Enter")
+    at(page, CASES, "Moderation")
+    expect(lists.get_by_role("status")).to_have_text("No case is waiting.")
+    expect(places.get_by_role("link", name="Queue", exact=True)).to_have_attribute(
+        "aria-current", "page"
+    )
+    inspect(page)
+    lists.get_by_role("link", name="Closed cases").press("Enter")
+    at(page, CASES + "?resolved=1", "Moderation")
+    expect(lists.get_by_role("status")).to_have_text("No case has been closed yet.")
+
+    # The team reports Sam, everything else comes from another server.
+    plain = it.write("Buy now")
+    secret = it.write("Only for followers", "private")
+    private = it.write("@alex Only for one person", "direct")
+    warned = it.write("Behind a warning", spoiler_text="Watch out")
+    evil = (
+        """</p><script>window.ran = 'comment'</script><img src=x onerror="window.ran = 1">
+https://elsewhere.test/ \u202egnihtemos\u2067 """
+        + "a"
+        + "\u0301\u0489" * 200
+        + " "
+        + "w" * 300
+    )
+    first = it.file("a1ex", evil, list(world.strangers.values())[:8], hours=77)
+    second = it.file(
+        "sam", "", (plain, secret, private, warned), 5, "violation", rules=(1, 2)
+    )
+    neighbor, caller = elsewhere(world, browser, "jo")
+    caller("team")("POST", "/reports", {"account_id": it.ids["sam"], "comment": "Rude"})
+    neighbor.context.close()
+    third = world.sql("SELECT max(id) FROM fedis.reports")
+    world.sql(f"""INSERT INTO fedis.abuse_counts SELECT 'duplicate',0,
+        sha256(convert_to(actor_uri,'UTF8')),'drill',4,now()+interval '1 hour'
+        FROM fedis.account_ids WHERE id={it.ids["a1ex"]}""")
+    lists.get_by_role("link", name="Waiting cases").press("Enter")
+    at(page, CASES, "Moderation")
+    expect(rows(page)).to_have_count(3)
+    signal = "The same text was sent several times."
+    expect(lists.get_by_text(signal)).to_have_count(1)
+    expect(rows(page).first).to_contain_text(signal)
+    expect(places.get_by_role("link", name="Queue 3", exact=True)).to_be_visible()
+    # The oldest one comes first, with its age, reason, comment and posts.
+    expect(rows(page).first).to_contain_text("@a1ex@peer.test")
+    for text in ("Something else", "</p><script>window.ran", "3 days ago", "8 posts"):
+        expect(rows(page).first).to_contain_text(text)
+    for text in ("@sam", "Be kind", "<b>bold</b>", "5 hours ago", "4 posts"):
+        expect(rows(page).nth(1)).to_contain_text(text)
+    assert not page.evaluate("window.ran"), "a comment ran a script"
+    inspect(page)
+
+    # Every hostile post at once, as text and without leaving the page
+    page.keyboard.press("j")
+    expect(rows(page).first.get_by_role("article")).to_be_focused()
+    page.keyboard.press("Enter")
+    case = case_of(page, first, "a1ex@peer.test")
+    expect(case.get_by_role("heading", level=1)).to_be_focused()
+    expect(case).to_contain_text("Reported by peer.test, 3 days ago")
+    expect(case).to_contain_text(signal)
+    expect(case.locator("blockquote").first).to_contain_text("<script>window.ran")
+    expect(
+        case.get_by_role("listitem").filter(has=page.locator("article"))
+    ).to_have_count(8)
+    expect(case.get_by_role("button", name="Reply")).to_have_count(0)
+    expect(case.get_by_role("link", name="Reply")).to_have_count(0)
+    page.wait_for_timeout(300)
+    assert not page.evaluate("window.ran"), "a post ran a script"
+    expect(lists.get_by_role("link", name="@a1ex@peer.test")).to_have_attribute(
+        "aria-current", "true"
+    )
+    inspect(page)
+
+    # Restricted posts say what a look means and open one at a time.
+    page.go_back()
+    expect(rows(page).first.get_by_role("article")).to_be_focused()
+    page.keyboard.press("j")
+    page.keyboard.press("o")
+    case = case_of(page, second, "sam")
+    expect(case).to_contain_text("Fedis records who opens which one")
+    looks = case.get_by_role("button", name="Open and record")
+    expect(looks).to_have_count(2)
+    expect(case).to_contain_text("Buy now")
+    for text in ("Only for followers", "Only for one person", "Behind a warning"):
+        expect(case).not_to_contain_text(text)
+    assert not [one for one in it.recorded("alex") if one[0] == "read_evidence"]
+    press(case, "Show post")
+    expect(case).to_contain_text("Behind a warning")
+    inspect(page)
+    looks.first.press("Enter")
+    opened = case.locator(f"[data-id='{secret}'] article")
+    expect(opened).to_be_focused()
+    expect(opened).to_contain_text("Only for followers")
+    expect(opened).to_contain_text("This is the post as it was reported.")
+    expect(looks).to_have_count(1)
+    expect(case).not_to_contain_text("Only for one person")
+    inspect(page)
+    seen = [one for one in it.recorded("alex") if one[0] == "read_evidence"]
+    assert seen == [["read_evidence", second, secret]], seen
+
+    # Who has reported somebody here stays hidden.
+    rows(page).last.get_by_role("link").press("Enter")
+    case = case_of(page, third, "sam")
+    expect(case).to_contain_text("Reported by someone on this server")
+    for text in ("@team", "@jo"):
+        expect(case).not_to_contain_text(text)
+    rows(page).nth(1).get_by_role("link").press("Enter")
+    case_of(page, second, "sam")
+    # Whoever returns has to look again.
+    expect(looks).to_have_count(2)
+
+    # An edited public post keeps the version that was reported.
+    world.sql(f"""UPDATE fedis.posts SET content_html='<p>Harmless</p>',version=version+1,
+        edited_at=now() WHERE id={plain}""")
+    page.reload()
+    case = case_of(page, second, "sam")
+    expect(case).to_contain_text("Edited since the report.")
+    expect(case).to_contain_text("Harmless")
+    expect(looks).to_have_count(2)
+    press(case, "Open the reported version and record")
+    expect(case.locator(f"[data-id='{plain}'] article")).to_contain_text("Buy now")
+
+    # Correct the reason, take the case, release it and take it again.
+    press(case, "Correct")
+    expect(case.get_by_role("radio", name="Breaks a rule")).to_be_checked()
+    expect(case.get_by_role("checkbox")).to_have_count(2)
+    case.get_by_role("checkbox", name="Be kind").press("Space")
+    expect(case.get_by_role("checkbox", name="Be kind")).not_to_be_checked()
+    inspect(page)
+    # Going on now would lose the choice.
+    press(case, "Close case")
+    expect(case.get_by_role("alert")).to_have_text(
+        "Save the reason first, or cancel the correction."
+    )
+    press(case, "Cancel")
+    expect(case.get_by_role("alert")).to_have_count(0)
+    expect(case).to_contain_text("Be kind")
+    press(case, "Correct")
+    case.get_by_role("checkbox", name="Be kind").press("Space")
+    press(case, "Save reason")
+    it.said("Reason saved.")
+    expect(case.get_by_role("button", name="Correct")).to_be_focused()
+    expect(rows(page).nth(1)).not_to_contain_text("Be kind")
+    press(case, "Take")
+    line = case.get_by_role("status")
+    expect(line).to_have_text("Open. You have taken this case.")
+    expect(line).to_be_focused()
+    expect(rows(page).nth(1)).to_contain_text("You")
+    press(case, "Release")
+    expect(line).to_have_text("Open. Nobody has taken this case.")
+    press(case, "Take")
+    expect(line).to_have_text("Open. You have taken this case.")
+    inspect(page)
+
+    # 50 cases by keyboard alone
+    numbers = [
+        it.file("a1ex" if n % 2 else "sam", f"case {n}", (plain,) if n % 3 else (), 1)
+        for n in range(47)
+    ]
+    page.goto(FEDIS + CASES)
+    at(page, CASES, "Moderation")
+    expect(rows(page)).to_have_count(50)
+    expect(places.get_by_role("link", name="Queue 50", exact=True)).to_be_visible()
+    page.keyboard.press("j")
+    page.keyboard.press("Enter")
+    keys = 0
+    order = [first, second, third, *numbers]
+    for index, number in enumerate(order):
+        expect(page).to_have_url(f"{FEDIS}{CASES}/{number}")
+        expect(detail.get_by_role("button", name="Close case")).to_be_visible()
+        expect(detail.get_by_role("heading", level=1)).to_be_focused()
+        while True:
+            page.keyboard.press("Tab")
+            keys += 1
+            name = page.evaluate("document.activeElement.textContent.trim()")
+            if name == "Close case":
+                break
+            assert keys < 60 * (index + 1), f"nothing closes case {number}"
+        page.keyboard.press("Enter")
+        if index == 0:
+            # The next one opens by itself. A key takes the step back.
+            case_of(page, second, "sam")
+            it.said("Case closed.")
+            page.keyboard.press("u")
+            it.said("Case reopened.")
+            case = case_of(page, first, "a1ex@peer.test")
+            expect(case.get_by_role("status")).to_have_text(
+                "Open. Nobody has taken this case."
+            )
+            expect(rows(page)).to_have_count(50)
+            press(case, "Close case")
+    it.said("Case closed. No other case is waiting for you.")
+    expect(lists.get_by_role("status")).to_have_text("No case is waiting.")
+    expect(places.get_by_role("link", name="Queue", exact=True)).to_be_visible()
+    status = detail.get_by_role("status")
+    expect(status).to_have_text("Closed now by you")
+    expect(status).to_be_focused()
+    inspect(page)
+    say(f"50 cases took {keys / 50:.0f} presses of Tab each")
+    left = world.sql("SELECT count(*) FROM fedis.reports WHERE resolved_at IS NULL")
+    assert left == "0", left
+
+    # A step back leads to the queue. A closed case can return later.
+    page.go_back()
+    at(page, CASES, "Moderation")
+    lists.get_by_role("link", name="Closed cases").press("Enter")
+    at(page, CASES + "?resolved=1", "Moderation")
+    expect(rows(page)).to_have_count(50)
+    expect(rows(page).first).to_contain_text("by you")
+    selected = rows(page).filter(has=page.get_by_role("link", name="@sam")).first
+    reopened = selected.get_attribute("data-id")
+    assert reopened is not None
+    selected.get_by_role("link", name="@sam").press("Enter")
+    press(detail, "Reopen")
+    expect(detail.get_by_role("status")).to_have_text(
+        "Open. Nobody has taken this case."
+    )
+    expect(rows(page)).to_have_count(49)
+
+    # The original of a reported boost is kept and opened separately.
+    original = it.write("Evidence from the saved original")
+    neighbor, caller = elsewhere(world, browser, "jo")
+    boost = caller("team")("POST", f"/statuses/{original}/reblog")["id"]
+    neighbor.context.close()
+    boosted = it.publish(
+        "POST", "/reports", {"account_id": it.ids["team"], "status_ids": [boost]}
+    )["id"]
+    it.publish("DELETE", f"/statuses/{original}")
+    page.goto(f"{FEDIS}{CASES}/{boosted}")
+    case = case_of(page, boosted, "team")
+    reveal = "Open the saved original and record"
+    expect(case.get_by_role("button", name=reveal)).to_have_count(0)
+    with page.expect_response(
+        lambda response: urlsplit(response.url).path.endswith(
+            f"/reports/{boosted}/evidence/{boost}"
+        )
+    ) as snapshot:
+        press(case, "Open and record")
+    assert snapshot.value.json()["evidence"]["boost_of_id"] == original
+    expect(case).not_to_contain_text("Evidence from the saved original")
+    assert ["read_evidence", boosted, original] not in it.recorded("alex")
+    press(case, reveal)
+    saved = case.get_by_role("article", name="Original post")
+    expect(saved).to_be_focused()
+    expect(saved).to_contain_text("Evidence from the saved original")
+    reads = [
+        one for one in it.recorded("alex") if one[:2] == ["read_evidence", boosted]
+    ]
+    assert reads == [
+        ["read_evidence", boosted, boost],
+        ["read_evidence", boosted, original],
+    ], reads
+    inspect(page)
+
+    # The case was opened directly, so closing it must load the waiting list.
+    before = len(it.answers["alex"])
+    press(case, "Close case")
+    case_of(page, reopened, "sam")
+    assert ("GET", []) in it.answers["alex"][before:], it.answers["alex"][before:]
+    it.recorded("alex")
+    it.guest.close()
+
+
+def work_together(world, browser):
+    """Two staff members at the same cases, scoped staff, a phone and a bearer
+    that ends in the middle of a case."""
+    it = begin_with_cases(world, browser)
+    page, rows, detail = it.page, it.rows, it.page.locator("#detail")
+    secret = it.write("Only for followers", "private")
+    cases = [it.file("sam", f"case {n}", (secret,), 9 - n) for n in range(3)]
+    theirs = it.file("a1ex", "about somebody else", (), 1)
+    it.watch("alex", page)
+    page.clock.install()
+    it.enter(page, "alex", "@alex")
+    other = begin_with_access(world, browser, "jo")
+    second = other.page
+    it.watch("jo", second)
+    it.enter(second, "jo")
+    beside = second.locator("#detail")
+
+    def choose(tab, number, name="sam"):
+        tab.locator(f"#list [data-id='{number}']").get_by_role("link").press("Enter")
+        return case_of(tab, number, name)
+
+    def confirm(name="alex", at_work=it):
+        """Each code counts once. Nobody has to wait for the next one here."""
+        world.sql("UPDATE fedis.users SET totp_step=0")
+        world.people[name].step = 0
+        at_work.confirm(world.people[name])
+
+    newer = "Someone else changed this case. This is its current state."
+    for tab in (page, second):
+        expect(rows(tab)).to_have_count(4)
+        choose(tab, cases[0])
+
+    # Jo is faster. Alex learns that and changes nothing.
+    press(beside, "Take")
+    expect(beside.get_by_role("status")).to_have_text("Open. You have taken this case.")
+    press(detail, "Take")
+    expect(detail.get_by_role("alert")).to_have_text(newer)
+    line = detail.get_by_role("status")
+    expect(line).to_have_text("Open. A colleague has taken this case.")
+    expect(line).to_be_focused()
+    expect(rows(page).first).to_contain_text("A colleague")
+    inspect(page)
+
+    # Both correct the reason. The second one is asked first.
+    for case in (detail, beside):
+        press(case, "Correct")
+    beside.get_by_role("radio", name="Spam").press("Space")
+    detail.get_by_role("radio", name="Breaks the law").press("Space")
+    press(beside, "Save reason")
+    other.said("Reason saved.")
+    path = f"**/api/v1/admin/reports/{cases[0]}"
+    held = []
+
+    def hold_save(route):
+        if route.request.method == "PUT":
+            held.append(route)
+        else:
+            route.continue_()
+
+    page.route(path, hold_save)
+    press(detail, "Save reason")
+    admin.wait_for(lambda: page.wait_for_timeout(50) or held)
+    for name in ("Cancel", "Correct"):
+        expect(detail.get_by_role("button", name=name)).to_be_disabled()
+        press(detail, name)
+    expect(detail.get_by_role("radio", name="Breaks the law")).to_be_checked()
+    held.pop().continue_()
+    page.unroute(path, hold_save)
+    expect(detail.get_by_role("alert")).to_contain_text("It now says: Spam.")
+    expect(detail.get_by_role("radio", name="Breaks the law")).to_be_checked()
+    inspect(page)
+    press(detail, "Save reason")
+    it.said("Reason saved.")
+    kept = "SELECT category,revision FROM fedis.reports WHERE id="
+    assert world.sql(kept + cases[0]) == "legal|4", world.sql(kept + cases[0])
+
+    # Jo has not read that yet, so her first attempt only shows it. She then closes the
+    # case and goes on. Alex sees it a minute later without a key.
+    press(beside, "Close case")
+    expect(beside.get_by_role("alert")).to_have_text(newer)
+    expect(beside).to_contain_text("Breaks the law")
+    press(beside, "Close case")
+    other.said("Case closed.")
+    case_of(second, cases[1], "sam")
+    fifth = it.file("sam", "a new one", (), 0)
+    page.clock.fast_forward(61_000)
+    expect(line).to_contain_text("by a colleague")
+    expect(rows(page)).to_have_count(4)
+    expect(page.locator(f"#list [data-id='{fifth}']")).to_contain_text("a new one")
+    expect(page.locator(f"#list [data-id='{cases[0]}']")).to_have_count(0)
+    # Nobody refreshes a queue that nobody sees.
+    before = len(it.answers["alex"])
+    page.evaluate("""() => { Object.defineProperty(document, "visibilityState",
+        { value: "hidden", configurable: true }) }""")
+    page.clock.fast_forward(180_000)
+    # A wrong request would have its answer by then.
+    page.wait_for_timeout(500)
+    assert len(it.answers["alex"]) == before, "a hidden queue was read again"
+    page.evaluate("""() => { delete document.visibilityState;
+        document.dispatchEvent(new Event("visibilitychange")) }""")
+    page.wait_for_timeout(500)
+    assert len(it.answers["alex"]) == before + 1, it.answers["alex"][before:]
+
+    # Alex reads the next case while Jo closes it. The stale step shows that.
+    choose(page, cases[1])
+    press(beside, "Close case")
+    other.said("Case closed.")
+    press(detail, "Close case")
+    expect(detail.get_by_role("alert")).to_have_text(newer)
+    expect(line).to_contain_text("by a colleague")
+    by = world.sql(f"""SELECT u.email FROM fedis.reports r JOIN fedis.users u
+        ON u.id=r.resolved_by WHERE r.id={cases[1]}""")
+    assert by == world.people["jo"].email, by
+
+    # The bearer ends in the middle of a case.
+    choose(page, cases[2])
+    press(detail, "Open and record")
+    expect(detail).to_contain_text("Only for followers")
+    press(detail, "Correct")
+    detail.get_by_role("radio", name="Spam").press("Space")
+    it.end_bearers()
+    revision = world.sql(kept + cases[2])
+    press(detail, "Take")
+    window = it.dialog("Confirm that it's you")
+    expect(window).to_contain_text("Staff work needs a fresh login.")
+    press(window, "Close")
+    it.closed()
+    assert world.sql(kept + cases[2]) == revision
+    page.clock.fast_forward(61_000)
+    lists = page.locator("#list")
+    expect(lists).to_contain_text("Your login for staff work has ended.")
+    expect(rows(page)).to_have_count(3)
+    expect(detail).to_contain_text("Only for followers")
+    expect(detail.get_by_role("radio", name="Spam")).to_be_checked()
+    inspect(page)
+    press(detail, "Save reason")
+    confirm()
+    it.said("Reason saved.")
+    it.closed()
+    expect(lists).not_to_contain_text("Your login for staff work has ended.")
+    assert world.sql(kept + cases[2]) == "spam|2"
+
+    # An old login opens nothing and the page says why.
+    it.end_bearers()
+    # The queue still knows the next case, but nobody has recorded a look at it.
+    page.locator(f"#list [data-id='{theirs}']").get_by_role("link").press("Enter")
+    at(page, f"{CASES}/{theirs}", "Case about @a1ex@peer.test")
+    expect(detail).to_contain_text(
+        "Staff work needs a login from the last five minutes."
+    )
+    expect(detail).not_to_contain_text("about somebody else")
+    page.goto(f"{FEDIS}{CASES}/{cases[2]}")
+    at(page, f"{CASES}/{cases[2]}", "Case")
+    expect(detail).to_contain_text(
+        "Staff work needs a login from the last five minutes."
+    )
+    expect(detail).not_to_contain_text("case 2")
+    inspect(page)
+    press(detail, "Confirm that it's you")
+    confirm()
+    case_of(page, cases[2], "sam")
+    expect(line).to_be_focused()
+    page.goto(FEDIS + CASES + "/999999")
+    at(page, CASES + "/999999", "Case")
+    missing = "This case is gone, or your staff rights don't cover it."
+    expect(detail).to_contain_text(missing)
+
+    # Sam may only read cases about one account, and only as long as that lasts.
+    def appoint(actions, targets):
+        world.sql(f"""SELECT fedis.set_staff(m.user_id,m.id,'{actions}','{targets}')
+            FROM fedis.account_memberships m JOIN fedis.users u ON u.id=m.user_id
+            WHERE u.email='sam@one.test'""")
+
+    seat, stranger = it.ids["sam"], it.ids["a1ex"]
+    appoint("{read_report,assign_report}", f"{{{seat},{seat}}}")
+    scoped = begin_with_access(world, browser, "sam")
+    tab, narrow = scoped.page, scoped.page.locator("#detail")
+    it.watch("sam", tab)
+    tab.goto(FEDIS + CASES)
+    sign_in(tab, world.people["sam"])
+    at(tab, CASES, "Moderation")
+    expect(rows(tab)).to_have_count(2)
+    expect(tab.locator("#list")).not_to_contain_text("somebody else")
+    expect(tab.locator("#list").get_by_role("link", name="Instance")).to_have_count(0)
+    choose(tab, cases[2])
+    # Reading and taking is allowed, closing is not.
+    press(narrow, "Take")
+    expect(narrow.get_by_role("status")).to_contain_text("You have taken")
+    press(narrow, "Close case")
+    expect(narrow.get_by_role("alert")).to_have_text(missing)
+    expect(narrow).to_contain_text("case 2")
+    tab.goto(f"{FEDIS}{CASES}/{theirs}")
+    at(tab, f"{CASES}/{theirs}", "Case")
+    expect(narrow).to_contain_text(missing)
+    inspect(tab)
+    # The grant moves to another account while the case is open.
+    tab.goto(f"{FEDIS}{CASES}/{cases[2]}")
+    case_of(tab, cases[2], "sam")
+    appoint("{read_report}", f"{{{stranger}}}")
+    press(narrow, "Open and record")
+    window = scoped.dialog("Confirm that it's you")
+    alert = narrow.get_by_role("alert")
+    expect(window.or_(alert).first).to_be_visible()
+    if window.is_visible():
+        confirm("sam", scoped)
+    expect(alert).to_contain_text("your staff rights don't cover it")
+    expect(narrow).not_to_contain_text("Only for followers")
+    appoint("{read_audit}", "{instance}")
+    tab.goto(FEDIS + CASES)
+    at(tab, CASES, "Moderation")
+    expect(tab.get_by_role("main")).to_contain_text("isn't appointed as staff")
+
+    # In German at the width of a phone, with a login of this minute
+    world.sql(f"""UPDATE fedis.browser_sessions SET authenticated_at=now() WHERE user_id=
+        (SELECT id FROM fedis.users WHERE email='{world.people["jo"].email}')""")
+    second.set_viewport_size({"width": 390, "height": 844})
+    second.evaluate("localStorage.setItem('fedis-language', 'de')")
+    second.goto(FEDIS + CASES)
+    at(second, CASES, "Moderation")
+    expect(rows(second)).to_have_count(3)
+    inspect(second)
+    rows(second).filter(has_text="case 2").get_by_role("link").click()
+    at(second, f"{CASES}/{cases[2]}", "Fall zu @sam")
+    expect(second.locator("#list")).to_be_hidden()
+    expect(beside).to_contain_text("Jemand anderes hat diesen Fall übernommen.")
+    inspect(second)
+    beside.get_by_role("button", name="Fall abschließen").click()
+    other.said("Fall abgeschlossen.")
+    expect(beside.get_by_role("heading", level=1)).to_have_text(
+        "Fall zu @a1ex@peer.test"
+    )
+    inspect(second)
+    beside.get_by_role("link", name="Alle wartenden Fälle").click()
+    at(second, CASES, "Moderation")
+    expect(rows(second)).to_have_count(2)
+
+    for name in ("alex", "jo", "sam"):
+        assert it.recorded(name), name
+    it.guest.close()
 
 
 def begin_with_team(world, browser):
@@ -11677,6 +12309,7 @@ def main():
     parts |= {"team": cooperate, "lost profile": dismiss, "alerts": ring}
     parts |= {"team changes hands": change_hands, "instance": govern}
     parts |= {"staff at once": govern_together}
+    parts |= {"cases": work_through, "cases at once": work_together}
     # Only Chromium simulates what these need. One engine is enough for the rights.
     keys = {"rights": prove_rights}
     keys |= {"ways to sign in": add_ways, "security key": add_key, "recovery": recover}

@@ -46,7 +46,7 @@ test.for<[string, Record<string, string>, boolean]>([
 
 test("only pages with a preview take the space beside them", () => {
   const wide = Object.keys(routes).filter((address) => routes[address]!.wide);
-  expect(wide).toEqual(["/settings/profile", "/admin", "/admin/instance"]);
+  expect(wide).toEqual(["/settings/profile", "/admin/instance"]);
   expect(open("/settings/profile", "member")!.wide).toBe(true);
   expect(open("/settings/profile", "visitor")!.wide).toBe(false);
 });

@@ -98,8 +98,10 @@ export const routes: Record<string, Route> = {
   "/recover": { area: recover },
   "/appeal": { area: unfinished },
   "/about": { area: server },
-  "/admin": { area: workspace, members: true, wide: true },
+  "/admin": { area: workspace, members: true },
   "/admin/instance": { area: workspace, members: true, wide: true },
+  "/admin/reports": { area: workspace, members: true },
+  "/admin/reports/{id}": { area: workspace, members: true, detail: true },
   "/admin/{*page}": { area: unknown, members: true },
 };
 

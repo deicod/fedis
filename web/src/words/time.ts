@@ -31,6 +31,20 @@ export function span(seconds: number, language: Language): string {
   }).format(time / size);
 }
 
+/** How long ago something was. Something that waits counts its days. */
+export function ago(time: string, now: number, language: Language): string {
+  const past = Math.max(0, now - Date.parse(time));
+  const format = new Intl.RelativeTimeFormat(language, { numeric: "auto" });
+  if (past < MINUTE) return format.format(0, "second");
+  if (past < HOUR) return format.format(-Math.trunc(past / MINUTE), "minute");
+  return past < DAY
+    ? format.format(-Math.trunc(past / HOUR), "hour")
+    : new Intl.RelativeTimeFormat(language).format(
+        -Math.trunc(past / DAY),
+        "day",
+      );
+}
+
 /** Relative within one day in both directions, then a date */
 export function when(time: string, now: number, language: Language): string {
   const date = new Date(time);
