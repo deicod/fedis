@@ -430,6 +430,12 @@ and name the effect.
 | Login without staff rights | This login has no staff rights for @alex. Use your own. |
 | Staff rights withdrawn during the work | Your staff rights don't cover this any more. Ask whoever runs this server. |
 | Settings saved | Texts saved. Visitors see them now. |
+| Before a report | This goes to the moderators of this server. Nobody tells @dave. |
+| Before a report leaves this server | peer.test then gets your comment and the selected posts, but not your name. Both can still show who sent the report. |
+| Selected post gone before the report was sent | A post you selected is gone or no longer visible to you. The report doesn't contain it any more. |
+| Report refused because of that | Nothing was sent. Check the report and send it again. |
+| Report without an answer | Fedis hasn't confirmed the report. It may have arrived. If you send it again, the moderators can get it twice. |
+| Report sent | The moderators of this server have your report. It is on its way to peer.test as well. |
 | Rule changed by a colleague | Someone else has changed this rule since you began. It now says: “Be polite” If you save anyway, your version replaces it. |
 | Rule retired by a colleague | Someone else has retired this rule. Your text is still here, and you can add it as a new rule. |
 | Before a rule is retired | Visitors no longer see it, and new reports can't name it. Cases keep its words. It can't come back, you can only add it as a new rule. |

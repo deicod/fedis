@@ -7071,6 +7071,280 @@ EDITOR = "Profile and new posts"
 UPDATE = "**/api/v1/accounts/update_credentials"
 
 
+def report(world, browser):
+    """Report posts and people here and on another server. Compare each request
+    with the page and look at what the reported person learns."""
+    it = begin_with_people(world, browser)
+    page, detail, ids, sam = it.page, it.detail, it.ids, it.sam
+    visit, told, publish = it.visit, it.told, it.publish
+    title, sent = "Report @sam", "The moderators of this server have your report."
+    world.sql(f"""INSERT INTO fedis.local_follows(follower,followed,active)
+        VALUES ({ids["alex"]},{ids["sam"]},true)""")
+    dialog = page.get_by_role("dialog")
+    alert, status = dialog.get_by_role("alert"), dialog.get_by_role("status")
+    bodies = []
+
+    def note(request):
+        if request.url.endswith("/api/v1/reports"):
+            bodies.append(request.post_data_json)
+
+    page.on("request", note)
+
+    def ask(place, name=title):
+        it.choose(place, name)
+        expect(page.get_by_role("dialog", name=name)).to_be_visible()
+
+    def say(text):
+        dialog.get_by_label("Comment").fill(text)
+
+    def pick(name):
+        dialog.get_by_role("radio", name=name).press("Space")
+
+    def send(**expected):
+        """The request says what the page has shown and the database agrees."""
+        world.sql("DELETE FROM fedis.abuse_counts")
+        press(dialog, "Send report")
+        received = dialog.get_by_text(sent)
+        expect(received).to_be_focused()
+        expect(page.get_by_role("dialog", name="Report sent")).to_be_visible()
+        body = bodies.pop()
+        plain = {"account_id": ids["sam"], "comment": "", "forward": False}
+        plain |= {"rule_ids": [], "status_ids": []} | expected
+        assert body == plain, f"{body} is not {plain}"
+        kept = world.sql("""SELECT jsonb_build_object('account_id',target::text,
+                'comment',comment,'category',category,'rule_ids',
+                (SELECT coalesce(jsonb_agg(r->>'id'),'[]') FROM jsonb_array_elements(rules) r),
+                'status_ids',(SELECT coalesce(jsonb_agg(post_id::text ORDER BY post_id),'[]')
+                    FROM fedis.report_posts WHERE report_id=id AND selected))
+            FROM fedis.reports ORDER BY id DESC LIMIT 1""")
+        wanted = {k: v for k, v in plain.items() if k != "forward"}
+        wanted["status_ids"] = sorted(plain["status_ids"], key=int)
+        assert json.loads(kept) == wanted, kept
+        assert not bodies, "nothing is sent twice"
+        return received
+
+    # A server without rules. Nothing is chosen, so nothing leaves.
+    before = [one["id"] for one in sam("GET", "/notifications")]
+    visit("/@sam", "@sam", "sam")
+    header = detail.locator("header").first
+    ask(header)
+    expect(dialog).to_contain_text("Nobody tells @sam.")
+    expect(dialog.get_by_role("radio")).to_have_count(3)
+    expect(dialog.get_by_label("Also send it")).to_have_count(0)
+    press(dialog, "Send report")
+    expect(alert).to_have_text("Choose what is wrong.")
+    expect(dialog.get_by_role("radio").first).to_be_focused()
+    pick("It is spam")
+    expect(alert).to_have_count(0)
+    send(category="spam")
+    press(dialog, "Done")
+    expect(dialog).to_have_count(0)
+    expect(header.get_by_role("button", name="More")).to_be_focused()
+
+    # A form that is closed too early still tells how it went.
+    waiting = []
+    page.route("**/api/v1/reports", waiting.append)
+    ask(header)
+    pick("Something else")
+    press(dialog, "Send report")
+    admin.wait_for(lambda: page.evaluate("0") == 0 and waiting)
+    expect(dialog.get_by_role("radio").first).not_to_be_focused()
+    page.keyboard.press("Escape")
+    expect(dialog).to_have_count(0)
+    waiting.pop().continue_()
+    told(sent)
+    page.unroute_all()
+    bodies.clear()
+
+    # A post to followers against a rule. The words survive a closed dialog.
+    world.sql("""INSERT INTO fedis.report_rules(description)
+        VALUES ('Be kind'),('No advertising')""")
+    _kind, quiet = world.sql(
+        "SELECT string_agg(id::text,' ' ORDER BY id) FROM fedis.report_rules"
+    ).split()
+    secret = publish("Buy my secret bread", sam, visibility="private")
+    visit(f"/@sam/{secret}", "Conversation")
+    row = it.row(page, secret)
+    ask(row)
+    chosen = dialog.get_by_role("checkbox", name="Buy my secret bread")
+    expect(chosen).to_be_checked()
+    expect(chosen).to_have_accessible_name(re.compile("Limited"))
+    pick("It breaks a rule")
+    press(dialog, "Send report")
+    expect(alert).to_have_text("Choose at least one rule.")
+    expect(dialog.get_by_label("Be kind")).to_be_focused()
+    inspect(page)
+    dialog.get_by_label("No advertising").press("Space")
+    say("Every\nday")
+    page.keyboard.press("Escape")
+    expect(dialog).to_have_count(0)
+    expect(row.get_by_role("button", name="More")).to_be_focused()
+    ask(row)
+    expect(dialog.get_by_label("Comment")).to_have_value("Every\nday")
+    expect(dialog.get_by_label("No advertising")).to_be_checked()
+    say("a" * 1001)
+    expect(alert).to_have_text("This is too long by 1 character.")
+    say("Every\nday")
+
+    # An answer that gets lost, and too often. Everything stays where it was.
+    def lose(route):
+        route.fetch()
+        route.abort()
+
+    page.route("**/api/v1/reports", lose)
+    press(dialog, "Send report")
+    expect(alert).to_contain_text("the moderators can get it twice")
+    page.unroute_all()
+    world.sql("UPDATE fedis.abuse_counts SET hits=1000000")
+    press(dialog, "Send report")
+    expect(alert).to_have_text(
+        re.compile(r"^That was a lot in one minute\. Try again in \d+ (sec|min)")
+    )
+    expect(dialog.get_by_role("button", name="Send report")).to_be_focused()
+    bodies.clear()
+    send(
+        category="violation",
+        rule_ids=[quiet],
+        status_ids=[secret],
+        comment="Every\nday",
+    )
+
+    # Less of this person, right from the end of the report
+    inspect(page)
+    press(dialog, "Mute @sam")
+    question = page.get_by_role("dialog", name="Mute @sam?")
+    press(question, "Mute")
+    told("@sam is muted until you unmute them.")
+    it.undo("@sam is no longer muted.")
+
+    # Twenty posts. One is deleted in front of everybody and one unnoticed.
+    numbers = [publish(f"Loaf {n}", sam) for n in range(1, 23)]
+    visit("/@sam", "@sam", "sam")
+    ask(header)
+    pick("It breaks the law")
+    press(dialog, "Choose posts by @sam")
+    boxes = dialog.get_by_role("checkbox")
+    expect(boxes).to_have_count(20)
+    press(dialog, "Show older posts")
+    first = dialog.get_by_role("checkbox", name=re.compile(r"Loaf 1$"))
+    expect(first).to_be_visible()
+    for n in range(1, 21):
+        dialog.get_by_role("checkbox", name=re.compile(rf"Loaf {n}$")).check()
+    expect(status).to_have_text("20 of 20 selected")
+    spare = [
+        dialog.get_by_role("checkbox", name=re.compile(rf"Loaf {n}$")) for n in (21, 22)
+    ]
+    expect(spare[0]).to_be_disabled()
+    sam("DELETE", f"/statuses/{numbers[0]}")
+    expect(first).to_have_count(0)
+    lost = "A post you selected is gone or no longer visible to you."
+    expect(status.first).to_contain_text(lost)
+    expect(status.last).to_have_text("19 of 20 selected")
+    spare[0].check()
+    delete(world, numbers[1])
+    press(dialog, "Send report")
+    expect(alert).to_have_text("Nothing was sent. Check the report and send it again.")
+    assert bodies.pop()["status_ids"], "Fedis has refused the first attempt"
+    expect(status.first).to_contain_text("2 posts you selected are gone")
+    expect(status.last).to_have_text("19 of 20 selected")
+    spare[1].check()
+    send(category="legal", status_ids=numbers[:1:-1])
+    press(dialog, "Done")
+
+    # The report outlives the post that led to it. So does the focus.
+    fleeting = publish("Gone in a minute", sam)
+    page.goto(FEDIS + "/home")
+    row = it.row(page, fleeting)
+    ask(row)
+    say("It said that bread is bad")
+    sam("DELETE", f"/statuses/{fleeting}")
+    expect(row).to_have_count(0)
+    expect(status).to_contain_text(lost)
+    pick("Something else")
+    send(category="other", comment="It said that bread is bad")
+    press(dialog, "Done")
+    expect(dialog).to_have_count(0)
+    admin.wait_for(lambda: page.evaluate("document.activeElement !== document.body"))
+
+    # Whoever loses access while writing sends nothing from that post.
+    visit(f"/@sam/{secret}", "Conversation")
+    ask(it.row(page, secret))
+    pick("Something else")
+    world.sql(f"DELETE FROM fedis.local_follows WHERE follower={ids['alex']}")
+    world.sql(f"DELETE FROM fedis.post_recipients WHERE post_id={secret}")
+    press(dialog, "Send report")
+    expect(status).to_contain_text(lost)
+    assert bodies.pop()["status_ids"] == [secret]
+    page.keyboard.press("Escape")
+
+    # Somebody on another server. Only an own choice tells that server.
+    away = "carol@peer.test"
+    visit(f"/@{away}", f"@{away}", "Carol")
+    header = detail.locator("header").first
+    flags = """SELECT count(*),count(grant_id),count(digest) FROM fedis.report_flags"""
+    remote = {"account_id": ids["carol"], "category": "other"}
+    for forward in (False, True):
+        ask(header, f"Report @{away}")
+        there = dialog.get_by_label("Also send it to peer.test")
+        expect(there).not_to_be_checked()
+        expect(dialog).to_contain_text("Both can still show who sent the report.")
+        pick("Something else")
+        if forward:
+            there.press("Space")
+            inspect(page)
+        received = send(**remote, forward=forward)
+        way = "It is on its way to peer.test as well."
+        if not forward:
+            expect(received).not_to_contain_text("peer.test")
+            press(dialog, "Done")
+            assert world.sql(flags) == "0|0|0"
+    expect(received).to_contain_text(way)
+    assert world.sql(flags) == "1|1|0"
+    press(dialog, f"Block @{away}")
+    it.agree(page, f"Block @{away}?", "Follows end in both directions")
+    told(f"@{away} is blocked. Undo ends the block, but follows don't return.")
+    assert (
+        world.sql("""SELECT count(*) FROM fedis.report_flags f
+            CROSS JOIN LATERAL fedis.flag_routes(f.report_id,f.digest,f.grant_id)""")
+        == "1"
+    ), "a block does not withdraw the report"
+    # Nobody can report through a block, so nobody is offered it.
+    header.get_by_role("button", name="More").press("Enter")
+    expect(header.get_by_role("button", name="Unmute")).to_have_count(0)
+    expect(header.get_by_role("button", name=f"Report @{away}")).to_have_count(0)
+
+    # A member who loses the permission while writing, and one without it
+    refused = "Your role on @alex doesn't allow this. Ask an owner."
+    visit("/@sam", "@sam", "sam")
+    header = detail.locator("header").first
+    ask(header)
+    pick("Something else")
+    say("Still here")
+    world.sql(f"""INSERT INTO fedis.membership_permissions
+        SELECT id,'submit_reports',false FROM fedis.account_memberships
+        WHERE account_id={ids["alex"]}""")
+    press(dialog, "Send report")
+    expect(alert).to_be_visible()
+    if "didn't go through" in alert.inner_text():
+        # The bearer has ended with the permission. The next one knows more.
+        press(dialog, "Send report")
+    expect(alert).to_have_text(refused)
+    expect(dialog.get_by_label("Comment")).to_have_value("Still here")
+    page.keyboard.press("Escape")
+    page.reload()
+    header.get_by_role("button", name="More").press("Enter")
+    entry = header.get_by_role("button", name=title)
+    expect(entry).to_have_attribute("aria-disabled", "true")
+    expect(entry).to_have_attribute("title", refused)
+    entry.press("Enter")
+    told(refused)
+
+    # The reported person has learned nothing.
+    assert [one["id"] for one in sam("GET", "/notifications")] == before
+    it.reader.goto(FEDIS + "/home")
+    expect(it.reader.get_by_role("link", name="Inbox", exact=True)).to_be_visible()
+
+
 def begin_with_profile(world, browser):
     """Open the profile of the team as Jo, an owner. Return the steps of both parts."""
     # Jo asks for bearers on another computer, so the page keeps its own.
@@ -11393,7 +11667,7 @@ def main():
     parts |= {"deletions": withdraw, "reactions": respond, "saved posts": collect}
     parts |= {"inbox": receive, "long inbox": sift, "requests": admit}
     parts |= {"follows": befriend, "blocks": part_ways, "search": discover}
-    parts |= {"lists": arrange, "profile": introduce}
+    parts |= {"lists": arrange, "profile": introduce, "reports": report}
     parts |= {"shared profile": share_profile}
     parts |= {
         "access": oversee,

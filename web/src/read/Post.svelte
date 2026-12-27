@@ -166,7 +166,7 @@
         {#if changeable}
           <More {post} chosen={!!details} />
         {:else if !own}
-          <Relation account={author} post />
+          <Relation account={author} post={post.id} />
         {/if}
       </footer>
     {/if}

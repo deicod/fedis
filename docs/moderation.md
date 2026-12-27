@@ -100,7 +100,7 @@ default. The `submit_reports` override applies per membership. Report scope
 allows the visibility check without returning post content. A missing,
 blocked or suspended target, unavailable collection, or any unavailable
 or mismatched post fails the whole submission with 404. Fedis has no
-reportable collections yet. Forwarding requests return 422 until supported.
+reportable collections yet.
 
 Staff manage the rules in [the instance settings](staff-workspace.md#reading-and-changing-the-settings).
 `fedis.report_rules` keeps their IDs, revisions and descriptions, also of retired
@@ -164,6 +164,15 @@ Cancel a stale delivery if its approved contents are no longer permitted.
 Fedis checks the original grant and status revisions on each attempt. A
 revoked grant cancels pending delivery. One personal inbox per domain
 receives the Flag, using the lowest eligible parent author ID for replies.
+
+For an app the grant is its token. The [web client](web-client.md#reporting) has bearers
+that last an hour, so its Flags belong to the
+[browser grant](authentication.md#m11-03-browser-grants) in `report_flags.grant_id`
+([migration 0164](../migrations/0164_browser_reports.sql)). They wait as long as the person
+stays signed in there and end with a sign-out, the membership or the permission to report.
+Blocking the reported person afterwards withdraws nothing, although it ends the follow that had shown
+posts to followers. A block by the reported person still cancels the delivery, and so does every
+other way of losing access to a selected post.
 
 | Destination | Allowed contents |
 | --- | --- |

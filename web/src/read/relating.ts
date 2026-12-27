@@ -36,7 +36,9 @@ export class Relating {
   }
 
   /** Why this member cannot do it. Muting needs the same right as blocking. */
-  refusal(right: "manage_follows" | "manage_blocks"): string | undefined {
+  refusal(
+    right: "manage_follows" | "manage_blocks" | "submit_reports",
+  ): string | undefined {
     return this.#api.allows(right)
       ? undefined
       : explain(new Failure("denied"), preferences.language, {

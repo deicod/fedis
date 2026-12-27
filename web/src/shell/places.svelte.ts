@@ -1,5 +1,6 @@
 import { type Component, createContext } from "svelte";
 import type { Connection } from "../api/connection.svelte.ts";
+import type { Account } from "../api/entities.ts";
 import type { Live } from "../api/live.svelte.ts";
 
 type Area = () => Promise<{ default: Component }>;
@@ -224,6 +225,14 @@ export const [getLive, setLive] = createContext<Live | undefined>();
 
 /** Opens the sign-in above the page. Undefined for everybody but visitors. */
 export const [getSignIn, setSignIn] = createContext<(() => void) | undefined>();
+
+/**
+ * Opens the report of somebody above the page, with one of the posts selected.
+ * Undefined until somebody acts for a profile.
+ */
+export const [getReport, setReport] = createContext<
+  ((account: Account, post?: string) => void) | undefined
+>();
 
 /** The place a component belongs to */
 export const [getPlace, setPlace] = createContext<Place>();

@@ -60,6 +60,8 @@ const PARTS = {
   posts: "?exclude_replies=true",
   replies: "",
   media: "?only_media=true",
+  /** Without boosts, which are the words of others */
+  written: "?exclude_reblogs=true",
 };
 
 export const profilePosts = (
