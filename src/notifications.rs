@@ -355,8 +355,8 @@ fn explain(value: &mut Value, known: &[Value], domain: &str, offered: bool) {
                 )
             }
             Some("admin.sign_up") => {
-                let sampled = alert["sample_account_ids"].as_array().map_or(1, Vec::len);
-                let title = match (first(), sampled) {
+                let count = alert["notifications_count"].as_u64().unwrap_or(1);
+                let title = match (first(), count) {
                     (Some(name), 1) => format!("{name} signed up"),
                     (Some(name), 2) => format!("{name} and one other signed up"),
                     (Some(name), n) if n > 2 => format!("{name} and {} others signed up", n - 1),
@@ -522,4 +522,31 @@ async fn group_accounts(
     RawQuery(q): RawQuery,
 ) -> Response {
     group(i, h, key, q, "group_accounts").await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signup_fallback_counts_the_whole_group() {
+        let account = json!({"id":"1", "acct":"newcomer"});
+        let known = [json!("mention")];
+        let mut group = json!({
+            "accounts":[account],
+            "notification_groups":[{
+                "type":"admin.sign_up", "notifications_count":12,
+                "sample_account_ids":["1","2","3","4","5","6","7","8"]
+            }]
+        });
+        explain(&mut group, &known, "one.test", true);
+        assert_eq!(
+            group["notification_groups"][0]["fallback"]["title"],
+            "@newcomer and 11 others signed up"
+        );
+
+        let mut item = json!({"type":"admin.sign_up", "account":account});
+        explain(&mut item, &known, "one.test", true);
+        assert_eq!(item["fallback"]["title"], "@newcomer signed up");
+    }
 }

@@ -1834,7 +1834,7 @@ as `%2E`. Fedis also accepts the literal dot.
 | `report` on v1 alerts and v2 groups | Report entity, including current resolution, category, comment, target account and evidence IDs | Same fields, with the case queue's target account visibility rules |
 | `account` and group samples for a report | Reporting account | The reporting server, using the same anonymous ID as the queue |
 | `admin.sign_up` entity | The new account without an embedded report | Same layout after public activation |
-| `supported_types[]=mention` | Fallback with title, summary and null description | Same layout, with plain escaped names in the title and a link to the Fedis queue if the web client is offered |
+| `supported_types[]=mention` | Fallback with title, summary and null description. The sign-up title counts at most eight sample accounts. | Same layout. The sign-up title counts the whole visible group. Names are escaped and the summary links to the Fedis queue if the web client is offered. |
 | Explicitly supported type or omitted `supported_types` | Regular entity without fallback | Same |
 | Previously delivered report after role removal | Still readable in the reference probe | Unavailable after the appointment ends |
 | People who receive alerts | Users with `manage_reports` or `manage_users` | The designated membership with `read_report` or `moderate_account` on the target, or a live instance appointment |
