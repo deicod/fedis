@@ -5,9 +5,11 @@
   import Empty from "../parts/Empty.svelte";
   import Parts from "../parts/Parts.svelte";
   import { getApi, getPlace } from "../shell/places.svelte.ts";
-  import { CLOSED, staffPlaces } from "../shell/staff.ts";
+  import { appealAddress, CLOSED, staffPlaces } from "../shell/staff.ts";
   import Title from "../shell/Title.svelte";
   import { staff as words } from "../words/staff.ts";
+  import Appeal from "./Appeal.svelte";
+  import { appealsOf, waiting } from "./appeals.svelte.ts";
   import Case from "./Case.svelte";
   import { casesOf } from "./cases.svelte.ts";
   import Instance from "./Instance.svelte";
@@ -23,20 +25,28 @@
   const places = $derived(staffPlaces(api.session?.acting?.account));
   // Whoever loses a right keeps the text on screen. Saving tells why it fails.
   const before = staffPlaces(api.session!.acting!.account);
-  /** The place that one case or one profile belongs to */
-  const around = before.find(({ href }) => path.startsWith(`${href}/`))?.name;
+  const { id } = params;
+  const appeal = !!id && path === appealAddress(id);
+  /** The place that one case, one appeal or one profile belongs to */
+  const around = before.find(({ name, href }) =>
+    appeal ? name === "queue" : path.startsWith(`${href}/`),
+  )?.name;
   const chosen =
     path === "/admin" ? before[0] : before.find(({ href }) => href === path);
   const cases = casesOf(api.store);
+  const appeals = appealsOf(api.store);
+  const count = $derived(waiting(cases, appeals));
 
   const asking = new Asking();
   const desk = new Desk(api, () => asking.ask(false));
 </script>
 
-{#if params["id"] && around === "queue"}
-  <Case {desk} id={params["id"]} />
-{:else if params["id"] && around === "people"}
-  <Person {desk} id={params["id"]} />
+{#if id && around && appeal}
+  <Appeal {desk} {id} />
+{:else if id && around === "queue"}
+  <Case {desk} {id} />
+{:else if id && around === "people"}
+  <Person {desk} {id} />
 {:else}
   <Title text={words().title} />
   {#if chosen}
@@ -45,8 +55,8 @@
       links={places.map(({ name, href }) => ({
         href,
         text:
-          name === "queue" && Number.parseInt(cases.count ?? "0")
-            ? `${words().names.queue} ${cases.count}`
+          name === "queue" && Number.parseInt(count ?? "0")
+            ? `${words().names.queue} ${count}`
             : words().names[name],
         current: name === chosen.name,
       }))}

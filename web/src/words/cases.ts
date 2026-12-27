@@ -8,6 +8,7 @@ export const cases = catalog({
     /** Behind the last page nobody has counted. */
     waiting: (count: string) =>
       count === "1" ? "1 case is waiting." : `${count} cases are waiting.`,
+    list: "Cases",
     none: "No case is waiting.",
     noneClosed: "No case has been closed yet.",
     showClosed: "Closed cases",
@@ -208,6 +209,7 @@ export const cases = catalog({
   de: {
     waiting: (count: string) =>
       count === "1" ? "1 Fall wartet." : `${count} Fälle warten.`,
+    list: "Fälle",
     none: "Es wartet kein Fall.",
     noneClosed: "Noch ist kein Fall abgeschlossen.",
     showClosed: "Abgeschlossene Fälle",

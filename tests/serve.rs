@@ -5532,6 +5532,8 @@ async fn websocket_and_sse_subscriptions() {
 
 #[path = "serve/accounts.rs"]
 mod accounts;
+#[path = "serve/appeals.rs"]
+mod appeals;
 #[path = "serve/cases.rs"]
 mod cases;
 #[path = "serve/deletions.rs"]

@@ -1190,7 +1190,7 @@ def at(page, path, title, name=None):
     expect(page).to_have_title(re.compile(rf"^(\(\d+\+?\) )?{re.escape(whole)}$"))
     # Followers are a list, although their address begins like a profile.
     detail = re.fullmatch(
-        r"/@[^/]+(/(?!follow)[^/]+)?|/admin/(reports|accounts)/\d+",
+        r"/@[^/]+(/(?!follow)[^/]+)?|/admin/(reports|accounts|appeals)/\d+",
         path.partition("?")[0],
     )
     column = page.locator("#detail" if detail else "#list")
@@ -10088,6 +10088,429 @@ def look_up_within_rights(world, browser):
     it.guest.close()
 
 
+APPEALS = "/admin/appeals"
+# What the question before an approval names for each kind of decision
+RETURNS = {
+    "none": "The warning no longer counts. It restricted nothing.",
+    "mark_as_sensitive": "unless the author has covered them.",
+    "delete": "Copies on other servers don't come back.",
+    "sensitive": "Other servers keep covering the media",
+    "silence": "Search and public feeds show the profile again.",
+    "suspend": "Connected apps, their notifications and open invitations don't come back.",
+    "disable": "They stay signed out everywhere.",
+}
+
+
+def begin_with_appeals(world, browser):
+    """Everything to decide something, to appeal and to answer that"""
+    it = begin_with_cases(world, browser)
+    # Each proof is the name. A real one arrives by mail.
+    world.sql("""INSERT INTO fedis.appeal_keys SELECT id,sha256(split_part(email,'@',1)::bytea),
+        now()+interval '1 day' FROM fedis.users""")
+    it.logins = {
+        name: world.sql(f"SELECT id FROM fedis.users WHERE email='{name}@one.test'")
+        for name in ("alex", "sam", "jo")
+    }
+    seen = []
+
+    def follow(tab):
+        """Remember every answer about appeals."""
+
+        def note(response):
+            path = urlsplit(response.url).path
+            if path.startswith("/api/v1/admin/appeals") and response.ok:
+                body = json.loads(response.request.post_data or "{}")
+                seen.append([body.get("action", "list_appeals"), path.split("/")[5:]])
+
+        tab.on("response", note)
+
+    def recorded(name):
+        """Expect one audit event for each answer that this person has seen."""
+        found = json.loads(
+            world.sql(f"""SELECT coalesce(json_agg(json_build_array(action,CASE WHEN action='list_appeals'
+                    THEN '[]' ELSE json_build_array(new_state->>'decision') END) ORDER BY id),'[]')
+                FROM fedis.audit_events WHERE actor_user_id={it.logins[name]}
+                AND action IN ('list_appeals','read_appeal','approve','reject')""")
+        )
+        key = json.dumps
+        assert sorted(found, key=key) == sorted(seen, key=key), (found, seen)
+        return [action for action, _ in seen]
+
+    def decide(staff, kind, name="sam", post=None, **more):
+        """Take a decision with the staff bearer of somebody and return its ID."""
+        tab, bearer = staff
+        path = f"/statuses/{post}" if post else f"/accounts/{it.ids[name]}"
+        note = {} if kind == "reverse" else {"text": "Private note"}
+        body = {"type": kind} | note | more
+        address = f"/api/v1/admin{path}/action"
+        return call(tab, "POST", address, body, bearer=bearer)["id"]
+
+    def object_to(decision, message, who="sam"):
+        """Send the one appeal that a decision can have."""
+        body = {"action": "submit", "proof": who, "id": decision, "message": message}
+        call(it.guest, "POST", "/appeals", body, status=204)
+
+    def show(tab, appeal, title="Appeal about @sam"):
+        """Open an appeal by its address and return its half of the page."""
+        tab.goto(f"{FEDIS}{APPEALS}/{appeal}")
+        at(tab, f"{APPEALS}/{appeal}", title)
+        return tab.locator("#detail")
+
+    def reply(tab, choice, *effects):
+        """Read what an answer does and give it."""
+        press(tab.locator("#detail"), choice)
+        window = tab.get_by_role("dialog", name=f"{choice} this appeal?")
+        for effect in effects:
+            expect(window).to_contain_text(effect)
+        press(window, choice)
+        expect(window).to_have_count(0)
+
+    it.follow, it.recorded, it.decide = follow, recorded, decide
+    it.object_to, it.show, it.reply = object_to, show, reply
+    return it
+
+
+def answer_appeals(world, browser):
+    """Approve an appeal against every kind of decision and compare what the page has
+    announced with what is back. Then race a colleague and lose an answer."""
+    it = begin_with_appeals(world, browser)
+    page, rows = it.page, it.rows
+    lists, detail = page.locator("#list"), page.locator("#detail")
+    state = detail.get_by_role("status").first
+    other = begin_with_access(world, browser, "jo")
+    second = other.page
+    it.enter(second, "jo")
+    elevate = {"action": "elevate", "membership": membership(act(second), "team")}
+    jo = (
+        second,
+        hide(call(second, "POST", "/browser", elevate, form=True)["access_token"]),
+    )
+    it.follow(page)
+    it.enter(page, "alex", "@alex")
+    # Fedis records a page also if nobody waits for it.
+    expect(lists.get_by_role("status")).to_have_text("No case is waiting.")
+    alex = page, act_as_staff(page)
+    page.goto(FEDIS + CASES)
+    expect(lists.get_by_role("status")).to_have_text("No case is waiting.")
+
+    owner, _ = elsewhere(world, browser, "sam")
+    evil = (
+        """</p><script>window.ran = 'appeal'</script><img src=x onerror="window.ran = 1">
+https://elsewhere.test/ \u202egnihtemos\u2067 """
+        + "a"
+        + "\u0301\u0489" * 200
+        + " "
+        + "w" * 300
+    )
+    case = it.file("sam", "somebody else has said this", (), 5, "violation", rules=(2,))
+    places = lists.get_by_role("navigation", name="Parts of the workspace")
+    for kind, returns in RETURNS.items():
+        text = f"about {kind}"
+        bearer = act(owner, membership(act(owner), "sam"))["access_token"]
+        file = upload(owner, bearer, png(40, 30, (90, 120, 160)), "image/png")
+        body = {"status": text, "visibility": "public", "media_ids": [file]}
+        post = call(owner, "POST", "/api/v1/statuses", body, bearer=bearer)["id"]
+        about = post if kind in ("mark_as_sensitive", "delete") else None
+        freeze = {
+            "user_id": it.logins["sam"],
+            "confirm_profiles": it.ids["sam"],
+        }
+        appeal = it.decide(
+            *(jo, kind, "sam", about),
+            **{"report_id": case} | (freeze if kind == "disable" else {}),
+        )
+        it.object_to(appeal, evil if kind == "none" else f"Please think again {text}")
+
+        # It stands before the case, although that has been waiting for longer.
+        page.goto(FEDIS + CASES)
+        expect(rows(page)).to_have_count(2)
+        entry = rows(page).first
+        for part in ("Appeal about @sam", "No advertising", "<b>bold</b>"):
+            expect(entry).to_contain_text(part)
+        expect(rows(page).nth(1)).to_contain_text("somebody else has said this")
+        expect(places.get_by_role("link", name="Queue 2", exact=True)).to_be_visible()
+        page.keyboard.press("j")
+        expect(entry.get_by_role("article")).to_be_focused()
+        if kind == "none":
+            inspect(page)
+        page.keyboard.press("Enter")
+        at(page, f"{APPEALS}/{appeal}", "Appeal about @sam")
+        expect(state).to_have_text("Nobody has answered this appeal yet.")
+        said = "<script>window.ran" if kind == "none" else f"Please think again {text}"
+        expect(detail.locator("blockquote")).to_contain_text(said)
+        for part in ("Private note", "by a colleague", "No advertising"):
+            expect(detail).to_contain_text(part)
+        for hidden_part in (
+            "somebody else has said this",
+            "made this decision yourself",
+        ):
+            expect(detail).not_to_contain_text(hidden_part)
+        expect(detail.get_by_role("link", name="Open that case")).to_be_visible()
+        if kind == "disable":
+            expect(detail).to_contain_text("This login acts for one profile:")
+        if kind in ("none", "disable"):
+            inspect(page)
+
+        def reach(post=post, bearer=bearer):
+            """Whether everybody, Sam's app and Sam's login reach what they did before"""
+            public = page.evaluate(CALL, ["GET", f"/api/v1/statuses/{post}", None, {}])
+            app = {"Authorization": "Bearer " + bearer}
+            own = page.evaluate(CALL, ["GET", f"/api/v1/statuses/{post}", None, app])
+            login = world.sql(
+                f"SELECT state FROM fedis.users WHERE id={it.logins['sam']}"
+            )
+            shut = isinstance(public[1], dict) and public[1].get("sensitive")
+            return public[0], shut, own[0], login
+
+        gone = kind in ("delete", "suspend")
+        ended = kind in ("suspend", "disable")
+        cover = None if gone else kind in ("mark_as_sensitive", "sensitive")
+        app = 401 if ended else 404 if gone else 200
+        login = "disabled" if kind == "disable" else "active"
+        assert reach() == (404 if gone else 200, cover, app, login), (kind, reach())
+        it.reply(page, "Approve", returns, "but not who has given it.")
+        it.said("Appeal approved.")
+        expect(state).to_contain_text("Approved now by you")
+        expect(state).to_be_focused()
+        expect(detail).to_contain_text("lifted")
+        # What had ended stays so, everything else is as it was.
+        assert reach() == (200, False, 401 if ended else 200, "active"), (kind, reach())
+        expect(detail.get_by_role("button", name="Approve")).to_have_count(0)
+        expect(rows(page)).to_have_count(1)
+        assert not page.evaluate("window.ran"), "an appeal ran a script"
+    actions = it.recorded("alex")
+    assert actions.count("approve") == len(RETURNS), actions
+
+    # Rejected, and the reviewer has taken the decision
+    limit = it.decide(alex, "silence")
+    it.object_to(limit, "Why?")
+    page.goto(FEDIS + CASES)
+    expect(rows(page).first).to_contain_text("Your own decision")
+    it.show(page, limit)
+    expect(detail).to_contain_text("You made this decision yourself.")
+    expect(detail).to_contain_text("Decided without a case")
+    press(detail, "Reject")
+    inspect(page)
+    page.keyboard.press("Escape")
+    it.closed()
+    expect(state).to_have_text("Nobody has answered this appeal yet.")
+    stays = "The decision stays in force. Staff can still lift it later."
+    it.reply(page, "Reject", stays, "You made this decision yourself.")
+    it.said("Appeal rejected.")
+    expect(state).to_contain_text("Rejected now by you")
+    restricted = f"SELECT fedis.restricted({it.ids['sam']},'silence')"
+    assert world.sql(restricted) == "t"
+
+    # One of two limits: the question says so, and the profile stays limited.
+    again = it.decide(jo, "silence")
+    it.object_to(again, "Why again?")
+    it.show(page, again)
+    it.reply(page, "Approve", "Another decision of the same kind stays in force")
+    it.said("Appeal approved. The restriction remains for another reason.")
+    assert world.sql(restricted) == "t"
+
+    # Two reviewers at once. The slower one reads what the faster one has said.
+    raced = it.decide(jo, "silence")
+    it.object_to(raced, "Who is faster?")
+    it.show(page, raced)
+    it.show(second, raced)
+    press(detail, "Reject")
+    window = page.get_by_role("dialog", name="Reject this appeal?")
+    expect(window).to_be_visible()
+    it.reply(second, "Approve", "You made this decision yourself.")
+    other.said("Appeal approved. The restriction remains for another reason.")
+    press(window, "Reject")
+    it.said("This appeal had been answered already. This is its current state.")
+    expect(state).to_contain_text("by a colleague")
+    expect(state).to_contain_text("Approved")
+    outcomes = f"""SELECT string_agg(action,',') FROM fedis.audit_events
+        WHERE action IN ('approve','reject') AND new_state->>'decision'='{raced}'"""
+    assert world.sql(outcomes) == "approve"
+
+    # The answer arrives, but nobody hears of that. Twice is once.
+    lost = it.decide(jo, "silence")
+    it.object_to(lost, "Is anybody there?")
+    it.show(page, lost)
+    path = f"**/api/v1/admin/appeals/{lost}"
+
+    def lose(route):
+        route.fetch()
+        route.abort()
+
+    page.route(path, lose)
+    it.reply(page, "Approve")
+    expect(detail.get_by_role("alert")).to_have_text(
+        "Fedis hasn't confirmed your answer. Try again."
+    )
+    page.unroute(path)
+    it.reply(page, "Approve")
+    it.said("Appeal approved. The restriction remains for another reason.")
+    expect(state).to_contain_text("by you")
+    assert world.sql(outcomes.replace(f"'{raced}'", f"'{lost}'")) == "approve"
+
+    # A colleague lifts the decision while the page is open, and another one before.
+    for before in (False, True):
+        lifted = it.decide(jo, "sensitive")
+        it.object_to(lifted, "Too late")
+        if not before:
+            it.show(page, lifted)
+        it.decide(jo, "reverse", decision_id=lifted)
+        if before:
+            page.goto(FEDIS + CASES)
+            expect(rows(page).first).to_contain_text("Already lifted")
+            it.show(page, lifted)
+        told = "This decision was lifted already." if before else "stays"
+        it.reply(page, "Approve", *([told] if before else []))
+        it.said("Appeal approved.")
+        expect(detail).to_contain_text("lifted")
+
+    # Answered ones stand before the closed cases, the last one first.
+    page.goto(f"{FEDIS}{CASES}?resolved=1")
+    expect(rows(page)).to_have_count(13)
+    expect(rows(page).first).to_contain_text("Approved")
+    expect(rows(page).filter(has_text="Why?")).to_contain_text("Rejected")
+    expect(rows(page).filter(has_text="Who is faster?")).to_contain_text("a colleague")
+    inspect(page)
+    rows(page).filter(has_text="Why?").get_by_role("link").press("Enter")
+    expect(state).to_contain_text("Rejected")
+    expect(detail.get_by_role("button", name="Approve")).to_have_count(0)
+
+    # Without a fresh login the page shows nothing of an appeal, not even its name.
+    last = it.decide(jo, "sensitive")
+    it.object_to(last, "The last one")
+    it.show(page, last)
+    it.end_bearers()
+    press(detail, "Approve")
+    window = page.get_by_role("dialog", name="Approve this appeal?")
+    press(window, "Approve")
+    it.confirm(world.people["alex"])
+    it.said("Appeal approved.")
+    it.end_bearers()
+    page.goto(f"{FEDIS}{APPEALS}/{last}")
+    at(page, f"{APPEALS}/{last}", "Appeal")
+    expect(detail.get_by_role("button", name="Confirm that it's you")).to_be_visible()
+    expect(detail).not_to_contain_text("sam")
+    it.guest.close()
+
+
+def answer_within_rights(world, browser):
+    """Staff who only review appeals about one profile, a login that acts for two, and
+    an answer in German on a phone"""
+    it = begin_with_appeals(world, browser)
+
+    def appoint(*targets):
+        actions = ",".join(["review_appeal"] * len(targets))
+        world.sql(f"""SELECT fedis.set_staff(m.user_id,m.id,'{{{actions}}}','{{{",".join(targets)}}}')
+            FROM fedis.account_memberships m WHERE m.user_id={it.logins["sam"]};
+            UPDATE fedis.browser_sessions SET authenticated_at=now() WHERE user_id IS NOT NULL""")
+
+    it.enter(it.page, "alex", "@alex")
+    alex = it.page, act_as_staff(it.page)
+    case = it.file("team", "confidential comment", (), 3, "spam")
+    limit = it.decide(alex, "silence", "team", report_id=case)
+    foreign = it.decide(alex, "silence", "alex")
+    it.object_to(limit, "We did nothing", "jo")
+    it.object_to(foreign, "Not for Sam", "alex")
+    appoint(it.ids["team"])
+    scoped = begin_with_access(world, browser, "sam")
+    tab, detail = scoped.page, scoped.page.locator("#detail")
+    asked = []
+    tab.on("request", lambda request: asked.append(urlsplit(request.url).path))
+    it.follow(tab)
+    tab.goto(FEDIS + "/admin")
+    sign_in(tab, world.people["sam"])
+    at(tab, "/admin", "Moderation")
+    places = tab.get_by_role("navigation", name="Parts of the workspace")
+    expect(places.get_by_role("link")).to_have_text(["Queue 1"])
+    expect(it.rows(tab)).to_have_count(1)
+    expect(it.rows(tab)).to_contain_text("We did nothing")
+    # Nobody asks for cases that this person may not read.
+    assert "/api/v1/admin/reports" not in asked
+    inspect(tab)
+    it.rows(tab).get_by_role("link").press("Enter")
+    at(tab, f"{APPEALS}/{limit}", "Appeal about @team")
+    expect(detail).to_contain_text("We did nothing")
+    expect(detail).to_contain_text("Its case is gone, or your staff rights")
+    expect(detail).not_to_contain_text("confidential")
+    for name in ("Open that case", "Everything about this profile"):
+        expect(detail.get_by_role("link", name=name)).to_have_count(0)
+    tab.goto(f"{FEDIS}{APPEALS}/{foreign}")
+    at(tab, f"{APPEALS}/{foreign}", "Appeal")
+    expect(detail).to_contain_text("your staff rights don't cover every profile")
+    expect(detail).not_to_contain_text("Not for Sam")
+
+    # Alex also writes for the team. Sam reviews the freeze only with both grants.
+    it.page.goto(FEDIS + "/settings")
+    both = ",".join(sorted((it.ids["alex"], it.ids["team"]), key=int))
+    freeze = world.sql(f"""WITH f AS (INSERT INTO fedis.login_freezes(actor_id,user_id,account_id,profiles,reason)
+            VALUES ({it.logins["jo"]},{it.logins["alex"]},{it.ids["team"]},ARRAY[{both}]::bigint[],'')
+            RETURNING id), a AS (INSERT INTO fedis.appeals(decision,account_id,action,frozen_user,appellant,
+                message,submitted_at,deadline,retain_until)
+            SELECT id,{it.ids["team"]},'disable',{it.logins["alex"]},{it.logins["alex"]},'Let me in',now(),
+                now()+interval '20 days',now()+interval '30 days' FROM f)
+        SELECT id FROM f""")
+    world.sql(f"""SELECT fedis.disable_user({it.logins["alex"]});
+        UPDATE fedis.login_freezes SET ended_at=NULL,ended_by=NULL WHERE id={freeze}""")
+    for targets in ((it.ids["team"],), (it.ids["alex"],)):
+        appoint(*targets)
+        tab.goto(FEDIS + CASES)
+        expect(it.rows(tab)).to_have_count(1)
+        expect(tab.locator("#list")).not_to_contain_text("Let me in")
+        tab.goto(f"{FEDIS}{APPEALS}/{freeze}")
+        expect(detail).to_contain_text("your staff rights don't cover every profile")
+    appoint(it.ids["team"], it.ids["alex"])
+    it.show(tab, freeze, "Appeal about @team")
+    expect(detail).to_contain_text("This login acts for 2 profiles:")
+    expect(detail.get_by_role("listitem").filter(has_text="@alex")).to_be_visible()
+    # One of both grants is gone before the answer.
+    press(detail, "Approve")
+    window = tab.get_by_role("dialog", name="Approve this appeal?")
+    expect(window).to_contain_text("This person can sign in again for all their")
+    inspect(tab)
+    appoint(it.ids["team"])
+    press(window, "Approve")
+    expect(detail).to_contain_text("your staff rights don't cover every profile")
+    expect(detail.get_by_role("heading", level=1)).to_be_focused()
+    login = f"SELECT state FROM fedis.users WHERE id={it.logins['alex']}"
+    assert world.sql(login) == "disabled"
+
+    # With both again, in German on a phone
+    appoint(it.ids["team"], it.ids["alex"])
+    tab.set_viewport_size({"width": 390, "height": 844})
+    tab.evaluate("localStorage.setItem('fedis-language', 'de')")
+    tab.goto(FEDIS + CASES)
+    at(tab, CASES, "Moderation")
+    expect(it.rows(tab)).to_have_count(3)
+    inspect(tab)
+    it.rows(tab).filter(has_text="Let me in").get_by_role("link").click()
+    at(tab, f"{APPEALS}/{freeze}", "Einspruch zu @team")
+    expect(tab.locator("#list")).to_be_hidden()
+    expect(detail).to_contain_text("Diese Anmeldung handelt für 2 Profile:")
+    inspect(tab)
+    press(detail, "Annehmen")
+    window = tab.get_by_role("dialog", name="Diesen Einspruch annehmen?")
+    expect(window).to_contain_text("Sitzungen und verbundene Apps kommen nicht zurück")
+    inspect(tab)
+    press(window, "Annehmen")
+    scoped.said("Einspruch angenommen.")
+    assert world.sql(login) == "active"
+    detail.get_by_role("link", name="Warteschlange").click()
+    at(tab, CASES, "Moderation")
+    expect(it.rows(tab)).to_have_count(2)
+    tab.locator("#list").get_by_role("link", name="Beantwortete Einsprüche").click()
+    at(tab, CASES + "?resolved=1", "Moderation")
+    expect(it.rows(tab)).to_have_count(1)
+    expect(it.rows(tab)).to_contain_text("Angenommen")
+    assert it.recorded("sam").count("approve") == 1
+
+    # Without the appointment the address says no more than to any other member.
+    appointment = f"SELECT fedis.set_staff({it.logins['sam']},NULL,'{{}}','{{}}')"
+    world.sql(appointment)
+    tab.goto(f"{FEDIS}{APPEALS}/{limit}")
+    expect(tab.get_by_role("main")).to_contain_text("nicht als Team der Instanz")
+    it.guest.close()
+
+
 def begin_with_team(world, browser):
     """Jo owns the team, Alex writes for it, and Sam has only an own profile."""
     it = begin_with_access(world, browser, "jo")
@@ -13276,6 +13699,7 @@ def main():
     parts |= {"decisions": judge, "decisions at once": judge_together}
     parts |= {"decisions within rights": judge_within_rights}
     parts |= {"people": look_up, "people within rights": look_up_within_rights}
+    parts |= {"appeals": answer_appeals, "appeals within rights": answer_within_rights}
     # Only Chromium simulates what these need. One engine is enough for the rights.
     keys = {"rights": prove_rights}
     keys |= {"ways to sign in": add_ways, "security key": add_key, "recovery": recover}

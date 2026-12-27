@@ -53,14 +53,14 @@ everybody also has `invite_users`. Fedis has no such invitations.
 
 | Place | Contents | Replaces in the reference |
 | --- | --- | --- |
-| Queue | Open reports and pending appeals, oldest first | Reports, appeals |
+| Queue | Pending appeals and then open reports, both oldest first | Reports, appeals |
 | People | Search, restrictions and past decisions | Accounts, strikes |
 | Servers | [Domain rules](moderation.md#domain-rules) | Federation, domain blocks |
 | Instance | Name, contact, rules, sign-up and blocked email domains | Settings, rules, email domain blocks |
 | Log | Who decided what | Action logs |
 
 The workspace opens on the queue. There is no dashboard. The number of
-waiting cases next to "Queue" is the only figure on the page.
+waiting cases and appeals next to "Queue" is the only figure on the page.
 
 A place appears only with one of its permission bits. [`staff.ts`](../web/src/shell/staff.ts)
 lists the places that exist, so the entry "Moderation" leads to the first of them. That is the [queue](#working-through-the-queue)
@@ -118,8 +118,8 @@ add a private note to a decision. Everything works from the keyboard.
 `/admin/reports` shows the open cases, `/admin/reports?resolved=1` the closed ones and `/admin/reports/{id}` one case next to
 the list. [`Cases`](../web/src/staff/cases.svelte.ts) holds what both show, so a step appears in both at once.
 
-- The queue begins with the oldest case, the closed ones with the last. A page has up to 100 cases. The number next to "Queue" is
-  exact as long as all of them fit and otherwise reads "100+".
+- The queue begins with the oldest case, the closed ones with the last. A page has up to 100 cases. The number next to "Queue" also
+  counts the [appeals](#answering-an-appeal). It is exact as long as all of them fit and otherwise reads "100+".
 - The list on screen is read again after a minute, but not in a hidden tab or behind a case on a phone. Every reading leaves
   its `list_reports` event. If the selected case leaves either list, the page reads that case again as well.
 - An opened case is always read anew, and nothing of it is on screen before Fedis has recorded that. Taking it is not a condition for closing it.
@@ -161,6 +161,23 @@ another one shows its effect, who can appeal and a field for a private note. The
   is still open. The next press does only what is left.
 - After a decision the notice has no "Undo", because opening the case again would not take the decision back.
   "Everything about this profile" leads to the [page of the person](#looking-up-people), where staff lift one.
+
+### Answering an appeal
+
+Pending [appeals](moderation.md#appeal-inbox-and-review) stand before the cases, because somebody waits for an answer about themselves.
+`/admin/appeals/{id}` shows one next to the queue, with the message, the decision, the reason that the affected person knows and, for a
+frozen login, the profiles that it acts for. [`Appeals`](../web/src/staff/appeals.svelte.ts) holds them, `Appeal.svelte` is the page.
+
+- `manage_reports` brings the cases and `manage_appeals` the appeals. The queue opens with one of both and asks only for that.
+- "Approve" and "Reject" first ask. The question names what comes back and what doesn't, in the words of
+  [lifting a decision](#looking-up-people). If the decision was lifted already, or another one of the same kind holds, it says that instead.
+- Whoever has taken the decision reads that in the list, on the page and in the question. Fedis doesn't refuse the answer, because
+  a small team may have nobody else.
+- Only the first answer counts. Whoever is slower sees it. After a lost answer the same one goes out again and counts once.
+- If a right for one of the profiles is gone, so is the appeal, also in the middle of the question.
+- Answered appeals stand before the closed cases, the last ones first and 20 at a time. Nobody can answer one again. After a rejection
+  staff can still [lift the decision](#lifting-a-restriction).
+- A removed post itself is only among the evidence of its case. Without a case the page shows no more than its number.
 
 ### Looking up people
 
@@ -207,7 +224,7 @@ Fedis extensions keep the same scopes, decimal string IDs and `Link` pages.
 | Route | Purpose | Task |
 | --- | --- | --- |
 | `POST /statuses/:id/action` | [Remove a post or cover its media](#acting-on-one-post), using the reference's [action names](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/admin/moderation_action.rb#L4-L7) | since [M14-07](tasks/m14.md#m14-07) |
-| `GET /appeals` | List pending and closed appeals | [M14-11](tasks/m14.md#m14-11) |
+| `GET /appeals`, `POST /appeals/:id` | [List appeals, read and answer one](#reading-and-answering-appeals) | since [M14-11](tasks/m14.md#m14-11) |
 | `GET /action_logs` | Page through the audit trail | [M14-15](tasks/m14.md#m14-15) |
 | `GET`, `PATCH /instance` and `/rules` | [Read and change the instance settings and rules](#reading-and-changing-the-settings) | [M14-02](tasks/m14.md#m14-02) |
 
@@ -358,6 +375,35 @@ login. Whatever is lifted already, belongs to another profile or lacks a grant r
   person has left since. It needs `moderate_account` for each profile of these
   logins, as the freeze did, and otherwise returns 403 and frees nobody. A remote account returns 403 as well.
 - A login returns to the state it had before, so an unconfirmed one stays unconfirmed. Sessions and apps stay gone.
+
+### Reading and answering appeals
+
+[Migration 0170](../migrations/0170_appeal_pages.sql) and `src/statuses/appeals.rs` serve `GET /api/v1/admin/appeals` with the scope
+`admin:read:appeals` or `admin:read`. An instance administrator sees every appeal, anybody else those about the accounts in their
+`review_appeal` grants. The appeal of a frozen login needs a grant for each profile of the freeze. Without any such grant the list
+returns 403. The reference has appeals only as server-rendered pages.
+
+- `status` is `pending`, also without it, or `closed`. Anything else returns 400. A decision that nobody has appealed is in neither list.
+- Pages have 100 appeals by default and 200 at most, with `max_id`, `since_id` and `min_id` as [for cases](#reading-cases). They are in
+  the order of the decisions, because the ID of an appeal is that of its decision.
+- Every page leaves one `list_appeals` event with the IDs of its appeals, since it has their messages.
+
+`POST /api/v1/admin/appeals/{id}` with `read_appeal`, `approve` or `reject` as `action` [reads or answers one](moderation.md#appeal-inbox-and-review)
+and returns the same entity. It still needs `admin:write:appeals` or `admin:write`. A second answer returns 404, like an unknown appeal.
+
+| Field | Content |
+| --- | --- |
+| `id`, `account_id`, `action`, `message` | The decision, whom it is about, its kind and what the affected person says |
+| `approved`, `status_id` | Null until somebody answers. The post is only there for a decision about one. |
+| `submitted_at`, `reviewed_at`, `reviewed_by_self` | When somebody has appealed and answered. A colleague stays unnamed. |
+| `reason`, `rules` | The category and rules of the case, or `moderation` without one, as the affected person reads them |
+| `decision` | The decision as in [`decisions` of an account](#reading-accounts), with the private `text` |
+| `other_decisions` | How many others of the same kind hold. The restriction lasts as long as they do. |
+| `target_account` | The account as in a case |
+| `profiles` | The accounts that a frozen login still acts for, otherwise nothing |
+
+An approval ends only what still holds. If a colleague has lifted the decision before, the answer counts and changes nothing else, and
+`lifted_at` stays. The case itself, its reporter and its comment need `read_report`.
 
 ### Differences we keep
 

@@ -3,7 +3,7 @@ import type { Connection } from "../api/connection.svelte.ts";
 import type { Credentials } from "../api/entities.ts";
 import { passOf } from "../api/pass.svelte.ts";
 import { Store } from "../api/store.ts";
-import { judging, staffPlaces } from "./staff.ts";
+import { judging, queueParts, staffPlaces } from "./staff.ts";
 
 const account = (permissions?: string) =>
   ({
@@ -16,12 +16,22 @@ test("staff see the places of their rights and nobody else sees any", () => {
   expect(staffPlaces(undefined)).toEqual([]);
   expect(places()).toEqual([]);
   expect(places("0")).toEqual([]);
-  // Domains, appeals and the audit trail
-  expect(places(String(4 + 32 + 512))).toEqual([]);
+  // Domains and the audit trail
+  expect(places(String(4 + 32))).toEqual([]);
   expect(places("16")).toEqual(["queue"]);
+  expect(places("512")).toEqual(["queue"]);
   expect(places("1024")).toEqual(["people"]);
   expect(places(String(64 + 128 + 4096))).toEqual(["instance"]);
   expect(places("5876")).toEqual(["queue", "people", "instance"]);
+});
+
+test("the queue has cases and appeals only for those who may read them", () => {
+  const parts = (permissions?: string) => queueParts(account(permissions));
+  expect(parts()).toEqual([]);
+  expect(parts(String(4 + 32 + 64 + 1024))).toEqual([]);
+  expect(parts("16")).toEqual(["cases"]);
+  expect(parts("512")).toEqual(["appeals"]);
+  expect(parts("5876")).toEqual(["appeals", "cases"]);
 });
 
 test("only whoever is at work as staff gets a way to a profile", () => {

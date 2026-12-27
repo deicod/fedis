@@ -36,7 +36,6 @@ those in mutes, so their rows are gone.
 | Area | Observation | Task |
 | --- | --- | --- |
 | Appeals | They exist only as JSON endpoints without a page. | [M14-12](tasks/m14.md#m14-12) |
-| Staff | Reports, accounts and appeals cannot be listed. No operation removes a single post. | [M14](tasks/m14.md) |
 
 ## Stack and layout
 
@@ -159,6 +158,7 @@ keep working.
 | `/settings`, `/settings/…`, `/appeal` | Your account |
 | `/admin`, `/admin/instance` | [Staff workspace](staff-workspace.md#five-places) with its first place, and the settings of the instance |
 | `/admin/reports`, `/admin/reports?resolved=1`, `/admin/reports/7` | [Waiting cases, closed cases](staff-workspace.md#working-through-the-queue) and one of them |
+| `/admin/appeals/7` | [One appeal](staff-workspace.md#answering-an-appeal) next to the same queue |
 | `/admin/accounts`, `/admin/accounts?q=alex&restricted=1`, `/admin/accounts/7` | [Profiles that staff look for](staff-workspace.md#looking-up-people) and one of them |
 
 `/signup`, `/enroll` and `/oauth/consent` remain [server pages](web-design.md#pages-of-the-server).
@@ -1231,7 +1231,7 @@ violation, an uncaught error, a request to another origin or a finding of
 The drill visits Chromium, Firefox and WebKit in turn. In each it rehearses
 every part of the client, writes, edits and deletes posts, votes, likes, boosts
 and saves, adds files, answers others, reads the inbox, decides who gets through, follows, mutes and blocks
-people, reports them, sorts them into lists, edits a profile, manages sign-in and access, changes a team, receives alerts, hands a team over, edits the settings of the instance, works through the cases of the queue and then tells one story twice, by keyboard alone and in German at
+people, reports them, sorts them into lists, edits a profile, manages sign-in and access, changes a team, receives alerts, hands a team over, edits the settings of the instance, works through the cases of the queue, answers appeals and then tells one story twice, by keyboard alone and in German at
 the width of a phone. A visitor follows a
 shared link, signs in, reads for the team and loses access while reading. Each part begins with an empty database.
 Most tasks need [only some parts](tasks/README.md#how-much-to-check).

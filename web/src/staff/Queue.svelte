@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
+  import type { Appeal } from "../api/appeals.ts";
   import type { Case } from "../api/cases.ts";
   import { HERE } from "../api/cases.ts";
   import { Failure, isFailure } from "../api/failure.ts";
@@ -11,37 +12,68 @@
   import { keepFocus } from "../shell/moving.ts";
   import { getApi, getPlace } from "../shell/places.svelte.ts";
   import { preferences } from "../shell/preferences.svelte.ts";
-  import { caseAddress, CLOSED, WAITING } from "../shell/staff.ts";
+  import {
+    appealAddress,
+    caseAddress,
+    CLOSED,
+    queueParts,
+    WAITING,
+  } from "../shell/staff.ts";
+  import { appeals as appealTexts } from "../words/appeals.ts";
   import { cases as texts } from "../words/cases.ts";
   import { explain } from "../words/failures.ts";
   import { shell } from "../words/shell.ts";
   import { staff } from "../words/staff.ts";
   import { ago } from "../words/time.ts";
+  import { appealsOf } from "./appeals.svelte.ts";
   import { casesOf } from "./cases.svelte.ts";
+  import Entry from "./Entry.svelte";
 
-  /** Cases one below the other, those that wait longest first */
+  /** Appeals and then cases, those that wait longest first */
   let { desk, closed }: { desk: Desk; closed: boolean } = $props();
   const { signal } = getPlace();
-  const cases = casesOf(getApi().store);
+  const { store, session } = getApi();
+  const cases = casesOf(store);
+  const appeals = appealsOf(store);
+  const models = { cases, appeals };
+  /** Whoever loses a right keeps what is on screen. The next look tells why. */
+  const parts = queueParts(session?.acting?.account);
+  type Part = (typeof parts)[number];
   // svelte-ignore state_referenced_locally
   const view = closed ? "closed" : "waiting";
   const words = $derived(texts());
+  const told = $derived(appealTexts());
   const rows = $derived(cases.rows(view));
-  const uid = $props.id();
+  const others = $derived(appeals.rows(view));
 
   /** How often to look whether the list is too old */
   const BEAT = 5000;
-  let failure = $state.raw<Failure>();
+  let failures = $state.raw<Partial<Record<Part, Failure>>>({});
+  let busy = $state(false);
   let body: HTMLElement;
 
-  async function load(options: { quiet?: boolean; further?: boolean }) {
-    failure = undefined;
+  /** One after the other, so nobody has to repeat the login twice. */
+  async function load(
+    options: { quiet?: boolean; further?: boolean },
+    some = parts,
+  ) {
+    if (busy) return;
+    busy = true;
     try {
-      await cases.load(desk, view, { signal, ...options });
-    } catch (error) {
-      if (signal.aborted) return;
-      if (error instanceof Failure) failure = error;
-      else if (!(error instanceof DOMException)) throw error;
+      for (const part of some) {
+        failures = { ...failures, [part]: undefined };
+        try {
+          await models[part].load(desk, view, { signal, ...options });
+        } catch (error) {
+          if (signal.aborted) return;
+          if (error instanceof Failure)
+            failures = { ...failures, [part]: error };
+          else if (error instanceof DOMException) return;
+          else throw error;
+        }
+      }
+    } finally {
+      busy = false;
     }
   }
   void load({ quiet: true });
@@ -51,13 +83,17 @@
     if (document.visibilityState !== "visible" || !body.checkVisibility()) {
       return;
     }
-    if (cases.due(view)) void load({ quiet: true });
+    if (parts.some((part) => models[part].due(view))) {
+      void load({ quiet: true });
+    }
   }
   onMount(() => {
     const timer = setInterval(turn, BEAT);
     return () => clearInterval(timer);
   });
-  onDestroy(() => closed && cases.leave(view));
+  onDestroy(() => {
+    if (closed) for (const part of parts) models[part].leave(view);
+  });
   // Somebody has repeated the login, here or for the case next to it.
   let ended = false;
   $effect(() => {
@@ -66,112 +102,148 @@
   });
   // A case that leaves takes the focus along. The next one gets it.
   $effect.pre(() => {
-    if (rows && document.activeElement)
+    if ((rows ?? others) && document.activeElement)
       void keepFocus(document.activeElement)();
   });
 
-  const say = (error: Failure) =>
+  const say = (part: Part, error: Failure) =>
     isFailure(error, "denied")
-      ? words.denied
+      ? (part === "cases" ? words : told).denied
       : explain(error, preferences.language);
+  const past = (time: string) => ago(time, now(), preferences.language);
+  const named = (rules: Case["rules"]) =>
+    rules.map(({ text }) => text).join(" · ");
   const reason = ({ category, rules }: Case) =>
-    rules.length
-      ? rules.map(({ text }) => text).join(" · ")
-      : words.reasons[category];
+    named(rules) || words.reasons[category];
   const facts = (one: Case) => [
     closed && one.action_taken_at
       ? words.closed(
-          ago(one.action_taken_at, now(), preferences.language),
+          past(one.action_taken_at),
           one.action_taken_by_account
             ? one.action_taken_by_account.id === HERE
               ? "colleague"
               : "you"
             : undefined,
         )
-      : ago(one.created_at, now(), preferences.language),
+      : past(one.created_at),
     ...(one.status_ids.length ? [words.posts(one.status_ids.length)] : []),
     ...(!closed && one.assigned
       ? [one.assigned_to_self ? words.you : words.colleague]
       : []),
   ];
+  const against = ({ decision, reason, rules }: Appeal) => {
+    const why =
+      named(rules) || (reason === "moderation" ? "" : words.reasons[reason]);
+    return words.past[decision.type] + (why && ` · ${why}`);
+  };
+  const about = (one: Appeal) => [
+    one.reviewed_at
+      ? told[one.approved ? "approved" : "rejected"](
+          past(one.reviewed_at),
+          !!one.reviewed_by_self,
+        )
+      : past(one.submitted_at),
+    ...(one.decision.decided_by_self ? [told.ownDecision] : []),
+    ...(!closed && one.decision.lifted_at ? [told.lifted] : []),
+  ];
 </script>
 
 <svelte:document onvisibilitychange={turn} />
 
+{#snippet trouble(part: Part)}
+  {const failure = $derived(failures[part])}
+  {#if failure}
+    <Empty text={say(part, failure)}>
+      <Button onclick={() => load({ quiet: true }, [part])}>
+        {shell().retry}
+      </Button>
+    </Empty>
+  {/if}
+{/snippet}
+
+{#snippet further(part: Part, text: string)}
+  {#if models[part].more(view)}
+    <Button
+      aria-disabled={busy}
+      onclick={() => load({ further: true }, [part])}
+    >
+      {text}
+    </Button>
+  {/if}
+{/snippet}
+
 <div class="queue" bind:this={body}>
-  {#if rows && cases.locked}
+  {#if (rows ?? others) && cases.locked}
     <div class="ended">
       <p role="status">{words.ended}</p>
       <Button main onclick={() => load({})}>{staff().confirm}</Button>
     </div>
   {/if}
-  {#if failure}
-    <Empty text={say(failure)}>
-      <Button onclick={() => load({ quiet: true })}>{shell().retry}</Button>
-    </Empty>
-  {/if}
-  {#if rows}
-    {#if rows.length}
-      {#if !closed}
-        <p class="count" role="status">{words.waiting(cases.count!)}</p>
-      {/if}
-      <ol>
-        {#each rows as one (one.id)}
-          {const { account } = $derived(one.target_account)}
-          <li data-id={one.id} class={{ open: cases.chosen === one.id }}>
-            <article
-              tabindex="-1"
-              aria-labelledby="{uid}-{one.id}"
-              aria-describedby="{uid}-{one.id}-reason"
-            >
-              <h2 id="{uid}-{one.id}">
-                <a
-                  href={caseAddress(one.id)}
-                  data-open
-                  aria-current={cases.chosen === one.id ? "true" : undefined}
-                >
-                  <bdi>@{account.acct}</bdi>
-                </a>
-              </h2>
-              <p id="{uid}-{one.id}-reason" class="reason" dir="auto">
-                {reason(one)}
-              </p>
-              {#if one.comment}
-                <p class="comment" dir="auto">{one.comment}</p>
-              {/if}
-              <p class="facts">
-                {#each facts(one) as fact (fact)}<span>{fact}</span>{/each}
-              </p>
-              {#each one.priority_signals as { reason } (reason)}
-                <p class="signal">{words.signals[reason] ?? reason}</p>
-              {/each}
-            </article>
-          </li>
-        {/each}
-      </ol>
-    {:else}
-      <p class="nothing" role="status">
-        {closed ? words.noneClosed : words.none}
+  {@render trouble("appeals")}
+  {#if others?.length}
+    {#if !closed}
+      <p class="count" role="status">
+        {told.waiting(`${others.length}${appeals.more(view) ? "+" : ""}`)}
       </p>
     {/if}
-    {#if cases.more(view)}
-      <Button
-        aria-disabled={cases.busy}
-        onclick={() => cases.busy || load({ further: true })}
-      >
-        {words.more}
-      </Button>
+    <ol aria-label={told.list}>
+      {#each others as one (one.id)}
+        <Entry
+          id="appeal-{one.id}"
+          href={appealAddress(one.id)}
+          name={told.about(one.target_account.account.acct)}
+          open={appeals.chosen === one.id}
+          reason={against(one)}
+          text={one.message}
+          facts={about(one)}
+        />
+      {/each}
+    </ol>
+  {:else if others && !parts.includes("cases")}
+    <p class="nothing" role="status">{closed ? told.noneClosed : told.none}</p>
+  {/if}
+  {@render further("appeals", told.more)}
+  {@render trouble("cases")}
+  {#if rows?.length}
+    {#if !closed}
+      <p class="count" role="status">{words.waiting(cases.count!)}</p>
     {/if}
-  {:else if cases.locked}
+    <ol aria-label={words.list}>
+      {#each rows as one (one.id)}
+        <Entry
+          id={one.id}
+          href={caseAddress(one.id)}
+          name="@{one.target_account.account.acct}"
+          open={cases.chosen === one.id}
+          reason={reason(one)}
+          text={one.comment}
+          facts={facts(one)}
+          signals={one.priority_signals.map(
+            ({ reason }) => words.signals[reason] ?? reason,
+          )}
+        />
+      {/each}
+    </ol>
+  {:else if rows}
+    <p class="nothing" role="status">
+      {closed ? words.noneClosed : words.none}
+    </p>
+  {/if}
+  {@render further("cases", words.more)}
+  {#if !rows && !others && cases.locked}
     <Empty text={staff().locked}>
       <Button main onclick={() => load({})}>{staff().confirm}</Button>
     </Empty>
-  {:else if !failure}
+  {:else if parts.some((part) => !failures[part] && !models[part].rows(view)) && !cases.locked}
     <Loading />
   {/if}
   <p>
     <a class="other" href={closed ? WAITING : CLOSED}>
-      {closed ? words.showWaiting : words.showClosed}
+      {#if parts.includes("cases")}
+        {closed ? words.showWaiting : words.showClosed}
+      {:else}
+        {closed ? told.showWaiting : told.showClosed}
+      {/if}
     </a>
   </p>
 </div>
@@ -206,77 +278,8 @@
     list-style: none;
   }
 
-  li {
-    border-block-end: 1px solid var(--rule);
-  }
-
-  article {
-    position: relative;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    gap: var(--space-1);
-    padding: var(--space-4) var(--space-3);
-  }
-
-  .open > article {
-    background: var(--sheet);
-    border-inline-start: 3px solid var(--pine);
-    padding-inline-start: calc(var(--space-3) - 3px);
-  }
-
-  h2 {
-    font-size: inherit;
-    line-height: inherit;
-    overflow-wrap: anywhere;
-  }
-
-  h2 a {
-    color: inherit;
-    text-decoration: none;
-  }
-
-  /* The whole case is a target for a finger. */
-  h2 a::after {
-    position: absolute;
-    inset: 0;
-    content: "";
-  }
-
-  article:hover h2 a {
-    text-decoration: underline;
-  }
-
-  .reason,
-  .comment {
-    display: -webkit-box;
-    overflow: hidden;
-    overflow-wrap: anywhere;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    unicode-bidi: plaintext;
-  }
-
-  .comment,
-  .facts,
   .nothing {
     color: var(--quiet);
-  }
-
-  .facts,
-  .signal {
-    font-size: var(--text-hint);
-  }
-
-  .facts {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0 var(--space-3);
-  }
-
-  .signal {
-    padding-inline-start: var(--space-2);
-    border-inline-start: 3px solid var(--resin);
   }
 
   .other {
