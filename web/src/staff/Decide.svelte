@@ -10,6 +10,7 @@
   import { preferences } from "../shell/preferences.svelte.ts";
   import { cases as texts } from "../words/cases.ts";
   import { explain } from "../words/failures.ts";
+  import { judging } from "../words/judging.ts";
   import { shell } from "../words/shell.ts";
   import { signingIn } from "../words/signing-in.ts";
   import { staff } from "../words/staff.ts";
@@ -17,27 +18,41 @@
   import {
     aboutPosts,
     type Choice,
-    type Deciding,
+    type Choosing,
     free,
-  } from "./deciding.svelte.ts";
+  } from "./choosing.svelte.ts";
 
-  /** What staff can decide about a case, with the effect of each choice */
+  /**
+   * What staff can decide, with the effect of each choice. Without a case it is
+   * only about the profile.
+   */
   interface Props {
     desk: Desk;
-    deciding: Deciding;
-    shown: Case;
+    deciding: Choosing;
+    shown?: Case;
     /** The evidence that somebody has opened here */
-    kept: Record<string, Evidence>;
+    kept?: Record<string, Evidence>;
     /** A decision is on its way. */
     busy: boolean;
+    /** The staff rights cover no decision about the profile itself. */
+    barred?: boolean;
   }
-  let { desk, deciding, shown, kept, busy }: Props = $props();
+  let {
+    desk,
+    deciding,
+    shown,
+    kept = {},
+    busy,
+    barred = false,
+  }: Props = $props();
   const { signal } = getPlace();
   const words = $derived(texts());
+  /** Nobody has reported anything without a case. */
+  const told = $derived(shown ? words : judging());
   const uid = $props.id();
 
   const { choice } = $derived(deciding);
-  const host = $derived(shown.target_account.domain || null);
+  const host = $derived(deciding.host || null);
   const offered = $derived(deciding.offers(kept));
   const posts = $derived(
     aboutPosts(choice) ? deciding.eligible(choice, kept) : [],
@@ -64,7 +79,9 @@
   }
   // Nothing stays chosen that is no longer on offer.
   $effect(() => {
-    if (!busy && !offered.includes(choice)) choose("close");
+    if (!busy && choice !== "close" && !offered.includes(choice)) {
+      choose("close");
+    }
   });
 
   async function pick(login: string) {
@@ -83,8 +100,8 @@
 
   /** How a post reads in one line. Only its number is known of the others. */
   function name(post: string): string {
-    const at = words.at(shown.status_ids.indexOf(post) + 1);
-    const now = shown.statuses.find(({ id }) => id === post);
+    const at = words.at(shown!.status_ids.indexOf(post) + 1);
+    const now = shown!.statuses.find(({ id }) => id === post);
     const text = now
       ? now.spoiler_text || excerpt(now.content)
       : excerpt(kept[post]?.evidence.content ?? "");
@@ -112,19 +129,23 @@
       </label>
     {/each}
   </fieldset>
-  {#if deciding.barred}<p class="quiet">{words.barred}</p>{/if}
+  {#if barred}<p class="quiet">{words.barred}</p>{/if}
 
   <div id="{uid}-effect" class="effect" aria-live="polite">
     {#if choice === "close"}
-      <p>{words.closing}</p>
+      <p>{shown ? words.closing : judging().choose}</p>
     {:else}
-      <p>{words.effects[choice](host)}</p>
+      <p>
+        {choice === "none" && !shown
+          ? judging().warn
+          : words.effects[choice](host)}
+      </p>
       <p>
         {host
           ? words.toldNobody
           : choice === "disable"
-            ? words.toldPerson
-            : words.toldOwners}
+            ? told.toldPerson
+            : told.toldOwners}
       </p>
       {#if deciding.repeated}<p>{words.twice}</p>{/if}
     {/if}

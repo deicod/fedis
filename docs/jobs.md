@@ -147,7 +147,8 @@ stops one side at a chosen lock.
 Staff commands about an account call `fedis.lock_subject`. Besides the order it
 leaves the subject open for foreign keys, because a worker that holds the
 moderator's profile may be writing an alert from the subject. Until
-[M14-08](tasks/m14.md#m14-08) `account_action` crossed it there.
+[M14-08](tasks/m14.md#m14-08) `account_action` crossed it there. Since [M14-10](tasks/m14.md#m14-10) `freeze_login` calls it as well, so
+decisions about a profile become visible in the order of their IDs.
 
 The worker that rewrites links holds several posts of one author and can cross
 a request that needs two of them. That was found by reading and never observed.

@@ -11,6 +11,8 @@
   import Case from "./Case.svelte";
   import { casesOf } from "./cases.svelte.ts";
   import Instance from "./Instance.svelte";
+  import People from "./People.svelte";
+  import Person from "./Person.svelte";
   import Queue from "./Queue.svelte";
 
   /** The frame around every place for staff, with the login that they need */
@@ -21,7 +23,8 @@
   const places = $derived(staffPlaces(api.session?.acting?.account));
   // Whoever loses a right keeps the text on screen. Saving tells why it fails.
   const before = staffPlaces(api.session!.acting!.account);
-  const queue = before.find(({ name }) => name === "queue");
+  /** The place that one case or one profile belongs to */
+  const around = before.find(({ href }) => path.startsWith(`${href}/`))?.name;
   const chosen =
     path === "/admin" ? before[0] : before.find(({ href }) => href === path);
   const cases = casesOf(api.store);
@@ -30,8 +33,10 @@
   const desk = new Desk(api, () => asking.ask(false));
 </script>
 
-{#if params["id"] && queue}
+{#if params["id"] && around === "queue"}
   <Case {desk} id={params["id"]} />
+{:else if params["id"] && around === "people"}
+  <Person {desk} id={params["id"]} />
 {:else}
   <Title text={words().title} />
   {#if chosen}
@@ -48,6 +53,8 @@
     />
     {#if chosen.name === "queue"}
       <Queue {desk} closed={address === CLOSED} />
+    {:else if chosen.name === "people"}
+      <People {desk} />
     {:else}
       <Instance {desk} />
     {/if}

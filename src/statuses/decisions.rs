@@ -47,6 +47,23 @@ fn parse(headers: &HeaderMap, body: &[u8]) -> Option<Action> {
     serde_json::from_value(fields).ok()
 }
 
+/// The newest decision about the profile that somebody has read, or 0. Without a
+/// case it tells whether a decision still fits and makes repeating a request safe.
+fn last_decision(headers: &HeaderMap) -> Result<Option<i64>, Response> {
+    let mut values = headers.get_all("x-last-decision").iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let value = value.to_str().ok().and_then(|value| match value {
+        "0" => Some(0),
+        id => status_id(id),
+    });
+    value
+        .filter(|_| values.next().is_none())
+        .map(Some)
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST))
+}
+
 /// A decision about the state of a case that somebody has read is its next
 /// revision. Without a revision the case can have changed meanwhile.
 fn taken(id: i64, expected: Option<i64>) -> Result<Value, Response> {
@@ -64,7 +81,8 @@ pub(crate) async fn apply(
     body: Bytes,
 ) -> Result<Response, Response> {
     let input = parse(&headers, &body);
-    let expected = super::reports::expected(&headers)?;
+    let revision = super::reports::expected(&headers)?;
+    let last = last_decision(&headers)?;
     let profile =
         verification::profile(&instance, headers, &["admin:write", "admin:write:accounts"]).await?;
     let missing = || error(StatusCode::NOT_FOUND);
@@ -73,10 +91,13 @@ pub(crate) async fn apply(
     let input = input.ok_or_else(invalid)?;
     let parse_id = |s: &str| status_id(s).ok_or_else(invalid);
     let report = input.report_id.as_deref().map(parse_id).transpose()?;
-    if report.is_none() && expected.is_some() {
+    let reversal = input.decision_id.as_deref().map(parse_id).transpose()?;
+    // A case has a revision of its own, and nobody can lift a decision twice.
+    if (report.is_none() && revision.is_some())
+        || (last.is_some() && (report.is_some() || reversal.is_some()))
+    {
         return Err(invalid());
     }
-    let reversal = input.decision_id.as_deref().map(parse_id).transpose()?;
     let person = input.user_id.as_deref().map(parse_id).transpose()?;
     let confirmed = input
         .confirm_profiles
@@ -114,13 +135,13 @@ pub(crate) async fn apply(
             .bind(report)
             .bind(text)
             .bind(confirmed)
-            .bind(expected)
+            .bind(revision.or(last))
             .fetch_optional(&mut *tx)
             .await
             .map_err(|_| unavailable())?
             .ok_or_else(missing)?;
             match (decision, profiles, person) {
-                (Some(id), ..) => taken(id, expected)?,
+                (Some(id), ..) => taken(id, revision)?,
                 (None, Some(profiles), Some(person)) => {
                     json!({"user_id":person.to_string(),"profiles":profiles.iter().map(i64::to_string).collect::<Vec<_>>()})
                 }
@@ -137,12 +158,12 @@ pub(crate) async fn apply(
             .bind(report)
             .bind(text)
             .bind(reversal)
-            .bind(expected)
+            .bind(revision.or(last))
             .fetch_one(&mut *tx)
             .await
             .map_err(|_| unavailable())?
             .ok_or_else(missing)?;
-            taken(decision, expected)?
+            taken(decision, revision)?
         };
         tx.commit().await.map_err(|_| unavailable())?;
         Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response())

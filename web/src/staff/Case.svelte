@@ -12,17 +12,19 @@
   import { notices } from "../shell/notices.svelte.ts";
   import { getApi, getPlace } from "../shell/places.svelte.ts";
   import { preferences } from "../shell/preferences.svelte.ts";
-  import { caseAddress, WAITING } from "../shell/staff.ts";
+  import { caseAddress, judgedAddress, WAITING } from "../shell/staff.ts";
   import Title from "../shell/Title.svelte";
   import { cases as texts } from "../words/cases.ts";
   import { explain } from "../words/failures.ts";
+  import { judging } from "../words/judging.ts";
   import { shell } from "../words/shell.ts";
   import { staff } from "../words/staff.ts";
   import { ago } from "../words/time.ts";
   import { writing } from "../words/writing.ts";
   import { casesOf } from "./cases.svelte.ts";
   import Decide from "./Decide.svelte";
-  import { aboutPosts, Deciding, type Outcome } from "./deciding.svelte.ts";
+  import { aboutPosts, type Outcome } from "./choosing.svelte.ts";
+  import { Deciding } from "./deciding.svelte.ts";
   import Earlier from "./Earlier.svelte";
   import Reason from "./Reason.svelte";
   import Reported from "./Reported.svelte";
@@ -329,6 +331,14 @@
       {#if deciding.logins.some(({ frozen }) => frozen)}
         <p class="note">{words.frozenLogin}</p>
       {/if}
+      <!-- Whoever can judge the profile can lift decisions there. -->
+      {#if deciding.about}
+        <p class="back">
+          <a href={judgedAddress(shown.target_account.id)}>
+            {judging().everything}
+          </a>
+        </p>
+      {/if}
     </div>
 
     <section>
@@ -415,7 +425,14 @@
 
     {#if !shown.action_taken}
       <div class="decide">
-        <Decide {desk} {deciding} {shown} {kept} {busy} />
+        <Decide
+          {desk}
+          {deciding}
+          {shown}
+          {kept}
+          {busy}
+          barred={deciding.barred}
+        />
         {@render error("close")}
         <div>
           <Button main aria-disabled={busy} onclick={finish}>

@@ -224,6 +224,13 @@ export class Cases {
     }
   }
 
+  /** A request about something else than a case, with the same login */
+  work = <T>(
+    desk: Desk,
+    work: (bearer: string) => Promise<T>,
+    options?: Asking,
+  ): Promise<T> => this.#run(desk, work, options);
+
   /** Every answer tells that the login counts again. */
   async #run<T>(
     desk: Desk,

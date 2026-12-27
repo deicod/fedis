@@ -1,19 +1,57 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
+import type { Connection } from "../api/connection.svelte.ts";
 import type { Credentials } from "../api/entities.ts";
-import { staffPlaces } from "./staff.ts";
+import { passOf } from "../api/pass.svelte.ts";
+import { Store } from "../api/store.ts";
+import { judging, staffPlaces } from "./staff.ts";
 
-const places = (permissions?: string) =>
-  staffPlaces({
+const account = (permissions?: string) =>
+  ({
     ...(permissions !== undefined && { role: { permissions } }),
-  } as Credentials).map(({ name }) => name);
+  }) as Credentials;
+const places = (permissions?: string) =>
+  staffPlaces(account(permissions)).map(({ name }) => name);
 
 test("staff see the places of their rights and nobody else sees any", () => {
   expect(staffPlaces(undefined)).toEqual([]);
   expect(places()).toEqual([]);
   expect(places("0")).toEqual([]);
-  // Accounts, domains, appeals and the audit trail
-  expect(places(String(4 + 32 + 512 + 1024))).toEqual([]);
+  // Domains, appeals and the audit trail
+  expect(places(String(4 + 32 + 512))).toEqual([]);
   expect(places("16")).toEqual(["queue"]);
+  expect(places("1024")).toEqual(["people"]);
   expect(places(String(64 + 128 + 4096))).toEqual(["instance"]);
-  expect(places("5876")).toEqual(["queue", "instance"]);
+  expect(places("5876")).toEqual(["queue", "people", "instance"]);
+});
+
+test("only whoever is at work as staff gets a way to a profile", () => {
+  vi.useFakeTimers();
+  try {
+    const store = new Store();
+    const at = (permissions: string, own = store) =>
+      judging(
+        {
+          store: own,
+          session: { acting: { account: account(permissions) } },
+        } as unknown as Connection,
+        "7",
+      );
+    expect(at("5876")).toBeUndefined();
+    const pass = passOf(store);
+    pass.begin("bearer", 1800);
+    expect(at("5876")).toBe("/admin/accounts/7");
+    expect(at("16")).toBeUndefined();
+    expect(at("0")).toBeUndefined();
+    // Another profile and another login have a store of their own.
+    expect(at("5876", new Store())).toBeUndefined();
+    vi.advanceTimersByTime(1_799_000);
+    expect(at("5876")).toBe("/admin/accounts/7");
+    vi.advanceTimersByTime(1000);
+    expect(at("5876")).toBeUndefined();
+    pass.begin("bearer", 1800);
+    pass.end();
+    expect(at("5876")).toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+  }
 });

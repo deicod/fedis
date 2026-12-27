@@ -259,8 +259,8 @@ report, an already disabled login or a stale list returns `404`. The
 confirmation records the moderator and affected user, calls
 [`disable_user`](accounts.md#disabling-a-login) and returns the decision
 `id`. Revoked tokens lose push subscriptions by cascade and live writers
-exit on the next grant check. Profile `reverse` cannot reactivate a login.
-Staff lift the freeze with [`enable`](staff-workspace.md#lifting-a-restriction). `fedis.login_freezes` keeps when it ended.
+exit on the next grant check. Staff lift this one freeze with `reverse` or every freeze of
+the profile with [`enable`](staff-workspace.md#lifting-a-restriction). `fedis.login_freezes` keeps when it ended.
 An operator who [disables the login](administration.md#operator-commands-and-recovery) meanwhile takes over, and then neither
 staff nor an appeal reactivate it. An approved appeal only ends the freeze that it is about.
 
