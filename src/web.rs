@@ -53,6 +53,7 @@ const PAGES: &[&str] = &[
     "/admin",
     "/admin/accounts",
     "/admin/accounts/{id}",
+    "/admin/appeals/{id}",
     "/admin/instance",
     "/admin/reports",
     "/admin/reports/{id}",

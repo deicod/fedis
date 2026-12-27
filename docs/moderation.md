@@ -322,6 +322,7 @@ Send JSON to `POST /appeals` without a session or OAuth grant.
    with up to 2,000 characters before 480 hours have elapsed. Success
    returns 204. All recipients share one submission per decision.
 
+[`GET /api/v1/admin/appeals`](staff-workspace.md#reading-and-answering-appeals) lists what waits.
 Use `POST /api/v1/admin/appeals/12` with JSON `{"action":"read_appeal"}`,
 `approve` or `reject`. Require `admin:write:appeals` or `admin:write` with
 `review_appeal` on the target and every profile in a confirmed freeze.
@@ -470,6 +471,7 @@ appointment time and ordered action and target pairs. Invalid nonnumeric
 ID targets and domain targets with unexpected characters become null.
 `post_action` and the `reverse_action` of a post name author, post, decision and kind.
 `list_accounts` names the filters and found accounts, `read_account` the account.
+`list_appeals` names the appeals whose messages the page had.
 Staff decisions have no linked case.
 
 Call `fedis.read_audit(token_digest, session_digest, user_id, event_id)`

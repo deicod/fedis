@@ -249,7 +249,7 @@ has to know what an icon or a badge means.
 
 - The title is "Moderation", and the places stand below it like the parts of a page.
 - A case in the queue shows whom it is about, the reason, the comment in two lines, its age and who has taken it. The whole
-  row opens it. The number next to "Queue" is the only one that counts something.
+  row opens it. An appeal looks the same, with the decision and the message. The number next to "Queue" is the only one that counts something.
 - The case page follows the order of the work. First its state with one button to take, release or reopen it, then the person, the
   comment, the reason, the reported posts, earlier decisions and at the end the choice. What it does stands above the button.
 - The decisions are one group from the mildest to the hardest. The button repeats the chosen one, such as "Suspend and close case".
@@ -455,6 +455,12 @@ and name the effect.
 | Colleague was faster with a decision | Nothing was decided. This case or this profile has changed since you read it. Check it and go on. |
 | Decision without the right to it | Nothing was decided. Your staff rights don't cover this decision, or somebody else was faster. |
 | Login with a profile out of reach | Your staff rights don't cover every profile of this login, so you can't freeze it. |
+| Before an appeal is answered | The affected person reads your answer, but not who has given it. Nobody can change it or appeal this decision again. |
+| Before a removal is taken back | The post returns to its address with its likes, boosts and replies. Copies on other servers don't come back. |
+| Appeal against a decision that was lifted | This decision was lifted already. Approving the appeal changes nothing else. |
+| Appeal against the own decision | You made this decision yourself. Let a colleague answer the appeal if you can. |
+| Appeal approved, but limited twice | Appeal approved. The restriction remains for another reason. |
+| Colleague was faster with an appeal | This appeal had been answered already. This is its current state. |
 | Reason corrected by a colleague | Someone else has corrected this case since you began. It now says: Spam. If you save again, your choice replaces theirs. |
 | Close with an open correction | Save the reason first, or cancel the correction. |
 | Staff login ended next to the queue | Your login for staff work has ended. This page stays as it was until you confirm that it's you. |
