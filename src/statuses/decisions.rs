@@ -47,6 +47,16 @@ fn parse(headers: &HeaderMap, body: &[u8]) -> Option<Action> {
     serde_json::from_value(fields).ok()
 }
 
+/// A decision about the state of a case that somebody has read is its next
+/// revision. Without a revision the case can have changed meanwhile.
+fn taken(id: i64, expected: Option<i64>) -> Result<Value, Response> {
+    match (id, expected) {
+        (0, _) => Err(error(StatusCode::CONFLICT)),
+        (id, None) => Ok(json!({"id":id.to_string()})),
+        (id, Some(revision)) => Ok(json!({"id":id.to_string(),"revision":revision + 1})),
+    }
+}
+
 pub(crate) async fn apply(
     State(instance): State<Instance>,
     Path(id): Path<String>,
@@ -54,6 +64,7 @@ pub(crate) async fn apply(
     body: Bytes,
 ) -> Result<Response, Response> {
     let input = parse(&headers, &body);
+    let expected = super::reports::expected(&headers)?;
     let profile =
         verification::profile(&instance, headers, &["admin:write", "admin:write:accounts"]).await?;
     let missing = || error(StatusCode::NOT_FOUND);
@@ -62,6 +73,9 @@ pub(crate) async fn apply(
     let input = input.ok_or_else(invalid)?;
     let parse_id = |s: &str| status_id(s).ok_or_else(invalid);
     let report = input.report_id.as_deref().map(parse_id).transpose()?;
+    if report.is_none() && expected.is_some() {
+        return Err(invalid());
+    }
     let reversal = input.decision_id.as_deref().map(parse_id).transpose()?;
     let person = input.user_id.as_deref().map(parse_id).transpose()?;
     let confirmed = input
@@ -92,7 +106,7 @@ pub(crate) async fn apply(
             .map_err(|_| unavailable())?;
         let result = if freeze {
             let (decision, profiles) = sqlx::query_as::<_, (Option<i64>, Option<Vec<i64>>)>(
-                "SELECT decision,profiles FROM fedis.freeze_login($1,$2,$3,$4,$5,$6)",
+                "SELECT decision,profiles FROM fedis.freeze_login($1,$2,$3,$4,$5,$6,$7)",
             )
             .bind(profile.digest.as_slice())
             .bind(subject)
@@ -100,12 +114,13 @@ pub(crate) async fn apply(
             .bind(report)
             .bind(text)
             .bind(confirmed)
+            .bind(expected)
             .fetch_optional(&mut *tx)
             .await
             .map_err(|_| unavailable())?
             .ok_or_else(missing)?;
             match (decision, profiles, person) {
-                (Some(id), ..) => json!({"id":id.to_string()}),
+                (Some(id), ..) => taken(id, expected)?,
                 (None, Some(profiles), Some(person)) => {
                     json!({"user_id":person.to_string(),"profiles":profiles.iter().map(i64::to_string).collect::<Vec<_>>()})
                 }
@@ -114,7 +129,7 @@ pub(crate) async fn apply(
             }
         } else {
             let decision = sqlx::query_scalar::<_, Option<i64>>(
-                "SELECT fedis.account_action($1,$2,$3,$4,$5,$6)",
+                "SELECT fedis.account_action($1,$2,$3,$4,$5,$6,$7)",
             )
             .bind(profile.digest.as_slice())
             .bind(subject)
@@ -122,11 +137,12 @@ pub(crate) async fn apply(
             .bind(report)
             .bind(text)
             .bind(reversal)
+            .bind(expected)
             .fetch_one(&mut *tx)
             .await
             .map_err(|_| unavailable())?
             .ok_or_else(missing)?;
-            json!({"id":decision.to_string()})
+            taken(decision, expected)?
         };
         tx.commit().await.map_err(|_| unavailable())?;
         Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response())
@@ -144,6 +160,7 @@ pub(crate) async fn apply_to_post(
     body: Bytes,
 ) -> Result<Response, Response> {
     let input = parse(&headers, &body);
+    let expected = super::reports::expected(&headers)?;
     let profile =
         verification::profile(&instance, headers, &["admin:write", "admin:write:accounts"]).await?;
     let missing = || error(StatusCode::NOT_FOUND);
@@ -152,6 +169,9 @@ pub(crate) async fn apply_to_post(
     let input = input.ok_or_else(invalid)?;
     let parse_id = |s: &str| status_id(s).ok_or_else(invalid);
     let report = input.report_id.as_deref().map(parse_id).transpose()?;
+    if report.is_none() && expected.is_some() {
+        return Err(invalid());
+    }
     let reversal = input.decision_id.as_deref().map(parse_id).transpose()?;
     let text = input.text.unwrap_or_default();
     let fits = match input.r#type.as_str() {
@@ -176,23 +196,21 @@ pub(crate) async fn apply_to_post(
             .await
             .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE))?;
         let decision =
-            sqlx::query_scalar::<_, Option<i64>>("SELECT fedis.post_action($1,$2,$3,$4,$5,$6)")
+            sqlx::query_scalar::<_, Option<i64>>("SELECT fedis.post_action($1,$2,$3,$4,$5,$6,$7)")
                 .bind(profile.digest.as_slice())
                 .bind(post)
                 .bind(input.r#type)
                 .bind(report)
                 .bind(text)
                 .bind(reversal)
+                .bind(expected)
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(unavailable)?
                 .ok_or_else(missing)?;
+        let result = taken(decision, expected)?;
         tx.commit().await.map_err(unavailable)?;
-        Ok((
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(json!({"id":decision.to_string()})),
-        )
-            .into_response())
+        Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response())
     };
     tokio::time::timeout(Duration::from_secs(3), operation)
         .await

@@ -9125,6 +9125,512 @@ def work_together(world, browser):
     it.guest.close()
 
 
+# What staff choose, the button that takes it and what the page then says
+VERDICTS = {
+    "none": ("Warn", "Warn", "@{} warned."),
+    "mark_as_sensitive": (
+        *("Cover media in posts", "Cover media", "Media in 1 post covered."),
+    ),
+    "delete": ("Remove posts", "Remove post", "Post removed."),
+    "sensitive": ("Cover all media", "Cover all media", "All media of @{} covered."),
+    "silence": ("Limit", "Limit", "@{} limited."),
+    "suspend": ("Suspend", "Suspend", "@{} suspended."),
+    "disable": ("Freeze a login", "Freeze login", "Login frozen."),
+}
+
+
+def begin_with_decisions(world, browser):
+    """Everything to decide about cases and to see what that does"""
+    it = begin_with_cases(world, browser)
+
+    def choose(case, kind):
+        """Select a decision and return its button."""
+        radio, button, _ = VERDICTS[kind]
+        case.get_by_role("radio", name=radio, exact=True).press("Space")
+        expect(case.get_by_role("radio", name=radio, exact=True)).to_be_checked()
+        return case.get_by_role("button", name=button + " and close case")
+
+    def told(kind, name, last=True):
+        return VERDICTS[kind][2].format(name) + (
+            " Case closed. No other case is waiting for you."
+            if last
+            else " Case closed."
+        )
+
+    def made(case):
+        """Every decision that belongs to a case, with its audit events"""
+        found = json.loads(
+            world.sql(f"""SELECT coalesce(json_agg(json_build_array(d.action,d.post,d.reason,(
+                    SELECT count(*) FROM fedis.audit_events e WHERE e.case_id={case}
+                        AND e.action IN ('account_action','post_action')
+                        AND e.new_state->>'decision'=d.id::text)) ORDER BY d.id),'[]')
+                FROM (SELECT id,action,NULL AS post,reason,report_id FROM fedis.account_decisions
+                    UNION ALL SELECT id,'disable',NULL,reason,report_id FROM fedis.login_freezes
+                    UNION ALL SELECT id,action,post_id::text,reason,report_id
+                        FROM fedis.post_decisions) d WHERE d.report_id={case}""")
+        )
+        assert all(events == 1 for *_, events in found), found
+        return [tuple(one[:3]) for one in found]
+
+    def closed(case):
+        return world.sql(
+            f"SELECT resolved_at IS NOT NULL FROM fedis.reports WHERE id={case}"
+        )
+
+    it.choose, it.told_about, it.made, it.is_closed = choose, told, made, closed
+    return it
+
+
+def judge(world, browser, names=("sam", "team", "a1ex@peer.test")):
+    """Take every decision about a local, a shared and a remote profile. Compare what
+    the page has announced with what the owner, a follower and a visitor can do."""
+    it = begin_with_decisions(world, browser)
+    page, detail = it.page, it.page.locator("#detail")
+    remote = "a1ex@peer.test"
+    world.sql(f"""INSERT INTO fedis.local_follows(follower,followed,active) VALUES
+        ({it.ids["alex"]},{it.ids["sam"]},true),({it.ids["alex"]},{it.ids["team"]},true),
+        ({it.ids["alex"]},{it.ids["a1ex"]},true)""")
+    people = {}
+    for name in ("alex", "sam", "jo"):
+        people[name], _ = elsewhere(world, browser, name)
+
+    def enter(name, profile):
+        """A new bearer, as an app or a page gets one"""
+        tab = people[name]
+        return tab, act(tab, membership(act(tab), profile))["access_token"]
+
+    def ask(viewer, path):
+        tab, bearer = viewer
+        headers = {"Authorization": "Bearer " + bearer} if bearer else {}
+        return tab.evaluate(CALL, ["GET", "/api/v1" + path, None, headers])
+
+    def publish(name, text):
+        """A post with a picture"""
+        if name == remote:
+            number = world.sql("SELECT max(id)+1 FROM fedis.posts WHERE id<100000")
+            world.sql(f"""INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,
+                    received_at,audience,content_html)
+                VALUES ({number},{it.ids["a1ex"]},'https://peer.test/notes/{number}',
+                    'https://peer.test/@a1ex/{number}',now(),now(),'public','<p>{text}</p>');
+                INSERT INTO fedis.remote_documents VALUES ({number},1,'[{{"name":"A bell"}}]')""")
+            return number
+        tab, bearer = owners[name]
+        file = upload(tab, bearer, png(40, 30, (90, 120, 160)), "image/png")
+        body = {"status": text, "visibility": "public", "media_ids": [file]}
+        return call(tab, "POST", "/api/v1/statuses", body, bearer=bearer)["id"]
+
+    owners = {"sam": enter("sam", "sam"), "team": enter("jo", "team")}
+    visitor = (it.guest, None)
+    follower = enter("alex", "alex")
+    it.enter(page, "alex", "@alex")
+    for name in names:
+        login = {"sam": "sam", "team": "jo"}.get(name)
+        key = "a1ex" if name == remote else name
+        for kind in VERDICTS:
+            local = name != remote
+            text = f"{kind} about {key}"
+            post = publish(name, text)
+            case = it.file(key, text, (post,), category="violation", rules=(1,))
+            page.goto(f"{FEDIS}{CASES}/{case}")
+            case_of(page, case, name)
+            radios = detail.get_by_role("radio", name=VERDICTS[kind][0], exact=True)
+            expect(
+                detail.get_by_role("radio", name="Limit", exact=True)
+            ).to_be_visible()
+            if not local and kind in ("none", "disable"):
+                expect(radios).to_have_count(0)
+                press(detail, "Close case")
+                it.said("Case closed. No other case is waiting for you.")
+                assert it.made(case) == []
+                continue
+            button = it.choose(detail, kind)
+            expect(detail).to_contain_text(
+                "learns neither who decided nor who reported this."
+                if kind == "disable"
+                else "They learn neither who decided nor who reported this."
+                if local
+                else "Nobody is notified, neither the profile nor its server."
+            )
+            if kind == "disable":
+                logins = detail.get_by_role("group", name="Which login")
+                if name == "team":
+                    # Nobody is chosen as long as there are several.
+                    expect(logins.get_by_role("radio", checked=True)).to_have_count(0)
+                    logins.get_by_role("radio", name="Owner").press("Space")
+                expect(logins.get_by_role("radio", name="Owner")).to_be_checked()
+                expect(detail).to_contain_text("This login acts for one profile:")
+                expect(detail.get_by_role("listitem").last).to_have_text("@" + name)
+            detail.get_by_label("Private note").fill("Why " + text)
+            # Selecting something has not decided anything.
+            assert it.made(case) == []
+            button.press("Enter")
+            it.said(it.told_about(kind, name))
+            subject = post if kind in ("mark_as_sensitive", "delete") else None
+            assert it.made(case) == [(kind, subject, "Why " + text)], it.made(case)
+            assert it.is_closed(case) == "t"
+
+            # The same post and profile for everybody whom the page has named
+            seen = {}
+            for who, viewer in {
+                "owner": owners.get(name),
+                "follower": follower,
+                "visitor": visitor,
+            }.items():
+                if not viewer:
+                    continue
+                code, status = ask(viewer, f"/statuses/{post}")
+                _, profile = ask(viewer, f"/accounts/{it.ids[key]}")
+                _, public = ask(viewer, "/timelines/public?limit=40")
+                listed = code == 200 and any(one["id"] == post for one in public)
+                seen[who] = (
+                    *(code, code == 200 and status["sensitive"], listed),
+                    bool(isinstance(profile, dict) and profile.get("limited")),
+                )
+            open_, hidden = (200, False, True, False), (404, False, False, False)
+            covered, gone = (200, True, True, False), (401, False, False, False)
+            expected = {
+                "none": (open_, open_, open_),
+                "mark_as_sensitive": (covered, covered, covered),
+                "delete": (hidden, hidden, hidden),
+                "sensitive": (covered, covered, covered),
+                "silence": (
+                    (*open_[:3], True),
+                    (*open_[:3], True),
+                    (200, False, False, True),
+                ),
+                "suspend": (gone, hidden, hidden),
+                "disable": (gone, open_, open_),
+            }[kind]
+            wanted = dict(zip(("owner", "follower", "visitor"), expected, strict=True))
+            if not local:
+                del wanted["owner"]
+            assert seen == wanted, (name, kind, seen)
+            # Whoever can appeal has the notice. Remote profiles get none.
+            notified = world.sql(f"""SELECT coalesce(string_agg(split_part(u.email,'@',1),',' ORDER BY u.id),'')
+                FROM fedis.appeals a JOIN fedis.decision_inbox i USING (decision)
+                JOIN fedis.users u ON u.id=i.user_id WHERE a.report_id={case}""")
+            assert notified == ({"sam": "sam", "team": "jo"}.get(name, "")), notified
+
+            # Lift it again, so the next decision stands alone.
+            world.sql("""UPDATE fedis.account_decisions SET reversed_at=now(),reversed_by=actor_id
+                    WHERE reversed_at IS NULL;
+                UPDATE fedis.login_freezes SET ended_at=now(),ended_by=actor_id WHERE ended_at IS NULL;
+                UPDATE fedis.users SET state='active' WHERE state='disabled'""")
+            if kind == "suspend" and local:
+                owners[name] = enter(login, name)
+
+    # All of them are listed, with the notes and those of other cases behind a link.
+    # The two about posts still hold.
+    count = 5 if name == remote else 7
+    page.goto(f"{FEDIS}{CASES}/{case}")
+    case_of(page, case, name)
+    history = detail.get_by_role("region", name="Earlier decisions")
+    entries = history.get_by_role("listitem")
+    if count > 5:
+        expect(entries).to_have_count(6 if kind == "disable" else 5)
+        press(detail, "Show all 7 decisions")
+        expect(entries.nth(6)).to_be_focused()
+    expect(entries).to_have_count(count)
+    suspended = entries.filter(has_text="Why suspend about")
+    for text in ("Suspended", "by you", "lifted"):
+        expect(suspended).to_contain_text(text)
+    inspect(page)
+    link = suspended.get_by_role("link", name="Open that case")
+    if name == remote:
+        link.press("Enter")
+        case_of(page, int(case) - 1, name)
+        expect(suspended).to_contain_text("in this case")
+    it.guest.close()
+
+
+def judge_together(world, browser):
+    """Lost answers, a failure after the decision, a colleague at the same case, a
+    login with several profiles and staff who may not decide about all of them."""
+    it = begin_with_decisions(world, browser)
+    page, detail = it.page, it.page.locator("#detail")
+    alert = detail.get_by_role("alert")
+    posts = [it.write(text) for text in ("First post", "Second post")]
+    secret = it.write("Only for followers", "private")
+    numbers = [it.file("sam", f"case {n}", (*posts, secret), 20 - n) for n in range(7)]
+    it.enter(page, "alex", "@alex")
+
+    def open_case(tab, number, name="sam"):
+        tab.goto(f"{FEDIS}{CASES}/{number}")
+        case = case_of(tab, number, name)
+        expect(case.get_by_role("radio", name="Only close the case")).to_be_visible()
+        return case
+
+    # Twice at once is once, and the next case opens.
+    open_case(page, numbers[0])
+    inspect(page)
+    button = it.choose(detail, "silence")
+    expect(detail).to_contain_text("Followers keep seeing it.")
+    inspect(page)
+    button.dblclick()
+    it.said(it.told_about("silence", "sam", last=False))
+    assert it.made(numbers[0]) == [("silence", None, "")]
+    case_of(page, numbers[1], "sam")
+    expect(detail).to_contain_text("This profile is limited.")
+    expect(detail).to_contain_text("Limited")
+
+    # The answer to a second one gets lost. The profile is limited already.
+    button = it.choose(detail, "silence")
+    expect(detail).to_contain_text("it lasts until both have been lifted")
+    detail.get_by_label("Private note").fill("</p><b>Again</b> \u202egnihtemos")
+    path = f"**/api/v1/admin/accounts/{it.ids['sam']}/action"
+
+    def lose(route):
+        route.fetch()
+        route.abort()
+
+    page.route(path, lose)
+    button.press("Enter")
+    expect(alert).to_have_text(
+        "Fedis hasn't confirmed this decision. Try again. It counts only once."
+    )
+    assert len(it.made(numbers[1])) == 1
+    inspect(page)
+    page.unroute(path)
+    button.press("Enter")
+    it.said(it.told_about("silence", "sam", last=False))
+    note = "</p><b>Again</b> \u202egnihtemos"
+    assert it.made(numbers[1]) == [("silence", None, note)]
+
+    # Closing fails after the decision. The case stays open and says what counts.
+    case_of(page, numbers[2], "sam")
+    expect(detail).to_contain_text("</p><b>Again</b>")
+    button = it.choose(detail, "sensitive")
+    path = f"**/api/v1/admin/reports/{numbers[2]}/resolve"
+    page.route(path, lambda route: route.fulfill(status=503))
+    button.press("Enter")
+    expect(alert).to_contain_text(
+        "All media of @sam covered. The case is still open. Fedis isn't answering."
+    )
+    expect(detail.get_by_role("radio", name="Only close the case")).to_be_checked()
+    expect(detail.get_by_role("region", name="Earlier decisions")).to_contain_text(
+        "All media covered"
+    )
+    assert it.is_closed(numbers[2]) == "f"
+    inspect(page)
+    page.unroute(path)
+    press(detail, "Close case")
+    it.said("Case closed.")
+    assert it.made(numbers[2]) == [("sensitive", None, "")]
+
+    # Two of three posts, and only one of them goes through at first.
+    case_of(page, numbers[3], "sam")
+    button = detail.get_by_role("button", name="Remove posts and close case")
+    it.choose(detail, "delete")
+    expect(detail.get_by_role("checkbox")).to_have_count(3)
+    button.press("Enter")
+    expect(alert).to_have_text("Choose at least one post first.")
+    detail.get_by_role("checkbox", name="Post 1").press("Space")
+    detail.get_by_role("checkbox", name="Post 2: Second post").press("Space")
+    path = f"**/api/v1/admin/statuses/{posts[1]}/action"
+    page.route(path, lambda route: route.fulfill(status=404))
+    press(detail, "Remove 2 posts and close case")
+    expect(alert).to_contain_text("Post removed. The case is still open.")
+    assert it.is_closed(numbers[3]) == "f"
+    expect(detail).to_contain_text("Staff have removed this post.")
+    expect(detail.get_by_role("checkbox")).to_have_count(2)
+    inspect(page)
+    page.unroute(path)
+    press(detail, "Remove post and close case")
+    it.said("Post removed. Case closed.")
+    made = it.made(numbers[3])
+    assert sorted(made) == [("delete", one, "") for one in sorted(posts)], made
+
+    # Jo decides first and closes. Alex keeps the note and learns what has happened.
+    other = begin_with_access(world, browser, "jo")
+    beside = other.page.locator("#detail")
+    it.enter(other.page, "jo")
+    for tab in (page, other.page):
+        open_case(tab, numbers[4])
+    button = it.choose(detail, "suspend")
+    detail.get_by_label("Private note").fill("My own reasons")
+    it.choose(beside, "silence").press("Enter")
+    other.said(it.told_about("silence", "sam", last=False))
+    button.press("Enter")
+    changed = "Nothing was decided. This case or this profile has changed since you read it. Check it and go on."
+    expect(alert).to_have_text(changed)
+    line = detail.get_by_role("status")
+    expect(line).to_contain_text("by a colleague")
+    expect(line).to_be_focused()
+    history = detail.get_by_role("region", name="Earlier decisions")
+    expect(history.get_by_role("listitem").first).to_contain_text("by a colleague")
+    inspect(page)
+    press(detail, "Reopen")
+    expect(detail.get_by_label("Private note")).to_have_value("My own reasons")
+    expect(detail.get_by_role("radio", name="Suspend")).to_be_checked()
+    assert it.made(numbers[4]) == [("silence", None, "")]
+
+    # Both decide at the same moment. One of them counts.
+    for tab in (page, other.page):
+        open_case(tab, numbers[5])
+    held = []
+    path = f"**/api/v1/admin/accounts/{it.ids['sam']}/action"
+    for tab in (page, other.page):
+        tab.route(path, held.append)
+    it.choose(detail, "none").press("Enter")
+    it.choose(beside, "none").press("Enter")
+    admin.wait_for(lambda: page.wait_for_timeout(50) or len(held) == 2)
+    for route in held:
+        route.continue_()
+    for tab in (page, other.page):
+        tab.unroute(path)
+    late = page.get_by_text(changed).or_(page.get_by_text("@sam warned."))
+    expect(late).to_be_visible()
+    expect(
+        other.page.get_by_text(changed).or_(other.page.get_by_text("@sam warned."))
+    ).to_be_visible()
+    assert it.made(numbers[5]) == [("none", None, "")]
+    world.sql("""UPDATE fedis.account_decisions SET reversed_at=now(),reversed_by=actor_id
+        WHERE reversed_at IS NULL""")
+
+    # The queue learns of a newer change before the own answer is there.
+    page.clock.install()
+    page.goto(FEDIS + CASES)
+    it.rows(page).last.get_by_role("link").press("Enter")
+    case_of(page, numbers[6], "sam")
+    expect(detail.get_by_role("radio", name="Limit", exact=True)).to_be_visible()
+    page.clock.fast_forward(55_000)
+    waiting = []
+    page.route(path, waiting.append)
+    it.choose(detail, "silence").press("Enter")
+    admin.wait_for(lambda: page.wait_for_timeout(50) or waiting)
+    answer = waiting[0].fetch()
+    world.sql(f"UPDATE fedis.reports SET revision=revision+1 WHERE id={numbers[6]}")
+    with page.expect_response(lambda one: "/admin/reports?min_id" in one.url):
+        page.clock.fast_forward(10_000)
+    waiting[0].fulfill(response=answer)
+    page.unroute(path)
+    expect(alert).to_have_text(
+        "@sam limited. The case is still open. Someone else changed this case. This is its current state."
+    )
+    assert it.is_closed(numbers[6]) == "f"
+    press(detail, "Close case")
+    # The one that was opened again still waits.
+    it.said("Case closed.")
+    assert it.made(numbers[6]) == [("silence", None, "")]
+    it.guest.close()
+
+
+def judge_within_rights(world, browser):
+    """A login with several profiles, staff who may not decide about all of them and
+    the same page in German on a phone."""
+    it = begin_with_decisions(world, browser)
+    page = it.page
+    secret = it.write("Only for followers", "private")
+    number = it.file("sam", "about Sam", (secret,), 2)
+    it.enter(page, "alex", "@alex")
+
+    def open_case(tab, number, name="sam"):
+        tab.goto(f"{FEDIS}{CASES}/{number}")
+        case = case_of(tab, number, name)
+        expect(case.get_by_role("radio", name="Only close the case")).to_be_visible()
+
+    # Alex's own login acts for two profiles. Sam may decide about only one of them.
+    team = it.file("team", "about the team", (), 1)
+
+    def appoint(actions, *targets):
+        world.sql(f"""SELECT fedis.set_staff(m.user_id,m.id,
+                (SELECT array_agg(a) FROM unnest('{{{actions}}}'::text[]) a, unnest(ARRAY{list(targets)}::text[]) t),
+                (SELECT array_agg(t) FROM unnest('{{{actions}}}'::text[]) a, unnest(ARRAY{list(targets)}::text[]) t))
+            FROM fedis.account_memberships m JOIN fedis.users u ON u.id=m.user_id
+            WHERE u.email='sam@one.test';
+            -- Another appointment asks for another login.
+            UPDATE fedis.browser_sessions SET authenticated_at=now()
+            WHERE user_id=(SELECT id FROM fedis.users WHERE email='sam@one.test')""")
+
+    scoped = begin_with_access(world, browser, "sam")
+    tab, narrow = scoped.page, scoped.page.locator("#detail")
+    appoint("read_report,resolve_report,moderate_account", it.ids["team"])
+    it.enter(tab, "sam")
+    open_case(tab, team, "team")
+    it.choose(narrow, "disable")
+    logins = narrow.get_by_role("group", name="Which login")
+    expect(logins.get_by_role("radio")).to_have_count(2)
+    press(narrow, "Freeze login and close case")
+    expect(narrow.get_by_role("alert")).to_contain_text("Choose a login first")
+    logins.get_by_role("radio", name="Editor").press("Space")
+    refusal = "Your staff rights don't cover every profile of this login, so you can't freeze it."
+    expect(narrow.get_by_text(refusal)).to_be_visible()
+    inspect(tab)
+    assert it.made(team) == []
+    # Whoever returns to that choice learns the same again.
+    it.choose(narrow, "silence")
+    expect(narrow.get_by_text(refusal)).to_have_count(0)
+    it.choose(narrow, "disable")
+    expect(narrow.get_by_text(refusal)).to_be_visible()
+    # A warning needs a right of its own.
+    it.choose(narrow, "none").press("Enter")
+    expect(narrow.get_by_role("alert")).to_contain_text("Nothing was decided.")
+    assert it.made(team) == []
+    # Whoever may judge only posts is told so.
+    appoint("read_report,resolve_report,moderate_post", it.ids["team"])
+    open_case(tab, team, "team")
+    expect(narrow).to_contain_text("cover no decision about the profile itself")
+    expect(narrow.get_by_role("radio", name="Limit", exact=True)).to_have_count(0)
+
+    # With both rights the list names both profiles. It grows before the second press.
+    appoint(
+        "read_report,resolve_report,moderate_account",
+        it.ids["team"],
+        it.ids["alex"],
+        it.ids["sam"],
+    )
+    open_case(tab, team, "team")
+    button = it.choose(narrow, "disable")
+    logins.get_by_role("radio", name="Editor").press("Space")
+    expect(narrow).to_contain_text(
+        "This login acts for 2 profiles and ends for all of them:"
+    )
+    for name in ("@alex", "@team"):
+        expect(narrow.get_by_role("listitem").filter(has_text=name)).to_be_visible()
+    inspect(tab)
+    world.sql(f"""INSERT INTO fedis.account_memberships(account_id,user_id,role)
+        SELECT {it.ids["sam"]},id,'editor' FROM fedis.users WHERE email='alex@one.test'""")
+    button.press("Enter")
+    expect(narrow.get_by_role("alert")).to_contain_text(
+        "This login acts for other profiles now."
+    )
+    expect(narrow).to_contain_text(
+        "This login acts for 3 profiles and ends for all of them:"
+    )
+    assert it.made(team) == []
+    button.press("Enter")
+    scoped.said(it.told_about("disable", "team", last=False))
+    assert it.made(team) == [("disable", None, "")]
+    # Alex was signed out by that, also as staff.
+    assert (
+        world.sql("SELECT state FROM fedis.users WHERE email='alex@one.test'")
+        == "disabled"
+    )
+    page.goto(f"{FEDIS}{CASES}/{number}")
+    expect(page.get_by_role("heading", name="Sign in")).to_be_visible()
+
+    # In German at the width of a phone, by the colleague who is left
+    other = begin_with_access(world, browser, "jo")
+    phone, beside = other.page, other.page.locator("#detail")
+    it.enter(phone, "jo")
+    phone.set_viewport_size({"width": 390, "height": 844})
+    phone.evaluate("localStorage.setItem('fedis-language', 'de')")
+    phone.goto(f"{FEDIS}{CASES}/{team}")
+    expect(beside).to_contain_text("Eine Anmeldung dieses Profils ist eingefroren.")
+    phone.goto(f"{FEDIS}{CASES}/{number}")
+    beside.get_by_role("radio", name="Beiträge entfernen").press("Space")
+    expect(beside).to_contain_text("Niemand kann den Beitrag mehr lesen.")
+    # There is only one, so it is chosen.
+    expect(beside.get_by_role("checkbox")).to_be_checked()
+    inspect(phone)
+    press(beside, "Beitrag entfernen und Fall abschließen")
+    other.said(
+        "Beitrag entfernt. Fall abgeschlossen. Kein anderer Fall wartet auf dich."
+    )
+    assert it.made(number) == [("delete", secret, "")]
+    it.guest.close()
+
+
 def begin_with_team(world, browser):
     """Jo owns the team, Alex writes for it, and Sam has only an own profile."""
     it = begin_with_access(world, browser, "jo")
@@ -12310,6 +12816,8 @@ def main():
     parts |= {"team changes hands": change_hands, "instance": govern}
     parts |= {"staff at once": govern_together}
     parts |= {"cases": work_through, "cases at once": work_together}
+    parts |= {"decisions": judge, "decisions at once": judge_together}
+    parts |= {"decisions within rights": judge_within_rights}
     # Only Chromium simulates what these need. One engine is enough for the rights.
     keys = {"rights": prove_rights}
     keys |= {"ways to sign in": add_ways, "security key": add_key, "recovery": recover}

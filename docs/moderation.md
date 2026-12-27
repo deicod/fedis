@@ -232,6 +232,7 @@ and additionally `warn` for `none`. The response contains the decision
 `id` as a decimal string. To lift one decision, send `type=reverse` with
 its `decision_id` to the same endpoint under the same permissions.
 Report resolution is independent of [appeal review](#appeal-inbox-and-review).
+With a `report_id` the decision raises the [revision of the case](staff-workspace.md#deciding-because-of-a-case).
 
 Silence filters account, tag and post searches, public and tag feeds,
 tag subscriptions and alerts unless the viewer is the author or an active
