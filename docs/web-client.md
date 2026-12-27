@@ -718,6 +718,33 @@ Fedis answers 404 for the profile of a blocked person. As long as the client kno
 person it shows the name, the block and "Unblock". After a reload the page looks like any other
 missing profile and leads to the list of blocked people.
 
+## Reporting
+
+The menu of a post and that of a person end with "Report". [`Report.svelte`](../web/src/read/Report.svelte)
+is one form above the page. It asks what is wrong, offers the rules of the server, up to 20 posts of the
+same person and a comment. [`Report`](../web/src/read/report.svelte.ts) holds it and sends exactly
+what is on screen.
+
+- The [shell](../web/src/shell/Pages.svelte) owns the form, not the post. People often delete what
+  others report, and the form has to survive that.
+- A selected post that disappears leaves the report at once, and the form says so. Fedis refuses a
+  report as a whole if one post is missing and doesn't say which. The client then reads each
+  selected post again, takes out what is gone and sends nothing until somebody has looked at the rest.
+- The choice of another reason takes the rules out of the report, because they leave the page as well.
+- For somebody on another server a separate box offers to send the report there. It is never ticked
+  beforehand and names what that server gets. Afterwards the page repeats what Fedis has
+  answered about it. The client offers no servers of [other people in the conversation](moderation.md#federated-reports).
+- While a report is on its way nobody can change it. If its answer gets lost, the client cannot find out whether
+  it has arrived. It says so and leaves the decision to the person.
+- A closed form keeps its words until the report has arrived, somebody reports another person or the
+  profile changes. If the form is closed while the report is on its way, a notice tells the result.
+- At the end the page offers to mute or block. A report is impossible through a block, so the menu
+  doesn't offer it then.
+
+WebKit 27.2 stops for good if the handler of a click itself calls `import()` for code that needs further files.
+The drill found that here, with the keyboard and the mouse and also for the composer. One microtask later it
+works, so `openReport` waits for one. Pages are not affected, because the router imports them outside of a click.
+
 ## The inbox
 
 [`Inbox.svelte`](../web/src/read/Inbox.svelte) shows the
@@ -1199,7 +1226,7 @@ violation, an uncaught error, a request to another origin or a finding of
 The drill visits Chromium, Firefox and WebKit in turn. In each it rehearses
 every part of the client, writes, edits and deletes posts, votes, likes, boosts
 and saves, adds files, answers others, reads the inbox, decides who gets through, follows, mutes and blocks
-people, sorts them into lists, edits a profile, manages sign-in and access, changes a team, receives alerts, hands a team over, edits the settings of the instance and then tells one story twice, by keyboard alone and in German at
+people, reports them, sorts them into lists, edits a profile, manages sign-in and access, changes a team, receives alerts, hands a team over, edits the settings of the instance and then tells one story twice, by keyboard alone and in German at
 the width of a phone. A visitor follows a
 shared link, signs in, reads for the team and loses access while reading. Each part begins with an empty database.
 Most tasks need [only some parts](tasks/README.md#how-much-to-check).

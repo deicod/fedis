@@ -1305,6 +1305,198 @@ async fn signed_report() -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+/// A report from the web client waits for a slow server longer than its bearer
+/// lasts, but not longer than the person stays signed in and allowed.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
+async fn browser_report() -> Result<(), sqlx::Error> {
+    let _guard = TEST_SIGNER.lock().await;
+    let (_cluster, mut admin, pool) = local_database().await;
+    incoming::owner(&mut admin).await?;
+    let fixture = Fixture::start().await;
+    sqlx::raw_sql(
+        "SELECT fedis.cache_actor('https://peer.test/bob','bob','peer.test',
+            'key','pem','https://peer.test/stall',NULL);
+         INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,
+             content_html,audience)
+         SELECT 70000,account_id,uri,uri,now(),now(),'for followers','followers'
+         FROM fedis.remote_actors CROSS JOIN (VALUES ('https://peer.test/post')) AS data(uri)",
+    )
+    .execute(&mut admin)
+    .await?;
+    const FOLLOW: &str = "SELECT fedis.local_relationship(repeat('f',32)::bytea,
+        (SELECT account_id FROM fedis.remote_actors),'follow',NULL,NULL);
+        UPDATE fedis.local_follows SET active=true";
+    // A new sign-in, whose bearer is `f`, sends each report.
+    const OPEN: &str = "INSERT INTO fedis.browser_grants(digest,user_id,idle_until,ends_at)
+        SELECT repeat('w',32)::bytea,id,now()+interval '30 days',now()+interval '400 days'
+        FROM fedis.users ON CONFLICT DO NOTHING";
+    const BEARER: &str = "SELECT * FROM fedis.open_browser(repeat('w',32)::bytea,NULL,$1)";
+    let submit = async |admin: &mut sqlx::PgConnection, bearer: [u8; 32]| {
+        let answer: (i32, String) = sqlx::query_as(
+            "SELECT * FROM fedis.submit_report($1,(SELECT account_id FROM fedis.remote_actors),
+             '{70000}','comment','other','{}',true,NULL)",
+        )
+        .bind(bearer.as_slice())
+        .fetch_one(admin)
+        .await
+        .unwrap();
+        assert_eq!(answer.0, 200);
+        assert!(answer.1.contains("\"forwarded\": true"), "{}", answer.1);
+    };
+    let flags = || {
+        let requests = fixture.log.requests.lock().unwrap();
+        requests
+            .iter()
+            .map(|r| serde_json::from_slice::<serde_json::Value>(r.body()).unwrap())
+            .filter(|doc| doc["type"] == "Flag")
+            .collect::<Vec<_>>()
+    };
+    let deliver = || deliver_one(&pool, "local.test", &fixture.transport, &[42; 32]);
+
+    sqlx::raw_sql(OPEN).execute(&mut admin).await?;
+    sqlx::query(BEARER)
+        .bind([b'f'; 32].as_slice())
+        .execute(&mut admin)
+        .await?;
+    // The follow itself is not on its way any more.
+    sqlx::raw_sql(FOLLOW).execute(&mut admin).await?;
+    sqlx::raw_sql("UPDATE fedis.deliveries SET outcome='sent'")
+        .execute(&mut admin)
+        .await?;
+    submit(&mut admin, [b'f'; 32]).await;
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT digest IS NULL AND grant_id IS NOT NULL FROM fedis.report_flags"
+        )
+        .fetch_one(&mut admin)
+        .await?
+    );
+    // The other server does not answer until the hour is over. The next bearer
+    // of the browser clears the old one away.
+    tokio::select! {
+        result = deliver() => panic!("unexpected completion {result:?}"),
+        _ = fixture.log.stalled.notified() => {}
+    }
+    sqlx::raw_sql(
+        "UPDATE fedis.jobs SET lease_until=clock_timestamp()-interval '1 second'
+            WHERE kind='deliver';
+         UPDATE fedis.issued_tokens SET expires_at=clock_timestamp() WHERE expires_at IS NOT NULL",
+    )
+    .execute(&mut admin)
+    .await?;
+    sqlx::query(BEARER)
+        .bind([b'g'; 32].as_slice())
+        .execute(&mut admin)
+        .await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM fedis.issued_tokens WHERE token_digest=repeat('f',32)::bytea"
+        )
+        .fetch_one(&mut admin)
+        .await?,
+        0
+    );
+    fixture
+        .log
+        .documents
+        .lock()
+        .unwrap()
+        .insert("/stall".into(), ("application/json", serde_json::json!({})));
+    assert_eq!(deliver().await?, Some(true));
+    let sent = flags();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], sent[1]);
+    assert_eq!(
+        sent[1]["object"],
+        serde_json::json!(["https://peer.test/bob", "https://peer.test/post"])
+    );
+    assert!(!sent[1].to_string().contains("alice"));
+
+    let block = "SELECT fedis.local_relationship(repeat('f',32)::bytea,
+        (SELECT account_id FROM fedis.remote_actors),'block',NULL,NULL)";
+    for (bearer, change, arrives) in [
+        (b'f', "SELECT 1", true),
+        (
+            b'f',
+            "SELECT fedis.sign_out(NULL,repeat('w',32)::bytea)",
+            false,
+        ),
+        (
+            b'f',
+            "UPDATE fedis.browser_grants SET idle_until=clock_timestamp()",
+            false,
+        ),
+        (
+            b'f',
+            "UPDATE fedis.users SET state='disabled'; UPDATE fedis.users SET state='active'",
+            false,
+        ),
+        (
+            b'f',
+            "INSERT INTO fedis.membership_permissions
+                SELECT id,'submit_reports',false FROM fedis.account_memberships",
+            false,
+        ),
+        // Whoever cannot read the post any more does not pass it on.
+        (
+            b'f',
+            "INSERT INTO fedis.membership_permissions
+                SELECT id,'read_followers_only',false FROM fedis.account_memberships",
+            false,
+        ),
+        (b'f', "DELETE FROM fedis.local_follows", false),
+        // Blocking somebody after the report withdraws nothing.
+        (b'f', block, true),
+        (
+            b'f',
+            "INSERT INTO fedis.local_blocks SELECT r.account_id,m.account_id
+                FROM fedis.account_memberships m CROSS JOIN fedis.remote_actors r",
+            false,
+        ),
+        // An app has no browser. Its report still ends with its token.
+        (b'b', "SELECT 1", true),
+        (
+            b'b',
+            "DELETE FROM fedis.issued_tokens WHERE grant_id IS NULL",
+            false,
+        ),
+    ] {
+        sqlx::raw_sql(
+            "DELETE FROM fedis.membership_permissions; DELETE FROM fedis.local_blocks;
+             DELETE FROM fedis.browser_grants",
+        )
+        .execute(&mut admin)
+        .await?;
+        sqlx::raw_sql(OPEN).execute(&mut admin).await?;
+        sqlx::query(BEARER)
+            .bind([b'f'; 32].as_slice())
+            .execute(&mut admin)
+            .await?;
+        sqlx::raw_sql(FOLLOW).execute(&mut admin).await?;
+        if bearer == b'b' {
+            // Changed rights have ended the token of the app.
+            sqlx::raw_sql(
+                "INSERT INTO fedis.issued_tokens(token_digest,code_digest,membership_id,
+                     application_id,grant_generation,callback,scopes)
+                 SELECT repeat('b',32)::bytea,repeat('c',32)::bytea,m.id,a.id,a.grant_generation,
+                     a.callbacks[1],a.scopes
+                 FROM fedis.account_memberships m JOIN fedis.oauth_applications a ON a.id>0
+                 ON CONFLICT DO NOTHING",
+            )
+            .execute(&mut admin)
+            .await?;
+        }
+        let before = flags().len();
+        submit(&mut admin, [bearer; 32]).await;
+        sqlx::raw_sql(change).execute(&mut admin).await?;
+        while deliver().await? == Some(true) {}
+        assert_eq!(flags().len() - before, usize::from(arrives), "{change}");
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 async fn domain_admin(db: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(

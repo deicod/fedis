@@ -37,6 +37,7 @@ export const relating = catalog({
       remove: (name: string) => `Remove follower @${name}`,
       block: (name: string) => `Block @${name}`,
       unblock: (name: string) => `Unblock @${name}`,
+      report: (name: string) => `Report @${name}`,
     },
 
     /** A request that was answered */
@@ -131,6 +132,7 @@ export const relating = catalog({
       remove: (name: string) => `@${name} als Follower entfernen`,
       block: (name: string) => `@${name} blockieren`,
       unblock: (name: string) => `@${name} nicht mehr blockieren`,
+      report: (name: string) => `@${name} melden`,
     },
 
     approved: (name: string) =>

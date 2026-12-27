@@ -8,7 +8,7 @@
   import Menu from "../parts/Menu.svelte";
   import { keepFocus } from "../shell/moving.ts";
   import { notices } from "../shell/notices.svelte.ts";
-  import { getApi, getLive } from "../shell/places.svelte.ts";
+  import { getApi, getLive, getReport } from "../shell/places.svelte.ts";
   import { lists } from "../words/lists.ts";
   import { relating as words } from "../words/relating.ts";
   import Mute from "./Mute.svelte";
@@ -21,18 +21,19 @@
    */
   interface Props {
     account: Account;
-    post?: boolean;
+    post?: string;
     /** The ID of the heading that names this person */
     describedby?: string;
   }
-  let { account, post = false, describedby }: Props = $props();
+  let { account, post, describedby }: Props = $props();
   const api = getApi();
   const { store } = api;
   const relating = new Relating(api, getLive());
+  const report = getReport();
 
   interface Step {
     text: string;
-    right: "manage_follows" | "manage_blocks";
+    right: "manage_follows" | "manage_blocks" | "submit_reports";
     run: () => unknown;
   }
   const relation = $derived(store.relationship(account.id));
@@ -99,7 +100,7 @@
     const { acct } = account;
     const { following, requested, notifying, muting } = relation;
     const steps: (Step | false)[] = [
-      post && !!first && { ...first, text: first.said },
+      !!post && !!first && { ...first, text: first.said },
       (following || requested) && {
         text: notifying ? menu.quiet : menu.alert,
         right: "manage_follows",
@@ -116,7 +117,7 @@
         run: () => (asking = "remove"),
       },
       muting
-        ? (post || relation.blocking) && {
+        ? (!!post || relation.blocking) && {
             text: menu.unmute(acct),
             right: "manage_blocks",
             run: () => relating.unmute(account),
@@ -131,6 +132,13 @@
         right: "manage_blocks",
         run: () => (asking = "block"),
       },
+      // Fedis hides both from each other after a block, and so the reported posts.
+      !relation.blocking &&
+        !relation.blocked_by && {
+          text: menu.report(acct),
+          right: "submit_reports",
+          run: () => report?.(account, post),
+        },
     ];
     return steps.filter((step) => step !== false);
   });

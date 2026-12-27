@@ -1,7 +1,10 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { type ComponentProps, onMount } from "svelte";
+  import type { Account } from "../api/entities.ts";
+  import { Failure } from "../api/failure.ts";
   import { Live } from "../api/live.svelte.ts";
   import Dialog from "../parts/Dialog.svelte";
+  import type Report from "../read/Report.svelte";
   import { shell } from "../words/shell.ts";
   import Navigation from "./Navigation.svelte";
   import { notices } from "./notices.svelte.ts";
@@ -11,6 +14,7 @@
     openSignIn,
     type Place,
     setLive,
+    setReport,
     setSignIn,
   } from "./places.svelte.ts";
   import { Router } from "./router.svelte.ts";
@@ -28,10 +32,18 @@
   /** The sign-in above the page. Whoever signs in finds that page below it. */
   let door = $state.raw<Place>();
   const signIn = setSignIn(session ? undefined : () => (door = openSignIn()));
+  /** The report above the page. The post it is about can disappear meanwhile. */
+  let report = $state.raw<
+    Pick<ComponentProps<typeof Report>, "account" | "post"> & {
+      Form: typeof Report;
+    }
+  >();
+  setReport(session?.acting ? openReport : undefined);
   const router = new Router(
     () => {
       notices.close();
       door = undefined;
+      report = undefined;
     },
     session ? (session.acting ? "member" : "undecided") : "visitor",
   );
@@ -41,6 +53,20 @@
     const name = title && title !== "Fedis" ? `${title} · Fedis` : "Fedis";
     return live?.badge ? `(${live.badge}) ${name}` : name;
   });
+
+  async function openReport(account: Account, post?: string) {
+    const { href } = location;
+    // WebKit 27.2 stops for good if the click itself asks for code that needs
+    // more than one file. Right after it, everything is fine.
+    await Promise.resolve();
+    try {
+      const { default: Form } = await import("../read/Report.svelte");
+      // Whoever has gone on in the meantime is not interrupted.
+      if (href === location.href) report = { Form, account, post };
+    } catch {
+      notices.fail(new Failure("unreachable"));
+    }
+  }
 
   /** Visitors get no worker. One that is left from a sign-in gives up its alerts. */
   async function watch() {
@@ -116,6 +142,14 @@
   <Dialog title={shell().signIn} onclose={() => (door = undefined)}>
     <Page place={door} />
   </Dialog>
+{/if}
+{#if report}
+  <report.Form
+    account={report.account}
+    post={report.post}
+    leave={end.signal}
+    onclose={() => (report = undefined)}
+  />
 {/if}
 
 <style>
