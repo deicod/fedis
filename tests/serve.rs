@@ -5546,6 +5546,8 @@ mod lists;
 mod mutes;
 #[path = "serve/relationships.rs"]
 mod relationships;
+#[path = "serve/removals.rs"]
+mod removals;
 #[path = "serve/requests.rs"]
 mod requests;
 

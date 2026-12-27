@@ -607,6 +607,11 @@ async fn serve_configured(
                 .layer(axum::extract::DefaultBodyLimit::max(36 * 1024)),
         )
         .route(
+            "/api/v1/admin/statuses/{id}/action",
+            axum::routing::post(statuses::decisions::apply_to_post)
+                .layer(axum::extract::DefaultBodyLimit::max(36 * 1024)),
+        )
+        .route(
             "/api/v1/admin/reports",
             get(statuses::reports::list)
                 .head(reject)

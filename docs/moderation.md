@@ -281,8 +281,8 @@ lease permits signing the [profile Update](compatibility.md#m9-08a-profile-suspe
 even while ordinary actor lookup and signing are disabled. The Update
 includes the public key and suspension flag. The reason stays private.
 
-For individual posts, allow sensitive
-marking and removal. Never issue an author `Delete` for another server's post.
+For individual posts, [sensitive marking and removal](staff-workspace.md#acting-on-one-post)
+need `moderate_post`. Never issue an author `Delete` for another server's post.
 
 Notify the affected local user or authorized team owners of the decision,
 reason, rules, deadline and appeal route without disclosing the reporter.
@@ -302,6 +302,9 @@ at the time of the decision who still hold those owner memberships.
 Each notice gives the action, target, reason code (case category or
 `moderation`), case rules, deadline and submission route. Staff text,
 reporter and report comment stay private. Older decisions have no backfill.
+For a [single post](staff-workspace.md#acting-on-one-post) the notice also has its
+`status_id` and `copies_deleted`, which is true after a removal because
+copies on other servers don't come back. It never repeats the text.
 
 Send JSON to `POST /appeals` without a session or OAuth grant.
 
@@ -319,8 +322,9 @@ Use `POST /api/v1/admin/appeals/12` with JSON `{"action":"read_appeal"}`,
 `approve` or `reject`. Require `admin:write:appeals` or `admin:write` with
 `review_appeal` on the target and every profile in a confirmed freeze.
 Reads and outcomes are audited. Only one outcome commits. Approval
-reverses the specific profile decision or returns the frozen login to
-its previous state without issuing credentials.
+reverses the specific decision about a profile or post or returns the frozen login to
+its previous state without issuing credentials. A pending appeal keeps a removed
+post beyond the 480 hours. Without one the worker deletes the private copy then.
 
 The maintenance owner can call `SELECT fedis.expire_evidence(42)` for one
 report in a read committed transaction. Cleanup locks the case and checks
@@ -460,6 +464,7 @@ records the acting owner before the appointment disappears. Each event
 gets a database-generated request UUID. Grant snapshots include membership,
 appointment time and ordered action and target pairs. Invalid nonnumeric
 ID targets and domain targets with unexpected characters become null.
+`post_action` and the `reverse_action` of a post name author, post, decision and kind.
 Staff decisions have no linked case.
 
 Call `fedis.read_audit(token_digest, session_digest, user_id, event_id)`

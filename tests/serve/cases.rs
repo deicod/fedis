@@ -58,7 +58,7 @@ const ACCOUNT: [&str; 17] = [
     "role",
 ];
 
-async fn appoint(db: &mut sqlx::PgConnection, account: i64, grants: &[(&str, i64)]) {
+pub(super) async fn appoint(db: &mut sqlx::PgConnection, account: i64, grants: &[(&str, i64)]) {
     let list = |values: Vec<String>| format!("ARRAY['{}']", values.join("','"));
     let actions = list(grants.iter().map(|g| g.0.to_owned()).collect());
     let targets = list(
@@ -81,7 +81,7 @@ async fn appoint(db: &mut sqlx::PgConnection, account: i64, grants: &[(&str, i64
 
 /// Alice (key 1) has posts, Bob (key 2) reports them, Carol administers the
 /// instance and Dora holds the grants given here.
-async fn staff(
+pub(super) async fn staff(
     grants: impl Fn([i64; 2]) -> Vec<(&'static str, i64)>,
 ) -> (Cluster, Server, sqlx::PgConnection, [i64; 4], [i64; 2]) {
     let (cluster, server, mut db, [alice, bob, carol], peers) = world().await;

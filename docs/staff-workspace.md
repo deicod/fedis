@@ -157,7 +157,7 @@ Fedis extensions keep the same scopes, decimal string IDs and `Link` pages.
 
 | Route | Purpose | Task |
 | --- | --- | --- |
-| `POST /statuses/:id/action` | Remove a post or cover its media, using the reference's [action names](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/admin/moderation_action.rb#L4-L7) | [M14-07](tasks/m14.md#m14-07) |
+| `POST /statuses/:id/action` | [Remove a post or cover its media](#acting-on-one-post), using the reference's [action names](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/admin/moderation_action.rb#L4-L7) | since [M14-07](tasks/m14.md#m14-07) |
 | `GET /appeals` | List pending and closed appeals | [M14-11](tasks/m14.md#m14-11) |
 | `GET /action_logs` | Page through the audit trail | [M14-15](tasks/m14.md#m14-15) |
 | `GET`, `PATCH /instance` and `/rules` | [Read and change the instance settings and rules](#reading-and-changing-the-settings) | [M14-02](tasks/m14.md#m14-02) |
@@ -231,21 +231,50 @@ leaves an `update_report` event as well.
 
 ## Acting on one post
 
-`moderate_post` exists as a [grant](moderation.md#who-can-act) without an
-operation. Add one for each post, bound to an optional case.
+`POST /api/v1/admin/statuses/{id}/action` needs `moderate_post` for the author
+and `admin:write:accounts` or `admin:write`. It accepts JSON or a form.
+
+| Field | Value |
+| --- | --- |
+| `type` | `delete`, `mark_as_sensitive` or `reverse` |
+| `report_id` | Optional case about the same author |
+| `text` | Optional private note of up to 1,000 characters |
+| `decision_id` | The decision to take back, only with `reverse` and then alone |
+
+The answer is `{"id":"12"}` with the ID of the decision. A body that doesn't
+fit gets 422. A missing grant, a case about somebody else, a boost, a post that is
+already gone and a decision that nobody can take back any more all get 404.
 
 - **Cover media** marks the current and later revisions as sensitive and
-  keeps the author's own marking. It can be lifted.
+  keeps the author's own marking. It can be lifted. Several decisions are
+  independent. As with a [limited profile](moderation.md#restrictions-and-appeals)
+  this shows only on revisions with files. Open pages learn of it at once. Other
+  servers learn of it with the author's next edit, because there it would look like one.
 - **Remove** hides the post, its history, files and boosts at once, as a
   deletion does. For a local post keep the content for the
   [appeal period](moderation.md#appeal-inbox-and-review) and send a
-  federated `Delete` immediately. A successful appeal restores the local
-  post. Copies elsewhere stay deleted, and the notice says so.
+  federated `Delete` immediately. A successful appeal or `reverse` restores the
+  local post. Copies elsewhere stay deleted, and the notice says so.
 - For a post from another server, remove the local copy and refuse to
-  import it again. Never send a `Delete` for it.
+  import it again. Never send a `Delete` for it. This is final.
 
-Record the decision, audit event, notice and pending work in one
+The decision, audit event, notice and pending work share one
 transaction, like [decisions on accounts](moderation.md#restrictions-and-appeals).
+
+### What a restored post gets back
+
+To every reader a removed post is a [deleted one](posts.md#version-and-deletion-records).
+`fedis.removed_posts` keeps its text, revisions, recipients, files, poll and votes
+where no read looks. Not even its author can open or change it.
+
+- The post returns with the same ID, address, history and votes. Boosts, likes,
+  bookmarks, replies and quotes were only hidden and show again.
+- Alerts and home entries wait as well, so nobody is alerted twice.
+- The restored post stays on this server. Later edits, votes and the end of
+  its poll send nothing, because the copies elsewhere are gone. A `Delete`
+  that is still on its way arrives even if staff restores the post first.
+- The copy goes when the time for an appeal is over and no appeal is pending.
+  Its files follow with the next cleanup. After that nothing can bring the post back.
 
 ## Instance settings
 
