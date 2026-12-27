@@ -137,7 +137,6 @@
       <section
         id="list"
         class={{
-          page: true,
           behind: router.detail,
           wide: router.list.wide && !router.detail,
         }}
@@ -149,7 +148,11 @@
   {/if}
   {#if router.detail}
     {#key router.detail}
-      <div class={{ beside: router.list, slides: router.slides }}>
+      <section
+        id="detail"
+        class={{ beside: router.list, slides: router.slides }}
+        aria-label={router.detail.title || undefined}
+      >
         {#if router.list}
           <div class="dismiss">
             <Close
@@ -158,14 +161,8 @@
             />
           </div>
         {/if}
-        <section
-          class="page"
-          id="detail"
-          aria-label={router.detail.title || undefined}
-        >
-          <Page place={router.detail} />
-        </section>
-      </div>
+        <Page place={router.detail} />
+      </section>
     {/key}
   {/if}
 </main>
@@ -197,7 +194,7 @@
     outline: none;
   }
 
-  .page {
+  section {
     min-inline-size: 0;
     max-inline-size: 38rem;
     padding: var(--space-6) var(--space-4);
@@ -248,23 +245,16 @@
     .beside {
       position: sticky;
       inset-block-start: 0;
-      display: grid;
-      grid-template-rows: auto minmax(0, 1fr);
       block-size: 100dvh;
+      overflow-y: auto;
+      scroll-padding-block-end: var(--space-2);
+      overscroll-behavior: contain;
       border-inline-start: 1px solid var(--rule);
     }
 
     .dismiss {
       display: flex;
       justify-content: flex-end;
-      padding: var(--space-2) var(--space-4) 0;
-    }
-
-    .beside #detail {
-      overflow-y: auto;
-      scroll-padding-block-end: var(--space-2);
-      overscroll-behavior: contain;
-      padding-block-start: var(--space-2);
     }
   }
 

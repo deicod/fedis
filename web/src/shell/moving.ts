@@ -150,9 +150,7 @@ function visible(post: Element): boolean {
  */
 function reveal(post: Element): void {
   const box = scroller(post);
-  const start =
-    Math.max(0, box.getBoundingClientRect().top) +
-    parseFloat(getComputedStyle(post).scrollMarginTop);
+  const start = parseFloat(getComputedStyle(post).scrollMarginTop);
   const end =
     innerHeight - (parseFloat(getComputedStyle(box).scrollPaddingBottom) || 0);
   const { top, bottom } = post.getBoundingClientRect();

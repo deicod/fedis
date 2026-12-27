@@ -2714,8 +2714,7 @@ def open_beside(page):
     page.go_forward()
     expect(at(page, "/@sam", "@sam", "sam")).to_be_focused()
     assert page.evaluate(place) == [100, True]
-    # The frame slides in with both the close button and the scrollable content.
-    moving = "getComputedStyle(document.querySelector('#detail').parentElement).animationName"
+    moving = "getComputedStyle(document.querySelector('#detail')).animationName"
     assert page.evaluate(moving) != "none"
     page.emulate_media(reduced_motion="reduce")
     assert page.evaluate(moving) == "none"
