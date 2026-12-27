@@ -117,10 +117,10 @@ with Fedis 0.6.2. All paths start with `/api/v1/admin` unless noted.
 
 | Route | Fedis 0.6.2 | Target |
 | --- | --- | --- |
-| `GET /reports` | 404 | Reference filters and pagination, [M14-05](tasks/m14.md#m14-05) |
-| `GET /reports/:id` | Own shape with target and post IDs | Reference entity plus Fedis fields, [M14-05](tasks/m14.md#m14-05) |
-| `PUT /reports/:id` | 405 | Change category and rules, [M14-05](tasks/m14.md#m14-05) |
-| `POST /reports/:id/{assign_to_self,unassign,resolve,reopen}` | Works, short response | Full entity, [M14-05](tasks/m14.md#m14-05) |
+| `GET /reports` | 404 | [Reference filters and pagination](#reading-cases), since [M14-05](tasks/m14.md#m14-05) |
+| `GET /reports/:id` | Own shape with target and post IDs | [Reference entity plus Fedis fields](#reading-cases), since [M14-05](tasks/m14.md#m14-05) |
+| `PUT /reports/:id` | 405 | [Change category and rules](#correcting-a-case), since [M14-05](tasks/m14.md#m14-05) |
+| `POST /reports/:id/{assign_to_self,unassign,resolve,reopen}` | Works, short response | Full entity, since [M14-05](tasks/m14.md#m14-05) |
 | `GET /accounts`, `GET /api/v2/admin/accounts`, `GET /accounts/:id` | 404 | Reference filters and entity, [M14-08](tasks/m14.md#m14-08) |
 | `POST /accounts/:id/action` | Works, rejects reference fields such as `send_email_notification` | Accept the reference request, [M14-08](tasks/m14.md#m14-08) |
 | `POST /accounts/:id/{enable,unsensitive,unsilence,unsuspend}` | 404 | Lift every active decision of that kind, [M14-08](tasks/m14.md#m14-08) |
@@ -139,6 +139,50 @@ Fedis extensions keep the same scopes, decimal string IDs and `Link` pages.
 Accept the reference's admin scope for each new route when an app registers.
 Clients that never send a [revision](moderation.md#case-review) keep working.
 The workspace always sends it.
+
+### Reading cases
+
+[Migration 0165](../migrations/0165_report_pages.sql) and `src/statuses/reports.rs` serve
+`GET /api/v1/admin/reports`. An instance administrator sees every case, anybody else those of the
+accounts named in their `read_report` grants.
+
+| Parameter | Meaning |
+| --- | --- |
+| `resolved`, `unresolved` | Closed cases, or both kinds with both parameters. Without either only open ones. |
+| `target_account_id` | Cases about this account |
+| `account_id` | Cases from this server with `-99`, or from another one with the ID of `account` below |
+| `limit` | 100 by default and 200 at most. A higher number counts as 200. |
+| `max_id`, `since_id`, `min_id` | As in every list. `min_id` starts with the oldest cases. |
+
+`next` appears only behind a full page, as in the reference. A page is full with `limit` cases or with 400 posts,
+where a long post counts as several. The first case always fits. Follow the link instead of counting cases.
+
+| Field | Content |
+| --- | --- |
+| `account` | The server that has reported. This one has the ID `-99`, every other one a fixed negative number. Whoever signed a [`Flag`](moderation.md#federated-reports) is never named. |
+| `target_account` | The reported account. A suspended one keeps its handle and loses name, text and images. Its `role` is always empty and does not tell that somebody is on the staff. |
+| `assigned_account`, `action_taken_by_account` | Your own profile, or this server for a colleague |
+| `statuses` | The selected posts as every visitor sees them now, newest first |
+| `rules` | In the words that the case began with. `text` and `description` are the same. |
+| `forwarded` | Whether the report was sent to the server of the account |
+| `updated_at` | The last change, otherwise `created_at` |
+
+These fields are additions of Fedis: `revision`, `assigned`, `assigned_to_self`, `target_id`, `priority_signals` and
+`status_ids`. Compare `status_ids` with `statuses` to find posts that are restricted, deleted or by a suspended account.
+Each of them needs a [recorded look](moderation.md#case-review).
+
+Every page leaves one `list_reports` event with its filters and the IDs of its cases, also an empty one.
+
+### Correcting a case
+
+`PUT /api/v1/admin/reports/{id}` takes `category`, `rule_ids` or both as JSON or as a form. What is missing stays.
+As in the reference only `violation` can have rules. Send an empty `rule_ids` along with any other category if the
+case has some. In a form that is `rule_ids[]=`. Unknown rules, repeated ones and unknown fields return 422.
+A retired rule is fine.
+
+A rule that the case already names keeps its words. A new one brings its current text. Closed cases can be corrected too.
+The current values are no change and keep the revision, but the answer shows the case and therefore
+leaves an `update_report` event as well.
 
 ### Differences we keep
 

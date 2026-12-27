@@ -115,13 +115,14 @@ Future release of one case's
 ### Case review
 
 Use a staff bearer token with the corresponding admin scope and a grant
-for the reported account. `GET /api/v1/admin/reports/{id}` requires
-`read_report`. It returns case details and selected post IDs without
-reporter, membership or reviewer identities. Treat comments as sensitive
+for the reported account. `GET /api/v1/admin/reports` lists the cases of all
+accounts with a `read_report` grant and `GET /api/v1/admin/reports/{id}` returns one.
+Both answer in [the reference's format](staff-workspace.md#reading-cases) without the
+identity of the reporter, the membership or another reviewer. Treat comments as sensitive
 untrusted input. Append `/evidence/{post_id}` for a separate, logged
 inspection of one saved revision and media metadata. No file URLs or
 general visibility grants are issued. Unknown cases and missing target
-grants both return 404.
+grants both return 404. Without any `read_report` grant the list returns 403.
 
 POST to the same case path with one of these suffixes.
 
@@ -133,13 +134,16 @@ POST to the same case path with one of these suffixes.
   30-day hold. Reopening clears the deadline. See the [appeal hold](#appeal-inbox-and-review) before
   releasing evidence.
 
+`PUT` to the case path [corrects category and rules](staff-workspace.md#correcting-a-case)
+and requires `resolve_report` too.
+
 Send the displayed revision in `X-Report-Revision` on writes. Stale or
-invalid transitions return 409. Successful writes return only case ID,
+invalid transitions return 409. Successful writes return the whole case. Without a
+`read_report` grant for the account they return only case ID,
 revision, resolution and assignment flags and resolution time. Each
 successful operation commits a case-linked event indexed under the
-reviewing user before responding. Evidence reads record the post ID.
-Case listing and category changes are outside this interface. The
-[staff workspace](staff-workspace.md#api-contract) plans both.
+reviewing user before responding. Evidence reads record the post ID, and each page
+of the list records which cases it has shown.
 
 The [v5 admin API](https://github.com/mastodon/mastodon/blob/v5.0.4/app/controllers/api/v1/admin/reports_controller.rb#L37-L68)
 does not require a revision. For clients without one, read the current

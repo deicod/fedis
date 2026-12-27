@@ -5530,6 +5530,8 @@ async fn websocket_and_sse_subscriptions() {
     server.assert_drained(start, &mut admin).await;
 }
 
+#[path = "serve/cases.rs"]
+mod cases;
 #[path = "serve/deletions.rs"]
 mod deletions;
 #[path = "serve/edits.rs"]
@@ -9839,7 +9841,7 @@ async fn review_report() -> Result<(), sqlx::Error> {
             "",
             &format!("Authorization: Bearer {key:064x}\r\nX-Report-Revision: {revision}\r\n"),
         );
-        assert!(!response.contains("reason"));
+        assert!(!response.contains("private"));
         response[9..12].parse::<u16>().unwrap()
     };
     assert_eq!(change("assign_to_self", 5, 1), 200);

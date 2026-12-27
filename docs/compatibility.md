@@ -1326,6 +1326,35 @@ sends five addresses.
 | `status`, `terms_of_service` | `null` without a setting | Absent |
 | Without the web client | Not possible | `about` and `privacy_policy` are absent, because nobody would answer there |
 
+### M14-05 Reports for staff
+
+On 2026-12-27 an isolated Mastodon v5.0.4 answered its own `/api/v1/admin/reports` with local, federated, closed and
+suspended cases. Its report, admin account and rule have no field that Fedis lacks, and the filters, pages and links of
+29 requests are the expected values in `tests/serve/cases.rs`. In `account` and `statuses` the same fields are missing as in
+every other account and post of Fedis.
+
+| Answer | Mastodon v5.0.4 | Fedis |
+| --- | --- | --- |
+| `account` of a local report | The reporter | This server with the ID `-99` |
+| `account` of a federated report | The profile that signed | Its server |
+| Assigned to or closed by a colleague | The colleague | This server |
+| `statuses` | All, also restricted and deleted ones | Those that every visitor can read |
+| Own reactions in `statuses` | `favourited` and others of the acting person | Absent, as for visitors |
+| `email`, `ip` | For local accounts | `null` |
+| `ips` of a server or a remote account | `null` | `[]` |
+| `forwarded` without forwarding | `null` | `false` |
+| `role` of a reported member of staff | Their role | As for everybody |
+| Without the right to read any report | 403 | 403 |
+| `limit=0`, `limit=x` | 500 | 400 |
+| `limit=-2` | Read as 2 | 400 |
+| Many posts on one page | Any number | The page ends early and leads on |
+| `limit` in links | As sent | The one applied, also the default |
+| `PUT` with an unknown category or `null` | 500 | 422 |
+| `PUT` with other fields | Ignored | 422 |
+| `PUT` with `violation` and never any rules | 422 | Accepted, as in a new report |
+| Closing a closed case or opening an open one | 200 | 409 |
+| Assigning an assigned case or releasing a free one | 200 | 409 |
+
 ### M13-08 A team changes hands
 
 On 2026-12-26 the drill told [a story](../tests/web.py) about a shared profile, twice in Chromium 161 and once each in Firefox 162 and

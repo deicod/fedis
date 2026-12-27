@@ -222,3 +222,26 @@ async fn invalid_or_failed_refills_never_return_partial_results() {
         .await;
     assert!(matches!(result, Err(PageError::Source("unavailable"))));
 }
+
+#[test]
+fn staff_pages_have_the_size_of_the_reference() {
+    for (query, expected) in [
+        ("", Some(100)),
+        ("limit=7", Some(7)),
+        ("limit=200", Some(200)),
+        ("limit=500", Some(200)),
+        ("limit=0", None),
+        ("limit=x", None),
+        ("limit=1&limit=1", None),
+    ] {
+        let limit = Request::staff(query).map(|request| request.single().limit);
+        assert_eq!(limit, expected, "{query}");
+    }
+    let scan = Request::staff("since_id=3&max_id=9").unwrap().single();
+    assert_eq!(
+        (scan.above, scan.below, scan.ascending),
+        (Some(id(3)), Some(id(9)), false)
+    );
+    let scan = Request::staff("min_id=5&since_id=3").unwrap().single();
+    assert_eq!((scan.above, scan.ascending), (Some(id(5)), true));
+}

@@ -607,8 +607,18 @@ async fn serve_configured(
                 .layer(axum::extract::DefaultBodyLimit::max(36 * 1024)),
         )
         .route(
+            "/api/v1/admin/reports",
+            get(statuses::reports::list)
+                .head(reject)
+                .layer(axum::Extension(_verifier.clone())),
+        )
+        .route(
             "/api/v1/admin/reports/{id}",
-            get(statuses::reports::show).head(reject),
+            get(statuses::reports::show)
+                .put(statuses::reports::update)
+                .head(reject)
+                .layer::<_, std::convert::Infallible>(axum::Extension(_verifier.clone()))
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
             "/api/v1/admin/reports/{id}/evidence/{post}",
@@ -616,7 +626,8 @@ async fn serve_configured(
         )
         .route(
             "/api/v1/admin/reports/{id}/{command}",
-            axum::routing::post(statuses::reports::change),
+            axum::routing::post(statuses::reports::change)
+                .layer::<_, std::convert::Infallible>(axum::Extension(_verifier.clone())),
         )
         .route(
             "/api/v1/reports",
