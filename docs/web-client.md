@@ -324,7 +324,7 @@ description, the rules and the contact. [`Introduction.svelte`](../web/src/read/
 - `/about` says so if there are no rules, no contact or no privacy policy. The front door leaves out what is missing.
 - The long texts arrive as HTML and pass through the same [filter](#untrusted-content) as posts. Rules and the short
   description are plain text. `paragraphs` in [`content.ts`](../web/src/read/content.ts) escapes them and makes links of
-  addresses, as Fedis does with the long texts. The preview uses it for all of them, so hashtags become links only once
+  addresses, with the same rules as `fedis.text_html` on the server. The preview uses it for all of them, so hashtags become links only once
   they are saved.
 - `configuration.urls` in [`/api/v2/instance`](compatibility.md#m14-03-addresses-of-the-public-pages) leads other
   clients to both addresses.

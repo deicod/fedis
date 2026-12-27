@@ -343,6 +343,14 @@ test("sign-up opens whatever else has changed", async () => {
   // It is open already.
   await instance.open(true);
   expect(sent("PATCH")).toHaveLength(1);
+  // The answer can get lost here as well.
+  instead = (call) =>
+    call.method === "PATCH" ? (respond(call), lost()) : undefined;
+  await expect(instance.open(false)).rejects.toThrow();
+  instead = () => undefined;
+  await instance.open(false);
+  expect(sent("PATCH")).toHaveLength(2);
+  expect(page.registrations).toBe(false);
 });
 
 test("a rule changes with its revision", async () => {
@@ -474,6 +482,53 @@ test("a lost answer about a rule never leads to a second one", async () => {
   expect(await instance.saveRule(kind!)).toBe(true);
   expect(await instance.retire(ads!)).toBe(true);
   expect(instance.rows).toEqual(rules);
+});
+
+test("a lost answer waits for its own form", async () => {
+  const arrives = (call: Call) =>
+    ["POST", "PATCH"].includes(call.method) && call.path.includes("admin")
+      ? (respond(call), lost())
+      : undefined;
+  const [kind] = instance.rows;
+  instance.write(kind!, "Be nice");
+  rules = [rules[1]!];
+  expect(await instance.saveRule(kind!)).toBe(false);
+  instead = arrives;
+  await expect(instance.addRule("One")).rejects.toThrow();
+  instead = () => undefined;
+  // The other form goes first.
+  await instance.addAgain(instance.rows.at(-1)!);
+  await instance.addRule("One");
+  expect(rules.map(({ text }) => text)).toEqual(["No ads", "One", "Be nice"]);
+  // Several can be lost at once, whatever their text is.
+  instead = arrives;
+  await expect(instance.addRule("constructor")).rejects.toThrow();
+  await expect(instance.addRule("Two")).rejects.toThrow();
+  instead = () => undefined;
+  await instance.addRule("constructor");
+  await instance.addRule("Two");
+  expect(rules).toHaveLength(5);
+
+  // The switch for sign-up does not make a colleague of the own name either.
+  instance.set("title", "One");
+  instead = arrives;
+  await expect(instance.save()).rejects.toThrow();
+  instead = () => undefined;
+  await instance.open(true);
+  instance.set("title", "Two");
+  expect(await instance.save()).toBe(true);
+  expect(page).toMatchObject({ title: "Two", registrations: true });
+
+  // What has never arrived is forgotten with the next change.
+  instance.set("title", "Lost");
+  instead = ({ method }) => (method === "PATCH" ? lost() : undefined);
+  await expect(instance.save()).rejects.toThrow();
+  instead = () => undefined;
+  instance.set("title", "Three");
+  expect(await instance.save()).toBe(true);
+  instance.set("title", "Four");
+  colleague({ title: "Lost" });
+  expect(await instance.save()).toBe(false);
 });
 
 test("nobody retires a rule that has just changed", async () => {

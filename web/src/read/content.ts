@@ -105,8 +105,19 @@ export function rebuild(
   }
 }
 
-/** Where an address begins and what never belongs to one */
-const ADDRESS = /(?<![-\w@./])https?:\/\/[^\s\p{Cf}<>"\\`“”„«»]+/giu;
+/** Never part of an address, as in fedis.text_html of the server */
+const OUTSIDE =
+  '\\s\\p{Cc}<>"\\\\`“”„«»「」『』【】《》〈〉（）\\u200B\\u200E\\u200F\\u2028-\\u202E\\u2060-\\u206F\\uFEFF';
+/** Part of an address only if more of it follows */
+const STOPS = ".,;:!?'’…。、，．！？；：";
+const LETTER = `[^\\p{P}$+=|~^${OUTSIDE}]`;
+const LABEL = `${LETTER}+(?:-+${LETTER}+)*`;
+/** Nothing is a link if only a part of what looks like the host is one. */
+const HOST = new RegExp(
+  `(?<![-a-zA-Z0-9_@./\\u00C0-\\u024F])[hH][tT][tT][pP][sS]?://(?:${LABEL}\\.)+(?![0-9])${LABEL}(?:\\.(?=/))?(?::[1-9][0-9]{0,4})?(?![-_@%]|[.:]?${LETTER})`,
+  "gu",
+);
+const REST = new RegExp(`[/?#][^${OUTSIDE}]*`, "uy");
 
 /**
  * The HTML of a plain text with paragraphs, in which addresses become links.
@@ -118,9 +129,10 @@ export function paragraphs(text: string): string {
   for (const part of text.replace(/\r\n?/g, "\n").split(/\n[ \t]*\n\s*/)) {
     let done = 0;
     let inside = "";
-    for (const { 0: found, index } of part.matchAll(ADDRESS)) {
-      const address = trim(found);
-      if (!web(address)?.hostname.includes(".")) continue;
+    for (const { 0: host, index } of part.matchAll(HOST)) {
+      REST.lastIndex = index + host.length;
+      const address = host + trim(REST.exec(part)?.[0] ?? "");
+      if (index < done || !web(address)) continue;
       inside += escape(part.slice(done, index));
       inside += `<a href="${escape(address)}">${escape(address)}</a>`;
       done = index + address.length;
@@ -132,25 +144,25 @@ export function paragraphs(text: string): string {
 }
 
 /**
- * Some signs belong to an address only if more of it follows. A closing bracket
- * needs its counterpart inside the address.
+ * What follows the host of an address. Some signs belong to it only if more of
+ * it follows, and a closing bracket needs its counterpart.
  */
-function trim(address: string): string {
-  const count = (sign: string) => address.split(sign).length;
-  const spare = new Map(
-    ["()", "[]", "{}"].map(([open, close]) => [
-      close!,
-      count(close!) - count(open!),
-    ]),
-  );
-  let end = address.length;
-  for (; end; end--) {
-    const last = address[end - 1]!;
-    const left = spare.get(last) ?? 0;
-    if (left > 0) spare.set(last, left - 1);
-    else if (!".,;:!?'’…".includes(last)) break;
+function trim(rest: string): string {
+  const open: string[] = [];
+  let end = 1;
+  for (let at = 1; at < rest.length; at++) {
+    const sign = rest[at]!;
+    const pair = ")]}".indexOf(sign);
+    if ("([{".includes(sign)) open.push(sign);
+    else if (pair >= 0) {
+      const counterpart = open.lastIndexOf("([{"[pair]!);
+      if (counterpart < 0) break;
+      open.length = counterpart;
+      end = at + 1;
+    } else if (!STOPS.includes(sign)) end = at + 1;
   }
-  return address.slice(0, end);
+  // Without a path nothing but the host remains.
+  return end > 1 || rest[0] === "/" ? rest.slice(0, end) : "";
 }
 
 const escape = (text: string) =>

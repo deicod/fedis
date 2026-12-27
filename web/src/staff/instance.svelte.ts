@@ -47,7 +47,8 @@ export class Instance {
   #drafts = $state.raw<Record<string, Draft>>({});
   /** What Fedis may have received without a word */
   #lost: Partial<Texts> = {};
-  #lostRule: { text: string; known: string[] } | undefined;
+  /** New rules with those that were there before */
+  #lostRules: { text: string; known: string[] }[] = [];
   #lostWords: Record<string, string> = {};
   busy = $state(false);
   readonly #desk: api.Desk;
@@ -110,9 +111,7 @@ export class Instance {
       this.#change(() => {
         const keys = this.changed;
         this.newer = keys.filter(
-          (key) =>
-            !same(key, this.page![key], this.#seen[key]) &&
-            !(key in this.#lost && same(key, this.page![key], this.#lost[key])),
+          (key) => !same(key, this.page![key], this.#seen[key]),
         );
         Object.assign(this.#seen, pick(this.page!, this.newer));
         return this.newer.length ? undefined : pick(this.#mine, keys);
@@ -143,11 +142,13 @@ export class Instance {
         const { revision } = this.page!;
         try {
           this.#learn(await api.change(bearer, sent, revision), sent);
-          this.#lost = {};
           return true;
         } catch (error) {
           if (isFailure(error, "unreachable")) {
-            this.#lost = { ...this.#lost, ...sent };
+            const { registrations, ...texts } = sent;
+            if (registrations === undefined) {
+              this.#lost = { ...this.#lost, ...texts };
+            }
           }
           if (!isFailure(error, "refused")) throw error;
           this.#learn(await api.settings(bearer));
@@ -162,7 +163,15 @@ export class Instance {
   #learn(page: api.Page, sent: Partial<api.Settings> = {}): void {
     this.page = page;
     const keys = Object.keys(this.#mine) as Key[];
-    const own = keys.filter((key) => key in sent);
+    // An own change whose answer got lost is not that of a colleague.
+    const arrived = (Object.keys(this.#lost) as Key[]).filter((key) =>
+      same(key, page[key], this.#lost[key]),
+    );
+    this.#lost = without(this.#lost, [
+      ...arrived,
+      ...(Object.keys(sent) as Key[]),
+    ]);
+    const own = keys.filter((key) => key in sent || arrived.includes(key));
     Object.assign(this.#seen, pick(page, own));
     // What somebody has taken back follows the others again.
     this.#mine = without(
@@ -250,14 +259,14 @@ export class Instance {
   addRule(text: string): Promise<api.Rule> {
     const words = tidy(text);
     return this.#rule(async (bearer) => {
-      if (this.#lostRule) {
-        const { text, known } = this.#lostRule;
+      const before = this.#lostRules.find((one) => one.text === words);
+      if (before) {
         this.#rules = await api.rules(bearer);
-        this.#lostRule = undefined;
+        this.#lostRules = this.#lostRules.filter((one) => one !== before);
         const arrived = this.#rules.find(
-          (one) => one.text === text && !known.includes(one.id),
+          (one) => one.text === words && !before.known.includes(one.id),
         );
-        if (arrived && text === words) return arrived;
+        if (arrived) return arrived;
       }
       const known = this.#rules.map(({ id }) => id);
       try {
@@ -265,8 +274,9 @@ export class Instance {
         this.#keep(rule);
         return rule;
       } catch (error) {
-        if (isFailure(error, "unreachable"))
-          this.#lostRule = { text: words, known };
+        if (isFailure(error, "unreachable")) {
+          this.#lostRules.push({ text: words, known });
+        }
         // A colleague may have added the last one that fits.
         if (isFailure(error, "refused")) this.#rules = await api.rules(bearer);
         throw error;

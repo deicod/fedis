@@ -36,6 +36,24 @@ test.for([
     "https://a.test/?a=1&b=2, http://b.test!",
     "<p>[https://a.test/?a=1&#38;b=2], [http://b.test]!</p>",
   ],
+  // The same signs end an address as on the server.
+  ["https://a.test/b。", "<p>[https://a.test/b]。</p>"],
+  [
+    "「https://a.test/b」、https://a.test/c！",
+    "<p>「[https://a.test/b]」、[https://a.test/c]！</p>",
+  ],
+  [
+    "https://a.test. https://a.test/x(",
+    "<p>[https://a.test]. [https://a.test/x](</p>",
+  ],
+  [
+    "https://a.test/x)y https://a.test/(a.)b",
+    "<p>[https://a.test/x])y [https://a.test/(a.)b]</p>",
+  ],
+  [
+    "https://127.0.0.1/ https://a@b.test/ https://a.test_b",
+    "<p>https://127.0.0.1/ https://a@b.test/ https://a.test_b</p>",
+  ],
   // Nothing else becomes a link.
   [
     "javascript:alert(1) a.test https://localhost/ https://",
