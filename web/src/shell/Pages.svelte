@@ -3,6 +3,7 @@
   import type { Account } from "../api/entities.ts";
   import { Failure } from "../api/failure.ts";
   import { Live } from "../api/live.svelte.ts";
+  import Close from "../parts/Close.svelte";
   import Dialog from "../parts/Dialog.svelte";
   import type Report from "../read/Report.svelte";
   import { shell } from "../words/shell.ts";
@@ -54,6 +55,24 @@
     return live?.badge ? `(${live.badge}) ${name}` : name;
   });
 
+  function onkeydown(event: KeyboardEvent) {
+    if (
+      event.key !== "Escape" ||
+      event.defaultPrevented ||
+      event.isComposing ||
+      event.repeat ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      (event.target instanceof Element &&
+        event.target.closest("input, select, textarea, [contenteditable]")) ||
+      document.querySelector(":modal, :popover-open")
+    )
+      return;
+    if (router.closeDetail()) event.preventDefault();
+  }
+
   async function openReport(account: Account, post?: string) {
     const { href } = location;
     // WebKit 27.2 stops for good if the click itself asks for code that needs
@@ -104,6 +123,7 @@
 <svelte:head>
   <title>{title}</title>
 </svelte:head>
+<svelte:window {onkeydown} />
 
 <a class="skip" href="#content">{shell().skip}</a>
 <Navigation
@@ -117,6 +137,7 @@
       <section
         id="list"
         class={{
+          page: true,
           behind: router.detail,
           wide: router.list.wide && !router.detail,
         }}
@@ -128,13 +149,23 @@
   {/if}
   {#if router.detail}
     {#key router.detail}
-      <section
-        id="detail"
-        class={{ beside: router.list, slides: router.slides }}
-        aria-label={router.detail.title || undefined}
-      >
-        <Page place={router.detail} />
-      </section>
+      <div class={{ beside: router.list, slides: router.slides }}>
+        {#if router.list}
+          <div class="dismiss">
+            <Close
+              label={shell().closeDetail}
+              onclick={() => router.closeDetail()}
+            />
+          </div>
+        {/if}
+        <section
+          class="page"
+          id="detail"
+          aria-label={router.detail.title || undefined}
+        >
+          <Page place={router.detail} />
+        </section>
+      </div>
     {/key}
   {/if}
 </main>
@@ -166,10 +197,14 @@
     outline: none;
   }
 
-  section {
+  .page {
     min-inline-size: 0;
     max-inline-size: 38rem;
     padding: var(--space-6) var(--space-4);
+  }
+
+  .dismiss {
+    display: none;
   }
 
   .skip {
@@ -213,11 +248,23 @@
     .beside {
       position: sticky;
       inset-block-start: 0;
+      display: grid;
+      grid-template-rows: auto minmax(0, 1fr);
       block-size: 100dvh;
+      border-inline-start: 1px solid var(--rule);
+    }
+
+    .dismiss {
+      display: flex;
+      justify-content: flex-end;
+      padding: var(--space-2) var(--space-4) 0;
+    }
+
+    .beside #detail {
       overflow-y: auto;
       scroll-padding-block-end: var(--space-2);
       overscroll-behavior: contain;
-      border-inline-start: 1px solid var(--rule);
+      padding-block-start: var(--space-2);
     }
   }
 

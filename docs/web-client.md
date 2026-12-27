@@ -200,8 +200,7 @@ the code of its page. A test compares the list with
 [`src/web.rs`](../src/web.rs). Links to any other address go to the server.
 [`router.svelte.ts`](../web/src/shell/router.svelte.ts) handles the rest.
 
-- Plain links and `location.assign` are the only ways to navigate. Both
-  work with and without the Navigation API.
+- Plain links and `location.assign` work with and without the Navigation API.
 - Who asks decides what an address shows. Visitors sign in at the address
   of a member's page and then find that page there. Mark such a page with
   `members`. `/` is the front door for them and home for members. Somebody
@@ -215,7 +214,9 @@ the code of its page. A test compares the list with
 - Conversations, profiles and cases are details. A detail keeps the list it was
   chosen from. From 72rem both are visible, below that the detail covers the
   list. The history entry remembers the list, so a reload brings both back.
-  Without the Navigation API a detail stands alone.
+  Without the Navigation API a detail stands alone. The close button and Escape
+  dismiss the second pane and return to its list, even after following links
+  within the detail. Escape goes to an open menu or dialog first.
 - The parts of a profile are pages of their own, so each has an address and a
   place. Another part begins where the last one stood, with the focus on the
   same link. A second pane slides in only if there was none before.

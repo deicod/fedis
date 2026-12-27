@@ -1612,6 +1612,68 @@ def leap(page, key, end):
     raise AssertionError(f"{key} never led to the end of the list")
 
 
+def close_details(world, browser):
+    """Close the desktop pane without losing the list or its focus."""
+    context = new_context(world, browser, viewport={"width": 1280, "height": 720})
+    page = context.new_page()
+    page.goto(FEDIS)
+    sign_in(page, world.people["sam"])
+    page.evaluate("localStorage.setItem('fedis-keys', 'off')")
+    page.goto(FEDIS + "/home")
+    number = world.posts["alex", "public"]
+    path = f"/@alex/{number}"
+    opener = in_list(page, number).locator("a:has(> time)")
+    detail = page.locator("#detail")
+    close = page.get_by_role("button", name="Close details", exact=True)
+
+    opener.press("Enter")
+    at(page, path, "Conversation")
+    menu = detail.locator(":popover-open")
+    detail.get_by_role("button", name="More", exact=True).press("Enter")
+    expect(menu).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(menu).to_have_count(0)
+    expect(detail).to_be_visible()
+    page.keyboard.press("Escape")
+    at(page, "/home", "Home")
+    expect(detail).to_have_count(0)
+    expect(opener).to_be_focused()
+
+    page.go_forward()
+    at(page, path, "Conversation")
+    page.keyboard.press("Escape")
+    expect(opener).to_be_focused()
+    opener.press("Enter")
+    at(page, path, "Conversation")
+    detail.locator("a[href='/@alex']").first.press("Enter")
+    expect(page).to_have_url(FEDIS + "/@alex")
+    expect(close).to_be_in_viewport()
+    close.click()
+    at(page, "/home", "Home")
+    expect(detail).to_have_count(0)
+    expect(opener).to_be_focused()
+
+    opener.press("Enter")
+    at(page, path, "Conversation")
+    page.reload()
+    at(page, path, "Conversation")
+    page.set_viewport_size({"width": 390, "height": 844})
+    expect(close).to_be_hidden()
+    page.keyboard.press("Escape")
+    expect(page).to_have_url(FEDIS + path)
+    page.set_viewport_size({"width": 1280, "height": 720})
+    close.click()
+    at(page, "/home", "Home")
+
+    direct = context.new_page()
+    direct.goto(FEDIS + path)
+    at(direct, path, "Conversation")
+    expect(direct.get_by_role("button", name="Close details")).to_have_count(0)
+    direct.keyboard.press("Escape")
+    expect(direct).to_have_url(FEDIS + path)
+    context.close()
+
+
 def read_home(world, page):
     """Read many pages of home and return to the same post every time."""
     seed_stories(world)
@@ -2652,7 +2714,8 @@ def open_beside(page):
     page.go_forward()
     expect(at(page, "/@sam", "@sam", "sam")).to_be_focused()
     assert page.evaluate(place) == [100, True]
-    moving = "getComputedStyle(document.querySelector('#detail')).animationName"
+    # The frame slides in with both the close button and the scrollable content.
+    moving = "getComputedStyle(document.querySelector('#detail').parentElement).animationName"
     assert page.evaluate(moving) != "none"
     page.emulate_media(reduced_motion="reduce")
     assert page.evaluate(moving) == "none"
@@ -14836,6 +14899,7 @@ def main():
         signal.signal(number, signal.default_int_handler)
     # Each part starts with fresh data.
     parts = {"rehearsal": rehearse, "composer": compose, "replies": reply}
+    parts["close details"] = close_details
     parts |= {"quotes": quote, "polls": poll, "files": attach}
     parts |= {"stray files": stray, "edits": amend}
     parts |= {"deletions": withdraw, "reactions": respond, "saved posts": collect}

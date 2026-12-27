@@ -2,10 +2,10 @@
   import { shell } from "../words/shell.ts";
   import Icon from "./Icon.svelte";
 
-  let { onclick }: { onclick: () => void } = $props();
+  let { onclick, label }: { onclick: () => void; label?: string } = $props();
 </script>
 
-<button type="button" aria-label={shell().close} {onclick}>
+<button type="button" aria-label={label ?? shell().close} {onclick}>
   <Icon name="close" />
 </button>
 
