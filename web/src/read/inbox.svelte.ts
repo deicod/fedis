@@ -111,7 +111,9 @@ export class Inbox implements Kind {
     return asOf > settled &&
       (post === undefined || this.#store.post(post)) &&
       // Without the blocked person a group comes with the next answer.
-      !people.some((person) => this.#store.blocked(person))
+      (alert.type === "admin.sign_up" ||
+        alert.type === "admin.report" ||
+        !people.some((person) => this.#store.blocked(person)))
       ? alert
       : undefined;
   }

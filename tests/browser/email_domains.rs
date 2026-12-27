@@ -70,6 +70,132 @@ impl Fixture {
 
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19"]
+async fn public_signup_alerts() {
+    let mut f = fixture().await;
+    let [alex, _, team, jo] = f.members;
+    f.appoint(Some(team), super::staff::ADMIN).await;
+    let other: i64 =
+        sqlx::query_scalar("SELECT user_id FROM fedis.account_memberships WHERE id=$1")
+            .bind(jo)
+            .fetch_one(&mut f.admin)
+            .await
+            .unwrap();
+    let (_, ordinary) = f.seat("X-Agent: 2", other).await;
+    let ordinary = f.open(&ordinary, jo).await;
+    let web = f.remember().await;
+    let owner = f.open(&web, team).await;
+    let other_profile = f.open(&web, alex).await;
+    let mail = LocalMail::default();
+    f.port = f.start_with_mail(mail.clone()).await;
+    let pool = PgPool::connect_with(f.cluster.primary().username("fedis_runtime"))
+        .await
+        .unwrap();
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(fedis::run_worker(pool, "one.test".into(), shutdown));
+    f.run("UPDATE fedis.instance SET public_signup=true WHERE singleton")
+        .await;
+
+    let v1 = "/api/v1/notifications?types[]=admin.sign_up";
+    let v2 = "/api/v2/notifications?types[]=admin.sign_up";
+    for (name, email) in [("one", "one@signup.test"), ("two", "two@signup.test")] {
+        let session = f.signup_guest().await;
+        let answer = f
+            .signup(&session, json!({"action":"signup_mail","email":email}))
+            .await;
+        assert_eq!(answer.status, 204);
+        assert_eq!(
+            f.api("GET", v1, &owner, "")
+                .await
+                .body
+                .as_array()
+                .unwrap()
+                .len(),
+            if name == "one" { 0 } else { 1 }
+        );
+        let proof = mail.take(&format!("signup:{email}")).unwrap();
+        let finish = f.signup_credential(&session, email, name, &proof).await;
+        assert_eq!(f.signup(&session, finish.clone()).await.status, 204);
+        assert_eq!(f.signup(&session, finish).await.status, 403);
+        let expected = if name == "one" { 1 } else { 2 };
+        tokio::time::timeout(LIMIT, async {
+            loop {
+                if f.count("SELECT count(*) FROM fedis.notifications WHERE kind='admin.sign_up'")
+                    .await
+                    == expected
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    for bearer in [&ordinary, &other_profile] {
+        let answer = f.api("GET", v1, bearer, "").await;
+        assert_eq!((answer.status, answer.body), (200, json!([])));
+        let answer = f.api("GET", v2, bearer, "").await;
+        assert_eq!(
+            (answer.status, &answer.body["notification_groups"]),
+            (200, &json!([]))
+        );
+    }
+    let entries = f.api("GET", v1, &owner, "").await.body;
+    let grouped = f
+        .api(
+            "GET",
+            &format!("{v2}&supported_types[]=mention&expand_accounts=partial_avatars"),
+            &owner,
+            "",
+        )
+        .await
+        .body;
+    let group = &grouped["notification_groups"][0];
+    assert_eq!(group["notifications_count"], 2);
+    assert_eq!(entries[0]["account"]["username"], "two");
+    assert_eq!(entries[1]["account"]["username"], "one");
+    assert_eq!(entries[0]["group_key"], group["group_key"]);
+    assert_eq!(entries[1]["group_key"], group["group_key"]);
+    assert!(
+        group["group_key"]
+            .as_str()
+            .unwrap()
+            .starts_with("admin.sign_up-")
+    );
+    assert_eq!(group["fallback"]["title"], "@two and one other signed up");
+    assert_eq!(grouped["accounts"][0]["id"], entries[0]["account"]["id"]);
+    assert_eq!(
+        grouped["partial_accounts"][0]["id"],
+        entries[1]["account"]["id"]
+    );
+    for (version, count) in [(1, 2), (2, 1)] {
+        let path = format!("/api/v{version}/notifications/unread_count?types[]=admin.sign_up");
+        assert_eq!(f.api("GET", &path, &owner, "").await.body["count"], count);
+        assert_eq!(f.api("GET", &path, &ordinary, "").await.body["count"], 0);
+    }
+    let id = group["group_key"].as_str().unwrap();
+    let detail = format!("/api/v2/notifications/{id}");
+    assert_eq!(
+        f.api("GET", &detail, &owner, "").await.body["notification_groups"][0]["notifications_count"],
+        2
+    );
+    assert_eq!(f.api("GET", &detail, &ordinary, "").await.status, 404);
+    let accounts = f
+        .api("GET", &format!("{detail}/accounts"), &owner, "")
+        .await
+        .body;
+    assert_eq!(
+        accounts,
+        json!([entries[0]["account"], entries[1]["account"]])
+    );
+    f.appoint(None, &[]).await;
+    assert_eq!(f.api("GET", v1, &owner, "").await.body, json!([]));
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
 async fn email_domain_api_requires_a_live_instance_grant() {
     let mut f = fixture().await;
     let [_, band, ..] = f.members;

@@ -14,6 +14,7 @@ pub struct Change {
     /// Post ID, notification ID or completed decision cutoff, by event.
     pub target: i64,
     pub recipient_id: Option<i64>,
+    pub staff_member_id: Option<i64>,
     pub version: i64,
     pub event: String,
 }
@@ -119,6 +120,7 @@ impl Reader {
                 for row in rows {
                     changes.push(Change {
                         recipient_id: row.try_get("recipient_id")?,
+                        staff_member_id: row.try_get("staff_member_id")?,
                         target: row.try_get("target")?,
                         version: row.try_get("version")?,
                         event: row.try_get("event")?,

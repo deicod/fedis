@@ -131,6 +131,7 @@ export const audit = catalog({
         "Email domain block change",
         (e) => `${change(e)} email domain block${id(e.item_id)}`,
       ],
+      staff_alerts: ["Staff alerts", "accessed staff alerts"],
     } satisfies Record<string, Entry>,
   },
   de: {
@@ -278,6 +279,10 @@ export const audit = catalog({
       manage_email_domain_block: [
         "E-Mail-Domainsperre geändert",
         (e) => `hat E-Mail-Domainsperre${id(e.item_id)} ${aenderung(e)}`,
+      ],
+      staff_alerts: [
+        "Hinweise für das Team",
+        "hat Hinweise für das Team aufgerufen",
       ],
     } satisfies Record<string, Entry>,
   },

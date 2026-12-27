@@ -3,11 +3,11 @@ import { catalog } from "./catalog.ts";
 
 /** What several people can do together, and what else a mention can be */
 type Sentence =
-  | Exclude<AlertType, "follow" | "favourite" | "reblog" | "moderation_warning">
+  | Exclude<AlertType, Together | "moderation_warning">
   | "reply"
   | "direct"
   | "quoteRequest";
-type Together = "follow" | "favourite" | "reblog";
+type Together = "follow" | "favourite" | "reblog" | "admin.sign_up";
 
 interface Texts {
   parts: string;
@@ -22,6 +22,8 @@ interface Texts {
   /** One that has no sentence here */
   decided: string;
   read: string;
+  openCase: string;
+  openPeople: string;
   and: string;
   others: (count: number) => string;
   new: string;
@@ -59,6 +61,8 @@ export const inbox = catalog<Texts>({
       quoteRequest: "wants to quote your post",
       reblog: () => "boosted your post",
       favourite: () => "liked your post",
+      "admin.report": "New report",
+      "admin.sign_up": () => "signed up",
     },
     warned: {
       none: "This profile has received a warning.",
@@ -69,6 +73,8 @@ export const inbox = catalog<Texts>({
     },
     decided: "There is a decision about this profile.",
     read: "Read the decision and appeal",
+    openCase: "Open the case",
+    openPeople: "Open the people queue",
     and: "and",
     others: (count) => (count === 1 ? "1 other" : `${count} others`),
     new: "New",
@@ -107,6 +113,9 @@ export const inbox = catalog<Texts>({
         one ? "hat deinen Beitrag geteilt" : "haben deinen Beitrag geteilt",
       favourite: (one) =>
         one ? "hat deinen Beitrag gelikt" : "haben deinen Beitrag gelikt",
+      "admin.report": "Neue Meldung",
+      "admin.sign_up": (one) =>
+        one ? "hat sich registriert" : "haben sich registriert",
     },
     warned: {
       none: "Dieses Profil wurde verwarnt.",
@@ -118,6 +127,8 @@ export const inbox = catalog<Texts>({
     },
     decided: "Es gibt eine Entscheidung zu diesem Profil.",
     read: "Entscheidung lesen und Einspruch erheben",
+    openCase: "Fall öffnen",
+    openPeople: "Personenliste öffnen",
     and: "und",
     others: (count) => (count === 1 ? "1 weitere Person" : `${count} weitere`),
     new: "Neu",

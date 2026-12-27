@@ -5177,6 +5177,7 @@ async fn live_routing() {
         Update::Batch(vec![Change {
             target: post_id,
             recipient_id: None,
+            staff_member_id: None,
             event: event.into(),
             version: if event == "delete" { 2 } else { 1 },
         }])
@@ -5556,6 +5557,8 @@ mod relationships;
 mod removals;
 #[path = "serve/requests.rs"]
 mod requests;
+#[path = "serve/staff_alerts.rs"]
+mod staff_alerts;
 
 #[cfg(all(target_os = "linux", not(debug_assertions)))]
 #[path = "serve/feed_load.rs"]
@@ -6182,6 +6185,7 @@ async fn boost_delivery() {
         Update::Batch(vec![Change {
             target: post_id,
             recipient_id: None,
+            staff_member_id: None,
             version,
             event: event.into(),
         }])
@@ -9507,6 +9511,7 @@ async fn live_notifications() -> Result<(), sqlx::Error> {
         .route(Update::Batch(vec![Change {
             target: list[0]["id"].as_str().unwrap().parse().unwrap(),
             recipient_id: Some(alice),
+            staff_member_id: None,
             version: 1,
             event: "notification".into(),
         }]))

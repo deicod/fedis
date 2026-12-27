@@ -297,8 +297,6 @@ timeline is implemented here.
 Migration 0085 assigns keys in notification ID order during backfill and
 on insertion thereafter. The anchor uses the inbox row's UTC creation
 hour. Filtered arrivals remain individual even after acceptance.
-The staff event prefix is reserved. The M8-09 eligibility list still
-excludes staff events pending grants and producers.
 
 `GET /api/v2/notifications` selects distinct keys in scan order, using
 notification IDs for links. A group can recur on an older page. Its count
@@ -309,6 +307,45 @@ first account is full. Other accounts appear once in `partial_accounts`
 unless already full. Avatar URLs are empty until profile images exist.
 `/unread_count`, POST `/:key/dismiss` and POST `/clear` share v1 membership
 state. Group dismissal covers only visible events at the time of the write.
+
+### Staff alerts
+
+[Migration 0175](../migrations/0175_staff_alerts.sql) queues `admin.report`
+for the first unresolved case about a profile. Submission serializes this
+check per target, including verified federated `Flag` activities. Every
+report still has its own case in the queue. An alert remains after its case
+closes and the embedded report shows the current state when read. Reports
+appear individually in v1 and v2. The sender is the reporting server as
+in the [case queue](staff-workspace.md#reading-cases).
+
+`admin.sign_up` comes from completing public sign-up with verified mail and
+a passkey. The form, confirmation mail and operator provisioning do not
+produce sign-up alerts. Successful sign-ups group by UTC hour with the same
+12-hour window as follows, independently for each staff appointment. The
+individual API also gives each sign-up its group key.
+
+The worker expands up to 64 current appointments at a time. `read_report`
+must cover the reported profile. `moderate_account` must cover the new
+profile. Instance administrators qualify for both. The appointment must
+predate the event and the recipient must still be active. A teammate acting
+for the same profile or the appointee acting for a different profile sees
+only their own inbox. The alert belongs to the designated membership and
+is removed with the appointment, including when it is replaced. There is
+no historical backfill.
+
+The notification scopes and the matching live grant are required on both
+APIs and streams. The same check applies before counting, paging, expanding
+groups or queuing and sending push. The streaming router uses the membership
+when forwarding a staff candidate and rechecks authorization before sending.
+The two staff types are outside personal mute and filter policies. Case and
+account queue links still require their own staff authorization.
+
+Staff inbox responses and deliveries over the stream record a `staff_alerts`
+inspection in the same transaction. The audit entry holds the operation
+and representative alert and case or profile IDs, without names or report
+comments. Counts and grouped pages record the entries used to represent each
+group. A device can opt in to each type using the ordinary push subscription.
+The push payload has the same generic text and fields as other alerts.
 
 ### A full inbox in M12-13a
 

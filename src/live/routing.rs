@@ -123,6 +123,7 @@ impl Store {
         grant: Grant,
         channel: Channel,
         ticket: Option<Ticket>,
+        delivering: bool,
     ) -> Result<sqlx::postgres::PgRow, Error> {
         timeout(WAIT, async {
             let mut conn = self.pool.acquire().await?;
@@ -132,9 +133,12 @@ impl Store {
             if channel == Channel::Notifications || ticket.is_some_and(Ticket::alert) {
                 // Use the same snapshot for verification and rendering as REST.
                 let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-                sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-                    .execute(&mut *tx)
-                    .await?;
+                let snapshot = if delivering {
+                    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+                } else {
+                    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+                };
+                sqlx::query(snapshot).execute(&mut *tx).await?;
                 let row = sqlx::query(
                     "SELECT payload, payload IS NOT NULL AS eligible
                      FROM fedis.live_alert($1,$2,$3,$4)",
@@ -244,7 +248,7 @@ impl Router {
             .get(&id)
             .ok_or(Error::RowNotFound)?
             .grant;
-        self.store.view(grant, channel, None).await?;
+        self.store.view(grant, channel, None, false).await?;
         let registry = self.registry.lock().unwrap();
         let client = registry.clients.get(&id).ok_or(Error::RowNotFound)?;
         if client.channels.borrow().contains_key(&channel) {
@@ -293,7 +297,13 @@ impl Router {
         for (&id, client) in &self.registry.lock().unwrap().clients {
             for (&channel, &generation) in client.channels.borrow().iter() {
                 groups
-                    .entry((client.grant, channel, client.viewer, client.alerts))
+                    .entry((
+                        client.grant,
+                        channel,
+                        client.viewer,
+                        client.alerts,
+                        client.member,
+                    ))
                     .or_insert_with(Vec::new)
                     .push((id, generation));
             }
@@ -307,7 +317,10 @@ impl Router {
                 "notifications_merged" => "notifications_merged",
                 _ => continue,
             };
-            for (&(grant, channel, viewer, alerts), clients) in &groups {
+            for (&(grant, channel, viewer, alerts, member), clients) in &groups {
+                if change.staff_member_id.is_some_and(|staff| staff != member) {
+                    continue;
+                }
                 match change.recipient_id {
                     Some(account)
                         if !alerts || viewer != account || matches!(channel, Channel::List(_)) =>
@@ -326,7 +339,7 @@ impl Router {
                 };
                 let eligible = self
                     .store
-                    .view(grant, channel, Some(ticket))
+                    .view(grant, channel, Some(ticket), false)
                     .await
                     .and_then(|row| row.try_get::<bool, _>("eligible"));
                 if matches!(eligible, Ok(false)) {
@@ -375,7 +388,7 @@ impl Writer {
             if !self.active(t) {
                 continue;
             }
-            let Ok(row) = self.store.view(self.grant, t.channel, Some(t)).await else {
+            let Ok(row) = self.store.view(self.grant, t.channel, Some(t), true).await else {
                 return;
             };
             if !self.active(t) || !row.get::<bool, _>("eligible") {
@@ -421,7 +434,7 @@ impl Writer {
                                 if result.is_err() || !self.active(t) { return Err(()) }
                             }
                             _ = poll.tick() => {
-                                let row = self.store.view(self.grant, t.channel, Some(t))
+                                let row = self.store.view(self.grant, t.channel, Some(t), false)
                                     .await.map_err(|_| ())?;
                                 allowed = t.allowed(&row);
                                 if !allowed.contains(&id) { return Err(()) }

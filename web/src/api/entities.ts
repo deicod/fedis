@@ -223,7 +223,9 @@ export type AlertType =
   | "quote"
   | "reblog"
   | "favourite"
-  | "moderation_warning";
+  | "moderation_warning"
+  | "admin.report"
+  | "admin.sign_up";
 
 /** Alerts about the same thing, or a single one */
 export interface AlertGroup {
@@ -237,6 +239,7 @@ export interface AlertGroup {
   status_id?: string;
   /** A decision about the own profile, in the words of the reference */
   moderation_warning?: { action: string };
+  report?: { id: string };
 }
 
 export interface Revision {

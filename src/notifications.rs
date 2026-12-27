@@ -10,6 +10,7 @@ use axum::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgPool};
+use std::collections::BTreeMap;
 
 mod requests;
 
@@ -99,7 +100,15 @@ fn options(raw: &str, count: bool) -> Result<Value, Status> {
         let name = key.strip_suffix("[]").unwrap_or(&key);
         match name {
             "limit" => opts[name] = json!(decimal(&value)?.clamp(1, if count { 1000 } else { 40 })),
-            "account_id" | "max_id" | "min_id" | "since_id" => opts[name] = json!(decimal(&value)?),
+            "account_id" => {
+                // Reports use the same negative server IDs as the moderation queue.
+                let id = match value.strip_prefix('-') {
+                    Some(server) => -decimal(server)?,
+                    None => decimal(&value)?,
+                };
+                opts[name] = json!(id);
+            }
+            "max_id" | "min_id" | "since_id" => opts[name] = json!(decimal(&value)?),
             "include_filtered" => opts[name] = json!(matches!(value.as_ref(), "true" | "1")),
             "expand_accounts" => opts[name] = json!(value),
             "types" | "exclude_types" | "grouped_types" | "supported_types" => {
@@ -177,7 +186,14 @@ async fn execute(
             | "request:set_policy"
             | "request:set_flags"
     ) {
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        // Pages and counts that include staff alerts commit an inspection with
+        // the same snapshot used for membership and grant checks.
+        let snapshot = if op == "marker" || op.starts_with("request:") {
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+        } else {
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+        };
+        sqlx::query(snapshot)
             .execute(&mut *tx)
             .await
             .map_err(|_| BUSY)?;
@@ -290,14 +306,13 @@ async fn execute(
     Ok((cache, links, Json(value)).into_response())
 }
 
-/// Tell an app that names the types it knows what the others are about. Every
-/// app knows the rest of ours, because they are baseline in Mastodon v5.0.4.
+/// Explain non-baseline types to apps that explicitly list the types they know.
 fn explain(value: &mut Value, known: &[Value], domain: &str, offered: bool) {
-    const WARNING: &str = "moderation_warning";
-    if known.iter().any(|name| name == WARNING) {
-        return;
-    }
-    // Several entries, several groups or one entry
+    let accounts: BTreeMap<_, _> = ["accounts", "partial_accounts"]
+        .into_iter()
+        .flat_map(|key| value[key].as_array().into_iter().flatten())
+        .filter_map(|account| Some((account["id"].as_str()?.to_owned(), mention(account)?)))
+        .collect();
     let value = if value.get("notification_groups").is_some() {
         &mut value["notification_groups"]
     } else {
@@ -307,19 +322,74 @@ fn explain(value: &mut Value, known: &[Value], domain: &str, offered: bool) {
         Value::Array(alerts) => alerts.as_mut_slice(),
         one => std::slice::from_mut(one),
     };
-    for alert in alerts.iter_mut().filter(|alert| alert["type"] == WARNING) {
-        let summary = match alert[WARNING]["id"].as_str() {
-            Some(id) if offered => format!(
-                r#"This app can't show it. <a href="https://{domain}/disputes/strikes/{id}">Read the decision</a>."#
+    for alert in alerts {
+        let kind = &alert["type"];
+        if known.contains(kind) {
+            continue;
+        }
+        let first = || {
+            alert["sample_account_ids"][0]
+                .as_str()
+                .and_then(|id| accounts.get(id).cloned())
+                .or_else(|| mention(&alert["account"]))
+        };
+        let (title, link) = match kind.as_str() {
+            Some("moderation_warning") => (
+                "You have received a moderation warning.".to_owned(),
+                alert["moderation_warning"]["id"]
+                    .as_str()
+                    .map(|id| (format!("/disputes/strikes/{id}"), "Read the decision")),
             ),
+            Some("admin.report") => {
+                let report = &alert["report"];
+                let Some(id) = report["id"].as_str() else {
+                    continue;
+                };
+                let title = match (first(), mention(&report["target_account"])) {
+                    (Some(server), Some(target)) => format!("{server} reported {target}"),
+                    _ => "A new report needs review.".to_owned(),
+                };
+                (
+                    title,
+                    Some((format!("/admin/reports/{id}"), "Open the case")),
+                )
+            }
+            Some("admin.sign_up") => {
+                let sampled = alert["sample_account_ids"].as_array().map_or(1, Vec::len);
+                let title = match (first(), sampled) {
+                    (Some(name), 1) => format!("{name} signed up"),
+                    (Some(name), 2) => format!("{name} and one other signed up"),
+                    (Some(name), n) if n > 2 => format!("{name} and {} others signed up", n - 1),
+                    _ => "Someone signed up.".to_owned(),
+                };
+                (
+                    title,
+                    Some(("/admin/accounts".to_owned(), "Open the people queue")),
+                )
+            }
+            _ => continue,
+        };
+        let summary = match link {
+            Some((path, label)) if offered => {
+                format!(r#"This app can't show it. <a href="https://{domain}{path}">{label}</a>."#)
+            }
             _ => "This app can't show it.".to_owned(),
         };
         alert["fallback"] = json!({
-            "title": "You have received a moderation warning.",
+            "title": title,
             "summary": summary,
             "description": null,
         });
     }
+}
+
+fn mention(account: &Value) -> Option<String> {
+    let acct = crate::authorize::escape(account["acct"].as_str()?);
+    Some(if account["id"].as_str()?.starts_with('-') {
+        crate::authorize::escape(account["username"].as_str()?)
+    } else {
+        format!("@{acct}")
+    })
 }
 
 async fn page(instance: Instance, headers: HeaderMap, raw: Option<String>, op: &str) -> Response {
@@ -414,7 +484,7 @@ async fn group(i: Instance, h: HeaderMap, key: String, q: Option<String>, op: &s
     if key.len() > 96
         || !key
             .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_'))
     {
         return error(Status::NOT_FOUND);
     }

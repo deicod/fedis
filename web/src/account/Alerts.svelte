@@ -8,6 +8,7 @@
   import { notices } from "../shell/notices.svelte.ts";
   import { getApi, getPlace } from "../shell/places.svelte.ts";
   import { preferences } from "../shell/preferences.svelte.ts";
+  import { queueParts, staffPlaces } from "../shell/staff.ts";
   import Title from "../shell/Title.svelte";
   import { alerts as texts } from "../words/alerts.ts";
   import { explain } from "../words/failures.ts";
@@ -19,7 +20,18 @@
   const profile = api.session!.acting!.account.acct;
   const words = $derived(texts());
   const alerts = new Alerts(api);
-  const types = Object.keys(TYPES) as AlertType[];
+  const account = $derived(api.session?.acting?.account);
+  const cases = $derived(queueParts(account).includes("cases"));
+  const people = $derived(
+    staffPlaces(account).some(({ name }) => name === "people"),
+  );
+  const types = $derived(
+    (Object.keys(TYPES) as AlertType[]).filter(
+      (type) =>
+        (type !== "admin.report" || cases) &&
+        (type !== "admin.sign_up" || people),
+    ),
+  );
   let failure = $state.raw<Failure>();
 
   async function load() {

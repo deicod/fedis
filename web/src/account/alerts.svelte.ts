@@ -15,6 +15,8 @@ import { register } from "../shell/worker.ts";
 /** In the order of the page. Likes and boosts can wait until the next visit. */
 export const TYPES: Types = {
   moderation_warning: true,
+  "admin.report": false,
+  "admin.sign_up": false,
   mention: true,
   quote: true,
   follow_request: true,

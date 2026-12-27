@@ -22,6 +22,8 @@ export interface Alert {
   post: string | undefined;
   /** What was decided about the own profile */
   warning: string | undefined;
+  /** The case in the staff queue */
+  report?: string;
   at: string;
   asOf: number;
 }
@@ -54,6 +56,7 @@ export const alerts = (
       people: [...new Set(group.sample_account_ids)].slice(0, NAMED),
       post: group.status_id,
       warning: group.moderation_warning?.action,
+      ...(group.report && { report: group.report.id }),
       at: group.latest_page_notification_at,
       asOf,
     }));
