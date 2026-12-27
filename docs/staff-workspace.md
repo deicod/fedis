@@ -217,7 +217,7 @@ with Fedis 0.6.2. All paths start with `/api/v1/admin` unless noted.
 | `POST /accounts/:id/action` | Works, rejects reference fields such as `send_email_notification` | [Accept the reference request](#deciding-about-an-account), since [M14-08](tasks/m14.md#m14-08) |
 | `POST /accounts/:id/{enable,unsensitive,unsilence,unsuspend}` | 404 | [Lift every active decision of that kind](#lifting-a-restriction), since [M14-08](tasks/m14.md#m14-08) |
 | `/domain_blocks` | Works, pages by `max_id` only and rejects `limit` | [Reference pagination and fields](moderation.md#staff-api-and-enforcement), since [M14-13](tasks/m14.md#m14-13) |
-| `/email_domain_blocks` | 404 | List, create, show and delete, [M14-14](tasks/m14.md#m14-14) |
+| `/email_domain_blocks` | 404 | [List, create, show and delete](#email-domain-blocks), since [M14-14](tasks/m14.md#m14-14) |
 
 Fedis extensions keep the same scopes, decimal string IDs and `Link` pages.
 
@@ -573,6 +573,20 @@ for sign-up. Above them stands who changed a setting last and when. For a rule o
 - Opening sign-up asks first and says that nobody approves an account, that new accounts can post at once and that they
   stay. Closing it says that codes on their way stop working. Without mail delivery the button rests and the text
   says what an operator has to do.
+
+### Email domain blocks
+
+The Sign-up section lists the blocked domains with controls to add and remove them. Staff with
+`manage_instance` can use `GET` and `POST` on `/api/v1/admin/email_domain_blocks` and `GET` and `DELETE`
+on `/api/v1/admin/email_domain_blocks/:id`. Reads accept `admin:read` or `admin:read:email_domain_blocks`,
+and changes accept `admin:write` or `admin:write:email_domain_blocks`. Lists order IDs from newest to
+oldest and use `limit`, `max_id`, `since_id`, `min_id` and `Link`.
+
+Send the domain in `domain`. Fedis stores its lowercase ASCII IDNA form and applies the block to
+that DNS name and its children. Each entry has `id`, `domain`, `created_at`, an empty `history` and
+`allow_with_approval: false`. Sending `allow_with_approval: true` returns 422. A successful deletion
+returns `{}`. List and detail reads are audited. A creation or deletion records the rule ID and
+domain in `manage_email_domain_block` without logging anyone's email address.
 
 ## Left out
 

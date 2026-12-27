@@ -1264,6 +1264,15 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0172_server_rules.sql")),
             false,
         ),
+        Migration::new(
+            173,
+            "email domain blocks".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!(
+                "../../migrations/0173_email_domain_blocks.sql"
+            )),
+            false,
+        ),
     ]
 }
 
@@ -1994,6 +2003,7 @@ mod tests {
                 ("domain_rules".into(), "fedis_migrator".into()),
                 ("early_follow_undos".into(), "fedis_migrator".into()),
                 ("early_reaction_undos".into(), "fedis_migrator".into()),
+                ("email_domain_blocks".into(), "fedis_migrator".into()),
                 ("follow_messages".into(), "fedis_migrator".into()),
                 ("home_authors".into(), "fedis_migrator".into()),
                 ("home_entries".into(), "fedis_migrator".into()),
@@ -2267,7 +2277,8 @@ mod tests {
                 (169, true),
                 (170, true),
                 (171, true),
-                (172, true)
+                (172, true),
+                (173, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
@@ -2359,6 +2370,8 @@ mod tests {
             "SELECT * FROM fedis.signup_requests",
             "SELECT * FROM fedis.signup_outbox",
             "SELECT * FROM fedis.signup_limits",
+            "SELECT * FROM fedis.email_domain_blocks",
+            "SELECT fedis.signup_domain_blocked('user@one.test')",
             "SELECT digest FROM fedis.browser_sessions",
             "DELETE FROM fedis.browser_sessions",
             "SELECT digest FROM fedis.browser_grants",

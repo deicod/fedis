@@ -86,12 +86,12 @@ export const staff = catalog({
       "Someone else has just changed this rule, so it is still there. Read it again first.",
 
     signUp: "Sign-up",
-    isOpen: "Sign-up is open. Anyone who confirms an email address can join.",
+    isOpen: "Sign-up is open.",
     isClosed: "Sign-up is closed. Only operators add people.",
     openSignUp: "Open sign-up",
     openTitle: "Open sign-up to everyone?",
     openText:
-      "Anyone who confirms an email address can then create an account and post at once. Nobody approves it first, so expect more reports. If you close sign-up later, these accounts stay.",
+      "People who confirm an address from an allowed domain can create an account and post at once. Nobody approves it first, so expect more reports. If you close sign-up later, these accounts stay.",
     opened: "Sign-up is open.",
     closeSignUp: "Close sign-up",
     closeTitle: "Close sign-up?",
@@ -102,6 +102,24 @@ export const staff = catalog({
       "This server can't send email, so nobody could confirm an address. An operator has to set up mail delivery before you can open sign-up.",
     openWithoutMail:
       "Sign-up is switched on, but this server can't send email. Visitors read that it is closed until an operator sets up mail delivery.",
+    emailDomainBlocks: "Blocked email domains",
+    emailDomainBlocksText:
+      "Block public sign-ups from a domain and its subdomains.",
+    emailDomain: "Email domain",
+    invalidEmailDomain: "Enter a domain such as example.org.",
+    blockEmailDomain: "Block domain",
+    noEmailDomainBlocks: "No email domains are blocked.",
+    noOlderEmailDomains: "There are no older email domain blocks.",
+    firstEmailDomains: "First page",
+    olderEmailDomains: "Older blocks",
+    removeEmailBlock: "Remove block",
+    removeEmailDomain: (domain: string) => `Remove block on ${domain}`,
+    removeEmailDomainTitle: (domain: string) =>
+      `Remove the block on ${domain}?`,
+    removeEmailDomainText:
+      "If public sign-up is open, addresses from this domain and its subdomains can request a code wherever no other block applies.",
+    emailDomainAdded: "Email domain blocked.",
+    emailDomainRemoved: "Email domain block removed.",
   },
   de: {
     title: "Moderation",
@@ -187,14 +205,13 @@ export const staff = catalog({
       "Jemand anderes hat diese Regel gerade geändert, darum ist sie noch da. Lies sie erst noch einmal.",
 
     signUp: "Registrierung",
-    isOpen:
-      "Die Registrierung ist offen. Wer eine E-Mail-Adresse bestätigt, kann mitmachen.",
+    isOpen: "Die Registrierung ist offen.",
     isClosed:
       "Die Registrierung ist geschlossen. Nur wer den Server betreibt, fügt Personen hinzu.",
     openSignUp: "Registrierung öffnen",
     openTitle: "Registrierung für alle öffnen?",
     openText:
-      "Wer eine E-Mail-Adresse bestätigt, kann dann ein Konto erstellen und sofort Beiträge schreiben. Niemand prüft das vorher, also rechne mit mehr Meldungen. Schließt du die Registrierung später, bleiben diese Konten.",
+      "Wer eine Adresse von einer zugelassenen Domain bestätigt, kann ein Konto erstellen und sofort Beiträge schreiben. Niemand prüft das vorher, also rechne mit mehr Meldungen. Schließt du die Registrierung später, bleiben diese Konten.",
     opened: "Die Registrierung ist offen.",
     closeSignUp: "Registrierung schließen",
     closeTitle: "Registrierung schließen?",
@@ -205,5 +222,23 @@ export const staff = catalog({
       "Dieser Server kann keine E-Mails senden, also könnte niemand eine Adresse bestätigen. Wer den Server betreibt, muss erst den Mailversand einrichten.",
     openWithoutMail:
       "Die Registrierung ist eingeschaltet, aber dieser Server kann keine E-Mails senden. Gäste lesen, dass sie geschlossen ist, bis der Mailversand eingerichtet ist.",
+    emailDomainBlocks: "Gesperrte E-Mail-Domains",
+    emailDomainBlocksText:
+      "Sperre die öffentliche Registrierung für eine Domain und ihre Subdomains.",
+    emailDomain: "E-Mail-Domain",
+    invalidEmailDomain: "Gib eine Domain wie example.org ein.",
+    blockEmailDomain: "Domain sperren",
+    noEmailDomainBlocks: "Es sind keine E-Mail-Domains gesperrt.",
+    noOlderEmailDomains: "Es gibt keine älteren E-Mail-Domain-Sperren.",
+    firstEmailDomains: "Erste Seite",
+    olderEmailDomains: "Ältere Sperren",
+    removeEmailBlock: "Sperre aufheben",
+    removeEmailDomain: (domain: string) => `Sperre aufheben für ${domain}`,
+    removeEmailDomainTitle: (domain: string) =>
+      `Sperre für ${domain} aufheben?`,
+    removeEmailDomainText:
+      "Bei offener Registrierung können Adressen dieser Domain und ihrer Subdomains einen Code anfordern, wenn keine weitere Sperre greift.",
+    emailDomainAdded: "E-Mail-Domain gesperrt.",
+    emailDomainRemoved: "E-Mail-Domain-Sperre aufgehoben.",
   },
 });

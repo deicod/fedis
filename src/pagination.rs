@@ -103,13 +103,16 @@ impl Request {
     }
 
     pub(crate) fn domain_blocks(query: &str) -> Option<Scan> {
-        let page = Self::parse_limit(query, 100, 500, true, true)?;
-        // The reference uses the closest newer page whenever min_id is present.
-        Some(if page.scan.ascending {
-            page.scan
+        Some(Self::parse_limit(query, 100, 500, true, true)?.closest())
+    }
+
+    /// The reference uses the closest newer page whenever min_id is present.
+    pub(crate) fn closest(self) -> Scan {
+        if self.scan.ascending {
+            self.scan
         } else {
-            page.single()
-        })
+            self.single()
+        }
     }
 
     // Elk requests 1000 list members. Keep the same bounded page and Link contract.

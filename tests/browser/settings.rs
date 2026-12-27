@@ -10,7 +10,7 @@ const EVENTS: &str = "SELECT count(*) FROM fedis.audit_events WHERE action LIKE 
 
 impl Fixture {
     /// A staff bearer of Alex for the profile band
-    async fn settings_desk(&mut self, name: &str, grants: &[(&str, &str)]) -> String {
+    pub(super) async fn settings_desk(&mut self, name: &str, grants: &[(&str, &str)]) -> String {
         let [_, band, ..] = self.members;
         self.appoint(Some(band), grants).await;
         let desk = self.desk(name).await;
@@ -36,7 +36,7 @@ impl Fixture {
         answer.body
     }
 
-    async fn count(&mut self, query: &'static str) -> i64 {
+    pub(super) async fn count(&mut self, query: &'static str) -> i64 {
         sqlx::query_scalar(query)
             .fetch_one(&mut self.admin)
             .await
@@ -44,7 +44,7 @@ impl Fixture {
     }
 
     /// Another server for the same database, but with mail delivery
-    async fn start_with_mail(&self) -> u16 {
+    pub(super) async fn start_with_mail(&self, mail: fedis::LocalMail) -> u16 {
         let pool = PgPool::connect_with(self.cluster.primary().username("fedis_runtime"))
             .await
             .unwrap();
@@ -54,7 +54,7 @@ impl Fixture {
             listener,
             pool,
             "one.test".into(),
-            fedis::LocalMail::default(),
+            mail,
             std::future::pending(),
         ));
         port
@@ -635,7 +635,7 @@ async fn closing_sign_up_discards_requests() {
     );
     assert_eq!(f.count(EVENTS).await, 0);
     let without = f.port;
-    f.port = f.start_with_mail().await;
+    f.port = f.start_with_mail(fedis::LocalMail::default()).await;
     let saved = f.api("PATCH", PAGE, &bearer, open).await;
     assert_eq!(
         (

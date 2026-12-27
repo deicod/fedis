@@ -2,6 +2,7 @@ pub(super) mod accounts;
 pub(super) mod appeals;
 pub(super) mod decisions;
 pub(super) mod domains;
+pub(super) mod email_domains;
 pub(super) mod interactions;
 pub(super) mod lists;
 pub(super) mod polls;

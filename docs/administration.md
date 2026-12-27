@@ -100,6 +100,12 @@ Sign in with the passkey to review app access. If the five-minute OAuth
 request expired, restart sign-in in the app. A completed account remains
 active. Existing and operator-provisioned logins cannot be claimed here.
 
+Staff with `manage_instance` can add or remove [blocked email domains](staff-workspace.md#email-domain-blocks)
+under Sign-up in the Instance place. A block covers the domain and every subdomain. Sign-up applies
+it when someone requests a code and when they activate the account. A queued code is also checked
+before it goes to the relay. The same mail response covers eligible, already used and blocked addresses.
+Existing accounts keep their access and operators can still provision logins at those domains.
+
 Each server admits ten signup mail requests per minute. A mailbox has
 a two-minute cooldown across browsers. A new code in the same session
 replaces the old one. Switching addresses abandons the previous request.
