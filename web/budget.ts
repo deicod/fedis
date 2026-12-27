@@ -28,8 +28,14 @@ export function budget(): Plugin {
             .filter((chunk) => chunk.isEntry || chunk.name === FIRST)
             .flatMap((chunk) => [...load(bundle, chunk.fileName)]),
         );
+        // A shared chunk or stylesheet has the same size in every area.
+        const sizesByFile = new Map<string, number>();
         const sizes = [
-          { name: "Start", size: weigh(bundle, start), max: START },
+          {
+            name: "Start",
+            size: weigh(bundle, start, sizesByFile),
+            max: START,
+          },
         ];
         for (const chunk of chunks) {
           if (!chunk.isDynamicEntry || chunk.name === FIRST) continue;
@@ -40,7 +46,7 @@ export function budget(): Plugin {
           );
           sizes.push({
             name: `Area ${chunk.name}`,
-            size: weigh(bundle, added),
+            size: weigh(bundle, added, sizesByFile),
             max: AREA,
           });
         }
@@ -71,11 +77,19 @@ function load(
   return files;
 }
 
-function weigh(bundle: Rolldown.OutputBundle, files: Set<string>): number {
+function weigh(
+  bundle: Rolldown.OutputBundle,
+  files: Set<string>,
+  sizesByFile: Map<string, number>,
+): number {
   return [...files].reduce((sum, name) => {
+    const known = sizesByFile.get(name);
+    if (known !== undefined) return sum + known;
     const file = bundle[name];
     if (!file) throw new Error(`Missing ${name} in the bundle`);
     const source = file.type === "chunk" ? file.code : file.source;
-    return sum + brotliCompressSync(source).length;
+    const size = brotliCompressSync(source).length;
+    sizesByFile.set(name, size);
+    return sum + size;
   }, 0);
 }

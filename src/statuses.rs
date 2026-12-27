@@ -1,5 +1,6 @@
 pub(super) mod accounts;
 pub(super) mod appeals;
+pub(super) mod audit;
 pub(super) mod decisions;
 pub(super) mod domains;
 pub(super) mod email_domains;

@@ -281,6 +281,22 @@ pub(super) fn links(
     more: bool,
     page: &[Value],
 ) -> Option<String> {
+    page_links(
+        endpoint,
+        given,
+        limit,
+        page.last().filter(|_| more),
+        page.first(),
+    )
+}
+
+pub(super) fn page_links(
+    endpoint: &str,
+    given: &[(String, String)],
+    limit: usize,
+    oldest: Option<&Value>,
+    newest: Option<&Value>,
+) -> Option<String> {
     let mut endpoint = url::Url::parse(endpoint).ok()?;
     endpoint.query_pairs_mut().extend_pairs(given);
     let target = |rel: &str, key: &str, entry: &Value| {
@@ -290,14 +306,12 @@ pub(super) fn links(
             .append_pair(key, entry["id"].as_str()?);
         Some(format!(r#"<{url}>; rel="{rel}""#))
     };
-    let newer = target("prev", "min_id", page.first()?)?;
-    if !more {
-        return Some(newer);
+    let older = oldest.and_then(|entry| target("next", "max_id", entry));
+    let newer = newest.and_then(|entry| target("prev", "min_id", entry));
+    match (older, newer) {
+        (Some(older), Some(newer)) => Some(format!("{older}, {newer}")),
+        (older, newer) => older.or(newer),
     }
-    Some(format!(
-        "{}, {newer}",
-        target("next", "max_id", page.last()?)?
-    ))
 }
 
 pub(crate) async fn show(

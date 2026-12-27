@@ -11,6 +11,7 @@ export const staff = catalog({
       people: "People",
       servers: "Servers",
       instance: "Instance",
+      log: "Log",
     },
     none: (profile: string) =>
       `@${profile} isn't appointed as staff for this page.`,
@@ -129,6 +130,7 @@ export const staff = catalog({
       people: "Personen",
       servers: "Server",
       instance: "Instanz",
+      log: "Protokoll",
     },
     none: (profile: string) =>
       `@${profile} ist für diese Seite nicht als Team der Instanz eingesetzt.`,
