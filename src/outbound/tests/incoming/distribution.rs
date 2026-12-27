@@ -596,6 +596,26 @@ async fn appoint(db: &mut PgConnection) -> Result<(), sqlx::Error> {
     .await?;
     Ok(())
 }
+/// Everything that leaves, also behind deliveries that are refused
+async fn outgoing(
+    db: &mut PgConnection,
+    pool: &PgPool,
+) -> Result<Vec<(String, Value)>, sqlx::Error> {
+    let mut sent = vec![];
+    drain(pool, "expand").await?;
+    for _ in 0..20 {
+        sent.extend(take(pool).await?);
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM fedis.deliveries WHERE outcome='pending')",
+        )
+        .fetch_one(&mut *db)
+        .await?;
+        if !waiting {
+            return Ok(sent);
+        }
+    }
+    panic!("deliveries keep waiting")
+}
 async fn decide(pool: &PgPool, post: i64, action: &str, lifted: Option<i64>) -> Option<i64> {
     sqlx::query_scalar("SELECT fedis.post_action(repeat('s',32)::bytea,$1,$2,NULL,'',$3)")
         .bind(post)
@@ -635,6 +655,19 @@ async fn removed_post_distribution() -> Result<(), sqlx::Error> {
         .execute(&mut db)
         .await?;
 
+        // A boost that still waits for its delivery never arrives.
+        let boost = async |adding: bool| {
+            sqlx::query("SELECT fedis.change_boost(repeat('b',32)::bytea,$1,$2)")
+                .bind(post)
+                .bind(adding)
+                .execute(&pool)
+                .await
+        };
+        if visibility == "public" {
+            boost(true).await?;
+            drain(&pool, "expand").await?;
+        }
+
         // The Delete still arrives if staff changes its mind before.
         let removal = decide(&pool, post, "delete", None).await.unwrap();
         if early {
@@ -643,9 +676,8 @@ async fn removed_post_distribution() -> Result<(), sqlx::Error> {
                 Some(removal)
             );
         }
-        drain(&pool, "expand").await?;
         let mut inboxes = vec![];
-        while let Some((inbox, delete)) = take(&pool).await? {
+        for (inbox, delete) in outgoing(&mut db, &pool).await? {
             assert_eq!(delete["type"], "Delete");
             assert_eq!(delete["object"]["id"], create["object"]["id"]);
             inboxes.push(inbox);
@@ -660,13 +692,20 @@ async fn removed_post_distribution() -> Result<(), sqlx::Error> {
             );
         }
 
-        // Neither the restore nor a vote, an edit or the end of the poll.
+        // Neither the restore nor a boost, a vote, an edit or the end of the poll.
+        if visibility == "public" {
+            boost(false).await?;
+            outgoing(&mut db, &pool).await?;
+            boost(true).await?;
+            assert!(outgoing(&mut db, &pool).await?.is_empty());
+            boost(false).await?;
+            assert!(outgoing(&mut db, &pool).await?.is_empty());
+        }
         sqlx::query("SELECT fedis.vote(repeat('b',32)::bytea,id,ARRAY[0]) FROM fedis.polls WHERE post_id=$1")
             .bind(post)
             .execute(&mut db)
             .await?;
-        drain(&pool, "expand").await?;
-        assert!(take(&pool).await?.is_none());
+        assert!(outgoing(&mut db, &pool).await?.is_empty());
         sqlx::query("SELECT fedis.edit_status($1,repeat('b',32)::bytea,'edited')")
             .bind(post)
             .execute(&pool)
@@ -676,8 +715,7 @@ async fn removed_post_distribution() -> Result<(), sqlx::Error> {
             .execute(&mut db)
             .await?;
         assert_eq!(drain(&pool, "poll_close").await?, 1);
-        drain(&pool, "expand").await?;
-        assert!(take(&pool).await?.is_none(), "{visibility}");
+        assert!(outgoing(&mut db, &pool).await?.is_empty(), "{visibility}");
         // The writer of home still knows who followed at the publication.
         let bound: bool = sqlx::query_scalar(
             "SELECT count(*)=3 AND bool_and(c.last_follower IS NOT NULL) AND count(payload)=0
@@ -691,8 +729,7 @@ async fn removed_post_distribution() -> Result<(), sqlx::Error> {
         decide(&pool, post, "mark_as_sensitive", None)
             .await
             .unwrap();
-        drain(&pool, "expand").await?;
-        assert!(take(&pool).await?.is_none());
+        assert!(outgoing(&mut db, &pool).await?.is_empty());
     }
     Ok(())
 }
@@ -779,8 +816,7 @@ async fn removed_remote_post() -> Result<(), sqlx::Error> {
             .await?,
         0
     );
-    drain(&pool, "expand").await?;
-    assert!(take(&pool).await?.is_none());
+    assert!(outgoing(&mut db, &pool).await?.is_empty());
     let quiet: bool = sqlx::query_scalar(
         "SELECT NOT EXISTS(SELECT FROM fedis.outbound_deletes) AND NOT EXISTS(SELECT FROM fedis.deliveries)
          AND NOT EXISTS(SELECT FROM fedis.removed_posts) AND NOT EXISTS(SELECT FROM fedis.appeals)",

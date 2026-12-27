@@ -26,7 +26,9 @@ CREATE TABLE fedis.removed_posts (
     media jsonb NOT NULL,
     attachments jsonb NOT NULL,
     poll jsonb,
-    ballots jsonb NOT NULL
+    ballots jsonb NOT NULL,
+    -- Who had asked for alerts at the publication, if some still wait for theirs
+    alerts jsonb
 );
 REVOKE ALL ON fedis.post_decisions,fedis.removed_posts FROM PUBLIC,fedis_runtime,fedis_operator;
 
@@ -46,6 +48,14 @@ RETURN (fedis.restricted(subject,'sensitive') OR EXISTS (SELECT FROM fedis.post_
         WHERE d.post_id=item AND d.action='mark_as_sensitive' AND d.reversed_at IS NULL AND rev>=d.version))
     AND fedis.attachment_view(item,rev)<>'[]'::jsonb;
 
+-- A Delete went out for this post. Nothing announces it to other servers again.
+CREATE FUNCTION fedis.withdrawn(item bigint) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp
+BEGIN ATOMIC
+    SELECT EXISTS (SELECT FROM fedis.outbound_deletes d
+        JOIN fedis.post_events e ON e.id=d.event WHERE e.post_id=item);
+END;
+
 -- Take a post away. The caller holds the row and its author's account.
 CREATE FUNCTION fedis.remove_post(item bigint, decision_id bigint) RETURNS void
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
@@ -57,7 +67,7 @@ BEGIN
     SELECT * INTO STRICT old FROM fedis.posts WHERE id=item;
     kept := EXISTS (SELECT FROM fedis.accounts WHERE id=old.author_id AND kind='local');
     IF kept THEN
-        INSERT INTO fedis.removed_posts(post_id,decision,post,revisions,recipients,media,attachments,poll,ballots)
+        INSERT INTO fedis.removed_posts(post_id,decision,post,revisions,recipients,media,attachments,poll,ballots,alerts)
         SELECT item,decision_id,to_jsonb(old),
             coalesce((SELECT jsonb_agg(to_jsonb(r)) FROM fedis.post_revisions r WHERE r.post_id=item),'[]'),
             coalesce((SELECT jsonb_agg(to_jsonb(r)) FROM fedis.post_recipients r WHERE r.post_id=item),'[]'),
@@ -66,7 +76,10 @@ BEGIN
             coalesce((SELECT jsonb_agg(to_jsonb(a)) FROM fedis.post_media a WHERE a.post_id=item),'[]'),
             (SELECT to_jsonb(q) FROM fedis.polls q WHERE q.post_id=item),
             coalesce((SELECT jsonb_agg(to_jsonb(b)) FROM fedis.ballots b
-                JOIN fedis.polls q ON q.id=b.poll_id WHERE q.post_id=item),'[]');
+                JOIN fedis.polls q ON q.id=b.poll_id WHERE q.post_id=item),'[]'),
+            (SELECT to_jsonb(g) FROM fedis.notification_progress g JOIN fedis.jobs j ON j.id=g.job_id
+                JOIN fedis.post_events e ON e.id=j.work_id
+                WHERE j.kind='notifications' AND e.post_id=item ORDER BY g.last_follower DESC LIMIT 1);
     ELSE
         -- The same record as after a deletion by its author keeps it away.
         INSERT INTO fedis.deleted_notes VALUES(old.author_id,old.object_uri) ON CONFLICT DO NOTHING;
@@ -126,6 +139,11 @@ BEGIN
     -- Finish what the removal has interrupted. Both skip what already exists.
     PERFORM fedis.enqueue('home',event_id);
     PERFORM fedis.enqueue('notifications',event_id);
+    INSERT INTO fedis.notification_progress(job_id,publication,last_follower)
+        SELECT j.id,g.publication,g.last_follower
+        FROM jsonb_populate_record(NULL::fedis.notification_progress,kept.alerts) g
+        JOIN fedis.jobs j ON j.kind='notifications' AND j.work_id=event_id
+        WHERE kept.alerts IS NOT NULL;
     RETURN true;
 END
 $$;
@@ -226,7 +244,7 @@ BEGIN
     END LOOP;
 END
 $$;
-REVOKE ALL ON FUNCTION fedis.remove_post(bigint,bigint),fedis.restore_post(bigint),
+REVOKE ALL ON FUNCTION fedis.withdrawn(bigint),fedis.remove_post(bigint,bigint),fedis.restore_post(bigint),
     fedis.lift_post_decision(bigint,bigint),fedis.post_action(bytea,bigint,text,bigint,text,bigint),
     fedis.expire_removed_posts() FROM PUBLIC,fedis_operator;
 GRANT EXECUTE ON FUNCTION fedis.post_action(bytea,bigint,text,bigint,text,bigint),
@@ -281,8 +299,7 @@ BEGIN
         -- Once a Delete went out, the post stays on this server. Later versions
         -- keep only what the home writer needs to know about the publication.
         ('fedis.capture_create()','    IF NEW.version > 1 THEN
-','    IF NEW.version > 1 AND EXISTS (SELECT FROM fedis.outbound_deletes d
-        JOIN fedis.post_events e ON e.id=d.event WHERE e.post_id=NEW.post_id) THEN
+','    IF NEW.version > 1 AND fedis.withdrawn(NEW.post_id) THEN
         INSERT INTO fedis.outbound_creates(event,uri,audience,explicit_ids,publication,last_follower,complete)
         SELECT NEW.id,p.object_uri || ''/updates/'' || NEW.version,p.audience,''{}'',c.publication,c.last_follower,true
         FROM fedis.posts p JOIN fedis.post_events e ON e.post_id=p.id
@@ -292,6 +309,11 @@ BEGIN
     END IF;
     IF NEW.version > 1 THEN
 '),
+        -- A boost of such a post stays here too, also one from before.
+        ('fedis.capture_reblog()','    SELECT * INTO STRICT original FROM','    IF fedis.withdrawn(wrapper.boost_of_id) THEN RETURN NULL; END IF;
+    SELECT * INTO STRICT original FROM'),
+        ('fedis.create_target(bigint,bigint,bigint)','AND original.deleted_at IS NULL',
+         'AND original.deleted_at IS NULL AND NOT fedis.withdrawn(original.id)'),
         ('fedis.expand_content(bigint,bigint)','WHERE e.id=activity.event AND p.deleted_at IS NULL',
          'WHERE e.id=activity.event AND activity.payload IS NOT NULL AND p.deleted_at IS NULL'),
         -- A Delete already on its way still arrives after a restore.

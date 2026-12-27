@@ -269,10 +269,12 @@ where no read looks. Not even its author can open or change it.
 
 - The post returns with the same ID, address, history and votes. Boosts, likes,
   bookmarks, replies and quotes were only hidden and show again.
-- Alerts and home entries wait as well, so nobody is alerted twice.
-- The restored post stays on this server. Later edits, votes and the end of
-  its poll send nothing, because the copies elsewhere are gone. A `Delete`
-  that is still on its way arrives even if staff restores the post first.
+- Alerts and home entries wait as well, so nobody is alerted twice. Whoever had
+  not got theirs yet gets it after the restore.
+- Nothing announces the restored post to other servers, because the copies there
+  are gone. This covers later edits, votes, the end of its poll and boosts by local
+  profiles. A `Delete` that is still on its way arrives even if staff restores the
+  post first. The address of the post works again for whoever asks for it.
 - The copy goes when the time for an appeal is over and no appeal is pending.
   Its files follow with the next cleanup. After that nothing can bring the post back.
 

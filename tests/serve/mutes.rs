@@ -146,7 +146,19 @@ pub(super) async fn settle(db: &mut sqlx::PgConnection) {
     .await
     .unwrap()
     {
-        assert!(start.elapsed() < Duration::from_secs(15));
+        if start.elapsed() > Duration::from_secs(15) {
+            let waiting: Option<String> = sqlx::query_scalar(
+                "SELECT string_agg(to_jsonb(j)::text,' ') FROM fedis.jobs j
+                 WHERE run_at<=now() OR lease_until IS NOT NULL",
+            )
+            .fetch_one(&mut *db)
+            .await
+            .unwrap();
+            panic!(
+                "the worker is still busy at {:?}: {waiting:?}",
+                std::time::SystemTime::now()
+            );
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }

@@ -134,6 +134,8 @@ async fn desk() -> (
 ) {
     let (cluster, server, mut db, people, peers) =
         staff(|[alice, _]| vec![("moderate_post", alice)]).await;
+    // A job of a server that ends in the middle of it stays reserved for a minute.
+    settle(&mut db).await;
     drop(server);
     let root = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
@@ -454,6 +456,11 @@ async fn covered_media() {
     };
     assert!(!sensitive(&post) && !found());
 
+    // The event of the edit would look the same as the one of the cover.
+    let waiting = "SELECT count(*) FROM fedis.live_changes WHERE batch_position IS NULL";
+    while number(&mut db, waiting).await > 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let mut home = open("user", BOB);
     let cover = json!({"type":"mark_as_sensitive"});
     let one = decide(&post, cover.clone(), DORA);
@@ -800,4 +807,49 @@ async fn removals_in_a_race() {
     let history: Value =
         serde_json::from_str(&get(&format!("/api/v1/statuses/{post}/history"), BOB).1).unwrap();
     assert_eq!(history.as_array().unwrap().len(), 2);
+}
+
+/// A removal in the seconds after the publication loses nobody's alert.
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn interrupted_alerts() {
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, [alice, _, carol, _], _, _store, _root) = desk().await;
+    sql(&mut db, "UPDATE fedis.local_follows SET notify=true").await;
+    defer_home(&mut db).await;
+    let post = publish(ALICE, "news", "");
+    // Carol asks for alerts too late.
+    sql(
+        &mut db,
+        &format!("INSERT INTO fedis.local_follows(follower,followed,active,notify) VALUES({carol},{alice},true,true)"),
+    )
+    .await;
+    for _ in 0..2 {
+        let decision = decide(&post, json!({"type":"delete"}), DORA);
+        decide(
+            &post,
+            json!({"type":"reverse","decision_id":decision}),
+            DORA,
+        );
+    }
+    sql(
+        &mut db,
+        "DROP TRIGGER defer_home ON fedis.jobs; UPDATE fedis.jobs SET run_at=now() WHERE kind IN ('home','notifications')",
+    )
+    .await;
+    settle(&mut db).await;
+    let alerts = |key: u8| {
+        let page: Value =
+            serde_json::from_str(&get("/api/v1/notifications?types[]=status", key).1).unwrap();
+        page.as_array()
+            .unwrap()
+            .iter()
+            .map(|n| json!([n["type"], n["status"]["id"]]))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(alerts(BOB), [json!(["status", post])]);
+    assert!(alerts(CAROL_READS).is_empty());
+    let home =
+        &views(&["/api/v1/timelines/home".to_owned()])[&("/api/v1/timelines/home".to_owned(), BOB)];
+    assert!(home.1.contains(&post));
 }
