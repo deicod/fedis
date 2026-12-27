@@ -1263,8 +1263,8 @@ the width of a phone. A visitor follows a
 shared link, signs in, reads for the team and loses access while reading. Each part begins with an empty database.
 Most tasks need [only some parts](tasks/README.md#how-much-to-check).
 Repeat `--part` with the names of the parts to run a selection.
-Name one engine after the image to run only that. `--story` skips all but the story
-and takes about a minute and a half per engine instead of about fifteen. Virtual
+Name one engine after the image to run only that. `--story` runs the two client
+stories and the moderation rehearsal. Virtual
 passkeys exist only in Chromium, so only there the drill adds passkeys, passwords and security
 keys and completes a recovery. There it also tries every permission of each role with and without an exception and compares the words of the page with the answers of the API. The others sign in with a password and an authenticator app. All engines run in Playwright's container image, which
 the first run downloads (2.5 GB). The container has no network. A gateway
@@ -1276,7 +1276,19 @@ Playwright cannot replace answers behind one. The second one, "team changes hand
 everybody can read, write and receive with the [role defaults](accounts.md#role-defaults), in the client and
 through the API.
 
-The drill has no other server. This tells [a whole day](compatibility.md#m12-18-a-day-with-a-peer-and-elk) with one:
+The [moderation story](staff-workspace.md#a-case-through-a-v504-client) runs
+on its own with fresh data for each layout and engine. Both layouts measure
+the time from opening a case in the queue with Enter to the announced
+decision and closure. An isolated ActivityPub actor signs its own Flag and
+reads Fedis's Notes with the same key. An independent REST client runs the
+common admin steps on another disposable instance.
+
+```sh
+uv run --with playwright tests/web.py fedis:local \
+  --part 'case by keyboard' --part 'case at phone width' --part 'case via REST'
+```
+
+This tells [a whole day](compatibility.md#m12-18-a-day-with-a-peer-and-elk) with a second server:
 
 ```sh
 bash docs/experiments/mastodon-pair.sh day path/to/elk

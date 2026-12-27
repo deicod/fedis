@@ -233,6 +233,24 @@ Accept the reference's admin scope for each new route when an app registers.
 Clients that never send a [revision](moderation.md#case-review) keep working.
 The workspace always sends it.
 
+### A case through a v5.0.4 client
+
+The [case rehearsal](web-client.md#checks) uses a separate REST client against
+Fedis to check the requests available in the
+[v5.0.4 admin routes](https://github.com/mastodon/mastodon/blob/v5.0.4/config/routes/api.rb#L262-L319).
+Two local reports and one peer Flag produce three cases about the same
+profile. The local entries identify this server and the Flag identifies
+the peer's server. Both staff members can work the same queue.
+
+| Step | Requests available in v5.0.4 | Fedis behavior |
+| --- | --- | --- |
+| Read and share the queue | `GET /reports`, `GET /reports/:id`, `POST /reports/:id/assign_to_self`, `POST /reports/:id/resolve` | Each response uses the anonymous report entity. A colleague appears as this server. |
+| Remove a reported post | The reference handles this in its staff pages. | The Fedis workspace uses `POST /statuses/:id/action`. The REST client can close the case and the post stays visible. |
+| Limit the profile | `GET /accounts/:id`, `POST /accounts/:id/action` with `type=silence`, `report_id` and `send_email_notification` | The response includes the decision ID. Fedis leaves the cases waiting for their individual `resolve` requests. The [reference action](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/admin/account_action.rb) resolves the open reports about the account itself. |
+| Answer the owner's appeal | The reference handles this in its staff pages. `POST /accounts/:id/unsilence` lifts an account restriction. | The owner's mailed-code appeal stays pending in the REST rehearsal. The Fedis workspace uses `GET /appeals` and `POST /appeals/:id` to record its answer. |
+| Restrict the peer server | `GET /domain_blocks`, `POST /domain_blocks`, `GET /domain_blocks/:id` | A `suspend` rule removes the peer's posts from local views and refuses a new signed Flag. |
+| Change an instance rule and read the audit trail | The reference handles these in its staff pages. `GET /api/v1/instance/rules` is public. | The Fedis workspace uses `PATCH /rules/:id` and `GET /action_logs`. The current public rule changes and the case keeps its original wording. |
+
 ### Reading the log
 
 `/admin/action_logs` opens Log with `view_audit_log` on the acting profile.
