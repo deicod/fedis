@@ -93,8 +93,12 @@ BEGIN
         ('fedis.list_accounts(bytea,jsonb,bigint,bigint,boolean,integer)',
          'THEN fedis.ruled_servers(''suspend'') END,', 'THEN fedis.ruled_servers(''suspend'')
                 WHEN wanted->>''status'' = ''restricted'' THEN fedis.ruled_servers(''silence'') || fedis.ruled_servers(''suspend'') END,'),
-        ('fedis.show_account(bytea,bigint)', '''logins'', logins)', '''logins'', logins,
-            ''last_decision'', fedis.last_decision(subject)::text)'),
+        ('fedis.show_account(bytea,bigint)', '    logins jsonb;', '    logins jsonb;
+    newest bigint;'),
+        -- In the same query as the list, so nobody counts a decision as seen that is not in it.
+        ('fedis.show_account(bytea,bigint)', ' ORDER BY d.id DESC), ''[]'') INTO decisions FROM',
+         ' ORDER BY d.id DESC), ''[]''), fedis.last_decision(subject) INTO decisions, newest FROM'),
+        ('fedis.show_account(bytea,bigint)', '''logins'', logins)', '''logins'', logins, ''last_decision'', newest::text)'),
         -- A hundred removed posts must not hide that the profile is limited as well.
         ('fedis.show_account(bytea,bigint)', 'ORDER BY c.lifted_at IS NULL DESC, c.id DESC LIMIT 100',
          'ORDER BY c.lifted_at IS NULL DESC, c.post_id IS NULL DESC, c.id DESC LIMIT 100'),
@@ -115,8 +119,8 @@ BEGIN
         ('fedis.freeze_login(bytea,bigint,bigint,bigint,text,bigint[],bigint)',
          '        THEN RETURN; END IF;
     actor :=', '        THEN RETURN; END IF;
-    -- No other decision about this profile comes in between.
-    IF report IS NULL AND expected IS NOT NULL AND NOT fedis.lock_subject(bearer,subject) THEN RETURN; END IF;
+    -- Decisions about a profile become visible one after the other, in the order of their IDs.
+    IF NOT fedis.lock_subject(bearer,subject) THEN RETURN; END IF;
     actor :='),
         ('fedis.freeze_login(bytea,bigint,bigint,bigint,text,bigint[],bigint)',
          'AND f.report_id=report AND f.case_revision=expected',

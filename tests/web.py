@@ -9956,6 +9956,17 @@ def look_up(world, browser):
     press(history, "Show all 7 decisions")
     expect(history.get_by_role("listitem").nth(5)).to_be_focused()
     inspect(page)
+
+    # A restricted profile that is free again shows no other restriction.
+    it.judge(page, detail, "silence", "sam")
+    lists = it.visit_people(page, query="?restricted=1")
+    expect(rows(page)).to_have_count(1)
+    rows(page).get_by_role("link").press("Enter")
+    press(it.lift(page, it.holding(detail)), "Lift")
+    it.told("Decision lifted.")
+    expect(rows(page)).to_contain_text("@sam")
+    for text in ("Limited", "A login is frozen"):
+        expect(rows(page)).not_to_contain_text(text)
     it.guest.close()
 
 

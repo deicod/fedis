@@ -1401,6 +1401,20 @@ async fn decide_without_a_case() {
     assert_eq!(count(&mut db, "action='reverse_action'").await, events);
     assert_eq!(state(&mut db, "alice").await, "active");
 
+    // A colleague decides while the account is on its way. Whatever its list lacks
+    // must not count as seen.
+    let mut faster = db.begin().await.unwrap();
+    sql(&mut faster, "LOCK TABLE fedis.audit_events IN SHARE MODE").await;
+    let slow = tokio::task::spawn_blocking(move || show(alice, CAROL));
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(!slow.is_finished());
+    sql(&mut faster, &format!("INSERT INTO fedis.account_decisions(account_id,actor_id,action,reason) VALUES ({alice},1,'sensitive','')")).await;
+    faster.commit().await.unwrap();
+    let seen = slow.await.unwrap();
+    assert_eq!(seen["last_decision"], seen["decisions"][0]["id"]);
+    let old = seen["last_decision"].as_str().unwrap();
+    assert_eq!(send(alice, &limit, CAROL, old).0, 409);
+
     // The case of a decision can be gone, and a limit is never missing behind removed posts.
     let kept = decide(alice, limit.clone(), CAROL);
     sql(
@@ -1416,8 +1430,9 @@ async fn decide_without_a_case() {
     let decisions = seen["decisions"].as_array().unwrap();
     assert_eq!(decisions.len(), 100);
     // Still newest first
-    assert_eq!(decisions[99]["id"], kept.to_string());
-    assert_eq!(decisions[99]["report_id"], "999");
+    assert_eq!(decisions[98]["id"], kept.to_string());
+    assert_eq!(decisions[98]["report_id"], "999");
+    assert_eq!(decisions[99]["type"], "sensitive");
     assert_eq!(seen["last_decision"], kept.to_string());
     assert_eq!(reverse(kept, DORA), 200);
     assert_ne!(dora, 0);

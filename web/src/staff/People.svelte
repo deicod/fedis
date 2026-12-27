@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import type { Subject } from "../api/cases.ts";
+  import type { Judged, Subject } from "../api/cases.ts";
   import { Failure, isFailure } from "../api/failure.ts";
   import { passOf } from "../api/pass.svelte.ts";
   import { find, FROM, type From, searchAddress } from "../api/people.ts";
@@ -98,15 +98,18 @@
     rows = untrack(() => rows)?.map((one) => (one.id === now.id ? now : one));
   });
 
-  function facts(one: Subject): string[] {
+  function facts(one: Subject & Partial<Judged>): string[] {
     const { facts } = words;
     const found = (
       ["suspended", "silenced", "sensitized", "disabled"] as const
     ).filter((name) => one[name]);
-    // Nothing else is left if somebody is restricted without any of these.
-    return found.length || !wanted.restricted
-      ? found.map((name) => facts[name])
-      : [facts.frozen];
+    // Only a profile that has been opened names its logins. Otherwise nothing
+    // else is left if somebody is restricted without any of these.
+    const frozen = one.logins
+      ? one.logins.some(({ frozen }) => frozen)
+      : wanted.restricted && !found.length;
+    const all = found.map((name) => facts[name]);
+    return frozen && !one.disabled ? [...all, facts.frozen] : all;
   }
   const say = (error: Failure) =>
     isFailure(error, "denied", "missing")
