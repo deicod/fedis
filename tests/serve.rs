@@ -5530,6 +5530,8 @@ async fn websocket_and_sse_subscriptions() {
     server.assert_drained(start, &mut admin).await;
 }
 
+#[path = "serve/accounts.rs"]
+mod accounts;
 #[path = "serve/cases.rs"]
 mod cases;
 #[path = "serve/deletions.rs"]

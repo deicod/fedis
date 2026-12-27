@@ -144,10 +144,13 @@ To find the sides of a new conflict, set `deadlock_timeout` below the
 logs every statement of the circle. `cross` in `src/jobs/tests/home_locks.rs`
 stops one side at a chosen lock.
 
-Two staff commands do not follow the second rule yet. `account_action` and
-`review_appeal` lock the subject before the moderator's own profile. The worker
-that rewrites links holds several posts of one author and can cross a request
-that needs two of them. Both were found by reading and never observed.
+Staff commands about an account call `fedis.lock_subject`. Besides the order it
+leaves the subject open for foreign keys, because a worker that holds the
+moderator's profile may be writing an alert from the subject. Until
+[M14-08](tasks/m14.md#m14-08) `account_action` crossed it there.
+
+The worker that rewrites links holds several posts of one author and can cross
+a request that needs two of them. That was found by reading and never observed.
 
 When publication enqueues real work, wake local workers after commit.
 Consider [`LISTEN` and `NOTIFY`](https://www.postgresql.org/docs/19/sql-listen.html)

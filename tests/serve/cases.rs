@@ -12,8 +12,8 @@ const CASES: &str = "/api/v1/admin/reports";
 const JSON: &str = "application/json";
 const FORM: &str = "application/x-www-form-urlencoded";
 /// The staff bearers: Carol reads and writes everywhere, Dora only some targets.
-const CAROL: u8 = 11;
-const DORA: u8 = 12;
+pub(super) const CAROL: u8 = 11;
+pub(super) const DORA: u8 = 12;
 const REFERENCE: [&str; 14] = [
     "id",
     "action_taken",
@@ -38,7 +38,7 @@ const FEDIS: [&str; 6] = [
     "status_ids",
     "priority_signals",
 ];
-const ACCOUNT: [&str; 17] = [
+pub(super) const ACCOUNT: [&str; 17] = [
     "id",
     "username",
     "domain",
@@ -131,7 +131,7 @@ fn ids(page: &Value) -> Vec<i64> {
     page.as_array().unwrap().iter().map(id).collect()
 }
 
-fn keys(entity: &Value) -> Vec<&str> {
+pub(super) fn keys(entity: &Value) -> Vec<&str> {
     let mut keys: Vec<_> = entity
         .as_object()
         .unwrap()
@@ -142,13 +142,13 @@ fn keys(entity: &Value) -> Vec<&str> {
     keys
 }
 
-fn sorted<'a>(names: &[&[&'a str]]) -> Vec<&'a str> {
+pub(super) fn sorted<'a>(names: &[&[&'a str]]) -> Vec<&'a str> {
     let mut names = names.concat();
     names.sort();
     names
 }
 
-async fn count(db: &mut sqlx::PgConnection, filter: &str) -> i64 {
+pub(super) async fn count(db: &mut sqlx::PgConnection, filter: &str) -> i64 {
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM fedis.audit_events e WHERE {filter}"
     )))

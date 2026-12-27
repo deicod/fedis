@@ -147,9 +147,9 @@ with Fedis 0.6.2. All paths start with `/api/v1/admin` unless noted.
 | `GET /reports/:id` | Own shape with target and post IDs | [Reference entity plus Fedis fields](#reading-cases), since [M14-05](tasks/m14.md#m14-05) |
 | `PUT /reports/:id` | 405 | [Change category and rules](#correcting-a-case), since [M14-05](tasks/m14.md#m14-05) |
 | `POST /reports/:id/{assign_to_self,unassign,resolve,reopen}` | Works, short response | Full entity, since [M14-05](tasks/m14.md#m14-05) |
-| `GET /accounts`, `GET /api/v2/admin/accounts`, `GET /accounts/:id` | 404 | Reference filters and entity, [M14-08](tasks/m14.md#m14-08) |
-| `POST /accounts/:id/action` | Works, rejects reference fields such as `send_email_notification` | Accept the reference request, [M14-08](tasks/m14.md#m14-08) |
-| `POST /accounts/:id/{enable,unsensitive,unsilence,unsuspend}` | 404 | Lift every active decision of that kind, [M14-08](tasks/m14.md#m14-08) |
+| `GET /accounts`, `GET /api/v2/admin/accounts`, `GET /accounts/:id` | 404 | [Reference filters and entity](#reading-accounts), since [M14-08](tasks/m14.md#m14-08) |
+| `POST /accounts/:id/action` | Works, rejects reference fields such as `send_email_notification` | [Accept the reference request](#deciding-about-an-account), since [M14-08](tasks/m14.md#m14-08) |
+| `POST /accounts/:id/{enable,unsensitive,unsilence,unsuspend}` | 404 | [Lift every active decision of that kind](#lifting-a-restriction), since [M14-08](tasks/m14.md#m14-08) |
 | `/domain_blocks` | Works, pages by `max_id` only and rejects `limit` | Reference pagination and fields, [M14-13](tasks/m14.md#m14-13) |
 | `/email_domain_blocks` | 404 | List, create, show and delete, [M14-14](tasks/m14.md#m14-14) |
 
@@ -210,6 +210,74 @@ A rule that the case already names keeps its words. A new one brings its current
 The current values are no change and keep the revision, but the answer shows the case and therefore
 leaves an `update_report` event as well.
 
+### Reading accounts
+
+[Migration 0167](../migrations/0167_staff_accounts.sql) and `src/statuses/accounts.rs` serve both lists and the single
+account. All of them need `moderate_account` and the scope `admin:read:accounts` or `admin:read`. An instance
+administrator sees every account, anybody else those named in their grants. Without any such grant the
+lists return 403, and an account outside the grants returns 404.
+
+| `GET /api/v1/admin/accounts` | `GET /api/v2/admin/accounts` | Finds |
+| --- | --- | --- |
+| Local ones, with `remote` remote ones | `origin` as `local` or `remote` | Where the account is from |
+| `active` | `status=active` | Not suspended. The usual page of the first version. |
+| `suspended`, `silenced`, `sensitized` | The same names in `status` | Restricted by a decision, a rule for its server or, if suspended, its own server |
+| `disabled` | `status=disabled` | A local profile that nobody can sign in for |
+| `staff` | `permissions=staff`, `role_ids[]` | Profiles with the [roles](#getting-in) `1` and `2`. Only an administrator finds any. |
+| `username`, `display_name` | The same | Names that begin like this, no matter the case. The handle has no server and may begin with `@`. |
+| `by_domain` | The same | Accounts of this server, instead of an origin |
+| `email`, `ip`, `pending` | `email`, `ip`, `invited_by`, `status=pending` | Nobody. Fedis has no such data. |
+
+Pages have 100 accounts by default and 200 at most, newest first, with `max_id`, `since_id` and `min_id` as
+[for cases](#reading-cases). `next` appears only behind a full page. An empty filter counts as missing.
+
+Only an administrator reads the real `role`. For everybody else it stays empty, as in cases.
+A login that is frozen in a shared profile does not show in a list as long as another member can sign in.
+
+`GET /api/v1/admin/accounts/{id}` adds two fields.
+
+| Field | Content |
+| --- | --- |
+| `decisions` | Up to 100 decisions about the account, newest first. Those that hold are never missing behind older ones. |
+| `logins` | Who can act for a local profile, with `user_id`, `role`, `state` and `frozen`. No email and no name. |
+
+A decision has `id`, `type`, the private `text`, `report_id`, `created_at`, `lifted_at` and `decided_by_self`, which is false for a
+colleague who stays unnamed. `disable` names its `user_id`. `delete` and `mark_as_sensitive` name their `status_id`
+and appear only with `moderate_post` for the account. A freeze belongs to the profile it was imposed on. Other profiles
+of that login show it only as `frozen` in `logins`.
+
+Every list leaves a `list_accounts` event with its filters and the IDs of its accounts, every look at a single one a
+`read_account` event. An email address or client address that somebody searched for is not recorded.
+
+### Deciding about an account
+
+`POST /api/v1/admin/accounts/{id}/action` takes every field of the [reference](https://docs.joinmastodon.org/methods/admin/accounts/#action)
+next to [those of Fedis](moderation.md#restrictions-and-appeals). An empty `report_id` or `warning_preset_id` counts as missing.
+
+- `send_email_notification` has no effect. Fedis sends no email about a decision, and the affected people always
+  find it in their [appeal inbox](moderation.md#appeal-inbox-and-review).
+- `warning_preset_id` returns 404, as for an unknown preset, because Fedis has none.
+- A field that neither knows returns 422 and nothing happens.
+- The case stays open. The reference closes all cases about the account except after a warning. Close them with `/resolve`.
+- The answer has the ID of the decision instead of an empty object.
+
+`disable` without `user_id` freezes the login at once if the profile has a single member and that person has no
+other profile. Otherwise it returns 422. Read `logins`, name the login and [confirm its profiles](moderation.md#restrictions-and-appeals).
+
+### Lifting a restriction
+
+`POST /api/v1/admin/accounts/{id}/` with `unsilence`, `unsensitive`, `unsuspend` or `enable` lifts every decision of that
+kind, no matter who has made it, and returns the account without `decisions` and `logins`. Every decision leaves its own
+`reverse_action` event. To lift only one of several, send `reverse` with its ID to `/action`.
+
+- Repeating is fine if nothing is left to lift. As in the reference only `unsuspend` returns 403 then, also for an
+  account that its own server or a rule has suspended.
+- A rule for the server of an account keeps its effect, and so does a suspension by that server.
+- `enable` ends every freeze by staff for all members of the profile and every one that was imposed on it, even if that
+  person has left since. It needs `moderate_account` for each profile of these
+  logins, as the freeze did, and otherwise returns 403 and frees nobody. A remote account returns 403 as well.
+- A login returns to the state it had before, so an unconfirmed one stays unconfirmed. Sessions and apps stay gone.
+
 ### Differences we keep
 
 - **The reporter stays hidden.** `account` in a report is the actor of
@@ -228,6 +296,9 @@ leaves an `update_report` event as well.
   has no other profile. `enable` ends a freeze that staff imposed. A login
   [disabled by an operator](administration.md#operator-commands-and-recovery)
   stays disabled. Sessions and apps never come back.
+- **Filters mean what they say.** `false` switches a filter off, while the reference only checks that
+  something was sent. `sensitized` works in the first version too. `%` and `_` in a name are ordinary
+  characters, and `role_ids[]` stays in the page links.
 
 ## Acting on one post
 
