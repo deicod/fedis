@@ -39,7 +39,7 @@ export interface Outcome {
   newer?: "case" | "reach" | "arrived";
   /** Why it did not go on */
   error?: unknown;
-  /** The case right after the last decision. Closing goes on from there. */
+  /** The case as the page shows it. Closing goes on from there. */
   revision?: number;
 }
 
@@ -74,8 +74,6 @@ export class Deciding {
   #seen: Case | undefined;
   /** The revision of the case that `about` belongs to */
   #asOf = 0;
-  /** The revision that the last decision of this page has made */
-  #made = 0;
   /** A request without an answer. Sent again word for word, it counts once. */
   #unsure: Sent | undefined;
   /** Decisions of this page about posts, also for those who can read none */
@@ -89,6 +87,14 @@ export class Deciding {
   /** Whoever leaves the page takes the case out of the queue's memory. */
   get #case(): Case {
     return (this.#seen = this.#cases.get(this.#id) ?? this.#seen!);
+  }
+
+  /**
+   * The revision that everything on the page belongs to. The queue can know of a
+   * newer one already, but nobody has seen what that has changed.
+   */
+  get #read(): number {
+    return this.about ? this.#asOf : this.#case.revision;
   }
 
   get logins(): Login[] {
@@ -178,7 +184,7 @@ export class Deciding {
       if (choice === "close") {
         // Closing must not hide what has been decided meanwhile.
         const newer = await this.#news(desk);
-        return newer ? { made, newer } : { made };
+        return newer ? { made, newer } : { made, revision: this.#read };
       }
       const targets = aboutPosts(choice)
         ? this.eligible(choice, kept).filter((id) => this.posts.has(id))
@@ -195,7 +201,7 @@ export class Deciding {
       this.note = "";
       this.posts.clear();
       this.login = this.reach = undefined;
-      return { made, revision: this.#made };
+      return { made, revision: this.#read };
     } catch (error) {
       return { made, error };
     }
@@ -225,7 +231,7 @@ export class Deciding {
     const again = JSON.stringify(this.#unsure?.decision) === same;
     const newer = again ? undefined : await this.#news(desk);
     if (newer) return newer;
-    const revision = again ? this.#unsure!.revision : this.#case.revision;
+    const revision = again ? this.#unsure!.revision : this.#read;
     try {
       await this.#make(desk, { decision, revision, post });
       return undefined;
@@ -247,7 +253,7 @@ export class Deciding {
     this.#unsure = sent;
     try {
       const made = await this.#cases.decide(desk, this.#id, decision, revision);
-      this.#asOf = this.#made = made.revision;
+      this.#asOf = made.revision;
       this.#seen = { ...this.#case, revision: made.revision };
       this.#remember({
         ...{ id: made.id, type, text, report_id: this.#id, lifted_at: null },

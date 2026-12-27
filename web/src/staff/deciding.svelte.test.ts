@@ -293,7 +293,10 @@ test("closing the case does not hide a decision without an answer", async () => 
   expect(deciding.about!.decisions).toMatchObject([{ type: "suspend" }]);
   // Whoever has seen it can go on, and nobody else is asked.
   calls.length = 0;
-  expect(await deciding.take(desk, {})).toEqual({ made: 0 });
+  expect(await deciding.take(desk, {})).toMatchObject({
+    made: 0,
+    revision: cases.get("3")!.revision,
+  });
   expect(calls).toEqual([]);
 });
 
@@ -309,7 +312,25 @@ test("whoever can read no decision still learns that one has arrived", async () 
   deciding.choice = "close";
   expect(await deciding.take(desk, {})).toEqual({ made: 0, newer: "arrived" });
   expect([kinds(), deciding.removed("1")]).toEqual([["delete"], true]);
-  expect(await deciding.take(desk, {})).toEqual({ made: 0 });
+  expect(await deciding.take(desk, {})).toMatchObject({
+    made: 0,
+    revision: cases.get("3")!.revision,
+  });
+});
+
+test("whoever can read no decision repeats it only once", async () => {
+  barred = [BOB];
+  await deciding.load(desk);
+  deciding.choice = "mark_as_sensitive";
+  deciding.posts.add("2");
+  instead = (call) =>
+    call.path.endsWith("/action") ? (respond(call), lost()) : undefined;
+  await deciding.take(desk, {});
+  instead = () => undefined;
+  await cases.read(desk, "3");
+  expect(await deciding.take(desk, {})).toMatchObject({ made: 1 });
+  expect(revisions()).toEqual(["1", "1"]);
+  expect(kinds()).toEqual(["mark_as_sensitive"]);
 });
 
 test("a look at an unanswered decision never takes it", async () => {
@@ -320,7 +341,10 @@ test("a look at an unanswered decision never takes it", async () => {
   instead = () => undefined;
   calls.length = 0;
   deciding.choice = "close";
-  expect(await deciding.take(desk, {})).toEqual({ made: 0 });
+  expect(await deciding.take(desk, {})).toMatchObject({
+    made: 0,
+    revision: cases.get("3")!.revision,
+  });
   expect(sent()).toEqual([]);
 
   // The same with a colleague's decision in between
@@ -342,7 +366,43 @@ test("closing shows what a colleague has decided meanwhile", async () => {
   // An own step such as taking the case changes nothing about the profile.
   stored = { ...stored, revision: stored.revision + 1, assigned: true };
   await cases.read(desk, "3");
-  expect(await deciding.take(desk, {})).toEqual({ made: 0 });
+  expect(await deciding.take(desk, {})).toMatchObject({
+    made: 0,
+    revision: cases.get("3")!.revision,
+  });
+});
+
+test("a slow look at the profile does not hide what came after it", async () => {
+  for (const choice of ["silence", "close"] as const) {
+    // A colleague takes the case, so the page looks at the profile again.
+    stored = { ...stored, revision: stored.revision + 1 };
+    await cases.read(desk, "3");
+    const slow = held();
+    instead = ({ path, method }) =>
+      method === "GET" && path.includes("/accounts/") ? slow.reply : undefined;
+    deciding.choice = choice;
+    calls.length = 0;
+    const taking = deciding.take(desk, {});
+    await vi.waitFor(() => expect(calls.length).toBe(1));
+    const old = respond(calls[0]!);
+    // That colleague suspends the profile, and the queue knows it first.
+    decide("suspend");
+    instead = () => undefined;
+    await cases.read(desk, "3");
+    slow.release(old);
+    const { made, newer, revision: from } = await taking;
+    expect(made).toBe(0);
+    if (choice === "close") {
+      expect(await cases.step(desk, "3", "resolve", { from })).toBe(false);
+    } else {
+      expect(newer).toBe("case");
+      expect(deciding.about!.decisions).toMatchObject([{ type: "suspend" }]);
+    }
+  }
+  expect([kinds(), stored.action_taken]).toEqual([
+    ["suspend", "suspend"],
+    false,
+  ]);
 });
 
 test("closing goes on from the own decision", async () => {

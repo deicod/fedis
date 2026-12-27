@@ -286,9 +286,9 @@ export class Cases {
   }
 
   /**
-   * Take, release, close or reopen a case as it is on the page, or as an own
-   * decision has left it. False if a colleague was faster. The case then shows
-   * its current state.
+   * Take, release, close or reopen a case as it is on the page, or as it was in
+   * the revision `from`. False if a colleague was faster. The case then shows its
+   * current state.
    */
   async step(
     desk: Desk,

@@ -208,7 +208,7 @@
       if (newer || error) return stopped(taken, outcome);
       let closed: boolean;
       try {
-        // The queue can already know of a newer change that nobody has seen here.
+        // The queue can know of a newer change that nobody has seen here.
         closed = await cases.step(desk, id, "resolve", { from });
       } catch (error) {
         // The decision counts, whatever has become of the rest.
