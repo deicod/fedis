@@ -19,7 +19,11 @@
   import { shell } from "../words/shell.ts";
   import { staff } from "../words/staff.ts";
   import { ago } from "../words/time.ts";
+  import { writing } from "../words/writing.ts";
   import { casesOf } from "./cases.svelte.ts";
+  import Decide from "./Decide.svelte";
+  import { aboutPosts, Deciding, type Outcome } from "./deciding.svelte.ts";
+  import Earlier from "./Earlier.svelte";
   import Reason from "./Reason.svelte";
   import Reported from "./Reported.svelte";
 
@@ -37,6 +41,10 @@
 
   // svelte-ignore state_referenced_locally
   cases.chosen = id;
+  // svelte-ignore state_referenced_locally
+  const deciding = new Deciding(cases, id);
+  /** Why the earlier decisions are missing */
+  let unread = $state("");
   onDestroy(() => {
     if (cases.chosen === id) cases.chosen = undefined;
   });
@@ -53,6 +61,7 @@
       return;
     }
     read = true;
+    void history(true);
     if (!locked) return;
     // The button that had the focus is gone.
     locked = false;
@@ -60,6 +69,19 @@
     line?.focus();
   }
   void load(true);
+
+  /** A case can be closed without that. */
+  async function history(quiet: boolean) {
+    unread = "";
+    try {
+      await deciding.load(desk, { signal, quiet });
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error instanceof Failure) unread = say(error);
+      else if (error instanceof DOMException) unread = staff().locked;
+      else throw error;
+    }
+  }
 
   const say = (error: Failure) =>
     isFailure(error, "missing", "denied")
@@ -112,8 +134,11 @@
       busy = false;
     }
     if (!text) return;
-    if (signal.aborted) notices.show(text);
-    else trouble = { at, text };
+    if (signal.aborted) return notices.show(text);
+    // A colleague has closed the case, and the buttons are gone with it.
+    const gone = at === "close" && !!shown?.action_taken;
+    trouble = { at: gone ? "state" : at, text };
+    if (gone) settle(null);
   }
 
   /** The state gets the focus, unless somebody has gone on in the meantime. */
@@ -130,19 +155,73 @@
       const pressed = document.activeElement;
       const done = await cases.step(desk, id, step);
       settle(pressed);
-      return done ? undefined : words.newer;
+      if (done) return;
+      if (!signal.aborted) void history(true);
+      return words.newer;
     });
 
-  /** Close the case and go on with the next one. */
+  /** What is still missing before a decision */
+  function incomplete(): string | undefined {
+    const { choice, excess, posts, reach } = deciding;
+    // The next case would open and the correction would be gone.
+    if (correcting) return words.unsaved;
+    if (choice === "close") return;
+    if (excess) return writing().tooLong(excess);
+    if (
+      aboutPosts(choice) &&
+      !deciding.eligible(choice, kept).some((post) => posts.has(post))
+    ) {
+      return words.choosePost;
+    }
+    if (choice === "disable" && !reach) return words.chooseLogin;
+    return;
+  }
+
+  /** Why a decision did not go on. `taken` is what counts already. */
+  function stopped(taken: string, { newer, error }: Outcome): string {
+    const tell = (why: string) =>
+      taken ? words.partly(taken, why) : `${words.nothing} ${why}`;
+    if (newer === "arrived") return words.arrived;
+    if (newer) {
+      return tell(newer === "reach" ? words.reachNewer : words.changed);
+    }
+    if (isFailure(error, "missing", "denied")) return tell(words.uncovered);
+    // Closing the login changes nothing.
+    if (error instanceof DOMException) return taken && tell(words.confirmFirst);
+    if (!(error instanceof Failure)) throw error;
+    const why = isFailure(error, "unreachable") ? words.unknown : say(error);
+    return taken ? tell(why) : why;
+  }
+
+  /** Take the decision, close the case and go on with the next one. */
   const finish = () =>
     run("close", async () => {
-      // The next case would open and the choice would be gone.
-      if (correcting) return words.unsaved;
+      const missing = incomplete();
+      if (missing) return missing;
       const pressed = document.activeElement;
-      if (!(await cases.step(desk, id, "resolve"))) {
-        if (signal.aborted) return words.newer;
+      const { choice } = deciding;
+      const { acct } = cases.get(id)!.target_account.account;
+      let taken = "";
+      const outcome = await deciding.take(desk, kept);
+      const { made, newer, error } = outcome;
+      if (choice !== "close" && made) taken = words.taken[choice](acct, made);
+      if (newer || error) return stopped(taken, outcome);
+      let closed: boolean;
+      try {
+        closed = await cases.step(desk, id, "resolve");
+      } catch (error) {
+        // The decision counts, whatever has become of the rest.
+        if (!taken) throw error;
+        if (error instanceof Failure) return words.partly(taken, say(error));
+        if (!(error instanceof DOMException)) throw error;
+        return words.partly(taken, words.confirmFirst);
+      }
+      if (!closed) {
+        const text = taken ? words.partly(taken, words.newer) : words.newer;
+        if (signal.aborted) return text;
+        void history(true);
         settle(pressed);
-        trouble = { at: "state", text: words.newer };
+        trouble = { at: "state", text };
         return;
       }
       const next = signal.aborted
@@ -155,7 +234,10 @@
       else settle(pressed);
       const last =
         !next && !signal.aborted && cases.count && !cases.more("waiting");
-      notices.show(last ? words.last : words.done, reopen);
+      const text = last ? words.last : words.done;
+      // Opening the case again would not take the decision back.
+      if (taken) notices.show(`${taken} ${text}`);
+      else notices.show(text, reopen);
     });
 
   /** The page and its question for a login can be gone by now. */
@@ -243,6 +325,9 @@
       {#if suspended}<p class="note">{words.suspended}</p>{/if}
       {#if silenced}<p class="note">{words.limited}</p>{/if}
       {#if sensitized}<p class="note">{words.covered}</p>{/if}
+      {#if deciding.logins.some(({ frozen }) => frozen)}
+        <p class="note">{words.frozenLogin}</p>
+      {/if}
     </div>
 
     <section>
@@ -283,6 +368,9 @@
             {const original = $derived(kept[post]?.evidence.boost_of_id)}
             <li data-id={post}>
               <Reported at={index + 1} {status} kept={kept[post]}>
+                {#if deciding.removed(post)}
+                  <p class="quiet">{words.removed}</p>
+                {/if}
                 {#if !kept[post] && (!status || (edited && Date.parse(edited) > Date.parse(shown.created_at)))}
                   {#if status}<p class="quiet">{words.edited}</p>{/if}
                   {@render error(post)}
@@ -322,13 +410,17 @@
       {/if}
     </section>
 
+    <Earlier {deciding} {shown} {unread} onretry={() => history(false)} />
+
     {#if !shown.action_taken}
       <div class="decide">
-        <p class="quiet">{words.closing}</p>
+        <Decide {desk} {deciding} {shown} {kept} {busy} />
         {@render error("close")}
         <div>
           <Button main aria-disabled={busy} onclick={finish}>
-            {words.steps.resolve}
+            {deciding.choice === "close"
+              ? words.steps.resolve
+              : words.take[deciding.choice](deciding.posts.size)}
           </Button>
         </div>
       </div>

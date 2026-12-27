@@ -816,3 +816,206 @@ async fn case_corrections() {
     .await;
     assert_ne!(show(&id, CAROL)["category"], "other");
 }
+
+/// A decision counts for the state of the case that its maker has read, and only once.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn decided_cases() {
+    let _port = HTTP_PORT.lock().await;
+    let (cluster, _server, mut db, [alice, bob, ..], _) = staff(|[alice, _]| {
+        vec![
+            ("moderate_account", alice),
+            ("moderate_post", alice),
+            ("warn", alice),
+        ]
+    })
+    .await;
+    let send = |path: &str, body: &Value, key: u8, revision: &str| {
+        let more = match revision {
+            "" => String::new(),
+            revision => format!("X-Report-Revision: {revision}\r\n"),
+        };
+        let headers = format!("Authorization: Bearer {key:064x}\r\n{more}");
+        let answer = request_with_body(
+            "POST",
+            &format!("/api/v1/admin{path}/action"),
+            JSON,
+            &body.to_string(),
+            &headers,
+        );
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        (
+            head[9..12].parse::<u16>().unwrap(),
+            serde_json::from_str::<Value>(body).unwrap(),
+        )
+    };
+    let made = "SELECT (SELECT count(*) FROM fedis.account_decisions)+(SELECT count(*) FROM fedis.login_freezes)
+        +(SELECT count(*) FROM fedis.post_decisions)";
+    let taken = async |db: &mut sqlx::PgConnection| -> (i64, i64) {
+        let decisions = sqlx::query_scalar(made).fetch_one(&mut *db).await.unwrap();
+        (
+            decisions,
+            count(db, "action IN ('account_action','post_action')").await,
+        )
+    };
+    let person: i64 =
+        sqlx::query_scalar("SELECT user_id FROM fedis.account_memberships WHERE account_id=$1")
+            .bind(alice)
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+    let [post, second] = ["reported", "in a race"].map(|text| publish(1, text, ""));
+    let case = report(json!({"account_id":alice.to_string(),"status_ids":[post]}));
+    let other = report(json!({"account_id":bob.to_string()}));
+    let profile = format!("/accounts/{alice}");
+    let [status, second] = [post, second].map(|post| format!("/statuses/{post}"));
+
+    let mut revision = 1;
+    let freeze = json!({"type":"disable","user_id":person.to_string(),"report_id":case,
+        "confirm_profiles":alice.to_string()});
+    for (path, body) in [
+        (&profile, json!({"type":"none","report_id":case})),
+        (
+            &profile,
+            json!({"type":"silence","report_id":case,"text":"note"}),
+        ),
+        (&profile, json!({"type":"sensitive","report_id":case})),
+        (
+            &status,
+            json!({"type":"mark_as_sensitive","report_id":case}),
+        ),
+        (&status, json!({"type":"delete","report_id":case})),
+        (&profile, freeze.clone()),
+        (&profile, json!({"type":"suspend","report_id":case})),
+    ] {
+        let before = taken(&mut db).await;
+        let now = revision.to_string();
+        let wrong = |change: fn(&mut Value)| {
+            let mut body = body.clone();
+            change(&mut body);
+            body
+        };
+        // Nothing happens for another state, another case or without one.
+        assert_eq!(send(path, &body, CAROL, "999").0, 409, "{body}");
+        for odd in ["0", "x", "1\r\nX-Report-Revision: 1"] {
+            assert_eq!(send(path, &body, CAROL, odd).0, 400, "{body}");
+        }
+        let lost = wrong(|body| body["report_id"] = json!("999999"));
+        assert_eq!(send(path, &lost, CAROL, &now).0, 404, "{body}");
+        let mut theirs = body.clone();
+        theirs["report_id"] = json!(other);
+        assert_eq!(send(path, &theirs, CAROL, "1").0, 404, "{body}");
+        let none = wrong(|body| drop(body.as_object_mut().unwrap().remove("report_id")));
+        assert_eq!(send(path, &none, CAROL, &now).0, 422, "{body}");
+        assert_eq!(taken(&mut db).await, before);
+        assert_eq!(show(&case, CAROL)["revision"], revision);
+
+        // Whoever clicks twice or repeats after a lost answer decides once.
+        let answers: Vec<_> = std::thread::scope(|scope| {
+            let sent: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| send(path, &body, CAROL, &now)))
+                .collect();
+            sent.into_iter().map(|one| one.join().unwrap()).collect()
+        });
+        revision += 1;
+        assert_eq!(answers[0].0, 200, "{body} {answers:?}");
+        assert_eq!(answers[0].1["revision"], revision, "{body}");
+        assert!(answers.iter().all(|one| one == &answers[0]), "{answers:?}");
+        assert_eq!(taken(&mut db).await, (before.0 + 1, before.1 + 1), "{body}");
+        assert_eq!(show(&case, CAROL)["revision"], revision);
+        // Another note or another person makes another decision.
+        let noted = wrong(|body| body["text"] = json!("another"));
+        let code = if body["type"] == "disable" { 404 } else { 409 };
+        assert_eq!(send(path, &noted, CAROL, &now).0, code, "{body}");
+        assert_eq!(send(path, &body, DORA, &now).0, code, "{body}");
+        assert_eq!(taken(&mut db).await.0, before.0 + 1);
+    }
+
+    // The answer is gone once the decision has been lifted.
+    let sent = json!({"type":"suspend","report_id":case});
+    let now = (revision - 1).to_string();
+    assert_eq!(send(&profile, &sent, CAROL, &now).0, 200);
+    for command in ["unsuspend", "enable"] {
+        let path = format!("/api/v1/admin/accounts/{alice}/{command}");
+        assert_eq!(act(&path, "", "", CAROL).0, 200);
+    }
+    assert_eq!(send(&profile, &sent, CAROL, &now).0, 409);
+    let before = (revision - 2).to_string();
+    assert_eq!(send(&profile, &freeze, CAROL, &before).0, 409);
+    let mut question = freeze.clone();
+    question.as_object_mut().unwrap().remove("confirm_profiles");
+    assert_eq!(send(&profile, &question, CAROL, &before).0, 409);
+    let answer = send(&profile, &question, CAROL, &revision.to_string());
+    assert_eq!(
+        (answer.0, &answer.1["profiles"]),
+        (200, &json!([alice.to_string()]))
+    );
+    assert_eq!(show(&case, CAROL)["revision"], revision);
+
+    // Of two people at the same state one decides.
+    let limit = json!({"type":"silence","report_id":case});
+    let before = taken(&mut db).await.0;
+    for _ in 0..4 {
+        let now = revision.to_string();
+        let mut codes: Vec<_> = std::thread::scope(|scope| {
+            let (send, profile, limit, now) = (&send, &profile, &limit, &now);
+            [CAROL, DORA]
+                .map(|key| scope.spawn(move || send(profile, limit, key, now).0))
+                .map(|one| one.join().unwrap())
+                .into()
+        });
+        codes.sort_unstable();
+        assert_eq!(codes, [200, 409]);
+        revision += 1;
+    }
+    assert_eq!(taken(&mut db).await.0, before + 4);
+
+    // A colleague closes the case while the decision is on its way.
+    let mut held = <sqlx::PgConnection as sqlx::Connection>::connect_with(&cluster.primary())
+        .await
+        .unwrap();
+    let before = taken(&mut db).await;
+    for (path, body) in [
+        (&profile, &limit),
+        (&second, &json!({"type":"delete","report_id":case})),
+        (&profile, &freeze),
+    ] {
+        let now = revision.to_string();
+        for step in ["resolve", "reopen"] {
+            let mut tx = sqlx::Connection::begin(&mut held).await.unwrap();
+            let close = format!(
+                "SELECT code FROM fedis.review_report(sha256(convert_to('{CAROL:064x}','UTF8')),{case},'{step}',NULL,NULL)"
+            );
+            let done: i32 = sqlx::query_scalar(sqlx::AssertSqlSafe(close))
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+            assert_eq!(done, 200);
+            let found = std::thread::scope(|scope| {
+                let waiting = scope.spawn(|| send(path, body, DORA, &now).0);
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(!waiting.is_finished(), "{body}");
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current()
+                        .block_on(tx.commit())
+                        .unwrap();
+                });
+                waiting.join().unwrap()
+            });
+            assert_eq!(found, 409, "{step} {body}");
+            revision += 1;
+        }
+    }
+    assert_eq!(taken(&mut db).await, before);
+
+    // Clients without a revision keep working. Theirs is a change of the case as well.
+    let (code, answer) = send(&profile, &limit, DORA, "");
+    assert_eq!((code, answer.as_object().unwrap().len()), (200, 1));
+    assert_eq!(send(&profile, &limit, CAROL, &revision.to_string()).0, 409);
+    assert_eq!(show(&case, CAROL)["revision"], revision + 1);
+    // Whoever has no right to it learns nothing about the state.
+    appoint(&mut db, bob, &[("moderate_account", bob)]).await;
+    grant(&mut db, bob, 13, "admin:read").await;
+    scopes(&mut db, 13, "admin:write").await;
+    assert_eq!(send(&profile, &limit, 13, "1").0, 404);
+}

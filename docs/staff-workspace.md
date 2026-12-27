@@ -80,9 +80,10 @@ since [M14-06](tasks/m14.md#m14-06), or the instance for staff who only have `ma
 │ 5 h, you             │ └───────────────────────────────────────────────┘ │
 │                      │ Earlier decisions  Limited in May, lifted in June │
 │ Appeal               │                                                   │
-│ @dave                │ Close   Remove post   Limit   Suspend   More      │
-│ 1 day                │ Limit hides Bob from search and public feeds.     │
-│                      │ Followers keep seeing the posts.                  │
+│ @dave                │ ○ Close  ○ Remove posts  ● Limit  ○ Suspend       │
+│ 1 day                │ Search and public feeds hide the profile.         │
+│                      │ Followers keep seeing it.                         │
+│                      │ [ Limit and close case ]                          │
 └──────────────────────┴───────────────────────────────────────────────────┘
 ```
 
@@ -100,8 +101,9 @@ since [M14-06](tasks/m14.md#m14-06), or the instance for staff who only have `ma
 | --- | --- |
 | Close | The case closes. Nobody is notified. |
 | Warn | The owners receive a notice naming the rules. |
-| Remove post | Nobody can read the post any more. |
-| Cover media | Images and videos in the post stay hidden until opened. For all posts of a profile, use the menu. |
+| Remove posts | Nobody can read the post any more. |
+| Cover media in posts | Images and videos in the post stay hidden until opened. |
+| Cover all media | The same for all posts of the profile, also new ones. |
 | Limit | Search and public feeds hide the profile. Followers keep seeing it. People must approve its new follows. |
 | Suspend | The profile and its posts disappear. Its members can no longer use it. |
 | Freeze login | This login ends everywhere. List every profile it acts for. |
@@ -114,7 +116,6 @@ add a private note to a decision. Everything works from the keyboard.
 
 `/admin/reports` shows the open cases, `/admin/reports?resolved=1` the closed ones and `/admin/reports/{id}` one case next to
 the list. [`Cases`](../web/src/staff/cases.svelte.ts) holds what both show, so a step appears in both at once.
-"Close" is the only decision until [M14-09](tasks/m14.md#m14-09).
 
 - The queue begins with the oldest case, the closed ones with the last. A page has up to 100 cases. The number next to "Queue" is
   exact as long as all of them fit and otherwise reads "100+".
@@ -135,6 +136,27 @@ the list. [`Cases`](../web/src/staff/cases.svelte.ts) holds what both show, so a
   A step on the case asks for it in a dialog and then goes on. A case that is opened after that shows nothing but the button.
 - `j`, `k` and Enter work in the queue and between the reported posts as in every list.
 - The reported posts do not come from the [store](web-client.md#requests-and-state). Staff also judge people whom their own profile has blocked.
+
+### Deciding a case
+
+Below the evidence stand earlier decisions about the profile and then the choice, with "Only close the case" selected. Selecting
+another one shows its effect, who can appeal and a field for a private note. The button names both steps, such as
+"Limit and close case". [`Deciding`](../web/src/staff/deciding.svelte.ts) holds the choice.
+
+- The page reads the [account](#reading-accounts) after the case, which leaves its `read_account` event. Without `moderate_account`
+  it offers only decisions about posts. Whether `moderate_post` or `warn` is missing shows only in a refusal, which the page explains.
+- "Remove posts" and "Cover media in posts" list the reported posts, those that not everyone can read by their number. Boosts, posts
+  already decided and those known to have no files are missing. Each post is a decision of its own.
+- "Freeze a login" lists the logins by role and ID. For the chosen one the page names every profile it acts for. It reads each of
+  them, which leaves an event for each. If the login has gained or lost a profile meanwhile, nothing happens and the new list appears.
+- A decision counts only for the [state of the case](#deciding-because-of-a-case) on screen. If a colleague was faster, the page shows
+  what they decided and keeps choice and note. If the queue has brought a newer revision, the page first reads the account again.
+- After a lost answer the same request goes out again, and Fedis takes the decision once. If somebody chooses something else
+  or only closes the case, the page looks first and says whether the unanswered decision has arrived.
+- If closing fails after the decision, or only some of several posts went through, the page names what counts and says that the case
+  is still open. The next press does only what is left.
+- After a decision the notice has no "Undo", because opening the case again would not take the decision back.
+  [M14-10](tasks/m14.md#m14-10) lets staff lift one.
 
 ## API contract
 
@@ -261,6 +283,20 @@ next to [those of Fedis](moderation.md#restrictions-and-appeals). An empty `repo
 - The case stays open. The reference closes all cases about the account except after a warning. Close them with `/resolve`.
 - The answer has the ID of the decision instead of an empty object.
 
+#### Deciding because of a case
+
+A decision with a `report_id` is a change of that case and raises its revision, also one about a [single post](#acting-on-one-post).
+Send the displayed revision in `X-Report-Revision`, as with every other step on a case.
+
+- If the case has changed since, the answer is 409 and nothing happens. Read case and account again.
+- Otherwise the answer also has the new `revision` of the case, which `/resolve` then needs.
+- Repeating the request word for word returns the first answer as long as the decision holds, and nothing is decided twice.
+  Another note or type is another decision and gets 409. For a login that is frozen by then it gets 404.
+- The header without a `report_id` returns 422. Clients that never send it keep working, but for them a repeated request is
+  another decision.
+
+[Migration 0168](../migrations/0168_decided_cases.sql) keeps the revision with each decision as `case_revision`.
+
 `disable` without `user_id` freezes the login at once if the profile has a single member and that person has no
 other profile. Otherwise it returns 422. Read `logins`, name the login and [confirm its profiles](moderation.md#restrictions-and-appeals).
 
@@ -312,7 +348,8 @@ and `admin:write:accounts` or `admin:write`. It accepts JSON or a form.
 | `text` | Optional private note of up to 1,000 characters |
 | `decision_id` | The decision to take back, only with `reverse` and then alone |
 
-The answer is `{"id":"12"}` with the ID of the decision. A body that doesn't
+The answer is `{"id":"12"}` with the ID of the decision. With the
+[revision of the case](#deciding-because-of-a-case) it also has the next one. A body that doesn't
 fit gets 422. A missing grant, a case about somebody else, a boost, a post that is
 already gone and a decision that nobody can take back any more all get 404.
 

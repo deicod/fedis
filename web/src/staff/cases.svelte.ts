@@ -1,6 +1,6 @@
 import { SvelteMap } from "svelte/reactivity";
 import * as api from "../api/cases.ts";
-import type { Case, Correction, Step } from "../api/cases.ts";
+import type { Case, Correction, Kind, Step } from "../api/cases.ts";
 import type { Options } from "../api/connection.svelte.ts";
 import { isFailure } from "../api/failure.ts";
 import type { Desk } from "../api/staff.ts";
@@ -10,6 +10,15 @@ export type View = "waiting" | "closed";
 
 /** A list on screen is at most this old, in milliseconds. */
 const REST = 60_000;
+
+/** How many profiles are read at once */
+const TOGETHER = 5;
+
+/** A decision as Fedis expects it, without its case */
+export interface Decided {
+  path: string;
+  body: { type: Kind; text?: string } & Record<string, string>;
+}
 
 /** IDs in the order of the page, with cases that have changed since */
 interface List {
@@ -229,6 +238,51 @@ export class Cases {
   /** Look at what Fedis has kept of one post. It stays nowhere but on the page. */
   look(desk: Desk, id: string, post: string, options: Options = {}) {
     return this.#run(desk, (bearer) => api.evidence(bearer, id, post, options));
+  }
+
+  /** The reported profile with earlier decisions. Fedis records that too. */
+  judged(desk: Desk, profile: string, options: Asking = {}) {
+    return this.#run(
+      desk,
+      (bearer) => api.judged(bearer, profile, options),
+      options,
+    );
+  }
+
+  /** Every profile that somebody acts for, with this one */
+  reach(desk: Desk, profile: string, login: string, options: Asking = {}) {
+    return this.#run(
+      desk,
+      async (bearer) => {
+        const ids = await api.reach(bearer, profile, login, options);
+        const found: api.Subject[] = [];
+        for (let at = 0; at < ids.length; at += TOGETHER) {
+          const some = ids.slice(at, at + TOGETHER);
+          found.push(
+            ...(await Promise.all(
+              some.map((id) => api.judged(bearer, id, options)),
+            )),
+          );
+        }
+        return found;
+      },
+      options,
+    );
+  }
+
+  /**
+   * Take one decision because of this case, which becomes a newer revision.
+   * Fedis takes it only for the revision that somebody has read, and once.
+   */
+  decide(desk: Desk, id: string, decision: Decided, revision: number) {
+    const { path, body } = decision;
+    return this.#run(desk, async (bearer) => {
+      const sent = { ...body, report_id: id };
+      const answer = await api.decide(bearer, path, sent, revision);
+      const known = this.#known.get(id);
+      if (known) this.#keep({ ...known, revision: answer.revision });
+      return answer;
+    });
   }
 
   /**

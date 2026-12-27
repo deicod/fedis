@@ -251,7 +251,11 @@ has to know what an icon or a badge means.
 - A case in the queue shows whom it is about, the reason, the comment in two lines, its age and who has taken it. The whole
   row opens it. The number next to "Queue" is the only one that counts something.
 - The case page follows the order of the work. First its state with one button to take, release or reopen it, then the person, the
-  comment, the reason, the reported posts and at the end "Close case". What it does stands above the button.
+  comment, the reason, the reported posts, earlier decisions and at the end the choice. What it does stands above the button.
+- The decisions are one group from the mildest to the hardest. The button repeats the chosen one, such as "Suspend and close case".
+  A second group asks which posts or which login. If there is only one, it is chosen already.
+- Earlier decisions show their date, who took them, when they were lifted and the private note. After the first five a button shows
+  the rest, but those that still hold are always there.
 - A post that not everyone can read is a frame with a number. Its button "Open and record" says what a look means.
 - Above the settings stands who changed one last and when.
 - The preview stands beside the fields, below them on a phone. It is the public page itself.
@@ -434,6 +438,23 @@ and name the effect.
 | Case gone or without the right to it | This case is gone, or your staff rights don't cover it. |
 | Before a look at restricted posts | Not everyone can read some of these posts. Fedis records who opens which one, so open only what you need. |
 | Case closed | Case closed. |
+| Before a warning | The owners receive a notice with the reason and rules of this case. Nothing else changes. |
+| Before staff remove a post | Nobody can read the post any more. Fedis asks other servers to delete their copies, and those don't come back. |
+| Before staff remove a remote post | Nobody can read the post here any more. This is final, because Fedis won't accept it again. It stays on peer.test. |
+| Before media are covered | Images and videos in the post stay hidden until somebody opens them. |
+| Before a profile is limited | Search and public feeds hide the profile. Followers keep seeing it. People have to approve its new follows. |
+| Before a profile is suspended | The profile and its posts disappear. Its members can no longer use it, but keep their other profiles. |
+| Before a login is frozen | This person is signed out everywhere and can't sign in again. What the profiles have published stays. |
+| Who hears of a decision here | The owners can appeal for 20 days. They learn neither who decided nor who reported this. |
+| Who hears of one about a remote profile | Nobody is notified, neither the profile nor its server. |
+| Same decision holds already | This already applies. With a second decision it lasts until both have been lifted. |
+| Case decided and closed | @dave limited. Case closed. |
+| Decided, but not closed | @dave limited. The case is still open. Fedis isn't answering. |
+| Decision without an answer | Fedis hasn't confirmed this decision. Try again. It counts only once. |
+| Something else chosen after that | Your last decision has arrived after all. Check it and go on. |
+| Colleague was faster with a decision | Nothing was decided. This case or this profile has changed since you read it. Check it and go on. |
+| Decision without the right to it | Nothing was decided. Your staff rights don't cover this decision, or somebody else was faster. |
+| Login with a profile out of reach | Your staff rights don't cover every profile of this login, so you can't freeze it. |
 | Reason corrected by a colleague | Someone else has corrected this case since you began. It now says: Spam. If you save again, your choice replaces theirs. |
 | Close with an open correction | Save the reason first, or cancel the correction. |
 | Staff login ended next to the queue | Your login for staff work has ended. This page stays as it was until you confirm that it's you. |

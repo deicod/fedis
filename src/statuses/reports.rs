@@ -342,6 +342,19 @@ pub(crate) async fn change(
     review(service, instance, headers, &id, Step::Move(command)).await
 }
 
+/// The state of a case that somebody has read before changing it
+pub(super) fn expected(headers: &HeaderMap) -> Result<Option<i64>, Response> {
+    let mut revisions = headers.get_all("x-report-revision").iter();
+    let Some(value) = revisions.next() else {
+        return Ok(None);
+    };
+    let revision = value.to_str().ok().and_then(status_id);
+    revision
+        .filter(|_| revisions.next().is_none())
+        .map(Some)
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST))
+}
+
 /// What staff do with one case
 enum Step {
     Read,
@@ -360,18 +373,7 @@ async fn review(
     step: Step,
 ) -> Result<Response, Response> {
     let id = status_id(id).ok_or_else(|| error(StatusCode::NOT_FOUND))?;
-    let mut revisions = headers.get_all("x-report-revision").iter();
-    let expected = match revisions.next() {
-        Some(value) => Some(
-            value
-                .to_str()
-                .ok()
-                .and_then(status_id)
-                .filter(|_| revisions.next().is_none())
-                .ok_or_else(|| error(StatusCode::BAD_REQUEST))?,
-        ),
-        None => None,
-    };
+    let expected = expected(&headers)?;
     let scopes = if matches!(step, Step::Read | Step::Look(_)) {
         &READ
     } else {

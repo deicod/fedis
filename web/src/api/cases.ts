@@ -7,7 +7,7 @@ import { ask, request } from "./staff.ts";
 export const HERE = "-99";
 
 /** A person or a server as staff see it */
-interface Subject {
+export interface Subject {
   id: string;
   /** Empty for this server */
   domain: string | null;
@@ -64,6 +64,42 @@ export interface Evidence {
   };
   /** Files that are kept here. Nobody gets an address for them. */
   media: { id: string; description: string | null }[];
+}
+
+/** What staff decide about a profile. `disable` freezes one login. */
+export type ProfileDecision =
+  "none" | "sensitive" | "silence" | "suspend" | "disable";
+export type PostDecision = "delete" | "mark_as_sensitive";
+export type Kind = ProfileDecision | PostDecision;
+
+export interface Decision {
+  id: string;
+  type: Kind;
+  /** Only with a decision about a post */
+  status_id: string | null;
+  /** The login that a freeze is about */
+  user_id: string | null;
+  report_id: string | null;
+  /** The private note, untrusted plain text */
+  text: string;
+  created_at: string;
+  lifted_at: string | null;
+  decided_by_self: boolean;
+}
+
+/** Somebody who can act for a local profile. Fedis tells no name. */
+export interface Login {
+  user_id: string;
+  role: "owner" | "manager" | "editor";
+  state: string;
+  frozen: boolean;
+}
+
+/** A profile with everything that staff have decided about it */
+export interface Judged extends Subject {
+  /** Newest first. Up to 100, and those that hold are always among them. */
+  decisions: Decision[];
+  logins: Login[];
 }
 
 export type Step = "assign_to_self" | "unassign" | "resolve" | "reopen";
@@ -134,5 +170,38 @@ export const correct = (
 ) =>
   ask<State & Partial<Case>>(
     ...([bearer, "PUT", `/reports/${id}`, {}, correction] as const),
+    guard(revision),
+  );
+
+/** Fedis records every look at a profile. */
+export const judged = (bearer: string, id: string, options?: Options) =>
+  ask<Judged>(bearer, "GET", `/accounts/${id}`, options);
+
+/** The IDs of all profiles that a login of this profile acts for */
+export const reach = async (
+  bearer: string,
+  id: string,
+  login: string,
+  options?: Options,
+) => {
+  const body = { type: "disable", user_id: login };
+  const path = `/accounts/${id}/action`;
+  return (
+    await ask<{ profiles: string[] }>(bearer, "POST", path, options, body)
+  ).profiles;
+};
+
+/**
+ * Decide something because of a case. It fails as `refused` after a newer
+ * revision than this one. Repeating it word for word changes nothing.
+ */
+export const decide = (
+  bearer: string,
+  path: string,
+  body: { type: Kind; report_id: string; text?: string },
+  revision: number,
+) =>
+  ask<{ id: string; revision: number }>(
+    ...([bearer, "POST", `${path}/action`, {}, body] as const),
     guard(revision),
   );

@@ -1695,5 +1695,5 @@ are missing in every other account of Fedis. Pages, links and codes are the expe
 | `disable` once more | 200 and another strike | 404 |
 | `enable` for a login disabled by an operator | Enabled | 200, but it stays disabled |
 | An unknown field in an action | Ignored | 422 |
-| Cases about the account after an action | Closed, except after a warning | Open |
+| Cases about the account after an action | Closed, except after a warning | Open, one named by `report_id` with a new revision |
 | Action against somebody with a higher role | 403 | Allowed with the grant for the account |
