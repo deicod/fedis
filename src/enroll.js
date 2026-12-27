@@ -98,7 +98,7 @@ if (field("signup")) field("host").textContent = location.hostname;
 
 action("signup-send", "That didn't go through. Check your email address and make sure that you're signed out.", async () => {
   if (!field("email").reportValidity()) throw new Error();
-  await post({action: "signup_mail", email: field("email").value.trim().toLowerCase()});
+  await post({action: "signup_mail", email: field("email").value.trim()});
   field("verify").hidden = false;
   field("confirmation").value = "";
   field("confirmation").focus();
@@ -109,7 +109,7 @@ action("signup-register", "No account was created. Check the code, choose anothe
   if (!["email", "confirmation", "username"].every(id => field(id).reportValidity())) throw new Error();
   const {publicKey} = await post({
     action: "signup_register",
-    email: field("email").value.trim().toLowerCase(),
+    email: field("email").value.trim(),
     confirmation: field("confirmation").value.trim(),
     username: field("username").value,
   });

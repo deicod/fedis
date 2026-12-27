@@ -13,6 +13,7 @@
   import { shell } from "../words/shell.ts";
   import { staff } from "../words/staff.ts";
   import { exact } from "../words/time.ts";
+  import EmailDomainBlocks from "./EmailDomainBlocks.svelte";
   import { Instance } from "./instance.svelte.ts";
   import Rules from "./Rules.svelte";
   import Texts from "./Texts.svelte";
@@ -106,6 +107,7 @@
           {page.registrations ? words.closeSignUp : words.openSignUp}
         </Button>
       </div>
+      <EmailDomainBlocks {desk} {say} />
     </section>
   </div>
   {#if asking}

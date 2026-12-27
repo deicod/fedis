@@ -610,6 +610,20 @@ async fn serve_configured(
                 .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
+            statuses::email_domains::ENDPOINT,
+            get(statuses::email_domains::list)
+                .post(statuses::email_domains::create)
+                .head(reject)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/v1/admin/email_domain_blocks/{id}",
+            get(statuses::email_domains::item)
+                .delete(statuses::email_domains::item)
+                .head(reject)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/api/v1/admin/accounts",
             get(statuses::accounts::first_list).head(reject),
         )

@@ -160,7 +160,7 @@ pub(super) async fn handle(
             if owner.is_some() {
                 return Err(DENIED);
             }
-            return signup::request(service, tx, &digest, email.to_ascii_lowercase()).await;
+            return signup::request(service, tx, &digest, &email).await;
         }
         Request::SignupRegister {
             email,
@@ -170,15 +170,7 @@ pub(super) async fn handle(
             if owner.is_some() {
                 return Err(DENIED);
             }
-            signup::start(
-                service,
-                &mut tx,
-                &digest,
-                email.to_ascii_lowercase(),
-                username,
-                confirmation,
-            )
-            .await?
+            signup::start(service, &mut tx, &digest, &email, username, confirmation).await?
         }
         Request::Replace => replacement::start(&mut tx, service, &digest).await?,
         Request::Mail { email, handoff } => {

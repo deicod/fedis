@@ -30,6 +30,7 @@ struct Fixture {
 struct Answer {
     status: u16,
     cookies: Vec<String>,
+    link: Option<String>,
     body: Value,
 }
 
@@ -143,6 +144,9 @@ impl Fixture {
                 .filter_map(|line| line.strip_prefix("set-cookie: "))
                 .map(Into::into)
                 .collect(),
+            link: head
+                .lines()
+                .find_map(|line| line.strip_prefix("link: ").map(Into::into)),
             body: serde_json::from_str(body).unwrap_or(Value::Null),
         }
     }
@@ -898,6 +902,8 @@ async fn parallel_sign_ins_respect_the_limit() {
 
 #[path = "browser/access.rs"]
 mod access;
+#[path = "browser/email_domains.rs"]
+mod email_domains;
 
 #[path = "browser/settings.rs"]
 mod settings;

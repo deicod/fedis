@@ -1773,3 +1773,30 @@ and tested rule precedence against its model. It did not run Mastodon's
 Sidekiq enforcement. Fedis checked public and home feeds and a home
 event stream with stored peer posts, plus cached image reads and signed
 Flag delivery using an isolated TLS fixture.
+
+### M14-14 Email domain blocks
+
+The [pinned v5.0.4 container](experiments/mastodon.sh) served the four routes with
+disposable users over loopback HTTP. The dedicated `admin:read:email_domain_blocks`
+and `admin:write:email_domain_blocks` scopes work for their respective routes in
+both servers. Reads and successful writes return 200. Creation returns the same
+shape as a detail read. Deletion returns `{}`, and another read or deletion
+returns 404. Creating the same canonical domain again returns 422.
+
+Both return decimal string `id`, lowercase ASCII IDNA `domain`, UTC `created_at`
+with milliseconds, `history` and `allow_with_approval`. Lists use descending ID
+order and exclusive `max_id` and `since_id` bounds. `min_id` starts the closest
+newer page. Nonempty pages have a `prev` link, and full pages also have `next`.
+
+| Case | Mastodon v5.0.4 | Fedis |
+| --- | --- | --- |
+| Staff grant | `manage_blocks` | Live `manage_instance` on the instance |
+| `allow_with_approval: true` | Creates an approval-only rule | 422 |
+| `history` | Seven days of attempt counts and distinct signup IP counts | Empty array |
+| Signup enforcement | Validates the address domain and can check MX hosts | Checks the canonical address domain and its DNS parents at mail request and activation |
+| Staff audit | Logs creation and deletion | Also logs successful list and detail reads |
+
+Fedis covers the [admin lifecycle and signup checks](../tests/browser/email_domains.rs)
+with synthetic mail and uses [the Instance browser drill](../tests/web.py) for the controls
+and public response. The reference probe checked the API and its domain-matching model.
+It did not submit a signup to the reference or run its mail delivery.

@@ -8284,6 +8284,50 @@ def govern(world, browser):
     for path in ("/", "/about"):
         guest.goto(FEDIS + path)
         expect(lobby.get_by_role("link", name="Create an account")).to_be_visible()
+
+    # Staff can edit a block with the keyboard while sign-up stays open.
+    expect(signing).to_contain_text("No email domains are blocked.")
+    domain = signing.get_by_label("Email domain", exact=True)
+    domain.fill("person@bücher.test")
+    domain.press("Enter")
+    expect(signing.get_by_role("alert")).to_have_text(
+        "Enter a domain such as example.org."
+    )
+    domain.fill("BÜCHER.test")
+    domain.press("Enter")
+    it.told("Email domain blocked.")
+    blocked = "xn--bcher-kva.test"
+    remove = signing.get_by_role("button", name=f"Remove block on {blocked}")
+    expect(remove).to_be_visible()
+    expect(domain).to_have_value("")
+    inspect(page)
+
+    guest.goto(FEDIS + "/signup")
+    expect(
+        lobby.get_by_role("heading", name="Create an account on one.test")
+    ).to_be_visible()
+    guest.get_by_label("Email address").fill("new@SUB.BÜCHER.test")
+    press(lobby, "Send me an email")
+    expect(lobby.get_by_role("status")).to_contain_text("If this address is available")
+    assert (
+        world.sql(
+            "SELECT count(*) FROM fedis.signup_requests WHERE email LIKE '%xn--bcher-kva.test'"
+        )
+        == "0"
+    )
+
+    remove.press("Enter")
+    question = it.dialog(f"Remove the block on {blocked}?")
+    press(question, "Cancel")
+    it.closed()
+    expect(remove).to_be_focused()
+    remove.press("Enter")
+    press(question, "Remove block")
+    it.closed()
+    it.told("Email domain block removed.")
+    expect(signing.get_by_role("heading", name="Blocked email domains")).to_be_focused()
+    expect(signing).to_contain_text("No email domains are blocked.")
+
     press(signing, "Close sign-up")
     it.answer("Close sign-up?", "Close sign-up", "Sign-up is closed.")
     assert not it.documents()["two"]["registrations"]["enabled"]
@@ -8301,6 +8345,25 @@ def govern(world, browser):
     it.closed()
     inspect(page)
     page.unroute_all()
+
+    world.sql("""INSERT INTO fedis.email_domain_blocks(domain)
+        SELECT 'blocked-'||n||'.test' FROM generate_series(1,41) n;""")
+    page.evaluate("localStorage.setItem('fedis-language', 'de')")
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.reload()
+    signing = it.section("Registrierung")
+    title = signing.get_by_role("heading", name="Gesperrte E-Mail-Domains")
+    expect(title).to_be_visible()
+    expect(signing.get_by_label("E-Mail-Domain")).to_be_visible()
+    rows = signing.get_by_role("listitem")
+    expect(rows).to_have_count(40)
+    press(signing, "Ältere Sperren")
+    expect(rows).to_have_count(1)
+    expect(rows).to_contain_text("blocked-1.test")
+    expect(title).to_be_focused()
+    press(signing, "Erste Seite")
+    expect(rows).to_have_count(40)
+    inspect(page)
 
 
 def govern_together(world, browser):
