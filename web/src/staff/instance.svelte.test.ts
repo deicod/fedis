@@ -410,10 +410,33 @@ test("a retired rule keeps the text of whoever was editing it", async () => {
   const row = instance.rows.find(({ gone }) => gone)!;
   expect(row).toMatchObject({ id: "1", draft: { text: "Be nice" } });
   expect(instance.rules).toEqual(rules);
-  await instance.addRule(row.draft!.text);
-  instance.write(row);
+  await instance.addAgain(row);
   expect(rules.map(({ text }) => text)).toEqual(["No ads", "Be nice"]);
   expect(instance.rows).toEqual(rules);
+});
+
+test("whoever goes on writing a retired rule keeps that text", async () => {
+  const [kind] = instance.rows;
+  instance.write(kind!, "Be nice");
+  rules = [rules[1]!];
+  expect(await instance.saveRule(kind!)).toBe(false);
+  const { reply, release } = held();
+  instead = ({ method }) => (method === "POST" ? reply : undefined);
+  const adding = instance.addAgain(instance.rows.at(-1)!);
+  await vi.waitFor(() => expect(sent("POST")).toHaveLength(1));
+  instance.write(kind!, "Be nice to all");
+  const added = { id: "3", text: "Be nice", revision: 1 };
+  release(json(added));
+  await adding;
+  // The rest of the text belongs to the rule that exists now.
+  expect(instance.rows).toEqual([
+    rules[0],
+    { ...added, draft: { text: "Be nice to all", revision: 1 } },
+  ]);
+  instead = () => undefined;
+  rules = [...rules, added];
+  expect(await instance.saveRule(instance.rows[1]!)).toBe(true);
+  expect(rules.map(({ text }) => text)).toEqual(["No ads", "Be nice to all"]);
 });
 
 test("a lost answer about a rule never leads to a second one", async () => {

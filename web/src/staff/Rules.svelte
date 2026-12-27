@@ -23,20 +23,16 @@
   let retiring = $state.raw<{ rule: Row; at: number }>();
   let failure = $state.raw<Failure>();
 
-  /** The heading, or the button that has opened the form */
+  /** The heading, or the first thing to do with a rule. An open form is its text. */
   async function rest(id?: string) {
     await tick();
-    section
-      ?.querySelector<HTMLElement>(id ? `[data-rule="${id}"] button` : "h2")
-      ?.focus();
+    const row = `[data-rule="${id}"] :is(textarea, button)`;
+    section?.querySelector<HTMLElement>(id ? row : "h2")?.focus();
   }
 
   async function edit(rule: Row) {
     instance.write(rule, rule.text);
-    await tick();
-    section
-      ?.querySelector<HTMLElement>(`[data-rule="${rule.id}"] textarea`)
-      ?.focus();
+    await rest(rule.id);
   }
 
   async function close(rule: Row) {
@@ -46,10 +42,9 @@
 
   async function save(rule: Row) {
     if (rule.gone) {
-      await instance.addRule(rule.draft!.text);
-      instance.write(rule);
+      const { id } = await instance.addAgain(rule);
       notices.show(words.ruleAdded);
-      await rest();
+      await rest(id);
     } else if (await instance.saveRule(rule)) {
       notices.show(words.ruleSaved);
       await rest(rule.id);

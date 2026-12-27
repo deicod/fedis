@@ -4590,6 +4590,8 @@ def begin_with_posts(world, browser):
     sam = others("sam")
     main = page.get_by_role("main")
     page.goto(FEDIS + "/settings")
+    # A late answer to the page itself would replace the choice below.
+    at(page, "/settings", "Choose a profile")
     choice = act(page)
 
     def publish(words, write=alex, **more):

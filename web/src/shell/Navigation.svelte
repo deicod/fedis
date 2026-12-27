@@ -261,6 +261,7 @@
       inline-size: var(--rail);
       padding: var(--space-6) var(--space-2);
       overflow-y: auto;
+      scroll-padding-block-end: calc(2.75rem + var(--space-1));
     }
 
     nav > :is(a, button),
@@ -283,8 +284,12 @@
       margin-inline-start: auto;
     }
 
+    /* It stays in view if the window is too low for all entries. */
     .you {
+      position: sticky;
+      inset-block-end: 0;
       margin-block-start: auto;
+      background: var(--page);
     }
   }
 </style>

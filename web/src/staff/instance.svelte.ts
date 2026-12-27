@@ -247,21 +247,23 @@ export class Instance {
     });
   }
 
-  addRule(text: string): Promise<void> {
+  addRule(text: string): Promise<api.Rule> {
     const words = tidy(text);
     return this.#rule(async (bearer) => {
       if (this.#lostRule) {
         const { text, known } = this.#lostRule;
         this.#rules = await api.rules(bearer);
         this.#lostRule = undefined;
-        const arrived = this.#rules.some(
+        const arrived = this.#rules.find(
           (one) => one.text === text && !known.includes(one.id),
         );
-        if (arrived && text === words) return;
+        if (arrived && text === words) return arrived;
       }
       const known = this.#rules.map(({ id }) => id);
       try {
-        this.#keep(await api.addRule(bearer, words));
+        const rule = await api.addRule(bearer, words);
+        this.#keep(rule);
+        return rule;
       } catch (error) {
         if (isFailure(error, "unreachable"))
           this.#lostRule = { text: words, known };
@@ -270,6 +272,18 @@ export class Instance {
         throw error;
       }
     });
+  }
+
+  /**
+   * Add a retired rule again with the text of its draft. Whoever has gone on
+   * writing meanwhile continues with the new rule.
+   */
+  async addAgain({ id, draft }: Row): Promise<api.Rule> {
+    const rule = await this.addRule(draft!.text);
+    const now = this.#drafts[id];
+    this.#drafts = omit(this.#drafts, id);
+    if (now && now.text !== draft!.text) this.write(rule, now.text);
+    return rule;
   }
 
   /** False if a colleague has changed the rule, so that somebody reads it again */
