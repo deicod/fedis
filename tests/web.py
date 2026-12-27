@@ -1190,7 +1190,8 @@ def at(page, path, title, name=None):
     expect(page).to_have_title(re.compile(rf"^(\(\d+\+?\) )?{re.escape(whole)}$"))
     # Followers are a list, although their address begins like a profile.
     detail = re.fullmatch(
-        r"/@[^/]+(/(?!follow)[^/]+)?|/admin/reports/\d+", path.partition("?")[0]
+        r"/@[^/]+(/(?!follow)[^/]+)?|/admin/(reports|accounts)/\d+",
+        path.partition("?")[0],
     )
     column = page.locator("#detail" if detail else "#list")
     heading = column.get_by_role("heading", level=1)
@@ -8807,7 +8808,8 @@ https://elsewhere.test/ \u202egnihtemos\u2067 """
             page.keyboard.press("u")
             it.said("Case reopened.")
             case = case_of(page, first, "a1ex@peer.test")
-            expect(case.get_by_role("status")).to_have_text(
+            # Behind it the earlier decisions can still be on their way.
+            expect(case.get_by_role("status").first).to_have_text(
                 "Open. Nobody has taken this case."
             )
             expect(rows(page)).to_have_count(50)
@@ -8918,7 +8920,9 @@ def work_together(world, browser):
 
     # Jo is faster. Alex learns that and changes nothing.
     press(beside, "Take")
-    expect(beside.get_by_role("status")).to_have_text("Open. You have taken this case.")
+    expect(beside.get_by_role("status").first).to_have_text(
+        "Open. You have taken this case."
+    )
     press(detail, "Take")
     expect(detail.get_by_role("alert")).to_have_text(newer)
     line = detail.get_by_role("status")
@@ -9071,7 +9075,7 @@ def work_together(world, browser):
     choose(tab, cases[2])
     # Reading and taking is allowed, closing is not.
     press(narrow, "Take")
-    expect(narrow.get_by_role("status")).to_contain_text("You have taken")
+    expect(narrow.get_by_role("status").first).to_contain_text("You have taken")
     press(narrow, "Close case")
     expect(narrow.get_by_role("alert")).to_have_text(missing)
     expect(narrow).to_contain_text("case 2")
@@ -9628,6 +9632,448 @@ def judge_within_rights(world, browser):
         "Beitrag entfernt. Fall abgeschlossen. Kein anderer Fall wartet auf dich."
     )
     assert it.made(number) == [("delete", secret, "")]
+    it.guest.close()
+
+
+PEOPLE = "/admin/accounts"
+
+
+def begin_with_judging(world, browser):
+    """Everything to find people as staff, to judge them and to lift that again"""
+    it = begin_with_cases(world, browser)
+
+    def visit(tab, name=None, query=""):
+        """Open the list, or one profile, and return its half of the page."""
+        path = PEOPLE + (f"/{it.ids[name.partition('@')[0]]}" if name else query)
+        tab.goto(FEDIS + path)
+        at(tab, path, f"@{name}" if name else "Moderation")
+        half = tab.locator("#detail" if name else "#list")
+        if name:
+            expect(
+                half.get_by_role("heading", name="Decisions in force")
+            ).to_be_visible()
+        return half
+
+    def region(half, name):
+        return half.get_by_role("region", name=name, exact=True)
+
+    def holding(half):
+        return region(half, "Decisions in force").get_by_role("listitem")
+
+    def decide(tab, half, kind, name, note=""):
+        """Take a decision without a case."""
+        choice, _, told = VERDICTS[kind]
+        half.get_by_role("radio", name=choice, exact=True).press("Space")
+        half.get_by_label("Private note").fill(note)
+        press(half, choice)
+        expect(notice_of(tab)).to_have_text(told.format(name))
+
+    def ask(tab, entry):
+        """Ask to lift a decision and return the question."""
+        press(entry, "Lift")
+        window = tab.get_by_role("dialog")
+        expect(window).to_contain_text("Lift “")
+        return window
+
+    def decided(name):
+        """Decisions about a profile itself, oldest first"""
+        return json.loads(
+            world.sql(f"""SELECT coalesce(json_agg(json_build_array(action,holds) ORDER BY id),'[]')
+                FROM (SELECT id,action,reversed_at IS NULL AS holds,account_id FROM fedis.account_decisions
+                    UNION ALL SELECT id,'disable',ended_at IS NULL,account_id FROM fedis.login_freezes) d
+                WHERE account_id={it.ids[name]}""")
+        )
+
+    def access(name):
+        """Sessions, grants and bearers of a person"""
+        return world.sql(f"""SELECT (SELECT count(*) FROM fedis.browser_grants g WHERE g.user_id=u.id)
+                +(SELECT count(*) FROM fedis.browser_sessions b WHERE b.user_id=u.id)
+                +(SELECT count(*) FROM fedis.user_tokens t JOIN fedis.account_memberships m
+                    ON m.id=t.membership_id WHERE m.user_id=u.id)
+            FROM fedis.users u WHERE u.email='{name}@one.test'""")
+
+    it.visit_people, it.region, it.holding, it.judge = visit, region, holding, decide
+    it.lift, it.decided, it.access = ask, decided, access
+    return it
+
+
+def look_up(world, browser):
+    """Find people, judge them without a case and lift one decision after the other."""
+    it = begin_with_judging(world, browser)
+    page, main, rows = it.page, it.main, it.rows
+    lists, detail = page.locator("#list"), page.locator("#detail")
+    more = detail.get_by_role("button", name="More", exact=True)
+    entry = page.get_by_role("link", name="Show to staff")
+    post = it.write("Sam writes something")
+
+    # Nobody sees a way to that page before the login for staff work.
+    page.goto(FEDIS)
+    sign_in(page, world.people["alex"])
+    main.get_by_role("button", name="@alex").click()
+    at(page, "/", "Home")
+
+    def look(shown):
+        for path in ("/@sam", f"/@sam/{post}"):
+            # A reload would end the login for staff work.
+            page.evaluate("path => location.assign(path)", path)
+            expect(detail.get_by_text("Sam writes something").first).to_be_visible()
+            more.first.press("Enter")
+            expect(page.get_by_role("button", name="Block @sam")).to_be_visible()
+            expect(entry).to_have_count(1 if shown else 0)
+            if not shown:
+                page.keyboard.press("Escape")
+
+    look(False)
+    page.get_by_role("navigation", name="Main").get_by_role(
+        "link", name="Moderation"
+    ).press("Enter")
+    at(page, CASES, "Moderation")
+    expect(lists.get_by_role("status")).to_be_attached()
+    look(True)
+    entry.press("Enter")
+    at(page, f"{PEOPLE}/{it.ids['sam']}", "@sam")
+    expect(it.region(detail, "Decisions in force")).to_contain_text(
+        "No decision restricts this profile."
+    )
+    expect(it.region(detail, "Logins")).to_contain_text("can sign in")
+    expect(it.region(detail, "Cases")).to_contain_text("There are no cases")
+    assert "sam@one.test" not in detail.inner_text()
+    inspect(page)
+
+    # Find them by handle, name, server and restriction.
+    world.sql("""SELECT fedis.cache_actor('https://far.test/users/p'||n,'p'||n,'far.test',
+        'https://far.test/users/p'||n||'#key','unused','https://far.test/inbox',NULL)
+        FROM generate_series(1,45) n;
+        UPDATE fedis.accounts SET display_name='Ann Bell <b>x</b>' WHERE username='p7'""")
+    page.goto(FEDIS + CASES)
+    lists.get_by_role("link", name="People", exact=True).press("Enter")
+    at(page, PEOPLE, "Moderation")
+    expect(rows(page)).to_have_count(40)
+    press(lists, "Show more profiles")
+    expect(rows(page).filter(has_text="@sam")).to_have_count(1)
+    total = world.sql(
+        "SELECT count(*) FROM fedis.accounts WHERE kind IN ('local','remote')"
+    )
+    expect(rows(page)).to_have_count(int(total))
+    form = lists.get_by_role("search")
+    field = form.get_by_label("Name or handle")
+
+    def search(words, count, origin="Everywhere", server=None, restricted=False):
+        field.fill(words)
+        form.get_by_label("From").select_option(origin)
+        if server is not None:
+            form.get_by_label("Server", exact=True).fill(server)
+        form.get_by_label("Only restricted profiles").set_checked(restricted)
+        field.press("Enter")
+        if server == "":
+            expect(form.get_by_role("alert")).to_contain_text("Enter a server")
+            expect(form.get_by_label("Server", exact=True)).to_be_focused()
+            return
+        expect(rows(page)).to_have_count(count)
+        # The page that comes next begins with the same search.
+        expect(field).to_have_value(words)
+
+    search("bell", 1)
+    expect(rows(page)).to_contain_text("Ann Bell <b>x</b>")
+    expect(rows(page)).to_contain_text("@p7@far.test")
+    search("p4", 7)
+    search("@p7@far.test", 1)
+    search("sam", 0, "Other servers")
+    expect(lists.get_by_role("status")).to_contain_text("Nobody fits this search")
+    search("sam", 1, "This server")
+    search("", 0, "One server", "")
+    search("", 2, "One server", "peer.test")
+    search("", 0, restricted=True)
+    inspect(page)
+
+    # Two decisions of the same kind, one of them by Jo. The list learns of both.
+    search("sam", 1)
+    rows(page).get_by_role("link").press("Enter")
+    at(page, f"{PEOPLE}/{it.ids['sam']}", "@sam")
+    detail.get_by_role("radio", name="Limit", exact=True).press("Space")
+    expect(detail).to_contain_text("They don't learn who decided.")
+    it.judge(page, detail, "silence", "sam", "First <i>note</i>")
+    expect(detail).to_contain_text("This profile is limited.")
+    expect(rows(page)).to_contain_text("Limited")
+    world.sql(f"""INSERT INTO fedis.account_decisions(account_id,actor_id,action,reason)
+        SELECT {it.ids["sam"]},id,'silence','Second' FROM fedis.users WHERE email='jo@one.test'""")
+    # Nobody decides past what a colleague has decided.
+    detail.get_by_role("radio", name="Suspend", exact=True).press("Space")
+    press(detail, "Suspend")
+    expect(detail.get_by_role("alert")).to_contain_text("has changed since you read it")
+    expect(it.holding(detail)).to_have_count(2)
+    assert it.decided("sam") == [["silence", True]] * 2
+    first = it.holding(detail).filter(has_text="First <i>note</i>")
+    expect(first).to_contain_text("by you")
+    window = it.lift(page, first)
+    expect(window).to_contain_text("Another decision of the same kind stays in force")
+    inspect(page)
+    press(window, "Cancel")
+    expect(first.get_by_role("button", name="Lift")).to_be_focused()
+    assert it.decided("sam") == [["silence", True]] * 2
+    press(it.lift(page, first), "Lift")
+    it.told("Decision lifted. The restriction remains for another reason.")
+    expect(
+        it.region(detail, "Decisions in force").get_by_role("heading")
+    ).to_be_focused()
+    expect(detail).to_contain_text("This profile is limited.")
+    expect(rows(page)).to_contain_text("Limited")
+    assert it.decided("sam") == [["silence", False], ["silence", True]]
+    expect(it.region(detail, "Lifted decisions and warnings")).to_contain_text("lifted")
+
+    # Jo lifts the other one while Alex reads the question.
+    second = it.holding(detail)
+    expect(second).to_contain_text("by a colleague")
+    window = it.lift(page, second)
+    expect(window).to_contain_text("Search and public feeds show the profile again.")
+    expect(window).to_contain_text("still need an answer")
+    world.sql(
+        "UPDATE fedis.account_decisions SET reversed_at=now(),reversed_by=actor_id WHERE reversed_at IS NULL"
+    )
+    press(window, "Lift")
+    it.told("This decision had been lifted already.")
+    expect(second).to_have_count(0)
+    expect(detail).not_to_contain_text("This profile is limited.")
+    expect(rows(page)).not_to_contain_text("Limited")
+    assert (
+        world.sql(
+            "SELECT count(*) FROM fedis.audit_events WHERE action='reverse_action'"
+        )
+        == "1"
+    )
+
+    # An answer that gets lost counts once.
+    lost = []
+
+    def lose(route):
+        lost.append(route.fetch())
+        route.abort()
+
+    page.route("**/action", lose)
+    detail.get_by_role("radio", name="Cover all media").press("Space")
+    press(detail, "Cover all media")
+    expect(detail.get_by_role("alert")).to_contain_text("It counts only once.")
+    page.unroute("**/action", lose)
+    press(detail, "Cover all media")
+    it.told("All media of @sam covered.")
+    assert it.decided("sam")[2:] == [["sensitive", True]], it.decided("sam")
+    page.route("**/action", lose)
+    press(it.lift(page, it.holding(detail)), "Lift")
+    expect(detail.get_by_role("alert")).to_contain_text("hasn't confirmed")
+    page.unroute("**/action", lose)
+    press(it.lift(page, it.holding(detail)), "Lift")
+    it.told("This decision had been lifted already.")
+    assert it.decided("sam")[2:] == [["sensitive", False]]
+
+    # A lift counts, although the look after it fails.
+    it.judge(page, detail, "sensitive", "sam")
+    page.route("**/api/v1/admin/accounts/*", lambda route: route.abort())
+    press(it.lift(page, it.holding(detail)), "Lift")
+    it.told("Decision lifted.")
+    expect(detail.get_by_role("alert")).to_contain_text("may be out of date")
+    page.unroute("**/api/v1/admin/accounts/*")
+    press(detail, "Try again")
+    expect(detail.get_by_role("alert")).to_have_count(0)
+    expect(detail).not_to_contain_text("All media of this profile are covered.")
+
+    # A removed post returns, although its case has been deleted.
+    case = it.file("sam", "about a post", (post,))
+    act_on = call(
+        *(page, "POST", f"/api/v1/admin/statuses/{post}/action"),
+        {"type": "delete", "report_id": case},
+        bearer=act_as_staff(page),
+    )
+    assert act_on["id"]
+    detail = it.visit_people(page, "sam")
+    removed = it.holding(detail)
+    expect(removed).to_contain_text("Post removed")
+    expect(it.region(detail, "Cases").get_by_role("link")).to_have_attribute(
+        "href", f"{CASES}/{case}"
+    )
+    expect(removed.get_by_role("link", name="Open the post")).to_have_count(0)
+    # The case leads to the same page.
+    press_link(removed, "Open that case")
+    case_of(page, case, "sam")
+    press_link(detail, "Everything about this profile")
+    at(page, f"{PEOPLE}/{it.ids['sam']}", "@sam")
+    expect(removed).to_be_visible()
+    world.sql(
+        f"DELETE FROM fedis.report_posts WHERE report_id={case}; DELETE FROM fedis.reports WHERE id={case}"
+    )
+    detail = it.visit_people(page, "sam")
+    expect(removed).to_contain_text("Its case is gone")
+    expect(removed.get_by_role("link")).to_have_count(0)
+    window = it.lift(page, removed)
+    expect(window).to_contain_text("Copies on other servers don't come back.")
+    press(window, "Lift")
+    it.told("Decision lifted.")
+    assert call(it.guest, "GET", f"/api/v1/statuses/{post}")["id"] == post
+    press_link(detail, "Open the post")
+    expect(page).to_have_url(f"{FEDIS}/@sam/{post}")
+    expect(detail.get_by_text("Sam writes something")).to_be_visible()
+    page.go_back()
+
+    # The profile and its posts return after a suspension, apps and bearers do not.
+    tab, _ = elsewhere(world, browser, "sam")
+    bearer = act(tab, membership(act(tab), "sam"))["access_token"]
+    asked = {"Authorization": "Bearer " + bearer}
+    own = ["GET", "/api/v1/accounts/verify_credentials", None, asked]
+    assert tab.evaluate(CALL, own)[0] == 200
+    it.judge(page, detail, "suspend", "sam")
+    expect(detail).to_contain_text("This profile is suspended.")
+    expect(detail).not_to_contain_text("comes from a rule")
+    assert (
+        it.guest.evaluate(CALL, ["GET", f"/api/v1/statuses/{post}", None, {}])[0] == 404
+    )
+    window = it.lift(page, it.holding(detail))
+    expect(window).to_contain_text("Members have to connect every app again.")
+    press(window, "Lift")
+    it.told("Decision lifted.")
+    assert (
+        it.guest.evaluate(CALL, ["GET", f"/api/v1/statuses/{post}", None, {}])[0] == 200
+    )
+    assert tab.evaluate(CALL, own)[0] == 401
+
+    # Nobody is signed in again after a freeze.
+    assert it.access("sam") != "0"
+    detail.get_by_role("radio", name="Freeze a login").press("Space")
+    expect(detail).to_contain_text("This login acts for one profile:")
+    it.judge(page, detail, "disable", "sam")
+    expect(it.region(detail, "Logins")).to_contain_text("frozen by staff")
+    assert it.access("sam") == "0"
+    window = it.lift(page, it.holding(detail))
+    expect(window).to_contain_text("They stay signed out everywhere.")
+    press(window, "Lift")
+    it.told("Decision lifted.")
+    expect(it.region(detail, "Logins")).to_contain_text("can sign in")
+    assert it.access("sam") == "0"
+    assert (
+        world.sql("SELECT state FROM fedis.users WHERE email='sam@one.test'")
+        == "active"
+    )
+    history = it.region(detail, "Lifted decisions and warnings")
+    expect(history.get_by_role("listitem")).to_have_count(5)
+    press(history, "Show all 7 decisions")
+    expect(history.get_by_role("listitem").nth(5)).to_be_focused()
+    inspect(page)
+    it.guest.close()
+
+
+def press_link(half, name):
+    half.get_by_role("link", name=name, exact=True).press("Enter")
+
+
+def act_as_staff(tab):
+    """A staff bearer of its own, as the page gets one"""
+    elevate = {"action": "elevate", "membership": membership(act(tab), "alex")}
+    return hide(call(tab, "POST", "/browser", elevate, form=True)["access_token"])
+
+
+def look_up_within_rights(world, browser):
+    """Staff who judge only one profile, a rule for a server, a member without any
+    rights and the same place in German on a phone."""
+    it = begin_with_judging(world, browser)
+    world.sql(f"""SELECT fedis.set_staff(m.user_id,m.id,'{{moderate_account}}','{{{it.ids["team"]}}}')
+        FROM fedis.account_memberships m JOIN fedis.users u ON u.id=m.user_id
+        WHERE u.email='sam@one.test'""")
+    scoped = begin_with_access(world, browser, "sam")
+    tab, detail = scoped.page, scoped.page.locator("#detail")
+    tab.goto(FEDIS + "/admin")
+    sign_in(tab, world.people["sam"])
+    at(tab, "/admin", "Moderation")
+    places = tab.get_by_role("navigation", name="Parts of the workspace")
+    expect(places.get_by_role("link")).to_have_text(["People"])
+    expect(it.rows(tab)).to_have_count(1)
+    expect(it.rows(tab)).to_contain_text("@team")
+    tab.goto(f"{FEDIS}{PEOPLE}/{it.ids['alex']}")
+    expect(detail).to_contain_text("or your staff rights don't cover it.")
+    assert "@alex" not in detail.inner_text()
+
+    # Alex writes for the team as well. Sam sees the freeze and cannot end it.
+    freeze = world.sql(f"""WITH f AS (INSERT INTO fedis.login_freezes(actor_id,user_id,account_id,profiles,reason)
+            SELECT j.id,a.id,{it.ids["team"]},ARRAY[{it.ids["alex"]},{it.ids["team"]}]::bigint[],'' FROM fedis.users j, fedis.users a
+            WHERE j.email='jo@one.test' AND a.email='alex@one.test' RETURNING id,user_id),
+        d AS (SELECT fedis.disable_user(user_id) FROM f) SELECT id FROM f, d""")
+    assert freeze
+    world.sql("UPDATE fedis.login_freezes SET ended_at=NULL,ended_by=NULL")
+    detail = it.visit_people(tab, "team")
+    expect(it.region(detail, "Cases")).to_contain_text(
+        "Your staff rights don't cover cases."
+    )
+    expect(detail).to_contain_text("A login of this profile is frozen.")
+    press(it.lift(tab, it.holding(detail)), "Lift")
+    expect(detail.get_by_role("alert")).to_contain_text("Nothing was lifted.")
+    expect(detail).not_to_contain_text("through another profile")
+    assert it.decided("team") == [["disable", True]]
+    # A warning needs a right of its own.
+    detail.get_by_role("radio", name="Warn", exact=True).press("Space")
+    expect(detail).to_contain_text("The owners receive a notice without a reason.")
+    press(detail, "Warn")
+    expect(detail.get_by_role("alert")).to_contain_text("Nothing was decided.")
+    it.judge(tab, detail, "silence", "team")
+    assert it.decided("team") == [["disable", True], ["silence", True]]
+    inspect(tab)
+
+    # Without the appointment the same page says no more than to any other member.
+    world.sql(
+        """SELECT fedis.set_staff(id,NULL,'{}','{}') FROM fedis.users WHERE email='sam@one.test'"""
+    )
+    tab.goto(f"{FEDIS}{PEOPLE}/{it.ids['team']}")
+    expect(tab.get_by_role("main")).to_contain_text(
+        "isn't appointed as staff for this page."
+    )
+    expect(tab.get_by_role("link", name="Moderation")).to_have_count(0)
+    tab.goto(FEDIS + "/@team")
+    tab.get_by_role("button", name="More", exact=True).first.press("Enter")
+    expect(tab.get_by_role("button", name="Block @team")).to_be_visible()
+    expect(tab.get_by_role("link", name="Show to staff")).to_have_count(0)
+
+    # Jo works in German on a phone. A rule limits everybody on the other server.
+    world.sql("""INSERT INTO fedis.domain_rules(domain,created_by,severity,reject_media,reject_reports,
+        obfuscate,private_comment,public_comment) SELECT 'peer.test',id,'silence',false,false,false,'',''
+        FROM fedis.users WHERE email='jo@one.test'""")
+    other = begin_with_access(world, browser, "jo")
+    phone = other.page
+    phone.set_viewport_size({"width": 390, "height": 844})
+    it.enter(phone, "jo")
+    phone.evaluate("localStorage.setItem('fedis-language', 'de')")
+    phone.goto(f"{FEDIS}{PEOPLE}?restricted=1")
+    expect(it.rows(phone)).to_have_count(4)
+    expect(it.rows(phone).filter(has_text="@a1ex@peer.test")).to_contain_text(
+        "Eingeschränkt"
+    )
+    expect(it.rows(phone).filter(has_text="@alex")).to_contain_text(
+        "Niemand kann sich anmelden"
+    )
+    inspect(phone)
+    it.rows(phone).filter(has_text="@a1ex@peer.test").get_by_role("link").click()
+    beside = phone.locator("#detail")
+    expect(beside).to_contain_text("Das kommt von einer Regel für seinen Server")
+    phone.go_back()
+    it.rows(phone).filter(has_text="@alex").get_by_role("link").click()
+    expect(beside).to_contain_text("über ein anderes Profil dieser Person")
+    phone.go_back()
+    it.rows(phone).filter(has_text="@a1ex@peer.test").get_by_role("link").click()
+    expect(beside).to_contain_text("Das kommt von einer Regel für seinen Server")
+    expect(beside.get_by_role("radio", name="Eine Anmeldung einfrieren")).to_have_count(
+        0
+    )
+    beside.get_by_role("radio", name="Einschränken").press("Space")
+    press(beside, "Einschränken")
+    other.said("@a1ex@peer.test eingeschränkt.")
+    press(beside, "Aufheben")
+    window = phone.get_by_role("dialog")
+    expect(window).to_contain_text(
+        "Eine Regel für peer.test oder eine Sperre dort gilt weiter."
+    )
+    inspect(phone)
+    press(window, "Aufheben")
+    other.said(
+        "Entscheidung aufgehoben. Die Einschränkung bleibt aus einem anderen Grund."
+    )
+    beside.get_by_role("link", name="Alle Profile").click()
+    at(phone, PEOPLE + "?restricted=1", "Moderation")
+    expect(it.rows(phone)).to_have_count(4)
     it.guest.close()
 
 
@@ -12818,6 +13264,7 @@ def main():
     parts |= {"cases": work_through, "cases at once": work_together}
     parts |= {"decisions": judge, "decisions at once": judge_together}
     parts |= {"decisions within rights": judge_within_rights}
+    parts |= {"people": look_up, "people within rights": look_up_within_rights}
     # Only Chromium simulates what these need. One engine is enough for the rights.
     keys = {"rights": prove_rights}
     keys |= {"ways to sign in": add_ways, "security key": add_key, "recovery": recover}

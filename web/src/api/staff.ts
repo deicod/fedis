@@ -3,7 +3,7 @@ import type { Account } from "./entities.ts";
 import { isFailure } from "./failure.ts";
 import { type Answer, send } from "./send.ts";
 import { protect } from "./signing-in.ts";
-import type { Store } from "./store.ts";
+import { Pass, passOf } from "./pass.svelte.ts";
 
 /** What staff change about the instance */
 export interface Settings {
@@ -35,37 +35,34 @@ export interface Rule {
 }
 
 /**
- * The staff bearers of this tab. Another profile, a sign-in and a sign-out
- * bring another store, so nobody else finds one here.
- */
-const bearers = new WeakMap<Store, string>();
-
-/**
  * The way to the staff API. Its bearer follows a login of the last five
  * minutes, ends after half an hour and is never renewed without another login.
  */
 export class Desk {
-  readonly #store: Store;
+  readonly #pass: Pass;
   readonly #membership: string;
   readonly #ask: () => Promise<boolean>;
 
   /** `ask` repeats the login, calls `enter` and tells whether that worked. */
   constructor(api: Connection, ask: () => Promise<boolean>) {
-    this.#store = api.store;
+    this.#pass = passOf(api.store);
     this.#membership = api.session!.acting!.membership;
     this.#ask = ask;
   }
 
   /** False if the last login is too old or belongs to somebody without rights */
   async enter(options: Options = {}): Promise<boolean> {
-    if (bearers.has(this.#store)) return true;
+    if (this.#pass.bearer) return true;
     try {
-      const { access_token } = await protect<{ access_token: string }>(
+      const { access_token, expires_in } = await protect<{
+        access_token: string;
+        expires_in: number;
+      }>(
         "/browser",
         { action: "elevate", membership: this.#membership },
         options,
       );
-      bearers.set(this.#store, access_token);
+      this.#pass.begin(access_token, expires_in);
       return true;
     } catch (error) {
       if (isFailure(error, "denied")) return false;
@@ -86,15 +83,13 @@ export class Desk {
         throw new DOMException("The login was not repeated", "AbortError");
       }
       signal?.throwIfAborted();
-      const bearer = bearers.get(this.#store)!;
+      const bearer = this.#pass.bearer!;
       try {
         return await work(bearer);
       } catch (error) {
         if (!isFailure(error, "expired")) throw error;
         // Fedis has refused it before doing anything.
-        if (bearers.get(this.#store) === bearer) {
-          bearers.delete(this.#store);
-        }
+        if (this.#pass.bearer === bearer) this.#pass.end();
         if (again) throw error;
       }
     }
@@ -103,7 +98,10 @@ export class Desk {
 
 type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
-/** One request to the staff API with everything that Fedis answers */
+/**
+ * One request to the staff API with everything that Fedis answers. Most of its
+ * addresses begin the same way, only the others are complete.
+ */
 export const request = <T>(
   bearer: string,
   method: Method,
@@ -113,7 +111,7 @@ export const request = <T>(
   headers: Record<string, string> = {},
 ) =>
   send<T, Answer<T>>(
-    `/api/v1/admin${path}`,
+    path.startsWith("/api/") ? path : `/api/v1/admin${path}`,
     { method, body, headers, bearer, signal },
     (answer) => answer,
   );

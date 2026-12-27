@@ -6,7 +6,7 @@ export const staff = catalog({
   en: {
     title: "Moderation",
     places: "Parts of the workspace",
-    names: { queue: "Queue", instance: "Instance" },
+    names: { queue: "Queue", people: "People", instance: "Instance" },
     none: (profile: string) =>
       `@${profile} isn't appointed as staff for this page.`,
     denied:
@@ -101,7 +101,11 @@ export const staff = catalog({
   de: {
     title: "Moderation",
     places: "Bereiche der Moderation",
-    names: { queue: "Warteschlange", instance: "Instanz" },
+    names: {
+      queue: "Warteschlange",
+      people: "Personen",
+      instance: "Instanz",
+    },
     none: (profile: string) =>
       `@${profile} ist für diese Seite nicht als Team der Instanz eingesetzt.`,
     denied:

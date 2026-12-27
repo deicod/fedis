@@ -14,6 +14,8 @@ export interface Subject {
   suspended: boolean;
   silenced: boolean;
   sensitized: boolean;
+  /** Nobody can sign in for this local profile. */
+  disabled: boolean;
   account: Account;
 }
 
@@ -100,6 +102,8 @@ export interface Judged extends Subject {
   /** Newest first. Up to 100, and those that hold are always among them. */
   decisions: Decision[];
   logins: Login[];
+  /** The newest decision about the profile itself, or 0 */
+  last_decision: string;
 }
 
 export type Step = "assign_to_self" | "unassign" | "resolve" | "reopen";

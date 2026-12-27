@@ -159,6 +159,7 @@ keep working.
 | `/settings`, `/settings/…`, `/appeal` | Your account |
 | `/admin`, `/admin/instance` | [Staff workspace](staff-workspace.md#five-places) with its first place, and the settings of the instance |
 | `/admin/reports`, `/admin/reports?resolved=1`, `/admin/reports/7` | [Waiting cases, closed cases](staff-workspace.md#working-through-the-queue) and one of them |
+| `/admin/accounts`, `/admin/accounts?q=alex&restricted=1`, `/admin/accounts/7` | [Profiles that staff look for](staff-workspace.md#looking-up-people) and one of them |
 
 `/signup`, `/enroll` and `/oauth/consent` remain [server pages](web-design.md#pages-of-the-server).
 
@@ -305,8 +306,8 @@ Fedis adds an expiry and keeps it out of the page source.
 
 ### Staff work
 
-[`Desk`](../web/src/api/staff.ts) is the only way to the staff API. It keeps the staff bearer in the memory of the tab, bound to the
-acting profile, so another profile, a sign-out and a reload each leave none. No other request can use it.
+[`Desk`](../web/src/api/staff.ts) is the only way to the staff API. It keeps the staff bearer as a
+[`Pass`](../web/src/api/pass.svelte.ts) in the memory of the tab, bound to the acting profile, so another profile, a sign-out and a reload each leave none. No other request can use it.
 
 - A page of the workspace that opens uses a login of the last five minutes without a word. If there is none, the
   page shows a button and nothing else. It never opens a dialog by itself.

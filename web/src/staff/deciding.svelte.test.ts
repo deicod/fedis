@@ -20,7 +20,8 @@ import {
   status,
 } from "../api/testing.ts";
 import { Cases } from "./cases.svelte.ts";
-import { type Choice, Deciding, NOTE } from "./deciding.svelte.ts";
+import { type Choice, NOTE } from "./choosing.svelte.ts";
+import { Deciding } from "./deciding.svelte.ts";
 
 const BOB = "7";
 /** What Fedis has */
@@ -354,14 +355,14 @@ test("a look at an unanswered decision never takes it", async () => {
   instead = () => undefined;
   decide("silence");
   deciding.choice = "close";
-  expect(await deciding.take(desk, {})).toEqual({ made: 0, newer: "case" });
+  expect(await deciding.take(desk, {})).toEqual({ made: 0, newer: "changed" });
   expect(kinds()).toEqual(["silence"]);
 });
 
 test("closing shows what a colleague has decided meanwhile", async () => {
   decide("suspend");
   await cases.read(desk, "3");
-  expect(await deciding.take(desk, {})).toEqual({ made: 0, newer: "case" });
+  expect(await deciding.take(desk, {})).toEqual({ made: 0, newer: "changed" });
   expect(deciding.about!.decisions).toHaveLength(1);
   // An own step such as taking the case changes nothing about the profile.
   stored = { ...stored, revision: stored.revision + 1, assigned: true };
@@ -395,7 +396,7 @@ test("a slow look at the profile does not hide what came after it", async () => 
     if (choice === "close") {
       expect(await cases.step(desk, "3", "resolve", { from })).toBe(false);
     } else {
-      expect(newer).toBe("case");
+      expect(newer).toBe("changed");
       expect(deciding.about!.decisions).toMatchObject([{ type: "suspend" }]);
     }
   }
@@ -436,7 +437,7 @@ test("a faster colleague stops the decision, and the note stays", async () => {
   deciding.choice = "silence";
   deciding.note = "mine";
   decide("silence");
-  expect(await deciding.take(desk, {})).toEqual({ made: 0, newer: "case" });
+  expect(await deciding.take(desk, {})).toEqual({ made: 0, newer: "changed" });
   expect(kinds()).toEqual(["silence"]);
   expect(deciding.about!.decisions).toMatchObject([{ decided_by_self: false }]);
   expect([deciding.choice, deciding.note]).toEqual(["silence", "mine"]);
@@ -448,7 +449,7 @@ test("a revision that came with the queue does not hide a decision", async () =>
   decide("suspend");
   await cases.read(desk, "3");
   calls.length = 0;
-  expect(await deciding.take(desk, {})).toEqual({ made: 0, newer: "case" });
+  expect(await deciding.take(desk, {})).toEqual({ made: 0, newer: "changed" });
   expect(sent()).toEqual([]);
   // A colleague who has only taken the case changes nothing about the profile.
   stored = { ...stored, revision: 3, assigned: true };
@@ -515,7 +516,7 @@ test("nothing is decided about posts that left meanwhile", async () => {
   deciding.posts.add("1");
   decide("delete", { status_id: "1" });
   await deciding.load(desk);
-  expect(await deciding.take(desk, {})).toEqual({ made: 0, newer: "case" });
+  expect(await deciding.take(desk, {})).toEqual({ made: 0, newer: "changed" });
   expect(sent()).toEqual([]);
 });
 

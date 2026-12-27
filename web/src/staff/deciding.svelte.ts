@@ -3,45 +3,22 @@ import type {
   Case,
   Decision,
   Evidence,
-  Judged,
   Kind,
-  Login,
   PostDecision,
-  Subject,
 } from "../api/cases.ts";
 import { isFailure } from "../api/failure.ts";
 import type { Desk } from "../api/staff.ts";
 import type { Cases, Decided } from "./cases.svelte.ts";
-
-/** `close` decides nothing about the profile. */
-export type Choice = "close" | Kind;
-
-/** From the mildest decision to the hardest one */
-export const CHOICES: readonly Choice[] = [
-  ...(["close", "none", "mark_as_sensitive", "delete", "sensitive"] as const),
-  ...(["silence", "suspend", "disable"] as const),
-];
-
-/** Characters in a private note */
-export const NOTE = 1000;
-
-export const aboutPosts = (choice: Choice): choice is PostDecision =>
-  choice === "delete" || choice === "mark_as_sensitive";
-
-/** What has become of a decision about one or more posts */
-export interface Outcome {
-  /** How many decisions Fedis has taken */
-  made: number;
-  /**
-   * What has changed since somebody has read it. The page shows it now. An own
-   * decision has `arrived` although its answer got lost.
-   */
-  newer?: "case" | "reach" | "arrived";
-  /** Why it did not go on */
-  error?: unknown;
-  /** The case as the page shows it. Closing goes on from there. */
-  revision?: number;
-}
+import {
+  aboutPosts,
+  type Asking,
+  type Choice,
+  CHOICES,
+  Choosing,
+  holds,
+  type Outcome,
+  state,
+} from "./choosing.svelte.ts";
 
 interface Sent {
   decision: Decided;
@@ -49,28 +26,11 @@ interface Sent {
   post: string | undefined;
 }
 
-type Asking = { signal?: AbortSignal; quiet?: boolean };
-
-/** Whether a login can still be frozen */
-export const free = ({ state }: Login) => state !== "disabled";
-
-const holds = ({ lifted_at }: Decision) => lifted_at === null;
-
 /** One decision about a case before and while it is taken */
-export class Deciding {
-  readonly #cases: Cases;
+export class Deciding extends Choosing {
   readonly #id: string;
-  /** The profile with earlier decisions, as this page has read it */
-  about = $state.raw<Judged>();
   /** The staff rights cover no decision about the profile itself. */
   barred = $state(false);
-  choice = $state<Choice>("close");
-  /** Only staff read it. */
-  note = $state("");
-  readonly posts = new SvelteSet<string>();
-  login = $state<string>();
-  /** Every profile that this login acts for */
-  reach = $state.raw<Subject[]>();
   #seen: Case | undefined;
   /** The revision of the case that `about` belongs to */
   #asOf = 0;
@@ -80,13 +40,13 @@ export class Deciding {
   readonly #taken = new SvelteSet<string>();
 
   constructor(cases: Cases, id: string) {
-    this.#cases = cases;
+    super(cases);
     this.#id = id;
   }
 
   /** Whoever leaves the page takes the case out of the queue's memory. */
   get #case(): Case {
-    return (this.#seen = this.#cases.get(this.#id) ?? this.#seen!);
+    return (this.#seen = this.cases.get(this.#id) ?? this.#seen!);
   }
 
   /**
@@ -97,28 +57,31 @@ export class Deciding {
     return this.about ? this.#asOf : this.#case.revision;
   }
 
-  get logins(): Login[] {
-    return this.about?.logins ?? [];
+  protected get profile(): string {
+    return this.#case.target_account.id;
   }
 
-  get excess(): number {
-    return Math.max(0, [...this.note].length - NOTE);
+  get host(): string | null {
+    return this.#case.target_account.domain;
   }
 
-  /** What this page can offer. Fedis checks every right once more. */
-  offers(kept: Record<string, Evidence>): Choice[] {
-    const local = !this.#case.target_account.domain;
-    return CHOICES.filter((choice) => {
-      if (choice === "close") return true;
-      if (aboutPosts(choice)) return this.eligible(choice, kept).length > 0;
-      if (!this.about) return false;
-      if (choice === "disable") return local && this.logins.some(free);
-      return local || choice !== "none";
-    });
+  override offers(kept: Record<string, Evidence>): Choice[] {
+    const posts = (["mark_as_sensitive", "delete"] as const).filter(
+      (choice) => this.eligible(choice, kept).length,
+    );
+    return CHOICES.filter(
+      (choice) =>
+        choice === "close" ||
+        posts.some((one) => one === choice) ||
+        super.offers(kept).includes(choice),
+    );
   }
 
   /** Reported posts that such a decision can be about */
-  eligible(choice: PostDecision, kept: Record<string, Evidence>): string[] {
+  override eligible(
+    choice: PostDecision,
+    kept: Record<string, Evidence>,
+  ): string[] {
     const { status_ids, statuses } = this.#case;
     return status_ids.filter((id) => {
       const now = statuses.find((status) => status.id === id);
@@ -143,20 +106,11 @@ export class Deciding {
     ) ?? this.#taken.has(`${type} ${id}`);
   removed = (id: string) => this.#decided("delete", id);
 
-  /** Whether the same decision holds already. Both would have to be lifted. */
-  get repeated(): boolean {
-    const { choice } = this;
-    return (
-      ["sensitive", "silence", "suspend"].includes(choice) &&
-      !!this.about?.decisions.some((one) => one.type === choice && holds(one))
-    );
-  }
-
   async load(desk: Desk, options: Asking = {}): Promise<void> {
     const { revision, target_account } = this.#case;
     try {
       const { id } = target_account;
-      this.about = await this.#cases.judged(desk, id, options);
+      this.about = await this.cases.judged(desk, id, options);
       this.#asOf = revision;
       this.barred = false;
     } catch (error) {
@@ -164,16 +118,6 @@ export class Deciding {
       this.about = undefined;
       this.barred = true;
     }
-  }
-
-  /** Choose whom to freeze and see what else this person uses. */
-  async pick(desk: Desk, login: string, options: Asking = {}): Promise<void> {
-    this.login = login;
-    this.reach = undefined;
-    const { id } = this.#case.target_account;
-    const found = await this.#cases.reach(desk, id, login, options);
-    // Somebody has chosen another one meanwhile.
-    if (this.login === login) this.reach = found;
   }
 
   /** Take what has been chosen. Several posts are several decisions. */
@@ -190,17 +134,14 @@ export class Deciding {
         ? this.eligible(choice, kept).filter((id) => this.posts.has(id))
         : [undefined];
       // Never go on as if this had been decided.
-      if (!targets.length) return { made, newer: "case" };
+      if (!targets.length) return { made, newer: "changed" };
       for (const post of targets) {
         const newer = await this.#send(desk, choice, post);
         if (newer) return { made, newer };
         made++;
         if (post) this.posts.delete(post);
       }
-      this.choice = "close";
-      this.note = "";
-      this.posts.clear();
-      this.login = this.reach = undefined;
+      this.clear();
       return { made, revision: this.#read };
     } catch (error) {
       return { made, error };
@@ -213,20 +154,7 @@ export class Deciding {
     type: Kind,
     post?: string,
   ): Promise<Outcome["newer"]> {
-    const text = this.note.trim();
-    const { target_account } = this.#case;
-    const freeze = type === "disable";
-    const decision: Decided = {
-      path: post ? `/statuses/${post}` : `/accounts/${target_account.id}`,
-      body: {
-        type,
-        ...(text && { text }),
-        ...(freeze && {
-          user_id: this.login!,
-          confirm_profiles: this.reach!.map(({ id }) => id).join(","),
-        }),
-      },
-    };
+    const decision = this.decision(type, post);
     const same = JSON.stringify(decision);
     const again = JSON.stringify(this.#unsure?.decision) === same;
     const newer = again ? undefined : await this.#news(desk);
@@ -237,11 +165,11 @@ export class Deciding {
       return undefined;
     } catch (error) {
       if (!isFailure(error, "refused", "missing", "denied")) throw error;
-      await this.#cases.read(desk, this.#id);
+      await this.cases.read(desk, this.#id);
       await this.load(desk);
       // Otherwise Fedis has refused something else than an old revision.
-      if (this.#case.revision !== revision) return "case";
-      if (freeze && (await this.#grown(desk))) return "reach";
+      if (this.#case.revision !== revision) return "changed";
+      if (type === "disable" && (await this.grown(desk))) return "reach";
       throw error;
     }
   }
@@ -252,7 +180,7 @@ export class Deciding {
     const { type, text = "", user_id = null } = decision.body;
     this.#unsure = sent;
     try {
-      const made = await this.#cases.decide(desk, this.#id, decision, revision);
+      const made = await this.cases.decide(desk, this.#id, decision, revision);
       this.#asOf = made.revision;
       this.#seen = { ...this.#case, revision: made.revision };
       this.#remember({
@@ -269,22 +197,6 @@ export class Deciding {
     this.#unsure = undefined;
   }
 
-  /** Whether the login acts for other profiles than those on the page */
-  async #grown(desk: Desk): Promise<boolean> {
-    const ids = () => this.reach?.map(({ id }) => id).join();
-    const [before, login] = [ids(), this.login!];
-    if (!this.logins.some((one) => one.user_id === login && free(one))) {
-      return false;
-    }
-    try {
-      await this.pick(desk, login);
-    } catch (error) {
-      if (isFailure(error, "missing", "denied")) return false;
-      throw error;
-    }
-    return before !== ids();
-  }
-
   /**
    * What has changed since somebody has read the page. The queue can bring a newer
    * revision of the case, and only another look at the profile tells what it was about.
@@ -296,14 +208,14 @@ export class Deciding {
     if (!before || this.#asOf === this.#case.revision) return undefined;
     await this.load(desk);
     const same = this.about && state(before) === state(this.about);
-    return same ? undefined : "case";
+    return same ? undefined : "changed";
   }
 
   /** What has become of an unanswered decision, also for those who can read none */
   async #settle(desk: Desk): Promise<Outcome["newer"]> {
     const sent = this.#unsure;
     if (!sent) return undefined;
-    await this.#cases.read(desk, this.#id);
+    await this.cases.read(desk, this.#id);
     if (this.#case.revision === sent.revision) {
       this.#unsure = undefined;
       return undefined;
@@ -314,7 +226,7 @@ export class Deciding {
       await this.#make(desk, sent);
     } catch (error) {
       if (!isFailure(error, "refused", "missing", "denied")) throw error;
-      found = "case";
+      found = "changed";
     }
     await this.load(desk);
     return found;
@@ -334,10 +246,3 @@ export class Deciding {
     };
   }
 }
-
-/** Everything about the profile that a decision depends on */
-const state = ({ decisions, logins }: Judged) =>
-  JSON.stringify([
-    decisions.map(({ id, lifted_at }) => [id, lifted_at]),
-    logins.map(({ user_id, role, state }) => [user_id, role, state]),
-  ]);

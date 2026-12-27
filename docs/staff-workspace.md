@@ -64,7 +64,8 @@ waiting cases next to "Queue" is the only figure on the page.
 
 A place appears only with one of its permission bits. [`staff.ts`](../web/src/shell/staff.ts)
 lists the places that exist, so the entry "Moderation" leads to the first of them. That is the [queue](#working-through-the-queue)
-since [M14-06](tasks/m14.md#m14-06), or the instance for staff who only have `manage_instance`.
+since [M14-06](tasks/m14.md#m14-06), then the [people](#looking-up-people) since [M14-10](tasks/m14.md#m14-10), or the instance
+for staff who only have `manage_instance`.
 [`Workspace.svelte`](../web/src/staff/Workspace.svelte) is the frame around every place.
 
 ## One case, one page
@@ -159,7 +160,30 @@ another one shows its effect, who can appeal and a field for a private note. The
 - If closing fails after the decision, or only some of several posts went through, the page names what counts and says that the case
   is still open. The next press does only what is left.
 - After a decision the notice has no "Undo", because opening the case again would not take the decision back.
-  [M14-10](tasks/m14.md#m14-10) lets staff lift one.
+  "Everything about this profile" leads to the [page of the person](#looking-up-people), where staff lift one.
+
+### Looking up people
+
+`/admin/accounts` shows profiles, the newest first and 40 at a time, `/admin/accounts/{id}` one of them next to the list.
+
+- One field takes a name, `@alex` or a whole handle. A whole handle says where somebody is from, also against the filter. The filter
+  knows this server, all others and one by its address. "Only restricted profiles" finds everybody whom a decision,
+  a rule for the server, that server itself or a frozen login limits. The search is part of the address of the page. Nothing is searched
+  while somebody types, because Fedis records every page.
+- The profile shows decisions in force, logins by role and ID, its cases, and the lifted decisions with the warnings. If a rule or
+  another server limits the profile, the page says that no decision here can end that. A login that was frozen through
+  another profile is lifted there.
+- Every decision in force has its own "Lift". The question before it names what comes back and what doesn't. If another decision of
+  the same kind holds, it says instead that the restriction remains. Afterwards the page reads the profile again and says whether it
+  is still limited for another reason. If a colleague was faster, or only the own answer got lost, it was lifted already.
+- The removal of a post from another server has no "Lift", because it is final. A warning restricts nothing and has none either.
+- Without a case staff decide about the profile, never about single posts. `Decide.svelte` is the same form as
+  [for a case](#deciding-a-case), without its rules in the notice. [`Acting`](../web/src/staff/people.svelte.ts) sends the newest decision
+  on the page along, so nobody [decides past a colleague](#deciding-without-a-case). After a lost answer it first reads the profile
+  again. If the decision has arrived, that is all.
+- A decision whose case is gone stays, and staff can lift it. Its link leaves when all cases of the profile are on the page.
+- The menus of posts and profiles have "Show to staff" as long as [`Pass`](../web/src/api/pass.svelte.ts) holds a staff bearer that has not
+  ended, and only with `manage_users`. A reload ends it as well. Your own posts and profile have no such menu.
 
 ## API contract
 
@@ -252,6 +276,8 @@ lists return 403, and an account outside the grants returns 404.
 | `username`, `display_name` | The same | Names that begin like this, no matter the case. The handle has no server and may begin with `@`. |
 | `by_domain` | The same | Accounts of this server, instead of an origin |
 | `email`, `ip`, `pending` | `email`, `ip`, `invited_by`, `status=pending` | Nobody. Fedis has no such data. |
+| | `q` | Whose handle or any word of whose name begins like this, an addition of Fedis since [M14-10](tasks/m14.md#m14-10) |
+| | `status=restricted` | Whom anything limits, also a frozen login of a shared profile. The same addition. A warning and a decision about a post don't count. |
 
 Pages have 100 accounts by default and 200 at most, newest first, with `max_id`, `since_id` and `min_id` as
 [for cases](#reading-cases). `next` appears only behind a full page. An empty filter counts as missing.
@@ -259,12 +285,13 @@ Pages have 100 accounts by default and 200 at most, newest first, with `max_id`,
 Only an administrator reads the real `role`. For everybody else it stays empty, as in cases.
 A login that is frozen in a shared profile does not show in a list as long as another member can sign in.
 
-`GET /api/v1/admin/accounts/{id}` adds two fields.
+`GET /api/v1/admin/accounts/{id}` adds three fields.
 
 | Field | Content |
 | --- | --- |
 | `decisions` | Up to 100 decisions about the account, newest first. Those that hold are never missing behind older ones. |
 | `logins` | Who can act for a local profile, with `user_id`, `role`, `state` and `frozen`. No email and no name. |
+| `last_decision` | The ID of the newest decision about the profile itself, or `0`. [Send it](#deciding-without-a-case) with the next one. |
 
 A decision has `id`, `type`, the private `text`, `report_id`, `created_at`, `lifted_at` and `decided_by_self`, which is false for a
 colleague who stays unnamed. `disable` names its `user_id`. `delete` and `mark_as_sensitive` name their `status_id`
@@ -300,6 +327,19 @@ Send the displayed revision in `X-Report-Revision`, as with every other step on 
 
 [Migration 0168](../migrations/0168_decided_cases.sql) keeps the revision with each decision as `case_revision`.
 
+#### Deciding without a case
+
+Send `last_decision` from the [account](#reading-accounts) in `X-Last-Decision`, also with the second request of a freeze.
+
+- If somebody has decided about the profile since, the answer is 409 and nothing happens. Read the account again. Decisions about single
+  posts don't matter for that, and neither does lifting one.
+- Repeating the request word for word returns the first answer as long as that decision holds. Another note, type or person gets 409. For
+  a login that a colleague has frozen by then it is 404.
+- With a `report_id` or `decision_id` the header returns 422, because a case has its own revision and nobody lifts a decision twice.
+  Clients that never send it keep working, but for them a repeated request is another decision.
+
+Several decisions of one kind are fine as long as each knows of the one before.
+
 `disable` without `user_id` freezes the login at once if the profile has a single member and that person has no
 other profile. Otherwise it returns 422. Read `logins`, name the login and [confirm its profiles](moderation.md#restrictions-and-appeals).
 
@@ -307,7 +347,9 @@ other profile. Otherwise it returns 422. Read `logins`, name the login and [conf
 
 `POST /api/v1/admin/accounts/{id}/` with `unsilence`, `unsensitive`, `unsuspend` or `enable` lifts every decision of that
 kind, no matter who has made it, and returns the account without `decisions` and `logins`. Every decision leaves its own
-`reverse_action` event. To lift only one of several, send `reverse` with its ID to `/action`.
+`reverse_action` event. To lift only one of several, send `reverse` with its ID to `/action`. Since
+[migration 0169](../migrations/0169_people.sql) this includes a freeze, at the profile that it was imposed on and with a grant for each profile of the
+login. Whatever is lifted already, belongs to another profile or lacks a grant returns 404.
 
 - Repeating is fine if nothing is left to lift. As in the reference only `unsuspend` returns 403 then, also for an
   account that its own server or a rule has suspended.

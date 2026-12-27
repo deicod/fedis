@@ -353,7 +353,7 @@ async fn account_lists() {
         let name = known.iter().find(|entry| *entry.1 == id).unwrap().0;
         let page = feed(&format!("{SECOND}?username={name}"), CAROL, 200).1;
         let mut alone = show(id, CAROL);
-        for more in ["decisions", "logins"] {
+        for more in ["decisions", "logins", "last_decision"] {
             alone.as_object_mut().unwrap().remove(more).unwrap();
         }
         assert_eq!(page[0], alone);
@@ -473,7 +473,10 @@ async fn account_details() {
     );
 
     let seen = show(alice, CAROL);
-    assert_eq!(keys(&seen), sorted(&[&ACCOUNT, &["decisions", "logins"]]));
+    assert_eq!(
+        keys(&seen),
+        sorted(&[&ACCOUNT, &["decisions", "last_decision", "logins"]])
+    );
     assert_eq!(
         (&seen["silenced"], &seen["disabled"], &seen["domain"]),
         (&json!(true), &json!(false), &Value::Null)
@@ -1121,4 +1124,301 @@ async fn reference_actions() {
         json!(["admin:read:accounts", "admin:write:accounts"])
     );
     assert_ne!(carol, 0);
+}
+
+fn ordered(mut ids: Vec<i64>) -> Vec<i64> {
+    ids.sort_unstable();
+    ids
+}
+
+/// One word finds people by handle and by any word of their name.
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn find_people() {
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, [alice, bob, carol, dora], _) =
+        staff(|[alice, _]| vec![("moderate_account", alice)]).await;
+    let far = meet(&mut db, "smithers", "far.test").await;
+    let near = meet(&mut db, "jones", "near.test").await;
+    let ruled = meet(&mut db, "quiet", "ruled.test").await;
+    sql(
+        &mut db,
+        &format!(
+            "UPDATE fedis.accounts SET display_name='Ann-Marie Smith 100%' WHERE id={alice};
+             UPDATE fedis.accounts SET display_name='Ärger' WHERE id={bob};
+             INSERT INTO fedis.domain_rules(domain,created_by,severity,reject_media,reject_reports,obfuscate,private_comment,public_comment)
+             VALUES ('ruled.test',1,'silence',false,false,false,'','')"
+        ),
+    )
+    .await;
+    let find = |query: &str, key: u8| {
+        let (_, page) = feed(&format!("{SECOND}?{query}"), key, 200);
+        ordered(
+            page.as_array()
+                .unwrap()
+                .iter()
+                .map(|one| -> i64 { one["id"].as_str().unwrap().parse().unwrap() })
+                .collect(),
+        )
+    };
+    for (query, expected) in [
+        ("q=SMITH", vec![alice, far]),
+        ("q=ann-marie+smith", vec![alice]),
+        ("q=marie", vec![]),
+        ("q=mith", vec![]),
+        ("q=100%25", vec![alice]),
+        ("q=1_0", vec![]),
+        ("q=%C3%84RGER", vec![bob]),
+        ("q=smith&origin=remote", vec![far]),
+        ("q=smith&by_domain=far.test", vec![far]),
+        ("q=smith&by_domain=near.test", vec![]),
+        ("q=smith&username=ali", vec![alice]),
+        ("q=+&by_domain=near.test", vec![near]),
+        ("status=restricted", vec![ruled]),
+        ("status=restricted&origin=local", vec![]),
+    ] {
+        assert_eq!(find(query, CAROL), ordered(expected), "{query}");
+    }
+    // The first version belongs to the reference and doesn't know either of them.
+    let (_, page) = feed(&format!("{FIRST}?q=smith&restricted=true"), CAROL, 200);
+    assert_eq!(page.as_array().unwrap().len(), 4);
+    feed(&format!("{SECOND}?q=a&q=b"), CAROL, 400);
+    feed(&format!("{SECOND}?status=limited"), CAROL, 400);
+    // Scoped staff find nobody else, and the links keep the words.
+    assert_eq!(find("q=smith", DORA), [alice]);
+    assert_eq!(find("q=bob", DORA), [0i64; 0]);
+    let (headers, _) = feed(&format!("{SECOND}?q=smith&limit=1"), CAROL, 200);
+    assert!(link(&headers, "next").contains("q=smith"), "{headers}");
+    let wanted: String = sqlx::query_scalar(
+        "SELECT (new_state-'accounts')::text FROM fedis.audit_events WHERE action='list_accounts' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(wanted, r#"{"q": "smith"}"#);
+
+    // Every kind of restriction counts, a warning and a decision about a post do not.
+    let post = publish(2, "about a post", "");
+    let (code, _) = act(
+        &format!("/api/v1/admin/statuses/{post}/action"),
+        JSON,
+        r#"{"type":"mark_as_sensitive"}"#,
+        CAROL,
+    );
+    assert_eq!(code, 200);
+    decide(bob, json!({"type":"none"}), CAROL);
+    assert_eq!(find("status=restricted", CAROL), [ruled]);
+    for (id, kind) in [(alice, "silence"), (far, "sensitive"), (near, "suspend")] {
+        let decision = decide(id, json!({"type":kind}), CAROL);
+        assert_eq!(find("status=restricted", CAROL), ordered(vec![ruled, id]));
+        let (code, _) = action(
+            id,
+            json!({"type":"reverse","decision_id":decision.to_string()}),
+            CAROL,
+        );
+        assert_eq!(code, 200);
+        assert_eq!(find("status=restricted", CAROL), [ruled]);
+    }
+    // Its own server can suspend somebody as well.
+    let origin = |suspended: bool| {
+        format!(
+            "UPDATE fedis.accounts SET suspended={suspended}, origin_suspended={suspended} WHERE id={near}"
+        )
+    };
+    sql(&mut db, &origin(true)).await;
+    assert_eq!(find("status=restricted", CAROL), ordered(vec![ruled, near]));
+    sql(&mut db, &origin(false)).await;
+    // A frozen login limits all its profiles, although others still sign in for one of them.
+    let one = person(&mut db, "alice").await;
+    sql(&mut db, &format!("INSERT INTO fedis.account_memberships(account_id,user_id,role) VALUES ({bob},{one},'editor')")).await;
+    let frozen = decide(
+        alice,
+        json!({"type":"disable","user_id":one.to_string(),"confirm_profiles":format!("{alice},{bob}")}),
+        CAROL,
+    );
+    assert_eq!(
+        find("status=restricted", CAROL),
+        ordered(vec![ruled, alice, bob])
+    );
+    assert_eq!(find("status=disabled", CAROL), [alice]);
+    // An operator keeps a login shut that staff would free.
+    sql(&mut db, &format!("SELECT fedis.disable_user({one})")).await;
+    assert_eq!(
+        find("status=restricted", CAROL),
+        ordered(vec![ruled, alice])
+    );
+    assert!(frozen > 0 && carol > 0 && dora > 0);
+}
+
+/// Without a case the newest decision tells what somebody has seen.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn decide_without_a_case() {
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, [alice, bob, _, dora], _) =
+        staff(|[alice, _]| vec![("moderate_account", alice), ("moderate_post", alice)]).await;
+    let send = |id: i64, body: &Value, key: u8, last: &str| {
+        let headers = format!("Authorization: Bearer {key:064x}\r\nX-Last-Decision: {last}\r\n");
+        let path = format!("{FIRST}/{id}/action");
+        let answer = request_with_body("POST", &path, JSON, &body.to_string(), &headers);
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        let body: Value = serde_json::from_str(body).unwrap();
+        let id: i64 = body["id"].as_str().map_or(0, |id| id.parse().unwrap());
+        (head[9..12].parse::<u16>().unwrap(), id)
+    };
+    let last = |id: i64| {
+        show(id, CAROL)["last_decision"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let made = "SELECT (SELECT count(*) FROM fedis.account_decisions)+(SELECT count(*) FROM fedis.login_freezes)";
+    let limit = json!({"type":"silence","text":"spam"});
+
+    let post: i64 = publish(1, "judged often", "").parse().unwrap();
+    assert_eq!(last(alice), "0");
+    for odd in ["", "-1", "x", "00", "1\r\nX-Last-Decision: 1"] {
+        assert_eq!(send(alice, &limit, CAROL, odd).0, 400, "{odd}");
+    }
+    assert_eq!(send(alice, &limit, CAROL, "7").0, 409);
+    assert_eq!(number(&mut db, made).await, 0);
+    // Two clicks and a lost answer are one decision, a colleague comes too late.
+    let answers = std::thread::scope(|scope| {
+        [0; 4]
+            .map(|_| scope.spawn(|| send(alice, &limit, CAROL, "0")))
+            .map(|one| one.join().unwrap())
+    });
+    let (code, first) = answers[0];
+    assert_eq!(code, 200);
+    assert_eq!(answers, [(200, first); 4]);
+    assert_eq!(send(alice, &limit, DORA, "0").0, 409);
+    let other = json!({"type":"silence","text":"other"});
+    assert_eq!(send(alice, &other, CAROL, "0").0, 409);
+    assert_eq!(number(&mut db, made).await, 1);
+    assert_eq!(count(&mut db, "action='account_action'").await, 1);
+    assert_eq!(last(alice), first.to_string());
+
+    // The second of two decisions keeps the profile limited after the first is lifted.
+    let (code, second) = send(alice, &limit, DORA, &first.to_string());
+    assert_eq!(code, 200);
+    // The first answer still comes back behind it.
+    assert_eq!(send(alice, &limit, CAROL, "0"), (200, first));
+    let reverse = |id: i64, key: u8| {
+        action(
+            alice,
+            json!({"type":"reverse","decision_id":id.to_string()}),
+            key,
+        )
+        .0
+    };
+    assert_eq!(reverse(first, DORA), 200);
+    assert_eq!(show(alice, CAROL)["silenced"], true);
+    // A colleague has been faster.
+    assert_eq!(reverse(first, CAROL), 404);
+    assert_eq!(reverse(second, CAROL), 200);
+    assert_eq!(show(alice, CAROL)["silenced"], false);
+    // What has been lifted does not come back with an old request.
+    assert_eq!(send(alice, &limit, CAROL, "0").0, 409);
+    assert_eq!(last(alice), second.to_string());
+    let reversal = json!({"type":"reverse","decision_id":second.to_string()});
+    assert_eq!(send(alice, &reversal, CAROL, &last(alice)).0, 422);
+    let cased = json!({"type":"silence","report_id":"1"});
+    assert_eq!(send(alice, &cased, CAROL, &last(alice)).0, 422);
+
+    // A freeze counts once as well, and lifting it is a decision of its own.
+    let one = person(&mut db, "alice").await;
+    let freeze =
+        json!({"type":"disable","user_id":one.to_string(),"confirm_profiles":alice.to_string()});
+    let seen = last(alice);
+    assert_eq!(send(alice, &freeze, CAROL, "0").0, 409);
+    assert_eq!(state(&mut db, "alice").await, "active");
+    let answers = std::thread::scope(|scope| {
+        [0; 4]
+            .map(|_| scope.spawn(|| send(alice, &freeze, CAROL, &seen)))
+            .map(|one| one.join().unwrap())
+    });
+    let (code, frozen) = answers[0];
+    assert_eq!((code, answers), (200, [(200, frozen); 4]));
+    assert_eq!(send(alice, &freeze, DORA, &seen).0, 404);
+    assert_eq!(last(alice), frozen.to_string());
+    // It belongs to the profile that it was imposed on.
+    let elsewhere = json!({"type":"reverse","decision_id":frozen.to_string()});
+    assert_eq!(action(bob, elsewhere, CAROL).0, 404);
+
+    // Without a say in every profile of the login nobody frees it.
+    sql(&mut db, &format!("INSERT INTO fedis.account_memberships(account_id,user_id,role) VALUES ({bob},{one},'editor')")).await;
+    assert_eq!(reverse(frozen, DORA), 404);
+    assert_eq!(state(&mut db, "alice").await, "disabled");
+    feed("/api/v1/timelines/home", 1, 401);
+    let sessions = "SELECT (SELECT count(*) FROM fedis.browser_sessions WHERE user_id=(SELECT id FROM fedis.users WHERE email='alice@one.test'))
+        +(SELECT count(*) FROM fedis.user_tokens t JOIN fedis.account_memberships m ON m.id=t.membership_id
+            JOIN fedis.users u ON u.id=m.user_id WHERE u.email='alice@one.test')";
+    assert_eq!(number(&mut db, sessions).await, 0);
+    let events = count(&mut db, "action='reverse_action'").await;
+    let answers = std::thread::scope(|scope| {
+        [0; 2]
+            .map(|_| scope.spawn(|| reverse(frozen, CAROL)))
+            .map(|one| one.join().unwrap())
+    });
+    assert_eq!(ordered(answers.map(i64::from).to_vec()), [200, 404]);
+    assert_eq!(state(&mut db, "alice").await, "active");
+    assert_eq!(number(&mut db, sessions).await, 0);
+    assert_eq!(count(&mut db, "action='reverse_action'").await, events + 1);
+    let event: String = sqlx::query_scalar(
+        "SELECT jsonb_build_array(old_state-'decision',new_state-'decision',target_user_id)::text FROM fedis.audit_events ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&event).unwrap(),
+        json!([{"target":alice,"type":"disable","active":true,"state":"disabled"},
+               {"target":alice,"type":"disable","active":false,"state":"active"}, one])
+    );
+
+    // Somebody frees the login through its other profile while this request waits.
+    let frozen = decide(
+        alice,
+        json!({"type":"disable","user_id":one.to_string(),"confirm_profiles":format!("{alice},{bob}")}),
+        CAROL,
+    );
+    let events = count(&mut db, "action='reverse_action'").await;
+    let mut faster = db.begin().await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SELECT FROM fedis.users WHERE id={one} FOR UPDATE; SELECT fedis.end_freeze({frozen},1)"
+    )))
+    .execute(&mut *faster)
+    .await
+    .unwrap();
+    let late = tokio::task::spawn_blocking(move || {
+        let body = json!({"type":"reverse","decision_id":frozen.to_string()});
+        action(alice, body, CAROL).0
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(!late.is_finished());
+    faster.commit().await.unwrap();
+    assert_eq!(late.await.unwrap(), 404);
+    assert_eq!(count(&mut db, "action='reverse_action'").await, events);
+    assert_eq!(state(&mut db, "alice").await, "active");
+
+    // The case of a decision can be gone, and a limit is never missing behind removed posts.
+    let kept = decide(alice, limit.clone(), CAROL);
+    sql(
+        &mut db,
+        &format!(
+            "UPDATE fedis.account_decisions SET report_id=999 WHERE id={kept};
+             INSERT INTO fedis.post_decisions(post_id,actor_id,action,version,reason)
+             SELECT {post},1,'mark_as_sensitive',1,'' FROM generate_series(1,120)"
+        ),
+    )
+    .await;
+    let seen = show(alice, CAROL);
+    let decisions = seen["decisions"].as_array().unwrap();
+    assert_eq!(decisions.len(), 100);
+    // Still newest first
+    assert_eq!(decisions[99]["id"], kept.to_string());
+    assert_eq!(decisions[99]["report_id"], "999");
+    assert_eq!(seen["last_decision"], kept.to_string());
+    assert_eq!(reverse(kept, DORA), 200);
+    assert_ne!(dora, 0);
 }

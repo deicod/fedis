@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Snippet } from "svelte";
   import { shell } from "../words/shell.ts";
   import Button from "./Button.svelte";
   import Dialog from "./Dialog.svelte";
@@ -7,7 +8,9 @@
   interface Props {
     title: string;
     /** What happens then */
-    text: string;
+    text?: string;
+    /** The same in several paragraphs */
+    children?: Snippet;
     yes: string;
     /** How to say no */
     no?: string;
@@ -17,6 +20,7 @@
   let {
     title,
     text,
+    children,
     yes,
     no = shell().cancel,
     onyes,
@@ -38,7 +42,7 @@
 </script>
 
 <Dialog {title} onclose={finish}>
-  <p>{text}</p>
+  {#if children}{@render children()}{:else}<p>{text}</p>{/if}
   <div>
     <Button onclick={close}>{no}</Button>
     <Button

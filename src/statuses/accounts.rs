@@ -21,6 +21,8 @@ const STATES: [&str; 6] = [
     "silenced",
     "suspended",
 ];
+/// Whoever is limited in any way, only in the second version
+const RESTRICTED: &str = "restricted";
 /// The IDs of the roles that somebody on the staff can have
 const STAFF: [&str; 2] = ["1", "2"];
 
@@ -41,7 +43,15 @@ impl Filter {
                 || if first {
                     STATES.contains(&key) || ["local", "remote", "staff"].contains(&key)
                 } else {
-                    ["origin", "status", "permissions", "role_ids", "role_ids[]"].contains(&key)
+                    [
+                        "q",
+                        "origin",
+                        "status",
+                        "permissions",
+                        "role_ids",
+                        "role_ids[]",
+                    ]
+                    .contains(&key)
                 }
         };
         let mut given: Vec<(String, String)> = vec![];
@@ -70,7 +80,10 @@ impl Filter {
             (Some(origin.into()), Some(status.into()), on(&"staff"))
         } else {
             let origin = one("origin", &["local", "remote"])?;
-            let status = one("status", &STATES)?;
+            let status = match text("status") {
+                Some(RESTRICTED) => Some(RESTRICTED.to_owned()),
+                _ => one("status", &STATES)?,
+            };
             (origin, status, text("permissions") == Some("staff"))
         };
         let mut wanted = json!({});
@@ -89,6 +102,10 @@ impl Filter {
             if let Some(value) = value.filter(|value| !value.is_empty()) {
                 wanted[name] = value.into();
             }
+        }
+        // The start of the handle or of any word in the name, an addition of Fedis
+        if let Some(words) = text("q") {
+            wanted["q"] = words.into();
         }
         let roles: Vec<&str> = given
             .iter()

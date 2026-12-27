@@ -9,6 +9,8 @@
   import { keepFocus } from "../shell/moving.ts";
   import { notices } from "../shell/notices.svelte.ts";
   import { getApi, getLive, getReport } from "../shell/places.svelte.ts";
+  import { judging } from "../shell/staff.ts";
+  import { judging as staff } from "../words/judging.ts";
   import { lists } from "../words/lists.ts";
   import { relating as words } from "../words/relating.ts";
   import Mute from "./Mute.svelte";
@@ -215,6 +217,8 @@
         {:else}
           <Loading />
         {/each}
+        {const address = $derived(judging(api, account.id))}
+        {#if address}<a href={address}>{staff().open}</a>{/if}
       {/if}
     </Menu>
   </div>
