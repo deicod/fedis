@@ -93,15 +93,20 @@ pub struct Page<T> {
 impl Request {
     /// Read pagination fields from a raw query. Other fields belong to the endpoint.
     pub fn parse(query: &str) -> Option<Self> {
-        Self::parse_limit(query, false)
+        Self::parse_limit(query, 20, 40, false)
+    }
+
+    /// The reference's size for lists of staff. A larger limit counts as the highest.
+    pub(crate) fn staff(query: &str) -> Option<Self> {
+        Self::parse_limit(query, 100, 200, true)
     }
 
     // Elk requests 1000 list members. Keep the same bounded page and Link contract.
     pub(crate) fn list_members(query: &str) -> Option<Self> {
-        Self::parse_limit(query, true)
+        Self::parse_limit(query, 20, 40, true)
     }
 
-    fn parse_limit(query: &str, clamp: bool) -> Option<Self> {
+    fn parse_limit(query: &str, usual: i64, most: i64, clamp: bool) -> Option<Self> {
         let (mut max, mut since, mut min, mut limit) = (None, None, None, None);
         for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
             let slot = match key.as_ref() {
@@ -117,9 +122,9 @@ impl Request {
             }
             *slot = Some(Cursor::new(n)?);
         }
-        let limit = limit.map_or(20, Cursor::get);
-        let limit = if clamp { limit.min(40) } else { limit };
-        (limit <= 40).then_some(Self {
+        let limit = limit.map_or(usual, Cursor::get);
+        let limit = if clamp { limit.min(most) } else { limit };
+        (limit <= most).then_some(Self {
             scan: Scan {
                 above: min,
                 below: max,
@@ -135,6 +140,13 @@ impl Request {
     /// Only plain descending requests can extend a remote history.
     pub(crate) fn history(&self) -> Option<Option<Cursor>> {
         (self.scan.above.is_none() && self.since.is_none()).then_some(self.scan.below)
+    }
+
+    /// The whole page for a source that needs only one query.
+    pub(crate) fn single(self) -> Scan {
+        let mut scan = self.scan;
+        scan.above = scan.above.max(self.since);
+        scan
     }
 
     pub(crate) fn bounds(&self) -> impl Iterator<Item = i64> {
@@ -165,13 +177,13 @@ impl Request {
         mut fetch: impl AsyncFnMut(Scan) -> Result<Batch<T>, E>,
     ) -> Result<Page<T>, PageError<E>> {
         let started = Instant::now();
-        let mut scan = self.scan;
-        scan.above = scan.above.max(self.since);
+        let limit = self.limit;
+        let mut scan = self.single();
         let mut page = Page {
-            items: Vec::with_capacity(self.limit),
+            items: Vec::with_capacity(limit),
             newest: None,
             oldest: None,
-            limit: self.limit,
+            limit,
         };
         let mut reached = None;
         for _ in 0..MAX_BATCHES {

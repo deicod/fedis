@@ -178,6 +178,17 @@ async fn web_addresses() -> Result<(), sqlx::Error> {
         .unwrap()
     };
     assert_eq!(known(&mut admin).await, (1, 1, 1, 1, 1));
+    // Staff see the server that has reported and not who has signed.
+    let case: String = sqlx::query_scalar(
+        "SELECT entity::text FROM fedis.report_entities(ARRAY(SELECT id FROM fedis.reports),0)",
+    )
+    .fetch_one(&mut admin)
+    .await?;
+    assert!(!case.contains(ACTOR), "{case}");
+    let case: serde_json::Value = serde_json::from_str(&case).unwrap();
+    assert_eq!(case["account"]["username"], "peer.test");
+    assert_eq!(case["comment"], "look");
+    assert_eq!(case["statuses"][0]["id"], post.to_string());
     // An Undo can repeat the Like instead of naming it.
     send(json!({"id":"https://peer.test/undo","type":"Undo","actor":ACTOR,"object":like})).await;
     settle(&mut admin).await;

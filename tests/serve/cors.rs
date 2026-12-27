@@ -88,6 +88,7 @@ async fn client_cors() {
         "/logout",
         "/oauth/authorize",
         "/oauth/consent/test",
+        "/api/v1/admin/reports",
         "/api/v1/admin/reports/1",
         "/admin/appointment",
         "/appeals",
