@@ -144,12 +144,15 @@
   </Dialog>
 {/if}
 {#if report}
-  <report.Form
-    account={report.account}
-    post={report.post}
-    leave={end.signal}
-    onclose={() => (report = undefined)}
-  />
+  <!-- Somebody can ask for another one before the first one is on screen. -->
+  {#key report}
+    <report.Form
+      account={report.account}
+      post={report.post}
+      leave={end.signal}
+      onclose={() => (report = undefined)}
+    />
+  {/key}
 {/if}
 
 <style>

@@ -237,6 +237,35 @@ test("takes 20 posts and no more", async () => {
   expect(report.selected).toEqual(ids.slice(1));
 });
 
+test("an empty page with a way on is not the end", async () => {
+  const link = (n: number) =>
+    `<https://fedis.test/api/v1/accounts/2/statuses?from=${n}>; rel="next"`;
+  /** Which pages have a post */
+  const full = new Map([[6, "10"]]);
+  instead = ({ path }) => {
+    if (!path.includes("/statuses?")) return undefined;
+    const n = Number(/from=(\d+)/.exec(path)?.[1] ?? 0);
+    if (n > 6) return json([]);
+    const id = full.get(n);
+    return json(id ? [by(id)] : [], 200, { Link: link(n + 1) });
+  };
+  const pages = () => calls.filter(({ path }) => path.includes("/statuses?"));
+  const report = begin();
+  // The search can take long, so one press does not wait for all of it.
+  await report.morePosts();
+  expect(pages()).toHaveLength(3);
+  expect(report.end).toBe(false);
+  await report.morePosts();
+  await report.morePosts();
+  expect(report.posts).toEqual(["10"]);
+  expect(pages()).toHaveLength(7);
+  expect(report.end).toBe(false);
+  await report.morePosts();
+  expect(report.end).toBe(true);
+  await report.morePosts();
+  expect(pages()).toHaveLength(8);
+});
+
 test("goes on with older posts until there are none", async () => {
   const next = "/api/v1/accounts/2/statuses?max_id=10";
   instead = ({ path }) => {

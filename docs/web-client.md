@@ -730,6 +730,8 @@ what is on screen.
 - A selected post that disappears leaves the report at once, and the form says so. Fedis refuses a
   report as a whole if one post is missing and doesn't say which. The client then reads each
   selected post again, takes out what is gone and sends nothing until somebody has looked at the rest.
+- An empty page of older posts with a link leads on, as [in other lists](#keeping-the-place). One press passes up
+  to three of them.
 - The choice of another reason takes the rules out of the report, because they leave the page as well.
 - For somebody on another server a separate box offers to send the report there. It is never ticked
   beforehand and names what that server gets. Afterwards the page repeats what Fedis has

@@ -12,6 +12,9 @@ import {
 
 type Person = Pick<Account, "id" | "acct">;
 
+/** Look at this many pages without new posts before somebody asks again. */
+const PASSED = 3;
+
 type Request = "rules" | "posts" | "report";
 
 /** What keeps a report from leaving. The page names it and takes the focus there. */
@@ -108,16 +111,23 @@ export class Report {
       }
     });
 
-  /** Offer the next posts of this person. */
+  /**
+   * Offer the next posts of this person. An empty page is not the end, because
+   * Fedis can still be searching. Only a page without a way on is.
+   */
   morePosts = (): Promise<void> =>
     this.#load("posts", async () => {
-      const { ids, older } = await (this.#older
-        ? page(this.#api, this.#older)
-        : profilePosts(this.#api, this.person.id, "written"));
-      const known = this.#offered;
-      this.#offered = [...known, ...ids.filter((id) => !known.includes(id))];
-      this.#older = older;
-      this.end = !older || !ids.length;
+      for (let n = 0; n < PASSED && !this.end; n++) {
+        const { ids, older } = await (this.#older
+          ? page(this.#api, this.#older)
+          : profilePosts(this.#api, this.person.id, "written"));
+        const known = this.#offered;
+        const fresh = ids.filter((id) => !known.includes(id));
+        this.#offered = [...known, ...fresh];
+        this.#older = older;
+        this.end = !older;
+        if (fresh.length) return;
+      }
     });
 
   /** Send what the page shows. Afterwards `sent` or a failure says how it went. */
