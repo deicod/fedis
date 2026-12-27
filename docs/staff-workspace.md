@@ -65,7 +65,7 @@ waiting cases and appeals next to "Queue" is the only figure on the page.
 A place appears only with one of its permission bits. [`staff.ts`](../web/src/shell/staff.ts)
 lists the places that exist, so the entry "Moderation" leads to the first of them.
 It checks the [queue](#working-through-the-queue), [people](#looking-up-people),
-[servers](#managing-servers) and the [instance](#instance-settings) in order.
+[servers](#managing-servers), [instance](#instance-settings) and [log](#reading-the-log) in order.
 [`Workspace.svelte`](../web/src/staff/Workspace.svelte) is the frame around every place.
 
 ## One case, one page
@@ -225,13 +225,50 @@ Fedis extensions keep the same scopes, decimal string IDs and `Link` pages.
 | --- | --- | --- |
 | `POST /statuses/:id/action` | [Remove a post or cover its media](#acting-on-one-post), using the reference's [action names](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/admin/moderation_action.rb#L4-L7) | since [M14-07](tasks/m14.md#m14-07) |
 | `GET /appeals`, `POST /appeals/:id` | [List appeals, read and answer one](#reading-and-answering-appeals) | since [M14-11](tasks/m14.md#m14-11) |
-| `GET /action_logs` | Page through the audit trail | [M14-15](tasks/m14.md#m14-15) |
+| `GET /action_logs` | [Page through the audit trail](#reading-the-log) | since [M14-15](tasks/m14.md#m14-15) |
 | `GET`, `PATCH /instance` and `/rules` | [Read and change the instance settings and rules](#reading-and-changing-the-settings) | [M14-02](tasks/m14.md#m14-02) |
 | `GET /domain_blocks/preview` | [Rule lookup and suspension impact](#managing-servers) | since [M14-13](tasks/m14.md#m14-13) |
 
 Accept the reference's admin scope for each new route when an app registers.
 Clients that never send a [revision](moderation.md#case-review) keep working.
 The workspace always sends it.
+
+### Reading the log
+
+`/admin/action_logs` opens Log with `view_audit_log` on the acting profile.
+Filter by audit subject login, acting staff login, action or UTC date. The
+form keeps its filters in the address and reads when submitted. Each row
+names the action in a sentence. Case and profile IDs link to the corresponding
+staff pages when the records still exist and that place is open to the reader.
+The destination checks its own grants. Removed items keep their IDs. Login IDs
+identify staff and operator events carry the label “An operator.” Use the
+[separately controlled audit export](moderation.md#audit-recovery-drill) for full
+records and evidence that survives a database owner.
+
+`GET /api/v1/admin/action_logs` requires `admin:read:audit` or `admin:read`.
+`target_user_id` filters by the stored audit subject, the user ID covered by
+`read_audit`. For operations on profiles and cases this is often the reviewer.
+`actor_user_id` filters by the acting user. `action` matches the exact event
+kind, and `from` and `to` take an ISO date at midnight UTC or an RFC 3339
+timestamp at up to microsecond precision. `from` includes its boundary and
+`to` excludes it. A scoped auditor can request only an authorized subject
+explicitly and gets only authorized subjects in an unfiltered list.
+
+Results are a `no-store` JSON array, newest ID first. The default limit is 100
+and the maximum is 200. Follow `Link` for older (`max_id`) and newer (`min_id`)
+pages. `since_id` keeps an exclusive lower bound across pages. The links keep
+the filters, and moving to older IDs skips new events appended above the
+cursor. Grants and committed history are checked again on every page. An
+inspection write failure returns 503. Each successful page, including an
+empty page, records a `list_audit` event in the same transaction.
+
+Each entry has decimal string `id`, `target_user_id`, optional `actor_user_id`,
+`case_id`, `account_id` and `item_id`, plus `created_at`, `action`, `detail`,
+`case_exists` and `account_exists`. `item_id` names an inspected event or post,
+a moderated post or decision, an appeal, or a rule according to the kind.
+`detail` carries a known moderation subtype or `add`, `change` or `remove`
+for rules and blocks. Optional values are `null`. The route and page are
+read-only.
 
 ### Managing servers
 

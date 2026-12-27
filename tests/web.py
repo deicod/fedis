@@ -8016,6 +8016,7 @@ def oversee(world, browser):
 
 WORKSPACE = "/admin/instance"
 CASES = "/admin/reports"
+AUDIT = "/admin/action_logs"
 ADMIN = "/api/v1/admin"
 DOCUMENTS = {
     "one": "/api/v1/instance",
@@ -8032,7 +8033,7 @@ LONG_TEXT = "Alex & Jo run <b>this</b> server.\nSince 2026.\n\n" + "\n\n".join(
 
 def begin_with_staff(world, browser):
     """Alex and Jo are administrators, Sam is staff without the right to settings."""
-    world.sql("""SELECT fedis.set_staff(m.user_id,m.id,'{read_audit}','{instance}')
+    world.sql("""SELECT fedis.set_staff(m.user_id,m.id,'{read_audit}',ARRAY[m.user_id::text])
         FROM fedis.account_memberships m JOIN fedis.users u ON u.id=m.user_id
         WHERE u.email='sam@one.test'""")
     it = begin_with_access(world, browser, "alex")
@@ -8547,7 +8548,9 @@ def govern_together(world, browser):
     )
     navigation = stranger.get_by_role("navigation", name="Main")
     expect(navigation.get_by_role("link", name="Inbox")).to_be_visible()
-    expect(navigation.get_by_role("link", name="Moderation")).to_have_count(0)
+    expect(navigation.get_by_role("link", name="Moderation")).to_have_attribute(
+        "href", AUDIT
+    )
     inspect(stranger)
 
     # Alex loses the appointment while typing. The text stays.
@@ -10367,6 +10370,207 @@ def begin_with_appeals(world, browser):
     it.follow, it.recorded, it.decide = follow, recorded, decide
     it.object_to, it.show, it.reply = object_to, show, reply
     return it
+
+
+def read_audit_log(world, browser):
+    """Produce each kind of event through the staff interfaces and read it in Log."""
+    it = begin_with_appeals(world, browser)
+    page = it.page
+    main = page.locator("#list")
+    it.enter(page, "alex", "@alex")
+    bearer = act_as_staff(page)
+
+    def staff(method, path, body=None):
+        return call(page, method, ADMIN + path, body, bearer=bearer)
+
+    def inspect_count():
+        return int(
+            world.sql(
+                "SELECT count(*) FROM fedis.audit_events WHERE action='list_audit'"
+            )
+        )
+
+    def logged(predicate):
+        return main.get_by_text(
+            f"Login #{it.logins['alex']} {predicate}.", exact=True
+        ).first
+
+    sam, alex = (it.logins[name] for name in ("sam", "alex"))
+    world.sql(f"SELECT fedis.set_staff({sam},NULL,'{{}}','{{}}')")
+    post(page, "/admin/appointment", {"user": sam})
+    inspected = world.sql(
+        "SELECT inspected_id FROM fedis.audit_events WHERE action='read_audit' ORDER BY id DESC LIMIT 1"
+    )
+
+    evidence = it.write("Synthetic post evidence", "private")
+    case = it.file("sam", "Synthetic report comment", (evidence,))
+    profile = it.ids["sam"]
+    staff("GET", "/reports")
+    staff("GET", f"/reports/{case}")
+    staff("GET", f"/reports/{case}/evidence/{evidence}")
+    staff("PUT", f"/reports/{case}", {"category": "spam"})
+    for action in ("assign_to_self", "unassign", "resolve", "reopen"):
+        staff("POST", f"/reports/{case}/{action}")
+
+    staff("GET", "/accounts")
+    staff("GET", f"/accounts/{profile}")
+    accepted = it.decide((page, bearer), "none", report_id=case)
+    rejected = it.decide((page, bearer), "none")
+    it.object_to(accepted, "Synthetic appeal text")
+    it.object_to(rejected, "Another synthetic appeal text")
+    staff("GET", "/appeals")
+    staff("POST", f"/appeals/{accepted}", {"action": "read_appeal"})
+    staff("POST", f"/appeals/{accepted}", {"action": "approve"})
+    staff("POST", f"/appeals/{rejected}", {"action": "reject"})
+    removed_post = it.decide((page, bearer), "delete", post=evidence, report_id=case)
+    it.decide((page, bearer), "reverse", post=evidence, decision_id=removed_post)
+
+    server = staff(
+        "POST",
+        "/domain_blocks",
+        {
+            "domain": "log-only.test",
+            "severity": "silence",
+            "private_comment": "Synthetic rule comment",
+        },
+    )["id"]
+    staff("GET", "/domain_blocks")
+    staff("GET", f"/domain_blocks/{server}")
+    staff("GET", "/domain_blocks/preview?domain=log-only.test")
+    staff("DELETE", f"/domain_blocks/{server}")
+    staff("PATCH", "/instance", {"description": "Synthetic instance description"})
+    rule = staff("POST", "/rules", {"text": "Synthetic instance rule"})["id"]
+    staff("DELETE", f"/rules/{rule}")
+    mail = staff("POST", "/email_domain_blocks", {"domain": "mail-only.test"})["id"]
+    staff("GET", "/email_domain_blocks")
+    staff("GET", f"/email_domain_blocks/{mail}")
+    staff("DELETE", f"/email_domain_blocks/{mail}")
+
+    # The first inspection becomes an event and can be found on another page.
+    staff("GET", "/action_logs?limit=1")
+    before = inspect_count()
+    page.goto(FEDIS + AUDIT + "?limit=200")
+    at(page, AUDIT + "?limit=200", "Moderation")
+    expect(main.get_by_role("link", name="Log", exact=True)).to_have_attribute(
+        "aria-current", "page"
+    )
+    expect(
+        main.get_by_text(
+            f"An operator appointed login #{sam} as staff.", exact=True
+        ).first
+    ).to_be_visible()
+    expect(
+        main.get_by_text(
+            f"An operator ended the staff appointment for login #{sam}.", exact=True
+        )
+    ).to_be_visible()
+    for predicate in (
+        f"inspected audit event #{inspected}",
+        "read a page of the audit log",
+        "read a list of cases",
+        "read the case",
+        f"inspected the evidence for post #{evidence}",
+        "corrected the case",
+        "assigned the case to themselves",
+        "released the case",
+        "closed the case",
+        "reopened the case",
+        "read a list of profiles",
+        "read the profile",
+        f"warned the profile (decision #{accepted})",
+        "read a list of appeals",
+        f"read appeal #{accepted}",
+        f"approved appeal #{accepted}",
+        f"rejected appeal #{rejected}",
+        f"removed post #{evidence}",
+        f"restored post #{evidence}",
+        f"removed server rule #{server}",
+        "read a list of server rules",
+        f"read server rule #{server}",
+        "checked which rules apply to a server",
+        "changed the instance settings",
+        f"retired instance rule #{rule}",
+        "read a list of email domain blocks",
+        f"read email domain block #{mail}",
+        f"removed email domain block #{mail}",
+    ):
+        expect(logged(predicate)).to_be_visible()
+    assert inspect_count() == before + 1
+    row = main.locator("li", has_text=f"Login #{alex} closed the case.")
+    expect(row.get_by_role("link", name=f"Case #{case}")).to_have_attribute(
+        "href", f"{CASES}/{case}"
+    )
+    expect(row.get_by_role("link", name=f"Profile #{profile}")).to_have_attribute(
+        "href", f"{PEOPLE}/{profile}"
+    )
+    for private in (
+        "Synthetic post evidence",
+        "Synthetic report comment",
+        "Synthetic appeal text",
+        "Private note",
+        "Synthetic rule comment",
+        "Synthetic instance rule",
+        "Synthetic instance description",
+    ):
+        expect(main).not_to_contain_text(private)
+    expect(
+        main.get_by_role("search", name="Filter log").get_by_role("button")
+    ).to_have_text(["Filter log"])
+    assert not any(secret in main.inner_text() for secret in hidden)
+    inspect(page)
+
+    page.goto(FEDIS + AUDIT + "?limit=2")
+    first = main.locator("li > p:first-child").first
+    expect(first).to_be_visible()
+    text = first.inner_text()
+    main.get_by_role("link", name="Older events").press("Enter")
+    expect(page).to_have_url(re.compile(r"/admin/action_logs\?.*max_id=\d+"))
+    expect(first).not_to_have_text(text)
+    expect(main.get_by_role("link", name="Newer events")).to_be_visible()
+    expect(main.get_by_role("link", name="Latest events")).to_be_visible()
+
+    world.sql(
+        f"DELETE FROM fedis.report_posts WHERE report_id={case}; DELETE FROM fedis.reports WHERE id={case}"
+    )
+    before = inspect_count()
+    main.get_by_label("Audit subject login ID").fill(alex)
+    main.get_by_label("Staff login ID").fill(alex)
+    main.get_by_label("Action", exact=True).select_option("resolve")
+    main.get_by_label("From date (UTC)").fill("2000-01-01")
+    main.get_by_label("Before date (UTC)").fill("2099-01-01")
+    assert inspect_count() == before
+    main.get_by_role("button", name="Filter log").press("Enter")
+    expect(logged("closed the case")).to_be_visible()
+    expect(main.get_by_text(f"Case #{case}", exact=True)).to_be_visible()
+    expect(main.get_by_role("link", name=f"Case #{case}")).to_have_count(0)
+    assert inspect_count() == before + 1
+
+    world.sql(f"""SELECT fedis.set_staff(m.user_id,m.id,'{{read_audit}}',ARRAY['{alex}'])
+        FROM fedis.account_memberships m WHERE m.user_id={sam} AND m.account_id={profile}""")
+    scoped = new_context(
+        world, browser, viewport={"width": 390, "height": 844}, color_scheme="dark"
+    ).new_page()
+    scoped.goto(FEDIS + "/admin")
+    sign_in(scoped, world.people["sam"])
+    at(scoped, "/admin", "Moderation")
+    narrow = scoped.locator("#list")
+    expect(
+        narrow.get_by_role("navigation", name="Parts of the workspace").get_by_role(
+            "link"
+        )
+    ).to_have_text(["Log"])
+    scoped.evaluate("localStorage.setItem('fedis-language','de')")
+    scoped.goto(FEDIS + AUDIT + "?action=resolve")
+    at(scoped, AUDIT + "?action=resolve", "Moderation")
+    expect(
+        narrow.get_by_text(f"Anmeldung #{alex} hat den Fall geschlossen.", exact=True)
+    ).to_be_visible()
+    expect(narrow.get_by_text(f"Fall #{case}", exact=True)).to_be_visible()
+    expect(narrow.get_by_role("link", name=f"Profil #{profile}")).to_have_count(0)
+    narrow.get_by_label("Aktion", exact=True).select_option("remove_staff")
+    narrow.get_by_role("button", name="Protokoll filtern").press("Enter")
+    expect(narrow).to_contain_text("Es gibt keine passenden Ereignisse.")
+    inspect(scoped)
 
 
 def answer_appeals(world, browser):
@@ -14052,6 +14256,7 @@ def main():
     parts |= {"appeals": answer_appeals, "appeals within rights": answer_within_rights}
     parts |= {"appealing a decision": appeal_a_decision}
     parts |= {"servers": manage_servers}
+    parts |= {"audit": read_audit_log}
     # Only Chromium simulates what these need. One engine is enough for the rights.
     keys = {"rights": prove_rights}
     keys |= {"ways to sign in": add_ways, "security key": add_key, "recovery": recover}

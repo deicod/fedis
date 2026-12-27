@@ -162,6 +162,7 @@ keep working.
 | `/admin/appeals/7` | [One appeal](staff-workspace.md#answering-an-appeal) next to the same queue |
 | `/admin/accounts`, `/admin/accounts?q=alex&restricted=1`, `/admin/accounts/7` | [Profiles that staff look for](staff-workspace.md#looking-up-people) and one of them |
 | `/admin/domain_blocks` | [Server rules](staff-workspace.md#managing-servers) |
+| `/admin/action_logs` | [Audit trail](staff-workspace.md#reading-the-log) |
 
 `/signup`, `/enroll` and `/oauth/consent` remain [server pages](web-design.md#pages-of-the-server).
 
@@ -317,7 +318,7 @@ Fedis adds an expiry and keeps it out of the page source.
   everything that has been typed and repeats the request once.
 - Closing the dialog changes nothing. A login without staff rights for this profile gets a sentence of its own.
 - Whoever loses the appointment keeps the text on screen, but can no longer save it.
-- The [queue](staff-workspace.md#working-through-the-queue) is the only page that reads by itself. It never asks for a login on its own.
+- The [queue](staff-workspace.md#working-through-the-queue) is the only place that refreshes by itself. It never asks for a login on its own.
 
 ## About the instance
 

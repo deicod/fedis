@@ -101,6 +101,7 @@ export const routes: Record<string, Route> = {
   "/appeal": { area: appealing, always: true },
   "/about": { area: server },
   "/admin": { area: workspace, members: true },
+  "/admin/action_logs": { area: workspace, members: true },
   "/admin/accounts": { area: workspace, members: true },
   "/admin/accounts/{id}": { area: workspace, members: true, detail: true },
   "/admin/appeals/{id}": { area: workspace, members: true, detail: true },

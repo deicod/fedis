@@ -1,22 +1,24 @@
 <script lang="ts">
   import { Asking } from "../account/access.svelte.ts";
   import Confirm from "../account/Confirm.svelte";
+  import { Failure } from "../api/failure.ts";
   import { Desk } from "../api/staff.ts";
   import Empty from "../parts/Empty.svelte";
+  import Loading from "../parts/Loading.svelte";
   import Parts from "../parts/Parts.svelte";
   import { getApi, getPlace } from "../shell/places.svelte.ts";
+  import { preferences } from "../shell/preferences.svelte.ts";
   import { appealAddress, CLOSED, staffPlaces } from "../shell/staff.ts";
   import Title from "../shell/Title.svelte";
+  import { explain } from "../words/failures.ts";
   import { staff as words } from "../words/staff.ts";
   import Appeal from "./Appeal.svelte";
   import { appealsOf, waiting } from "./appeals.svelte.ts";
   import Case from "./Case.svelte";
   import { casesOf } from "./cases.svelte.ts";
-  import Instance from "./Instance.svelte";
   import People from "./People.svelte";
   import Person from "./Person.svelte";
   import Queue from "./Queue.svelte";
-  import Servers from "./Servers.svelte";
 
   /** The frame around every place for staff, with the login that they need */
   const api = getApi();
@@ -40,6 +42,11 @@
 
   const asking = new Asking();
   const desk = new Desk(api, () => asking.ask(false));
+  const loadPage = {
+    servers: () => import("./Servers.svelte"),
+    instance: () => import("./Instance.svelte"),
+    log: () => import("./Log.svelte"),
+  };
 </script>
 
 {#if id && around && appeal}
@@ -66,10 +73,16 @@
       <Queue {desk} closed={address === CLOSED} />
     {:else if chosen.name === "people"}
       <People {desk} />
-    {:else if chosen.name === "servers"}
-      <Servers {desk} />
     {:else}
-      <Instance {desk} />
+      {#await loadPage[chosen.name]()}
+        <Loading />
+      {:then { default: StaffPage }}
+        <StaffPage {desk} />
+      {:catch}
+        <Empty
+          text={explain(new Failure("unreachable"), preferences.language)}
+        />
+      {/await}
     {/if}
   {:else}
     <Empty text={words().none(profile)} />

@@ -23,6 +23,8 @@ const PLACES = {
   servers: { href: "/admin/domain_blocks", bit: 1 << 5 },
   // manage_settings
   instance: { href: "/admin/instance", bit: 1 << 6 },
+  // view_audit_log
+  log: { href: "/admin/action_logs", bit: 1 << 2 },
 };
 
 /** One case. The queue stays next to it. */
@@ -34,6 +36,7 @@ export const WAITING = PLACES.queue.href;
 export const CLOSED = `${WAITING}?resolved=1`;
 
 export const PEOPLE = PLACES.people.href;
+export const LOG = PLACES.log.href;
 /** Everything that staff know about one profile */
 export const judgedAddress = (id: string) => `${PEOPLE}/${id}`;
 

@@ -1800,3 +1800,21 @@ Fedis covers the [admin lifecycle and signup checks](../tests/browser/email_doma
 with synthetic mail and uses [the Instance browser drill](../tests/web.py) for the controls
 and public response. The reference probe checked the API and its domain-matching model.
 It did not submit a signup to the reference or run its mail delivery.
+
+### M14-15 Audit Log
+
+The v5.0.4 [web route](https://github.com/mastodon/mastodon/blob/v5.0.4/config/routes/admin.rb#L53)
+renders an audit log under `/admin/action_logs`. The [API route table](https://github.com/mastodon/mastodon/blob/v5.0.4/config/routes/api.rb#L262-L319)
+has no corresponding JSON route. Fedis uses the same web address and
+`view_audit_log` permission bit, plus a [Fedis JSON extension](staff-workspace.md#reading-the-log).
+
+| Field or behavior | Mastodon v5.0.4 web log | Fedis Log and extension |
+| --- | --- | --- |
+| Actor and subject | Staff account, linked target or stored human identifier | Separate acting and audit subject login IDs, with case and profile links where available |
+| Action and time | Action and target type with a timestamp and recorded changes | Action, bounded detail and UTC `created_at` |
+| Filters | Staff account, action type, and specific target account, domain or tag | Actor and audit subject logins, action and time interval |
+| Paging | Descending IDs and page numbers | Descending IDs and exclusive `Link` cursors |
+| Access | `view_audit_log` | Live bearer scope and grant per audit subject, with one recorded inspection per page |
+
+The reference comparison uses the pinned [filter](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/admin/action_log_filter.rb)
+and [row template](https://github.com/mastodon/mastodon/blob/v5.0.4/app/views/admin/action_logs/_action_log.html.haml).

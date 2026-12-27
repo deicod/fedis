@@ -507,6 +507,16 @@ releasing the result to the caller. This assumes trusted application
 transaction handling because a database client can roll back a read.
 Neither runtime nor operator has direct table access.
 
+`fedis.list_audit` serves the [Log](staff-workspace.md#reading-the-log).
+It locks and checks the live staff bearer and appointment through `authorize_staff`.
+Each row must match a `read_audit` grant on its stored `target_user_id` or the
+instance administrator grant. Those IDs survive subject removal. One
+`list_audit` event names the inspector and the exact IDs returned, including
+an empty array for an empty page. The API releases the page only after the
+inspection commits. Its projection exposes IDs, a timestamp, an action and
+typed detail drawn from a fixed set of values. Full records remain in the
+audit table and the separate export.
+
 Keep table ownership separate from the application. Grant the decision
 writer insert-only access to events. This protects history against ordinary
 application writes. A database owner can still alter it. For independent
