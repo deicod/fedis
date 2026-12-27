@@ -13,6 +13,7 @@ export const settings = catalog({
     keys: "Single-key shortcuts",
     keysHint:
       "Turn them off if you dictate text or often press keys by accident.",
+    decisions: "Decisions and appeals",
     editor: "Profile and new posts",
     team: "Team and invitations",
     profile: (name: string) =>
@@ -30,6 +31,7 @@ export const settings = catalog({
     keys: "Kürzel mit einzelnen Tasten",
     keysHint:
       "Schalte sie aus, wenn du Text diktierst oder oft versehentlich Tasten drückst.",
+    decisions: "Entscheidungen und Einsprüche",
     editor: "Profil und neue Beiträge",
     team: "Team und Einladungen",
     profile: (name: string) =>

@@ -237,10 +237,19 @@ impl Sender {
                     "Enter this code together with one of your recovery codes on {domain} within 15 minutes. If you did not ask for it, ignore this message. Never share the code.\r\n\r\n{proof}"
                 ),
             ),
-            "appeal" => (
-                "Appeal confirmation",
-                format!("Use this proof to access your appeal inbox on {domain}:\r\n\r\n{proof}"),
-            ),
+            "appeal" => {
+                let address = if crate::web::offered() {
+                    format!("https://{domain}/appeal")
+                } else {
+                    domain.to_owned()
+                };
+                (
+                    "Decisions and appeals",
+                    format!(
+                        "Enter this code at {address} within 15 minutes. You can read the decisions about your profiles or your login and appeal. If you did not ask for it, ignore this message. Never share the code.\r\n\r\n{proof}"
+                    ),
+                )
+            }
             "notice" => ("Passkey replaced", NOTICE.to_owned()),
             _ => return None,
         };

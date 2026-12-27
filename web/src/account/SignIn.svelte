@@ -18,6 +18,7 @@
   import Field from "../parts/Field.svelte";
   import Loading from "../parts/Loading.svelte";
   import { enter } from "../shell/acting.ts";
+  import { APPEAL } from "../shell/entries.ts";
   import { getApi } from "../shell/places.svelte.ts";
   import { shell } from "../words/shell.ts";
   import { signingIn } from "../words/signing-in.ts";
@@ -43,6 +44,10 @@
   const attempt = new Attempt(() => form);
   const { problem, refused } = $derived(attempt);
   const words = $derived(signingIn());
+  let failed = $state(false);
+  $effect(() => {
+    if (problem) failed = true;
+  });
   /** The session whose password was right */
   let started = "";
 
@@ -219,6 +224,8 @@
   </div>
   {#if attempt.running}<Loading />{/if}
   {#if !recovered}<p><a href={RECOVER}>{words.lost}</a></p>{/if}
+  <!-- The same after every failure, so it tells nothing about the login. -->
+  {#if failed}<p><a href={APPEAL}>{words.decided}</a></p>{/if}
 </form>
 
 <style>

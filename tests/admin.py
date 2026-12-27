@@ -91,6 +91,11 @@ class Receiver(socketserver.StreamRequestHandler):
                     assert "Account recovered" in msg.get_content()
                     proof = "notice"
                 else:
+                    if msg["Subject"] == "Decisions and appeals":
+                        assert (
+                            "https://one.test/appeal within 15 minutes"
+                            in msg.get_content()
+                        )
                     proof = re.search(r"[0-9a-f]{64}", msg.get_content()).group()
                 received.put((msg["Message-ID"], proof))
                 reply(

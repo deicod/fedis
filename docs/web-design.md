@@ -227,6 +227,13 @@ has to know what an icon or a badge means.
 - The last step lists everything that ends next to a thin resin line. Its button repeats that.
 - The title stays the same through all steps. The focus goes to the first empty field or to the text.
 
+### Decisions and appeals
+
+- After a failed sign-in, offer the same link for every kind of failure.
+- Give email and code their own steps. Once the code works, focus the list.
+- Name each decision, its reason and rules, its effect and its deadline. Use the same place for the appeal's outcome.
+- Before sending, explain that the appeal counts for every owner and its text is private to the author.
+
 ### The team
 
 - Describe a role and an exception by what the person can do, never by the name of a permission. Every line completes "can".

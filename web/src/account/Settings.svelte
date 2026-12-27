@@ -1,5 +1,6 @@
 <script lang="ts">
   import Field from "../parts/Field.svelte";
+  import { APPEAL } from "../shell/entries.ts";
   import { getApi } from "../shell/places.svelte.ts";
   import { notices } from "../shell/notices.svelte.ts";
   import { type Language, preferences } from "../shell/preferences.svelte.ts";
@@ -62,6 +63,7 @@
   {#if acting}
     <a href="/settings/access">{access().title}</a>
     <a href="/settings/alerts">{alerts().title}</a>
+    <a href={APPEAL}>{words.decisions}</a>
     <a href="/settings/profile">{words.editor}</a>
     <p>{words.profile(acting.account.acct)}</p>
     <a href="/settings/notifications">{requests().policy}</a>

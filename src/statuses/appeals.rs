@@ -76,13 +76,16 @@ pub(crate) async fn handle(
                 .as_deref()
                 .map(|s| status_id(s).ok_or_else(invalid))
                 .transpose()?;
-            sqlx::query_scalar("SELECT fedis.appeal_inbox($1,$2)")
+            // Only the owner of the mailbox has a proof, so the answer may tell
+            // a wrong or expired one from an empty inbox.
+            sqlx::query_scalar::<_, Option<String>>("SELECT fedis.appeal_inbox($1,$2)")
                 .bind(session::digest(&proof))
                 .bind(before)
                 .fetch_one(&mut *db)
                 .await
+                .map_err(|_| busy())?
                 .map(response)
-                .map_err(|_| busy())
+                .ok_or_else(|| error(StatusCode::NOT_FOUND))
         }
         Request::Submit { proof, id, message } => {
             if message.trim().is_empty() || message.contains('\0') || message.chars().count() > 2000

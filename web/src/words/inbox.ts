@@ -3,7 +3,7 @@ import { catalog } from "./catalog.ts";
 
 /** What several people can do together, and what else a mention can be */
 type Sentence =
-  | Exclude<AlertType, "follow" | "favourite" | "reblog">
+  | Exclude<AlertType, "follow" | "favourite" | "reblog" | "moderation_warning">
   | "reply"
   | "direct"
   | "quoteRequest";
@@ -17,6 +17,11 @@ interface Texts {
   fresh: (count: number, more: boolean) => string;
   /** Follows the names of those who did it */
   did: Record<Sentence, string> & Record<Together, (one: boolean) => string>;
+  /** A decision about the own profile, by the name that the reference gives it */
+  warned: Record<string, string>;
+  /** One that has no sentence here */
+  decided: string;
+  read: string;
   and: string;
   others: (count: number) => string;
   new: string;
@@ -55,6 +60,15 @@ export const inbox = catalog<Texts>({
       reblog: () => "boosted your post",
       favourite: () => "liked your post",
     },
+    warned: {
+      none: "This profile has received a warning.",
+      mark_statuses_as_sensitive: "Media in one of your posts are covered.",
+      delete_statuses: "One of your posts was removed.",
+      sensitive: "All media of this profile are covered.",
+      silence: "This profile is limited.",
+    },
+    decided: "There is a decision about this profile.",
+    read: "Read the decision and appeal",
     and: "and",
     others: (count) => (count === 1 ? "1 other" : `${count} others`),
     new: "New",
@@ -94,6 +108,16 @@ export const inbox = catalog<Texts>({
       favourite: (one) =>
         one ? "hat deinen Beitrag gelikt" : "haben deinen Beitrag gelikt",
     },
+    warned: {
+      none: "Dieses Profil wurde verwarnt.",
+      mark_statuses_as_sensitive:
+        "Medien in einem deiner Beiträge sind verdeckt.",
+      delete_statuses: "Einer deiner Beiträge wurde entfernt.",
+      sensitive: "Alle Medien dieses Profils sind verdeckt.",
+      silence: "Dieses Profil ist eingeschränkt.",
+    },
+    decided: "Es gibt eine Entscheidung zu diesem Profil.",
+    read: "Entscheidung lesen und Einspruch erheben",
     and: "und",
     others: (count) => (count === 1 ? "1 weitere Person" : `${count} weitere`),
     new: "Neu",

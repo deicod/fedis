@@ -16,3 +16,6 @@ export const orders: Record<"bar" | "rail", Entry[]> = {
   bar: ["home", "search", "write", "inbox"],
   rail: ["home", "search", "inbox", "lists", "write"],
 };
+
+/** Decisions about somebody's profiles and login, which they read without signing in */
+export const APPEAL = "/appeal";

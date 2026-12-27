@@ -2,6 +2,7 @@
   import Button from "../parts/Button.svelte";
   import Empty from "../parts/Empty.svelte";
   import { act, signOut } from "../shell/acting.ts";
+  import { APPEAL } from "../shell/entries.ts";
   import { notices } from "../shell/notices.svelte.ts";
   import { getApi, getPlace } from "../shell/places.svelte.ts";
   import { preferences } from "../shell/preferences.svelte.ts";
@@ -55,6 +56,7 @@
   <Empty text={words.none}>
     <Button onclick={() => signOut(api)}>{shell().signOut}</Button>
   </Empty>
+  <p><a href={APPEAL}>{words.decided}</a></p>
   <Offers {team} onopen={open} />
 {/if}
 <LeftBehind />
