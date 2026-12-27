@@ -39,6 +39,14 @@ export interface Outcome {
   newer?: "case" | "reach" | "arrived";
   /** Why it did not go on */
   error?: unknown;
+  /** The case right after the last decision. Closing goes on from there. */
+  revision?: number;
+}
+
+interface Sent {
+  decision: Decided;
+  revision: number;
+  post: string | undefined;
 }
 
 type Asking = { signal?: AbortSignal; quiet?: boolean };
@@ -66,8 +74,10 @@ export class Deciding {
   #seen: Case | undefined;
   /** The revision of the case that `about` belongs to */
   #asOf = 0;
+  /** The revision that the last decision of this page has made */
+  #made = 0;
   /** A request without an answer. Sent again word for word, it counts once. */
-  #unsure: { key: string; revision: number } | undefined;
+  #unsure: Sent | undefined;
   /** Decisions of this page about posts, also for those who can read none */
   readonly #taken = new SvelteSet<string>();
 
@@ -166,11 +176,8 @@ export class Deciding {
     try {
       const { choice } = this;
       if (choice === "close") {
-        // Closing must not hide that an unanswered decision has arrived.
-        if (!this.#unsure) return { made };
-        await this.#cases.read(desk, this.#id);
+        // Closing must not hide what has been decided meanwhile.
         const newer = await this.#news(desk);
-        this.#unsure = undefined;
         return newer ? { made, newer } : { made };
       }
       const targets = aboutPosts(choice)
@@ -188,7 +195,7 @@ export class Deciding {
       this.note = "";
       this.posts.clear();
       this.login = this.reach = undefined;
-      return { made };
+      return { made, revision: this.#made };
     } catch (error) {
       return { made, error };
     }
@@ -214,38 +221,46 @@ export class Deciding {
         }),
       },
     };
-    const key = JSON.stringify(decision);
-    const again = this.#unsure?.key === key;
+    const same = JSON.stringify(decision);
+    const again = JSON.stringify(this.#unsure?.decision) === same;
     const newer = again ? undefined : await this.#news(desk);
     if (newer) return newer;
     const revision = again ? this.#unsure!.revision : this.#case.revision;
-    this.#unsure = { key, revision };
     try {
-      const made = await this.#cases.decide(desk, this.#id, decision, revision);
-      this.#unsure = undefined;
-      this.#asOf = made.revision;
-      this.#seen = { ...this.#case, revision: made.revision };
-      this.#remember({
-        ...{ id: made.id, type, text, report_id: this.#id, lifted_at: null },
-        ...{ status_id: post ?? null, user_id: freeze ? this.login! : null },
-        ...{
-          created_at: new SvelteDate().toISOString(),
-          decided_by_self: true,
-        },
-      });
-      if (post) this.#taken.add(`${type} ${post}`);
+      await this.#make(desk, { decision, revision, post });
       return undefined;
     } catch (error) {
       if (!isFailure(error, "refused", "missing", "denied")) throw error;
-      this.#unsure = undefined;
-      const before = this.about;
       await this.#cases.read(desk, this.#id);
       await this.load(desk);
       // Otherwise Fedis has refused something else than an old revision.
-      if (this.#case.revision !== revision) return this.#since(before);
+      if (this.#case.revision !== revision) return "case";
       if (freeze && (await this.#grown(desk))) return "reach";
       throw error;
     }
+  }
+
+  /** Send a decision and remember it until Fedis has answered. */
+  async #make(desk: Desk, sent: Sent): Promise<void> {
+    const { decision, revision, post } = sent;
+    const { type, text = "", user_id = null } = decision.body;
+    this.#unsure = sent;
+    try {
+      const made = await this.#cases.decide(desk, this.#id, decision, revision);
+      this.#asOf = this.#made = made.revision;
+      this.#seen = { ...this.#case, revision: made.revision };
+      this.#remember({
+        ...{ id: made.id, type, text, report_id: this.#id, lifted_at: null },
+        ...{ status_id: post ?? null, user_id, decided_by_self: true },
+        created_at: new SvelteDate().toISOString(),
+      });
+      if (post) this.#taken.add(`${type} ${post}`);
+    } catch (error) {
+      if (!isFailure(error, "refused", "missing", "denied")) throw error;
+      this.#unsure = undefined;
+      throw error;
+    }
+    this.#unsure = undefined;
   }
 
   /** Whether the login acts for other profiles than those on the page */
@@ -265,25 +280,38 @@ export class Deciding {
   }
 
   /**
-   * The queue can bring a newer revision of the case while somebody reads it.
-   * What it was about is only known after another look at the profile.
+   * What has changed since somebody has read the page. The queue can bring a newer
+   * revision of the case, and only another look at the profile tells what it was about.
    */
   async #news(desk: Desk): Promise<Outcome["newer"]> {
+    const lost = await this.#settle(desk);
+    if (lost) return lost;
     const before = this.about;
     if (!before || this.#asOf === this.#case.revision) return undefined;
     await this.load(desk);
     const same = this.about && state(before) === state(this.about);
-    return same ? undefined : this.#since(before);
+    return same ? undefined : "case";
   }
 
-  /** Whose decision has come since then */
-  #since(before: Judged | undefined): "case" | "arrived" {
-    const known = before?.decisions.map(({ id }) => id);
-    const own = this.about?.decisions.some(
-      ({ id, report_id, decided_by_self }) =>
-        decided_by_self && report_id === this.#id && !known?.includes(id),
-    );
-    return own ? "arrived" : "case";
+  /** What has become of an unanswered decision, also for those who can read none */
+  async #settle(desk: Desk): Promise<Outcome["newer"]> {
+    const sent = this.#unsure;
+    if (!sent) return undefined;
+    await this.#cases.read(desk, this.#id);
+    if (this.#case.revision === sent.revision) {
+      this.#unsure = undefined;
+      return undefined;
+    }
+    let found: Outcome["newer"] = "arrived";
+    try {
+      // For an older revision Fedis only repeats its answer and decides nothing.
+      await this.#make(desk, sent);
+    } catch (error) {
+      if (!isFailure(error, "refused", "missing", "denied")) throw error;
+      found = "case";
+    }
+    await this.load(desk);
+    return found;
   }
 
   #remember(one: Decision): void {

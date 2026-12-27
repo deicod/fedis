@@ -203,12 +203,13 @@
       const { acct } = cases.get(id)!.target_account.account;
       let taken = "";
       const outcome = await deciding.take(desk, kept);
-      const { made, newer, error } = outcome;
+      const { made, newer, error, revision: from } = outcome;
       if (choice !== "close" && made) taken = words.taken[choice](acct, made);
       if (newer || error) return stopped(taken, outcome);
       let closed: boolean;
       try {
-        closed = await cases.step(desk, id, "resolve");
+        // The queue can already know of a newer change that nobody has seen here.
+        closed = await cases.step(desk, id, "resolve", { from });
       } catch (error) {
         // The decision counts, whatever has become of the rest.
         if (!taken) throw error;

@@ -286,18 +286,19 @@ export class Cases {
   }
 
   /**
-   * Take, release, close or reopen a case as it is on the page. False if a
-   * colleague was faster. The case then shows its current state.
+   * Take, release, close or reopen a case as it is on the page, or as an own
+   * decision has left it. False if a colleague was faster. The case then shows
+   * its current state.
    */
   async step(
     desk: Desk,
     id: string,
     step: Step,
-    options: Asking = {},
+    { from, ...options }: Asking & { from?: number | undefined } = {},
   ): Promise<boolean> {
     // Whoever takes back a step can have left the case long ago.
     if (!this.#known.has(id)) await this.read(desk, id, options);
-    const { revision } = this.#known.get(id)!;
+    const revision = from ?? this.#known.get(id)!.revision;
     return this.#change(desk, id, revision, options, {
       send: (bearer, revision) => api.take(bearer, id, step, revision),
       done: reached[step],

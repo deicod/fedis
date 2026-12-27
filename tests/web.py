@@ -9487,6 +9487,31 @@ def judge_together(world, browser):
     world.sql("""UPDATE fedis.account_decisions SET reversed_at=now(),reversed_by=actor_id
         WHERE reversed_at IS NULL""")
 
+    # The queue learns of a newer change before the own answer is there.
+    page.clock.install()
+    page.goto(FEDIS + CASES)
+    it.rows(page).last.get_by_role("link").press("Enter")
+    case_of(page, numbers[6], "sam")
+    expect(detail.get_by_role("radio", name="Limit", exact=True)).to_be_visible()
+    page.clock.fast_forward(55_000)
+    waiting = []
+    page.route(path, waiting.append)
+    it.choose(detail, "silence").press("Enter")
+    admin.wait_for(lambda: page.wait_for_timeout(50) or waiting)
+    answer = waiting[0].fetch()
+    world.sql(f"UPDATE fedis.reports SET revision=revision+1 WHERE id={numbers[6]}")
+    with page.expect_response(lambda one: "/admin/reports?min_id" in one.url):
+        page.clock.fast_forward(10_000)
+    waiting[0].fulfill(response=answer)
+    page.unroute(path)
+    expect(alert).to_have_text(
+        "@sam limited. The case is still open. Someone else changed this case. This is its current state."
+    )
+    assert it.is_closed(numbers[6]) == "f"
+    press(detail, "Close case")
+    # The one that was opened again still waits.
+    it.said("Case closed.")
+    assert it.made(numbers[6]) == [("silence", None, "")]
     it.guest.close()
 
 

@@ -152,7 +152,10 @@ another one shows its effect, who can appeal and a field for a private note. The
 - A decision counts only for the [state of the case](#deciding-because-of-a-case) on screen. If a colleague was faster, the page shows
   what they decided and keeps choice and note. If the queue has brought a newer revision, the page first reads the account again.
 - After a lost answer the same request goes out again, and Fedis takes the decision once. If somebody chooses something else
-  or only closes the case, the page looks first and says whether the unanswered decision has arrived.
+  or only closes the case, the page first reads the case. If it has changed, the same request with the old revision only tells whether the
+  decision has arrived. This also works for staff who can read no decisions.
+- Closing after a decision uses the revision from its answer, not a newer one from the queue. Closing alone first shows what a
+  colleague has decided about the profile meanwhile.
 - If closing fails after the decision, or only some of several posts went through, the page names what counts and says that the case
   is still open. The next press does only what is left.
 - After a decision the notice has no "Undo", because opening the case again would not take the decision back.
