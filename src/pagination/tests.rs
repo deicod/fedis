@@ -244,4 +244,12 @@ fn staff_pages_have_the_size_of_the_reference() {
     );
     let scan = Request::staff("min_id=5&since_id=3").unwrap().single();
     assert_eq!((scan.above, scan.ascending), (Some(id(5)), true));
+    for (query, ascending) in [("min_id=0", true), ("since_id=0", false)] {
+        let scan = Request::staff(query).unwrap().single();
+        assert_eq!((scan.above, scan.ascending), (None, ascending), "{query}");
+        assert!(Request::parse(query).is_none());
+    }
+    for query in ["max_id=0", "min_id=-1", "min_id=0&min_id=0", "min_id=00"] {
+        assert!(Request::staff(query).is_none(), "{query}");
+    }
 }

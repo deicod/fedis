@@ -1,7 +1,7 @@
 import type { Connection, Options } from "./connection.svelte.ts";
 import type { Account } from "./entities.ts";
 import { isFailure } from "./failure.ts";
-import { send } from "./send.ts";
+import { type Answer, send } from "./send.ts";
 import { protect } from "./signing-in.ts";
 import type { Store } from "./store.ts";
 
@@ -101,9 +101,10 @@ export class Desk {
   }
 }
 
-type Method = "GET" | "POST" | "PATCH" | "DELETE";
+type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
-const ask = <T>(
+/** One request to the staff API with everything that Fedis answers */
+export const request = <T>(
   bearer: string,
   method: Method,
   path: string,
@@ -111,11 +112,14 @@ const ask = <T>(
   body?: object,
   headers: Record<string, string> = {},
 ) =>
-  send<T, T>(
+  send<T, Answer<T>>(
     `/api/v1/admin${path}`,
     { method, body, headers, bearer, signal },
-    (answer) => answer.body,
+    (answer) => answer,
   );
+
+export const ask = async <T>(...args: Parameters<typeof request>) =>
+  (await request<T>(...args)).body;
 
 export const settings = (bearer: string, options?: Options) =>
   ask<Page>(bearer, "GET", "/instance", options);

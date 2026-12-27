@@ -248,6 +248,11 @@ has to know what an icon or a badge means.
 ### The staff workspace
 
 - The title is "Moderation", and the places stand below it like the parts of a page.
+- A case in the queue shows whom it is about, the reason, the comment in two lines, its age and who has taken it. The whole
+  row opens it. The number next to "Queue" is the only one that counts something.
+- The case page follows the order of the work. First its state with one button to take, release or reopen it, then the person, the
+  comment, the reason, the reported posts and at the end "Close case". What it does stands above the button.
+- A post that not everyone can read is a frame with a number. Its button "Open and record" says what a look means.
 - Above the settings stands who changed one last and when.
 - The preview stands beside the fields, below them on a phone. It is the public page itself.
 - Each rule has "Edit" and "Retire". "Retire" says that the rule doesn't come back, only as a new one.
@@ -426,6 +431,12 @@ and name the effect.
 | Empty home | Follow someone to fill this page. Search by name or handle. |
 | Home still in preparation | Fedis is still preparing this page. Try again in a moment. |
 | Case changed by a colleague | Someone else changed this case. This is its current state. |
+| Case gone or without the right to it | This case is gone, or your staff rights don't cover it. |
+| Before a look at restricted posts | Not everyone can read some of these posts. Fedis records who opens which one, so open only what you need. |
+| Case closed | Case closed. |
+| Reason corrected by a colleague | Someone else has corrected this case since you began. It now says: Spam. If you save again, your choice replaces theirs. |
+| Close with an open correction | Save the reason first, or cancel the correction. |
+| Staff login ended next to the queue | Your login for staff work has ended. This page stays as it was until you confirm that it's you. |
 | Staff page without a recent login | Staff work needs a login from the last five minutes. It then lasts for half an hour. |
 | Login without staff rights | This login has no staff rights for @alex. Use your own. |
 | Staff rights withdrawn during the work | Your staff rights don't cover this any more. Ask whoever runs this server. |

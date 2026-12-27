@@ -93,20 +93,21 @@ pub struct Page<T> {
 impl Request {
     /// Read pagination fields from a raw query. Other fields belong to the endpoint.
     pub fn parse(query: &str) -> Option<Self> {
-        Self::parse_limit(query, 20, 40, false)
+        Self::parse_limit(query, 20, 40, false, false)
     }
 
     /// The reference's size for lists of staff. A larger limit counts as the highest.
+    /// Everything comes after 0, so `min_id=0` begins with the very first one.
     pub(crate) fn staff(query: &str) -> Option<Self> {
-        Self::parse_limit(query, 100, 200, true)
+        Self::parse_limit(query, 100, 200, true, true)
     }
 
     // Elk requests 1000 list members. Keep the same bounded page and Link contract.
     pub(crate) fn list_members(query: &str) -> Option<Self> {
-        Self::parse_limit(query, 20, 40, true)
+        Self::parse_limit(query, 20, 40, true, false)
     }
 
-    fn parse_limit(query: &str, usual: i64, most: i64, clamp: bool) -> Option<Self> {
+    fn parse_limit(query: &str, usual: i64, most: i64, clamp: bool, first: bool) -> Option<Self> {
         let (mut max, mut since, mut min, mut limit) = (None, None, None, None);
         for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
             let slot = match key.as_ref() {
@@ -120,19 +121,24 @@ impl Request {
             if slot.is_some() || value != n.to_string() {
                 return None;
             }
-            *slot = Some(Cursor::new(n)?);
+            let start = first && n == 0 && matches!(key.as_ref(), "since_id" | "min_id");
+            let bound = Cursor::new(n);
+            if bound.is_none() && !start {
+                return None;
+            }
+            *slot = Some(bound);
         }
-        let limit = limit.map_or(usual, Cursor::get);
+        let limit = limit.flatten().map_or(usual, Cursor::get);
         let limit = if clamp { limit.min(most) } else { limit };
         (limit <= most).then_some(Self {
             scan: Scan {
-                above: min,
-                below: max,
+                above: min.flatten(),
+                below: max.flatten(),
                 ascending: min.is_some(),
                 limit: limit as usize,
                 span: (2 * limit as usize).max(40),
             },
-            since,
+            since: since.flatten(),
             limit: limit as usize,
         })
     }

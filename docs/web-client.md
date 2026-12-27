@@ -158,6 +158,7 @@ keep working.
 | `/about`, `/about#privacy` | [What this instance says about itself](#about-the-instance) and its privacy policy |
 | `/settings`, `/settings/…`, `/appeal` | Your account |
 | `/admin`, `/admin/instance` | [Staff workspace](staff-workspace.md#five-places) with its first place, and the settings of the instance |
+| `/admin/reports`, `/admin/reports?resolved=1`, `/admin/reports/7` | [Waiting cases, closed cases](staff-workspace.md#working-through-the-queue) and one of them |
 
 `/signup`, `/enroll` and `/oauth/consent` remain [server pages](web-design.md#pages-of-the-server).
 
@@ -207,7 +208,7 @@ the code of its page. A test compares the list with
   dialog together with its page, a reload closes it alone.
 - A sign-in, a sign-out and another profile rebuild all pages, like a reload.
   Nothing on screen outlives the profile it was loaded for.
-- Conversations and profiles are details. A detail keeps the list it was
+- Conversations, profiles and cases are details. A detail keeps the list it was
   chosen from. From 72rem both are visible, below that the detail covers the
   list. The history entry remembers the list, so a reload brings both back.
   Without the Navigation API a detail stands alone.
@@ -313,6 +314,7 @@ acting profile, so another profile, a sign-out and a reload each leave none. No 
   everything that has been typed and repeats the request once.
 - Closing the dialog changes nothing. A login without staff rights for this profile gets a sentence of its own.
 - Whoever loses the appointment keeps the text on screen, but can no longer save it.
+- The [queue](staff-workspace.md#working-through-the-queue) is the only page that reads by itself. It never asks for a login on its own.
 
 ## About the instance
 
@@ -1228,7 +1230,7 @@ violation, an uncaught error, a request to another origin or a finding of
 The drill visits Chromium, Firefox and WebKit in turn. In each it rehearses
 every part of the client, writes, edits and deletes posts, votes, likes, boosts
 and saves, adds files, answers others, reads the inbox, decides who gets through, follows, mutes and blocks
-people, reports them, sorts them into lists, edits a profile, manages sign-in and access, changes a team, receives alerts, hands a team over, edits the settings of the instance and then tells one story twice, by keyboard alone and in German at
+people, reports them, sorts them into lists, edits a profile, manages sign-in and access, changes a team, receives alerts, hands a team over, edits the settings of the instance, works through the cases of the queue and then tells one story twice, by keyboard alone and in German at
 the width of a phone. A visitor follows a
 shared link, signs in, reads for the team and loses access while reading. Each part begins with an empty database.
 Most tasks need [only some parts](tasks/README.md#how-much-to-check).

@@ -5,9 +5,17 @@ import type { Credentials } from "../api/entities.ts";
  * open them, see docs/staff-workspace.md#getting-in. Fedis checks each request.
  */
 const PLACES = {
+  // manage_reports
+  queue: { href: "/admin/reports", bit: 1 << 4 },
   // manage_settings
   instance: { href: "/admin/instance", bit: 1 << 6 },
 };
+
+/** One case. The queue stays next to it. */
+export const caseAddress = (id: string) => `${PLACES.queue.href}/${id}`;
+export const WAITING = PLACES.queue.href;
+/** As in the reference */
+export const CLOSED = `${WAITING}?resolved=1`;
 
 export type StaffPlace = keyof typeof PLACES;
 

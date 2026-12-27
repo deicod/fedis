@@ -445,6 +445,9 @@ async fn case_pages() {
         ("?limit=4", &[5, 3, 2, 1], "max_id=1 min_id=5"),
         ("?limit=2&max_id=3", &[2, 1], "max_id=1 min_id=2"),
         ("?limit=1&min_id=1", &[2], "max_id=2 min_id=2"),
+        // The very first case is part of the oldest page.
+        ("?limit=2&min_id=0", &[2, 1], "max_id=1 min_id=2"),
+        ("?since_id=0", &[5, 3, 2, 1], "min_id=5"),
         ("?limit=1&since_id=1", &[5], "max_id=5 min_id=5"),
         ("?min_id=1&max_id=3", &[2], "min_id=2"),
         ("?max_id=1", &none, ""),
@@ -508,7 +511,7 @@ async fn case_pages() {
         "limit=x",
         "limit=-2",
         "max_id=x",
-        "min_id=0",
+        "max_id=0",
         "limit=2&limit=3",
         "resolved=1&resolved=0",
     ] {

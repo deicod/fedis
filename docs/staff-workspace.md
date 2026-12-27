@@ -63,9 +63,9 @@ The workspace opens on the queue. There is no dashboard. The number of
 waiting cases next to "Queue" is the only figure on the page.
 
 A place appears only with one of its permission bits. [`staff.ts`](../web/src/shell/staff.ts)
-lists the places that exist, so the entry "Moderation" leads to the first of them. Until the queue
-follows in [M14-06](tasks/m14.md#m14-06) that is the instance, and staff without `manage_instance`
-have no entry yet. [`Workspace.svelte`](../web/src/staff/Workspace.svelte) is the frame around every place.
+lists the places that exist, so the entry "Moderation" leads to the first of them. That is the [queue](#working-through-the-queue)
+since [M14-06](tasks/m14.md#m14-06), or the instance for staff who only have `manage_instance`.
+[`Workspace.svelte`](../web/src/staff/Workspace.svelte) is the frame around every place.
 
 ## One case, one page
 
@@ -110,6 +110,32 @@ Offer Warn and Freeze login only for local profiles. Staff can correct the
 [category and rules](moderation.md#from-report-to-decision) of a case and
 add a private note to a decision. Everything works from the keyboard.
 
+### Working through the queue
+
+`/admin/reports` shows the open cases, `/admin/reports?resolved=1` the closed ones and `/admin/reports/{id}` one case next to
+the list. [`Cases`](../web/src/staff/cases.svelte.ts) holds what both show, so a step appears in both at once.
+"Close" is the only decision until [M14-09](tasks/m14.md#m14-09).
+
+- The queue begins with the oldest case, the closed ones with the last. A page has up to 100 cases. The number next to "Queue" is
+  exact as long as all of them fit and otherwise reads "100+".
+- The list on screen is read again after a minute, but not in a hidden tab or behind a case on a phone. Every reading leaves
+  its `list_reports` event. If the selected case leaves either list, the page reads that case again as well.
+- An opened case is always read anew, and nothing of it is on screen before Fedis has recorded that. Taking it is not a condition for closing it.
+- Restricted, deleted and suspended posts open one at a time below a sentence that says that Fedis records it. What has
+  been opened leaves with the page. A public post that was edited after the report offers the reported version in the same way.
+  A saved boost offers a separate recorded look at its original. The evidence response returns the original's ID as a decimal string.
+- Every step sends the revision on screen. If a colleague was faster, nothing is sent again. The page shows the current state and
+  says so. If only the own answer got lost, the case already is as it should be and the step counts as done.
+- A correction asks again only if a colleague has corrected the same case meanwhile. "Close" waits until a correction is saved or
+  cancelled, because the next case would replace it. While a save is in flight, the correction stays open.
+- After closing, the next case opens, first the newer and then the older ones, without those that a colleague has taken. It takes the
+  place of the closed one in the history, so a step back leads to the queue. A directly opened case first loads the waiting list if
+  needed. "Undo" reopens the case and returns to it.
+- When the bearer ends, queue, case and correction stay as they are. The queue says why it is no longer read and offers the login.
+  A step on the case asks for it in a dialog and then goes on. A case that is opened after that shows nothing but the button.
+- `j`, `k` and Enter work in the queue and between the reported posts as in every list.
+- The reported posts do not come from the [store](web-client.md#requests-and-state). Staff also judge people whom their own profile has blocked.
+
 ## API contract
 
 The table compares the [v5.0.4 routes](https://github.com/mastodon/mastodon/blob/v5.0.4/config/routes/api.rb#L262-L319)
@@ -152,7 +178,7 @@ accounts named in their `read_report` grants.
 | `target_account_id` | Cases about this account |
 | `account_id` | Cases from this server with `-99`, or from another one with the ID of `account` below |
 | `limit` | 100 by default and 200 at most. A higher number counts as 200. |
-| `max_id`, `since_id`, `min_id` | As in every list. `min_id` starts with the oldest cases. |
+| `max_id`, `since_id`, `min_id` | As in every list. `min_id` starts with the oldest cases, `min_id=0` with the very first. |
 
 `next` appears only behind a full page, as in the reference. A page is full with `limit` cases or with 400 posts,
 where a long post counts as several. The first case always fits. Follow the link instead of counting cases.
