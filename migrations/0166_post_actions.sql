@@ -30,7 +30,14 @@ CREATE TABLE fedis.removed_posts (
     -- Who had asked for alerts at the publication, if some still wait for theirs
     alerts jsonb
 );
-REVOKE ALL ON fedis.post_decisions,fedis.removed_posts FROM PUBLIC,fedis_runtime,fedis_operator;
+-- Alerts about a like, boost or quote whose job came across a removed post
+CREATE TABLE fedis.parked_alerts (
+    post_id bigint REFERENCES fedis.removed_posts ON DELETE CASCADE,
+    kind text,
+    work_id bigint,
+    PRIMARY KEY (post_id,kind,work_id)
+);
+REVOKE ALL ON fedis.post_decisions,fedis.removed_posts,fedis.parked_alerts FROM PUBLIC,fedis_runtime,fedis_operator;
 
 ALTER TABLE fedis.appeals ADD post_id bigint;
 ALTER TABLE fedis.audit_events DROP CONSTRAINT audit_events_action_check,
@@ -55,6 +62,24 @@ BEGIN ATOMIC
     SELECT EXISTS (SELECT FROM fedis.outbound_deletes d
         JOIN fedis.post_events e ON e.id=d.event WHERE e.post_id=item);
 END;
+
+-- A job found nobody to alert. If a removed post is the reason, it waits there.
+-- Returns true if the post came back in the meantime.
+CREATE FUNCTION fedis.park_alert(job fedis.jobs) RETURNS boolean
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    INSERT INTO fedis.parked_alerts
+    SELECT r.post_id,job.kind,job.work_id FROM fedis.removed_posts r WHERE r.post_id IN (
+        SELECT post_id FROM fedis.interactions WHERE job.kind='favourite' AND id=job.work_id
+        UNION ALL SELECT unnest(ARRAY[post_id,target_id]) FROM fedis.post_quotes
+            WHERE job.kind='quote' AND post_id=job.work_id
+        UNION ALL SELECT boost_of_id FROM fedis.posts WHERE job.kind='remote_alert' AND id=job.work_id
+        UNION ALL SELECT b.boost_of_id FROM fedis.post_events e JOIN fedis.posts b ON b.id=e.post_id
+            WHERE job.kind='notifications' AND e.id=job.work_id)
+    ORDER BY r.post_id FOR SHARE OF r ON CONFLICT DO NOTHING;
+    RETURN EXISTS (SELECT FROM fedis.alert_source(job));
+END
+$$;
 
 -- Take a post away. The caller holds the row and its author's account.
 CREATE FUNCTION fedis.remove_post(item bigint, decision_id bigint) RETURNS void
@@ -111,9 +136,13 @@ DECLARE
     old fedis.posts;
     latest bigint;
     event_id bigint;
+    parked jsonb;
 BEGIN
-    DELETE FROM fedis.removed_posts WHERE decision=decision_id RETURNING * INTO kept;
+    PERFORM FROM fedis.removed_posts WHERE decision=decision_id FOR UPDATE;
     IF NOT FOUND THEN RETURN false; END IF;
+    SELECT jsonb_agg(to_jsonb(p)) INTO parked FROM fedis.parked_alerts p
+        JOIN fedis.removed_posts r USING(post_id) WHERE r.decision=decision_id;
+    DELETE FROM fedis.removed_posts WHERE decision=decision_id RETURNING * INTO STRICT kept;
     old := jsonb_populate_record(NULL::fedis.posts,kept.post);
     UPDATE fedis.posts SET deleted_at=NULL,version=version+1,
         url=old.url,published_at=old.published_at,received_at=old.received_at,edited_at=old.edited_at,
@@ -144,6 +173,8 @@ BEGIN
         FROM jsonb_populate_record(NULL::fedis.notification_progress,kept.alerts) g
         JOIN fedis.jobs j ON j.kind='notifications' AND j.work_id=event_id
         WHERE kept.alerts IS NOT NULL;
+    PERFORM fedis.enqueue(p.kind,p.work_id)
+        FROM jsonb_populate_recordset(NULL::fedis.parked_alerts,parked) p;
     RETURN true;
 END
 $$;
@@ -244,7 +275,7 @@ BEGIN
     END LOOP;
 END
 $$;
-REVOKE ALL ON FUNCTION fedis.withdrawn(bigint),fedis.remove_post(bigint,bigint),fedis.restore_post(bigint),
+REVOKE ALL ON FUNCTION fedis.withdrawn(bigint),fedis.park_alert(fedis.jobs),fedis.remove_post(bigint,bigint),fedis.restore_post(bigint),
     fedis.lift_post_decision(bigint,bigint),fedis.post_action(bytea,bigint,text,bigint,text,bigint),
     fedis.expire_removed_posts() FROM PUBLIC,fedis_operator;
 GRANT EXECUTE ON FUNCTION fedis.post_action(bytea,bigint,text,bigint,text,bigint),
@@ -296,6 +327,13 @@ BEGIN
         DELETE FROM fedis.notifications','    IF EXISTS (SELECT FROM fedis.removed_posts WHERE post_id=p.id) THEN RETURN false; END IF;
     IF p.deleted_at IS NOT NULL THEN
         DELETE FROM fedis.notifications'),
+        ('fedis.notification_batch(bigint,bigint)','FROM fedis.alert_source(j);
+        IF NOT FOUND THEN RETURN false; END IF;','FROM fedis.alert_source(j);
+        IF NOT FOUND THEN RETURN fedis.park_alert(j); END IF;'),
+        ('fedis.notification_batch(bigint,bigint)','FROM fedis.alert_source(j) s;
+        RETURN false;','FROM fedis.alert_source(j) s;
+        IF NOT FOUND THEN RETURN fedis.park_alert(j); END IF;
+        RETURN false;'),
         -- Once a Delete went out, the post stays on this server. Later versions
         -- keep only what the home writer needs to know about the publication.
         ('fedis.capture_create()','    IF NEW.version > 1 THEN
@@ -314,6 +352,9 @@ BEGIN
     SELECT * INTO STRICT original FROM'),
         ('fedis.create_target(bigint,bigint,bigint)','AND original.deleted_at IS NULL',
          'AND original.deleted_at IS NULL AND NOT fedis.withdrawn(original.id)'),
+        -- A quote request carries the text of the quoting post.
+        ('fedis.nonvote_target(bigint,bigint,bigint)','ON c.id=q.post_id AND c.deleted_at IS NULL',
+         'ON c.id=q.post_id AND c.deleted_at IS NULL AND NOT fedis.withdrawn(c.id)'),
         ('fedis.expand_content(bigint,bigint)','WHERE e.id=activity.event AND p.deleted_at IS NULL',
          'WHERE e.id=activity.event AND activity.payload IS NOT NULL AND p.deleted_at IS NULL'),
         -- A Delete already on its way still arrives after a restore.

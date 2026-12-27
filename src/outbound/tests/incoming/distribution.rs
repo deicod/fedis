@@ -754,6 +754,53 @@ async fn process(
     sqlx::query_scalar(LIVE).fetch_one(db).await
 }
 
+/// A waiting quote request carries the text, so it ends with the removal.
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn removed_quote_request() -> Result<(), sqlx::Error> {
+    let (_cluster, mut db, pool) = local_database().await;
+    owner(&mut db).await?;
+    follow(&mut db).await?;
+    appoint(&mut db).await?;
+    let note = json!({"type":"Create","actor":ACTOR,"id":"https://peer.test/create",
+        "object":{"type":"Note","attributedTo":ACTOR,"id":"https://peer.test/n","content":"first",
+        "published":"2026-01-01T00:00:00Z","to":[PUBLIC],
+        "interactionPolicy":{"canQuote":{"manualApproval":[PUBLIC]}}}});
+    process(&mut db, &pool, &note, "SELECT fedis.import_note($1)").await?;
+    let target: i64 = sqlx::query_scalar("SELECT id FROM fedis.posts")
+        .fetch_one(&mut db)
+        .await?;
+    for removed in [false, true] {
+        let quote: i64 = sqlx::query_scalar(
+            "SELECT fedis.publish(repeat('b',32)::bytea,NULL,$2,'',false,'en','public','{}',quoted=>$1)",
+        )
+        .bind(target)
+        .bind(format!("quote {removed}"))
+        .fetch_one(&pool)
+        .await?;
+        if removed {
+            let removal = decide(&pool, quote, "delete", None).await.unwrap();
+            assert_eq!(
+                decide(&pool, quote, "reverse", Some(removal)).await,
+                Some(removal)
+            );
+        }
+        let kinds: Vec<_> = outgoing(&mut db, &pool)
+            .await?
+            .iter()
+            .map(|(_, doc)| doc["type"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            kinds.contains(&"QuoteRequest".to_owned()),
+            !removed,
+            "{kinds:?}"
+        );
+        assert_eq!(kinds.contains(&"Delete".to_owned()), removed, "{kinds:?}");
+        assert!(!removed || kinds.iter().all(|k| k == "Delete"), "{kinds:?}");
+    }
+    Ok(())
+}
+
 /// A removed post from elsewhere stays away and nobody hears of it.
 #[tokio::test]
 #[ignore = "requires Docker with postgres:19"]

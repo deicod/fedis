@@ -1995,6 +1995,7 @@ mod tests {
                 ("outbound_creates".into(), "fedis_migrator".into()),
                 ("outbound_deletes".into(), "fedis_migrator".into()),
                 ("owner_proofs".into(), "fedis_migrator".into()),
+                ("parked_alerts".into(), "fedis_migrator".into()),
                 ("passkey_challenges".into(), "fedis_migrator".into()),
                 ("passkeys".into(), "fedis_migrator".into()),
                 ("pending_authorizations".into(), "fedis_migrator".into()),

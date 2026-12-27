@@ -853,3 +853,87 @@ async fn interrupted_alerts() {
         &views(&["/api/v1/timelines/home".to_owned()])[&("/api/v1/timelines/home".to_owned(), BOB)];
     assert!(home.1.contains(&post));
 }
+
+/// Alerts about a like, a boost or a quote wait with the removed post.
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn parked_alerts() {
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, _, [sam, _], _store, _root) = desk().await;
+    let post = publish(ALICE, "news", "&quote_approval_policy=public");
+    settle(&mut db).await;
+    sql(
+        &mut db,
+        "CREATE FUNCTION public.later() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN NEW.run_at := now()+interval '1 day'; RETURN NEW; END $$;
+         CREATE TRIGGER later BEFORE INSERT ON fedis.jobs FOR EACH ROW
+         WHEN (NEW.kind IN ('favourite','quote','remote_alert','notifications')) EXECUTE FUNCTION public.later()",
+    )
+    .await;
+    mutate("POST", &format!("{post}/favourite"), BOB, "", &[200]);
+    mutate("POST", &format!("{post}/reblog"), BOB, "", &[200]);
+    let quote = publish(CAROL_READS, "look", &format!("&quoted_status_id={post}"));
+    sql(
+        &mut db,
+        &format!(
+            "INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,content_html,audience,boost_of_id)
+             SELECT max(id)+1,{sam},'https://peer.test/boost','https://peer.test/boost',now(),now(),'','public',{post} FROM fedis.posts"
+        ),
+    )
+    .await;
+    let kinds = || {
+        let page: Value = serde_json::from_str(
+            &get(
+                "/api/v1/notifications?types[]=favourite&types[]=reblog&types[]=quote",
+                ALICE,
+            )
+            .1,
+        )
+        .unwrap();
+        let mut kinds: Vec<_> = page
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["type"].as_str().unwrap().to_owned())
+            .collect();
+        kinds.sort();
+        kinds
+    };
+    // This server has no federation, so its deliveries stay in the queue.
+    let worked = async |db: &mut sqlx::PgConnection| {
+        let start = Instant::now();
+        while number(
+            db,
+            "SELECT count(*) FROM fedis.jobs WHERE kind IN ('favourite','quote','remote_alert','notifications')",
+        )
+        .await
+            > 0
+        {
+            assert!(start.elapsed() < Duration::from_secs(15));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    // Their jobs run while both posts of the quote are gone.
+    let removed = [post.as_str(), &quote].map(|id| decide(id, json!({"type":"delete"}), CAROL));
+    sql(
+        &mut db,
+        "DROP TRIGGER later ON fedis.jobs; UPDATE fedis.jobs SET run_at=now()
+         WHERE kind IN ('favourite','quote','remote_alert','notifications')",
+    )
+    .await;
+    worked(&mut db).await;
+    assert!(kinds().is_empty());
+    let restore = |id: &str, decision: &str| {
+        decide(id, json!({"type":"reverse","decision_id":decision}), CAROL);
+    };
+    restore(&post, &removed[0]);
+    worked(&mut db).await;
+    assert_eq!(kinds(), ["favourite", "reblog", "reblog"]);
+    restore(&quote, &removed[1]);
+    worked(&mut db).await;
+    assert_eq!(kinds(), ["favourite", "quote", "reblog", "reblog"]);
+    assert_eq!(
+        number(&mut db, "SELECT count(*) FROM fedis.parked_alerts").await,
+        0
+    );
+}
