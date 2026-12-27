@@ -63,9 +63,9 @@ The workspace opens on the queue. There is no dashboard. The number of
 waiting cases and appeals next to "Queue" is the only figure on the page.
 
 A place appears only with one of its permission bits. [`staff.ts`](../web/src/shell/staff.ts)
-lists the places that exist, so the entry "Moderation" leads to the first of them. That is the [queue](#working-through-the-queue)
-since [M14-06](tasks/m14.md#m14-06), then the [people](#looking-up-people) since [M14-10](tasks/m14.md#m14-10), or the instance
-for staff who only have `manage_instance`.
+lists the places that exist, so the entry "Moderation" leads to the first of them.
+It checks the [queue](#working-through-the-queue), [people](#looking-up-people),
+[servers](#managing-servers) and the [instance](#instance-settings) in order.
 [`Workspace.svelte`](../web/src/staff/Workspace.svelte) is the frame around every place.
 
 ## One case, one page
@@ -216,7 +216,7 @@ with Fedis 0.6.2. All paths start with `/api/v1/admin` unless noted.
 | `GET /accounts`, `GET /api/v2/admin/accounts`, `GET /accounts/:id` | 404 | [Reference filters and entity](#reading-accounts), since [M14-08](tasks/m14.md#m14-08) |
 | `POST /accounts/:id/action` | Works, rejects reference fields such as `send_email_notification` | [Accept the reference request](#deciding-about-an-account), since [M14-08](tasks/m14.md#m14-08) |
 | `POST /accounts/:id/{enable,unsensitive,unsilence,unsuspend}` | 404 | [Lift every active decision of that kind](#lifting-a-restriction), since [M14-08](tasks/m14.md#m14-08) |
-| `/domain_blocks` | Works, pages by `max_id` only and rejects `limit` | Reference pagination and fields, [M14-13](tasks/m14.md#m14-13) |
+| `/domain_blocks` | Works, pages by `max_id` only and rejects `limit` | [Reference pagination and fields](moderation.md#staff-api-and-enforcement), since [M14-13](tasks/m14.md#m14-13) |
 | `/email_domain_blocks` | 404 | List, create, show and delete, [M14-14](tasks/m14.md#m14-14) |
 
 Fedis extensions keep the same scopes, decimal string IDs and `Link` pages.
@@ -227,10 +227,28 @@ Fedis extensions keep the same scopes, decimal string IDs and `Link` pages.
 | `GET /appeals`, `POST /appeals/:id` | [List appeals, read and answer one](#reading-and-answering-appeals) | since [M14-11](tasks/m14.md#m14-11) |
 | `GET /action_logs` | Page through the audit trail | [M14-15](tasks/m14.md#m14-15) |
 | `GET`, `PATCH /instance` and `/rules` | [Read and change the instance settings and rules](#reading-and-changing-the-settings) | [M14-02](tasks/m14.md#m14-02) |
+| `GET /domain_blocks/preview` | [Rule lookup and suspension impact](#managing-servers) | since [M14-13](tasks/m14.md#m14-13) |
 
 Accept the reference's admin scope for each new route when an app registers.
 Clients that never send a [revision](moderation.md#case-review) keep working.
 The workspace always sends it.
+
+### Managing servers
+
+`/admin/domain_blocks` lists granted rules and searches by domain. A
+lookup shows where the strongest level and any refusals of media and
+reports come from, including inherited rules. Staff with exact grants
+see only the sources they may inspect. A domain can be stored in its
+ASCII form after someone enters its international spelling.
+
+The editor explains each level, offers a field for each comment and
+shows a count of existing local follows before switching to suspension.
+The count is a snapshot of active relationships to the domain and its
+subdomains. The workspace sends the displayed revision when saving
+or lifting a rule. A refused save keeps the draft and lets staff reopen
+the current rule. Before lifting a rule, the page explains that already
+rejected deliveries and reports are lost and evicted media has to be
+fetched again.
 
 ### Reading cases
 

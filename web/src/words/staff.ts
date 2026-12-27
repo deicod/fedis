@@ -6,7 +6,12 @@ export const staff = catalog({
   en: {
     title: "Moderation",
     places: "Parts of the workspace",
-    names: { queue: "Queue", people: "People", instance: "Instance" },
+    names: {
+      queue: "Queue",
+      people: "People",
+      servers: "Servers",
+      instance: "Instance",
+    },
     none: (profile: string) =>
       `@${profile} isn't appointed as staff for this page.`,
     denied:
@@ -104,6 +109,7 @@ export const staff = catalog({
     names: {
       queue: "Warteschlange",
       people: "Personen",
+      servers: "Server",
       instance: "Instanz",
     },
     none: (profile: string) =>

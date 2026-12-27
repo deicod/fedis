@@ -16,13 +16,13 @@ test("staff see the places of their rights and nobody else sees any", () => {
   expect(staffPlaces(undefined)).toEqual([]);
   expect(places()).toEqual([]);
   expect(places("0")).toEqual([]);
-  // Domains and the audit trail
-  expect(places(String(4 + 32))).toEqual([]);
+  expect(places("4")).toEqual([]);
+  expect(places("32")).toEqual(["servers"]);
   expect(places("16")).toEqual(["queue"]);
   expect(places("512")).toEqual(["queue"]);
   expect(places("1024")).toEqual(["people"]);
   expect(places(String(64 + 128 + 4096))).toEqual(["instance"]);
-  expect(places("5876")).toEqual(["queue", "people", "instance"]);
+  expect(places("5876")).toEqual(["queue", "people", "servers", "instance"]);
 });
 
 test("the queue has cases and appeals only for those who may read them", () => {

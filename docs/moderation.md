@@ -375,27 +375,43 @@ its parent. Keep individual restrictions independent of both.
 ### Staff API and enforcement
 
 Migration 0100 adds `/api/v1/admin/domain_blocks`. Each operation requires
-a staff bearer token and the exact `manage_domain` grant for that rule's
-canonical domain. Authority over a parent does not grant access to a
-child's rule or notes. Use the corresponding parent scope or one of
-the following scopes.
+a staff bearer token and a live `manage_domain` grant or instance
+administration. A grant names a canonical domain exactly. Access to a
+parent rule leaves a child's rule and notes private. Use the corresponding
+parent scope or one of the following scopes.
 
-- With `admin:read:domain_blocks`, GET the collection for up to 100 granted
-  rules in descending ID order. Pass the last ID as `max_id` for the
-  next page. Append `/{id}` for one rule. Only these reads include comments.
+- With `admin:read:domain_blocks`, GET the collection in descending ID
+  order. The default `limit` is 100 and the maximum is 500. `max_id`
+  and `since_id` are exclusive bounds. `min_id` takes the closest newer
+  page and supersedes `since_id`. Follow the `Link` header for neighboring
+  pages. Optional `q` finds granted rules containing a normalized domain
+  fragment. Append `/{id}` for one rule. These reads include both comments
+  and record the displayed rule IDs in the audit trail.
+- GET `/preview?domain=chat.peer.example` under the same collection
+  shows applicable rules within the staff member's grants, strongest
+  first and then most specific. `count_follows=1` requires access to the
+  queried domain itself. It counts active follow relationships from local
+  accounts to remote actors on that domain and its subdomains. The preview
+  records the rule IDs and any count it returns.
 - With `admin:write:domain_blocks`, POST a domain and severity to create
   a rule. PUT changed fields to `/{id}` or DELETE that rule. A duplicate
   domain or stale optional `X-Domain-Revision` on PUT or DELETE returns
-  409. Unknown IDs and missing target grants return 404.
+  409. Unknown IDs and missing target grants return 404. Creating or
+  editing a rule that covers the local domain returns 422. A legacy rule
+  covering it can still be lifted. A successful write returns comments
+  when the bearer also has live read access to that rule.
 
 For example, send
 `{"domain":"peer.example","severity":"noop","reject_media":true}`.
-Accept JSON or URL-encoded fields up to 16 KiB. Optional `reject_media`,
-`reject_reports` and `obfuscate` default to false. Limit `private_comment`
-and `public_comment` to 1,000 characters each. There is no public list
-or blocklist import. Each manual rule records its creator and creation
-time. Changes record the moderator, rule ID, domain, revision and settings
-without comments in the same transaction. Recreation gets a new ID.
+Accept JSON or URL-encoded fields up to 16 KiB. Creation defaults to
+`silence`. Optional `reject_media`, `reject_reports` and `obfuscate`
+default to false. Limit `private_comment` and `public_comment` to 1,000
+characters each. The entity includes the SHA-256 `digest` of the
+canonical domain, plus Fedis's `revision` and `source`.
+There is no public list or blocklist import. Each manual rule records
+its creator and creation time. Changes record the moderator, rule ID,
+domain, revision and settings without comments in the same transaction.
+Recreation gets a new ID.
 
 The account visibility view combines remote suspension with the stored
 profile restriction. Domain silence uses the same discovery and follow
@@ -410,8 +426,9 @@ hashes have no domain metadata. New entries record both origins. A
 `domain_cleanup` job examines up to 64 keys at a time for suspension or
 media rejection. Each batch checks the current rule ID and revision and
 commits its cursor with the cache deletions. The existing orphan sweep
-collects unreferenced files. Lifting a rule cannot restore evicted data,
-but a newly permitted request may fetch it again.
+collects unreferenced files. After lifting the rule, a newly permitted
+request may fetch evicted media again. Deliveries and reports already
+rejected under the rule stay lost. Other applicable rules stay in force.
 
 ## Spam controls
 

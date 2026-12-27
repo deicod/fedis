@@ -9970,6 +9970,142 @@ def look_up(world, browser):
     it.guest.close()
 
 
+def manage_servers(world, browser):
+    """Create overlapping rules, preview a suspension, recover a stale edit and lift it."""
+    address = "/admin/domain_blocks"
+    api = ADMIN + "/domain_blocks"
+    parent = "xn--bcher-kva.test"
+    child = "chat." + parent
+    world.sql(f"""SELECT fedis.set_staff(m.user_id,m.id,ARRAY['manage_domain'],ARRAY['{parent}'])
+        FROM fedis.account_memberships m JOIN fedis.users u ON u.id=m.user_id
+        WHERE u.email='sam@one.test';
+        SELECT fedis.cache_actor('https://{child}/users/reader','reader','{child}','key','pem',
+            'https://{child}/inbox',NULL);
+        INSERT INTO fedis.local_follows(follower, followed, active)
+            SELECT here.id, peer.id, true FROM fedis.accounts here, fedis.account_ids peer
+            WHERE here.kind='local' AND here.username IN ('alex','sam')
+                AND peer.actor_uri='https://{child}/users/reader';""")
+    page = new_context(world, browser).new_page()
+    main = page.get_by_role("main")
+    page.goto(FEDIS + address)
+    sign_in(page, world.people["alex"])
+    main.get_by_role("button", name="@alex").press("Enter")
+    at(page, address, "Moderation")
+    expect(main.get_by_role("link", name="Servers")).to_have_attribute(
+        "aria-current", "page"
+    )
+    expect(main).to_contain_text("There are no server rules to show here.")
+
+    press(main, "New server rule")
+    expect(main.get_by_role("heading", name="New server rule")).to_be_focused()
+    domain = main.get_by_label("Domain", exact=True)
+    domain.fill("one.test")
+    press(main, "Save rule")
+    expect(domain).to_be_focused()
+    expect(main).to_contain_text("This domain covers your own server.")
+    domain.fill("BÜCHER.test")
+    main.get_by_role("radio", name="Limit discovery").press("Space")
+    main.get_by_label("Private comment").fill("Internal parent comment")
+    main.get_by_label("Public comment").fill("Public parent comment")
+    main.get_by_label("Refuse incoming reports").check()
+    expect(main).to_contain_text(f"Stored as {parent}.")
+    inspect(page)
+    press(main, "Save rule")
+    expect(notice_of(page)).to_have_text("Server rule saved.")
+    expect(main.get_by_role("heading", name=parent, exact=True)).to_be_visible()
+    press(main, "New server rule")
+    domain.fill(child)
+    main.get_by_label("Refuse media").check()
+    press(main, "Save rule")
+    expect(main.get_by_role("heading", name=child, exact=True)).to_be_visible()
+
+    search = main.get_by_role("searchbox", name="Search server rules")
+    search.fill("chat.bücher.test")
+    search.press("Enter")
+    preview = main.get_by_role("region", name=f"Rules that apply to {child}")
+    expect(preview).to_contain_text(f"Level set by {parent}")
+    expect(preview).to_contain_text(f"Media refused by {child}.")
+    expect(preview).to_contain_text(f"Reports refused by {parent}.")
+    press(preview, f"Edit rule for {parent}")
+    expect(main.get_by_label("Private comment")).to_have_value(
+        "Internal parent comment"
+    )
+    expect(main.get_by_label("Public comment")).to_have_value("Public parent comment")
+    main.get_by_role("radio", name="Suspend").press("Space")
+    press(main, "Save changes")
+    confirmation = page.get_by_role("dialog", name=f"Suspend {parent}?")
+    expect(confirmation).to_contain_text("2 active follows from local accounts")
+    expect(confirmation).to_contain_text(
+        "Federation with this server and its subdomains stops."
+    )
+    press(confirmation, "Cancel")
+    expect(preview).to_contain_text("Limit discovery")
+    press(main, "Save changes")
+    press(confirmation, "Suspend")
+    expect(preview).to_contain_text("Suspend")
+
+    scoped = new_context(world, browser).new_page()
+    scoped.goto(FEDIS + "/admin")
+    sign_in(scoped, world.people["sam"])
+    at(scoped, "/admin", "Moderation")
+    places = scoped.get_by_role("navigation", name="Parts of the workspace")
+    expect(places.get_by_role("link")).to_have_text(["Servers"])
+    scoped.get_by_role("searchbox", name="Search server rules").fill(child)
+    scoped.get_by_role("searchbox", name="Search server rules").press("Enter")
+    limited = scoped.get_by_role("region", name=f"Rules that apply to {child}")
+    expect(limited).to_contain_text(f"Level set by {parent}")
+    expect(limited).to_contain_text("This preview shows rules within your grants.")
+    expect(limited).not_to_contain_text("Media refused by")
+
+    press(main, f"Edit rule for {child}")
+    written = main.get_by_label("Private comment")
+    written.fill("Unsent text")
+    bearer = act_as_staff(page)
+    rule = call(page, "GET", f"{api}?q={child}", bearer=bearer)[0]
+    changed = call(
+        page,
+        "PUT",
+        f"{api}/{rule['id']}",
+        {"public_comment": "From a colleague"},
+        bearer=bearer,
+    )
+    assert changed["revision"] == rule["revision"] + 1
+    press(main, "Save changes")
+    expect(main.get_by_role("alert")).to_contain_text("Your draft is still here.")
+    expect(written).to_have_value("Unsent text")
+    press(main, "Discard draft and reopen rule")
+    expect(main.get_by_label("Public comment")).to_have_value("From a colleague")
+    press(main, "Cancel")
+
+    press(preview, f"Edit rule for {parent}")
+    press(main, "Lift rule")
+    lifting = page.get_by_role("dialog", name=f"Lift the rule for {parent}?")
+    expect(lifting).to_contain_text("Already rejected deliveries and reports are lost.")
+    expect(lifting).to_contain_text("Evicted images need to be fetched again.")
+    press(lifting, "Lift rule")
+    expect(preview).to_contain_text(f"Level set by {child}")
+    expect(notice_of(page)).to_have_text("Server rule lifted.")
+
+    world.sql("""INSERT INTO fedis.domain_rules(domain,severity,created_by,reject_media,reject_reports,
+        obfuscate,private_comment,public_comment)
+        SELECT 'peer-'||n||'.test','noop',1,false,false,false,'','' FROM generate_series(1,41) n;""")
+    press(main, "Clear search")
+    rows = main.get_by_role("listitem")
+    expect(rows).to_have_count(40)
+    press(main, "More server rules")
+    expect(rows).to_have_count(42)
+
+    scoped.evaluate("localStorage.setItem('fedis-language', 'de')")
+    scoped.set_viewport_size({"width": 390, "height": 844})
+    scoped.reload()
+    expect(scoped.get_by_role("heading", name="Serverregeln")).to_be_visible()
+    press(scoped.get_by_role("main"), "Neue Serverregel")
+    expect(
+        scoped.get_by_role("radio", name="Sichtbarkeit einschränken")
+    ).to_be_visible()
+    inspect(scoped)
+
+
 def press_link(half, name):
     half.get_by_role("link", name=name, exact=True).press("Enter")
 
@@ -13852,6 +13988,7 @@ def main():
     parts |= {"people": look_up, "people within rights": look_up_within_rights}
     parts |= {"appeals": answer_appeals, "appeals within rights": answer_within_rights}
     parts |= {"appealing a decision": appeal_a_decision}
+    parts |= {"servers": manage_servers}
     # Only Chromium simulates what these need. One engine is enough for the rights.
     keys = {"rights": prove_rights}
     keys |= {"ways to sign in": add_ways, "security key": add_key, "recovery": recover}

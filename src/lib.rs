@@ -592,10 +592,14 @@ async fn serve_configured(
         )
         .route(
             "/api/v1/admin/domain_blocks",
-            get(statuses::domains::collection)
-                .post(statuses::domains::collection)
+            get(statuses::domains::list)
+                .post(statuses::domains::create)
                 .head(reject)
                 .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/v1/admin/domain_blocks/preview",
+            get(statuses::domains::preview).head(reject),
         )
         .route(
             "/api/v1/admin/domain_blocks/{id}",

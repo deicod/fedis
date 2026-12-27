@@ -1500,7 +1500,7 @@ async fn browser_report() -> Result<(), sqlx::Error> {
 #[cfg(unix)]
 async fn domain_admin(db: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(
-        "SELECT fedis.set_staff(user_id,id,ARRAY['manage_domain','manage_domain'],ARRAY['peer.test','test'])
+        "SELECT fedis.set_staff(user_id,id,ARRAY['manage_domain','manage_domain'],ARRAY['peer.test','cdn.peer.test'])
             FROM fedis.account_memberships;
          UPDATE fedis.oauth_applications SET scopes=scopes||ARRAY['admin:write:domain_blocks'];
          INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,
@@ -1538,8 +1538,6 @@ async fn domain_delivery_and_cleanup() -> Result<(), sqlx::Error> {
     sqlx::raw_sql(
         "SELECT fedis.cache_actor('https://peer.test/bob','bob','peer.test',
         'key','pem','https://peer.test/bob/inbox',NULL);
-        SELECT * FROM fedis.submit_report(repeat('b',32)::bytea,
-        (SELECT account_id FROM fedis.remote_actors),'{}','comment','other','{}',true,NULL);
         INSERT INTO fedis.remote_cache(source,state,expires,bytes,actor_host,file_host)
         SELECT int4send(i),'missing',now()+interval '1 day',0,
             'author.example',CASE WHEN i=90 THEN 'notpeer.test' ELSE 'cdn.peer.test' END
@@ -1547,17 +1545,59 @@ async fn domain_delivery_and_cleanup() -> Result<(), sqlx::Error> {
     )
     .execute(&mut admin)
     .await?;
-    let child = change_domain(
+    let queue_flag = async |db: &mut sqlx::PgConnection, note: &str| {
+        let code: i32 = sqlx::query_scalar(
+            "SELECT code FROM fedis.submit_report(repeat('b',32)::bytea,
+             (SELECT account_id FROM fedis.remote_actors),'{}',$1,'other','{}',true,NULL)",
+        )
+        .bind(note)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        assert_eq!(code, 200);
+    };
+    let delivered = async |fixture: &Fixture| {
+        let before = fixture.log.requests.lock().unwrap().len();
+        assert_eq!(
+            deliver_one(&pool, "local.test", &fixture.transport, &[42; 32])
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        let requests = fixture.log.requests.lock().unwrap();
+        assert_eq!(requests.len(), before + 1);
+        assert_eq!(requests.last().unwrap().uri().path(), "/bob/inbox");
+    };
+    queue_flag(&mut admin, "before the rule").await;
+    delivered(&fixture).await;
+    let parent = change_domain(&pool, "peer.test", None, Some(r#"{"severity":"noop"}"#)).await;
+    queue_flag(&mut admin, "no limit").await;
+    delivered(&fixture).await;
+    change_domain(
         &pool,
         "peer.test",
+        Some(parent),
+        Some(r#"{"severity":"silence"}"#),
+    )
+    .await;
+    queue_flag(&mut admin, "limited").await;
+    delivered(&fixture).await;
+
+    let child = change_domain(
+        &pool,
+        "cdn.peer.test",
         None,
         Some(r#"{"severity":"noop","reject_media":true}"#),
     )
     .await;
+    queue_flag(&mut admin, "pending at suspension").await;
+    fixture.log.requests.lock().unwrap().clear();
+    fixture.log.dials.lock().unwrap().clear();
     let (release, wait) = std::sync::mpsc::channel();
     let wait = Mutex::new(wait);
     let started = Arc::new(Notify::new());
     let signal = started.clone();
+    let resolver = fixture.transport.resolve.clone();
     fixture.transport.resolve = Arc::new(move |_| {
         signal.notify_one();
         wait.lock()
@@ -1570,11 +1610,16 @@ async fn domain_delivery_and_cleanup() -> Result<(), sqlx::Error> {
         timeout(Duration::from_secs(10), started.notified())
             .await
             .unwrap();
-        let parent = change_domain(&pool, "test", None, Some(r#"{"severity":"suspend"}"#)).await;
+        change_domain(
+            &pool,
+            "peer.test",
+            Some(parent),
+            Some(r#"{"severity":"suspend"}"#),
+        )
+        .await;
         release.send(()).unwrap();
-        parent
     };
-    let (sent, parent) = tokio::join!(
+    let (sent, ()) = tokio::join!(
         deliver_one(&pool, "local.test", &fixture.transport, &[42; 32]),
         block
     );
@@ -1582,9 +1627,11 @@ async fn domain_delivery_and_cleanup() -> Result<(), sqlx::Error> {
     assert!(fixture.log.requests.lock().unwrap().is_empty());
     assert!(fixture.log.dials.lock().unwrap().is_empty());
     assert_eq!(
-        sqlx::query_scalar::<_, String>("SELECT outcome FROM fedis.deliveries WHERE flag")
-            .fetch_one(&mut admin)
-            .await?,
+        sqlx::query_scalar::<_, String>(
+            "SELECT outcome FROM fedis.deliveries WHERE flag ORDER BY id DESC LIMIT 1"
+        )
+        .fetch_one(&mut admin)
+        .await?,
         "permanent"
     );
     assert!(
@@ -1596,10 +1643,13 @@ async fn domain_delivery_and_cleanup() -> Result<(), sqlx::Error> {
         .await?
         .is_none()
     );
-    change_domain(&pool, "test", Some(parent), None).await;
+    change_domain(&pool, "peer.test", Some(parent), None).await;
+    fixture.transport.resolve = resolver;
+    queue_flag(&mut admin, "after lifting").await;
+    delivered(&fixture).await;
     change_domain(
         &pool,
-        "peer.test",
+        "cdn.peer.test",
         Some(child),
         Some(r#"{"severity":"silence"}"#),
     )
