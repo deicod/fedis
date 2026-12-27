@@ -7,6 +7,12 @@ export const exact = (time: string, language: Language): string =>
     timeStyle: "short",
   }).format(new Date(time));
 
+/** For something that seldom changes */
+export const day = (time: string, language: Language): string =>
+  new Intl.DateTimeFormat(language, { dateStyle: "long" }).format(
+    new Date(time),
+  );
+
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;

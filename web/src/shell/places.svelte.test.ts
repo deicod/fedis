@@ -7,7 +7,7 @@ vi.mock("../account/Choice.svelte", () => ({ default: "choice" }));
 vi.mock("../account/SignIn.svelte", () => ({ default: "sign-in" }));
 vi.mock("../read/Home.svelte", () => ({ default: "home" }));
 vi.mock("../read/Profile.svelte", () => ({ default: "profile" }));
-vi.mock("./Unfinished.svelte", () => ({ default: "-" }));
+vi.mock("../read/Server.svelte", () => ({ default: "server" }));
 
 beforeEach(() => {
   vi.stubGlobal("location", { origin: "https://fedis.test" });
@@ -44,9 +44,9 @@ test.for<[string, Record<string, string>, boolean]>([
   expect(place.signal.aborted).toBe(true);
 });
 
-test("only the profile editor takes the space beside it", () => {
+test("only pages with a preview take the space beside them", () => {
   const wide = Object.keys(routes).filter((address) => routes[address]!.wide);
-  expect(wide).toEqual(["/settings/profile"]);
+  expect(wide).toEqual(["/settings/profile", "/admin", "/admin/instance"]);
   expect(open("/settings/profile", "member")!.wide).toBe(true);
   expect(open("/settings/profile", "visitor")!.wide).toBe(false);
 });
@@ -75,7 +75,7 @@ test("who asks decides what an address shows", async () => {
   }
   for (const reader of ["visitor", "member"] as const) {
     expect(await shown("/@alex", reader)).toEqual(["/@alex", true, "profile"]);
-    expect(await shown("/about", reader)).toEqual(["/about", false, "-"]);
+    expect(await shown("/about", reader)).toEqual(["/about", false, "server"]);
   }
   for (const address of ["/", "/about", "/@alex/42"]) {
     const expected = [address, false, "choice"];

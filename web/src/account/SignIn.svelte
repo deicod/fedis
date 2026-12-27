@@ -4,6 +4,8 @@
     email: string;
     /** Nothing but a passkey counts. */
     passkey: boolean;
+    /** What to say if `done` returns false */
+    stranger?: string | undefined;
     /** Runs after the login. False if it belongs to somebody else. */
     done: (options: { signal: AbortSignal }) => Promise<boolean>;
   }
@@ -124,7 +126,10 @@
       await enter(api, true);
     } else if (!(await repeated.done(options))) {
       await show(step === "second" ? "password" : step);
-      attempt.problem = { text: words.stranger, field: false };
+      attempt.problem = {
+        text: repeated.stranger ?? words.stranger,
+        field: false,
+      };
     }
   }
 

@@ -1,4 +1,4 @@
-import type { Link } from "./links.ts";
+import { type Link, web } from "./links.ts";
 
 interface Policy {
   createHTML(html: string): string;
@@ -104,6 +104,77 @@ export function rebuild(
     }
   }
 }
+
+/** Never part of an address, as in fedis.text_html of the server */
+const OUTSIDE =
+  '\\s\\p{Cc}<>"\\\\`“”„«»「」『』【】《》〈〉（）\\u200B\\u200E\\u200F\\u2028-\\u202E\\u2060-\\u206F\\uFEFF';
+/** Part of an address only if more of it follows */
+const STOPS = ".,;:!?'’…。、，．！？；：";
+const LETTER = `[^\\p{P}$+=|~^${OUTSIDE}]`;
+const LABEL = `${LETTER}+(?:-+${LETTER}+)*`;
+/** Nothing is a link if only a part of what looks like the host is one. */
+const HOST = new RegExp(
+  `(?<![-a-zA-Z0-9_@./\\u00C0-\\u024F])[hH][tT][tT][pP][sS]?://(?:${LABEL}\\.)+(?![0-9])${LABEL}(?:\\.(?=/))?(?::[1-9][0-9]{0,4})?(?![-_@%]|[.:]?${LETTER})`,
+  "gu",
+);
+const REST = new RegExp(`[/?#][^${OUTSIDE}]*`, "uy");
+
+/**
+ * The HTML of a plain text with paragraphs, in which addresses become links.
+ * Fedis does the same with the long texts of an instance as soon as they are
+ * saved. Everything else that others send comes as HTML.
+ */
+export function paragraphs(text: string): string {
+  let html = "";
+  for (const part of text.replace(/\r\n?/g, "\n").split(/\n[ \t]*\n\s*/)) {
+    let done = 0;
+    let inside = "";
+    for (const { 0: host, index } of part.matchAll(HOST)) {
+      REST.lastIndex = index + host.length;
+      const address = host + trim(REST.exec(part)?.[0] ?? "");
+      if (index < done || !web(address)) continue;
+      inside += escape(part.slice(done, index));
+      inside += `<a href="${escape(address)}">${escape(address)}</a>`;
+      done = index + address.length;
+    }
+    inside += escape(part.slice(done));
+    if (inside.trim()) html += `<p>${inside.replace(/\n/g, "<br>")}</p>`;
+  }
+  return html;
+}
+
+/**
+ * What follows the host of an address. Some signs belong to it only if more of
+ * it follows, and a closing bracket needs its counterpart.
+ */
+function trim(rest: string): string {
+  const open: string[] = [];
+  let end = 1;
+  for (let at = 1; at < rest.length; at++) {
+    const sign = rest[at]!;
+    const pair = ")]}".indexOf(sign);
+    if ("([{".includes(sign)) open.push(sign);
+    else if (pair >= 0) {
+      const counterpart = open.lastIndexOf("([{"[pair]!);
+      if (counterpart < 0) break;
+      open.length = counterpart;
+      end = at + 1;
+    } else if (!STOPS.includes(sign)) end = at + 1;
+  }
+  // Without a path nothing but the host remains.
+  return end > 1 || rest[0] === "/" ? rest.slice(0, end) : "";
+}
+
+const escape = (text: string) =>
+  text.replace(/[&<>"]/g, (sign) => `&#${sign.charCodeAt(0)};`);
+
+/** A plain text as something to show like a post */
+export const plain = (text: string) => ({
+  content: paragraphs(text),
+  language: null,
+  mentions: [],
+  tags: [],
+});
 
 /** The text of a post in one line without its links */
 export function excerpt(html: string): string {

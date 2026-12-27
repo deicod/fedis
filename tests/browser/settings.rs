@@ -43,6 +43,23 @@ impl Fixture {
             .unwrap()
     }
 
+    /// Another server for the same database, but with mail delivery
+    async fn start_with_mail(&self) -> u16 {
+        let pool = PgPool::connect_with(self.cluster.primary().username("fedis_runtime"))
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(fedis::serve_with_mail(
+            listener,
+            pool,
+            "one.test".into(),
+            fedis::LocalMail::default(),
+            std::future::pending(),
+        ));
+        port
+    }
+
     async fn event(&mut self) -> Value {
         let event: String = sqlx::query_scalar(
             "SELECT to_jsonb(e)::text FROM fedis.audit_events e ORDER BY id DESC LIMIT 1",
@@ -77,6 +94,12 @@ async fn visitors_read_what_staff_write() {
     assert_eq!(v2["description"], "");
     assert_eq!(v2["contact"], json!({"email":"","account":null}));
     assert_eq!((&v2["languages"], &v2["rules"]), (&json!([]), &json!([])));
+    // A build without the web client has no pages about the instance.
+    let client = std::path::Path::new("web/dist/index.html").exists();
+    let page = |address: &str| client.then(|| format!("https://one.test/{address}"));
+    let urls = &v2["configuration"]["urls"];
+    assert_eq!(urls["about"], json!(page("about")));
+    assert_eq!(urls["privacy_policy"], json!(page("about#privacy")));
     let nothing = json!({"updated_at":null,"content":""});
     for path in ["extended_description", "privacy_policy"] {
         assert_eq!(f.public(&format!("/api/v1/instance/{path}")).await, nothing);
@@ -96,7 +119,7 @@ async fn visitors_read_what_staff_write() {
         page.body,
         json!({"title":"","description":"","extended_description":"","privacy_policy":"",
             "contact_email":"","contact_account":"","languages":[],"registrations":false,
-            "revision":1,"updated_at":null,"updated_by":null})
+            "revision":1,"updated_at":null,"updated_by":null,"mail_delivery":false})
     );
 
     // Markup stays text. Only the long texts become HTML, and there it is escaped.
@@ -601,12 +624,30 @@ async fn closing_sign_up_discards_requests() {
          SELECT fedis.queue_signup('new@one.test','signup',sha256('code'),sha256('guest'),decode(repeat('00',64),'hex'));";
     const PENDING: &str = "SELECT (SELECT count(*) FROM fedis.signup_requests)
         + (SELECT count(*) FROM fedis.signup_outbox) + (SELECT count(*) FROM fedis.jobs WHERE kind='mail')";
+    // Nobody can sign up without mail, so staff cannot open it either.
+    for body in [open, r#"{"title":"Open","registrations":true}"#] {
+        assert_eq!(f.api("PATCH", PAGE, &bearer, body).await.status, 422);
+    }
+    let page = f.api("GET", PAGE, &bearer, "").await.body;
+    assert_eq!(
+        (&page["title"], &page["registrations"]),
+        (&json!(""), &json!(false))
+    );
+    assert_eq!(f.count(EVENTS).await, 0);
+    let without = f.port;
+    f.port = f.start_with_mail().await;
     let saved = f.api("PATCH", PAGE, &bearer, open).await;
     assert_eq!(
-        (saved.status, &saved.body["registrations"]),
-        (200, &json!(true))
+        (
+            saved.status,
+            &saved.body["registrations"],
+            &saved.body["mail_delivery"]
+        ),
+        (200, &json!(true), &json!(true))
     );
-    // Nobody can sign up without mail.
+    assert_eq!(f.public("/api/v1/instance").await["registrations"], true);
+    // Without mail visitors read the truth, whatever the switch says.
+    f.port = without;
     assert_eq!(f.public("/api/v1/instance").await["registrations"], false);
     assert_eq!(
         f.public("/api/v2/instance").await["registrations"]["enabled"],

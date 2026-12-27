@@ -17,6 +17,8 @@ export const listAddress = (id: string) => `${entries.lists}/${id}`;
 /** Public posts of all known servers and of this one alone */
 export const PUBLIC = "/public";
 export const LOCAL = "/public/local";
+/** What the instance says about itself */
+export const ABOUT = "/about";
 /** Results of one kind, or the best of all */
 export const resultsAddress = (q: string, type?: string) =>
   `${entries.search}?${new URLSearchParams({ q, ...(type && { type }) })}`;

@@ -4590,6 +4590,8 @@ def begin_with_posts(world, browser):
     sam = others("sam")
     main = page.get_by_role("main")
     page.goto(FEDIS + "/settings")
+    # A late answer to the page itself would replace the choice below.
+    at(page, "/settings", "Choose a profile")
     choice = act(page)
 
     def publish(words, write=alex, **more):
@@ -7733,6 +7735,485 @@ def oversee(world, browser):
         press(it.dialog("Remove your password?"), "Remove")
         it.said("This is your last way to sign in. Add another one first.")
         expect(main).to_contain_text("You have only one way to sign in.")
+
+
+WORKSPACE = "/admin/instance"
+ADMIN = "/api/v1/admin"
+DOCUMENTS = {
+    "one": "/api/v1/instance",
+    "two": "/api/v2/instance",
+    "rules": "/api/v1/instance/rules",
+    "text": "/api/v1/instance/extended_description",
+    "policy": "/api/v1/instance/privacy_policy",
+}
+LONG_TEXT = "Alex & Jo run <b>this</b> server.\nSince 2026.\n\n" + "\n\n".join(
+    f"Paragraph {n} about https://news.test/{n}?a=1&b=2, and more. " + "Word " * 60
+    for n in range(30)
+)
+
+
+def begin_with_staff(world, browser):
+    """Alex and Jo are administrators, Sam is staff without the right to settings."""
+    world.sql("""SELECT fedis.set_staff(m.user_id,m.id,'{read_audit}','{instance}')
+        FROM fedis.account_memberships m JOIN fedis.users u ON u.id=m.user_id
+        WHERE u.email='sam@one.test'""")
+    it = begin_with_access(world, browser, "alex")
+    it.guest = new_context(world, browser).new_page()
+    it.guest.goto(FEDIS + "/about")
+
+    def visit(tab, path, title, name=None):
+        world.sql("DELETE FROM fedis.abuse_counts")
+        tab.goto(FEDIS + path)
+        at(tab, path.partition("#")[0], title, name)
+
+    def documents():
+        return {name: call(it.guest, "GET", path) for name, path in DOCUMENTS.items()}
+
+    def events():
+        """What the audit trail says about settings and rules, oldest first"""
+        return json.loads(
+            world.sql("""SELECT coalesce(json_agg(json_build_object('who',u.email,
+                'what',e.action,'old',e.old_state,'new',e.new_state) ORDER BY e.id),'[]')
+            FROM fedis.audit_events e JOIN fedis.users u ON u.id=e.actor_user_id
+            WHERE e.action IN ('manage_instance','manage_rule')""")
+        )
+
+    def end_bearers():
+        """End every staff bearer and let the last login grow old."""
+        world.sql("DELETE FROM fedis.issued_tokens WHERE session_id IS NOT NULL")
+        it.outdate()
+
+    def section(name, tab=it.page):
+        heading = tab.get_by_role("heading", name=name, exact=True)
+        return tab.locator(".page > section").filter(has=heading)
+
+    def rule(text, tab=it.page):
+        return section("Rules", tab).get_by_role("listitem").filter(has_text=text)
+
+    def told(text, tab=it.page):
+        expect(notice_of(tab)).to_have_text(text)
+
+    it.visit, it.documents, it.events = visit, documents, events
+    it.end_bearers, it.section, it.rule, it.told = end_bearers, section, rule, told
+    return it
+
+
+def govern(world, browser):
+    """Introduce the instance, edit its settings and rules and open sign-up."""
+    it = begin_with_staff(world, browser)
+    page, main, guest = it.page, it.main, it.guest
+    alex = world.people["alex"]
+    lobby = guest.get_by_role("main")
+
+    # Visitors of an instance without any settings
+    it.visit(guest, "/", "one.test")
+    for name, path in (("About this server", "/about"), ("Privacy policy", "/about")):
+        lobby.get_by_role("link", name=name, exact=True).click()
+        at(guest, path + ("#privacy" if "policy" in name else ""), "About this server")
+        for text in (
+            "This server has no rules of its own.",
+            "Nobody is named as a contact.",
+            "This server has published no privacy policy.",
+        ):
+            expect(lobby).to_contain_text(text)
+        policy = lobby.get_by_role("heading", name="Privacy policy")
+        if "policy" in name:
+            expect(policy).to_be_focused()
+        expect(lobby.get_by_role("heading", name="More about")).to_have_count(0)
+        inspect(guest)
+        guest.go_back()
+        at(guest, "/", "one.test")
+    configuration = it.documents()["two"]["configuration"]
+    assert configuration["urls"]["about"] == FEDIS + "/about"
+    assert configuration["urls"]["privacy_policy"] == FEDIS + "/about#privacy"
+    # A visitor signs in first and finds the page there.
+    guest.goto(FEDIS + WORKSPACE)
+    at(guest, WORKSPACE, "Sign in")
+
+    # The login has just happened, so nobody asks for another one.
+    page.goto(FEDIS)
+    sign_in(page, alex)
+    main.get_by_role("button", name="@team").click()
+    navigation = page.get_by_role("navigation", name="Main")
+    entry = navigation.get_by_role("link", name="Moderation")
+    expect(navigation.get_by_role("button", name="@team")).to_be_visible()
+    # The appointment belongs to the other profile.
+    expect(entry).to_have_count(0)
+    page.goto(FEDIS + WORKSPACE)
+    expect(main).to_contain_text("@team isn't appointed as staff for this page.")
+    navigation.get_by_role("button", name="@team").click()
+    page.get_by_role("group", name="Act for").get_by_text("@alex").click()
+    it.said("You now act for @alex.")
+    entry.click()
+    at(page, WORKSPACE, "Moderation")
+    expect(entry).to_have_attribute("aria-current", "page")
+    expect(main).to_contain_text("Nobody has changed a setting yet.")
+    save = main.get_by_role("button", name="Save texts")
+    expect(save).to_have_attribute("aria-disabled", "true")
+    expect(it.section("Rules")).to_contain_text("There are no rules yet.")
+    inspect(page)
+
+    # Every field, once with mistakes that never leave the page
+    main.get_by_label("Name", exact=True).fill("n" * 101)
+    main.get_by_label("Contact address").fill("help")
+    save.press("Enter")
+    expect(main.get_by_label("Name", exact=True)).to_be_focused()
+    expect(main).to_contain_text("This is too long by 1 character.")
+    expect(main).to_contain_text("Enter one address such as help@example.org.")
+    values = {
+        "Name": "Rain & <i>Shine</i>",
+        "Short description": "A place for https://garden.test and weather.",
+        "Contact address": "help@one.test",
+        "Contact profile": "@Nobody",
+        "More about this server": LONG_TEXT,
+        "Privacy policy": "We keep little. See https://one.test/about.",
+    }
+    for label, value in values.items():
+        main.get_by_label(label, exact=True).fill(value)
+    main.get_by_label("Language 1").select_option("de")
+    main.get_by_label("Language 2").select_option("en")
+    # What somebody has chosen is not on offer again.
+    expect(main.get_by_label("Language 3").locator("option[value=de]")).to_have_count(0)
+    assert it.documents()["two"]["title"] == "one.test"
+    save.press("Enter")
+    contact = main.get_by_label("Contact profile")
+    expect(contact).to_be_focused()
+    expect(main).to_contain_text("There is no such profile on this server")
+    contact.fill("@Team@ONE.test")
+    inspect(page)
+    save.press("Enter")
+    it.said("Texts saved. Visitors see them now.")
+    expect(contact).to_have_value("team")
+    expect(main).to_contain_text("Settings last changed by @alex on")
+    preview = main.locator(".sheet")
+    shown = preview.inner_text()
+
+    # The public page says the same as the preview, and so do both documents.
+    it.visit(guest, "/about", "About this server")
+    said = lobby.locator("section, [lang], .name, p, ol")
+    expect(lobby).to_contain_text("Rain & <i>Shine</i>")
+    expect(lobby.get_by_role("link", name="@team")).to_have_attribute("href", "/@team")
+    expect(lobby.get_by_role("link", name="help@one.test")).to_have_attribute(
+        "href", "mailto:help@one.test"
+    )
+    expect(lobby).to_contain_text("Languages here: German and English")
+    expect(said.first).to_be_visible()
+    public = lobby.locator("h1 + div").inner_text().splitlines()
+    dated = [line for line in public if line.startswith("Last changed on")]
+    assert len(dated) == 1, "the policy has one date"
+    lines = [line for line in public if line and line not in (*dated, "one.test")]
+    assert lines == [line for line in shown.splitlines() if line], "another preview"
+    expect(lobby.locator("b, i, script")).to_have_count(0)
+    links = "nodes => nodes.map(node => node.getAttribute('href'))"
+    assert lobby.locator("a").evaluate_all(links) == preview.locator("a").evaluate_all(
+        links
+    ), "the preview has other links"
+    found = it.documents()
+    for document in (found["one"], found["two"]):
+        assert document["title"] == values["Name"]
+        assert document["languages"] == ["de", "en"]
+    assert found["one"]["short_description"] == values["Short description"]
+    assert found["two"]["description"] == values["Short description"]
+    assert found["one"]["email"] == found["two"]["contact"]["email"] == "help@one.test"
+    assert found["one"]["contact_account"]["acct"] == "team"
+    assert found["two"]["contact"]["account"]["acct"] == "team"
+    assert "Paragraph 29" in found["text"]["content"]
+    assert "We keep little" in found["policy"]["content"]
+    (event,) = it.events()
+    assert (event["who"], event["what"]) == (alex.email, "manage_instance")
+    assert len(event["new"]["changed"]) == 7
+    assert "help@one.test" not in json.dumps(event)
+    inspect(guest)
+    it.visit(guest, "/", "Rain & <i>Shine</i>")
+    expect(lobby).to_contain_text("A place for garden.test and weather.")
+    expect(lobby.get_by_role("link", name="help@one.test")).to_be_visible()
+    expect(lobby.get_by_role("heading", name="Rules")).to_have_count(0)
+
+    # Rules, with a link and more than one line
+    rules = it.section("Rules")
+    field = rules.get_by_label("New rule")
+    for text in ("Be kind.\nSee https://kind.test/a_(b).", "No <b>ads</b>", "r" * 1000):
+        field.fill(text)
+        press(rules, "Add rule")
+        it.said("Rule added. Visitors see it now.")
+        expect(field).to_have_value("")
+    field.fill("r" * 1001)
+    press(rules, "Add rule")
+    expect(field).to_be_focused()
+    expect(rules).to_contain_text("This is too long by 1 character.")
+    field.fill("")
+    press(rules, "Edit rule 2")
+    edited = rules.get_by_label("Rule 2", exact=True)
+    expect(edited).to_be_focused()
+    expect(edited).to_have_value("No <b>ads</b>")
+    edited.fill("No advertising")
+    inspect(page)
+    press(rules, "Save rule")
+    it.said("Rule saved.")
+    expect(rules.get_by_role("button", name="Edit rule 2")).to_be_focused()
+    press(rules, "Retire rule 3")
+    question = it.dialog("Retire rule 3?")
+    expect(question).to_contain_text("Cases keep its words.")
+    inspect(page)
+    press(question, "Cancel")
+    it.closed()
+    expect(rules.get_by_role("listitem")).to_have_count(3)
+    press(rules, "Retire rule 3")
+    it.answer("Retire rule 3?", "Retire rule 3", "Rule retired.")
+    expect(rules.get_by_role("listitem")).to_have_count(2)
+    expect(rules.get_by_role("heading", name="Rules")).to_be_focused()
+    found = it.documents()
+    texts = ["Be kind.\nSee https://kind.test/a_(b).", "No advertising"]
+    for listed in (found["rules"], found["one"]["rules"], found["two"]["rules"]):
+        assert [rule["text"] for rule in listed] == texts
+    trail = [
+        (event["who"], (event["old"] or {}).get("text"), event["new"]["text"])
+        for event in it.events()[1:]
+    ]
+    assert trail == [
+        (alex.email, None, texts[0]),
+        (alex.email, None, "No <b>ads</b>"),
+        (alex.email, None, "r" * 1000),
+        (alex.email, "No <b>ads</b>", "No advertising"),
+        (alex.email, "r" * 1000, "r" * 1000),
+    ]
+    for path, title, name in (
+        ("/", "Rain & <i>Shine</i>", None),
+        ("/about", "About this server", None),
+    ):
+        it.visit(guest, path, title, name)
+        expect(lobby.get_by_role("listitem").first).to_contain_text("Be kind.")
+        expect(lobby.get_by_role("link", name="kind.test/a_(b)")).to_have_attribute(
+            "href", "https://kind.test/a_(b)"
+        )
+        inspect(guest)
+
+    # Sign-up opens only after a question and only with mail.
+    signing = it.section("Sign-up")
+    expect(signing).to_contain_text("Sign-up is closed.")
+    press(signing, "Open sign-up")
+    question = it.dialog("Open sign-up to everyone?")
+    expect(question).to_contain_text("Nobody approves it first")
+    inspect(page)
+    press(question, "Cancel")
+    it.closed()
+    assert not it.documents()["two"]["registrations"]["enabled"]
+    press(signing, "Open sign-up")
+    it.answer("Open sign-up to everyone?", "Open sign-up", "Sign-up is open.")
+    assert it.documents()["two"]["registrations"]["enabled"]
+    for path in ("/", "/about"):
+        guest.goto(FEDIS + path)
+        expect(lobby.get_by_role("link", name="Create an account")).to_be_visible()
+    press(signing, "Close sign-up")
+    it.answer("Close sign-up?", "Close sign-up", "Sign-up is closed.")
+    assert not it.documents()["two"]["registrations"]["enabled"]
+
+    def without_mail(route):
+        answer = route.fetch()
+        route.fulfill(response=answer, json=answer.json() | {"mail_delivery": False})
+
+    page.route("**" + ADMIN + "/instance", without_mail)
+    page.reload()
+    expect(signing).to_contain_text("This server can't send email")
+    button = signing.get_by_role("button", name="Open sign-up")
+    expect(button).to_have_attribute("aria-disabled", "true")
+    button.press("Enter")
+    it.closed()
+    inspect(page)
+    page.unroute_all()
+
+
+def govern_together(world, browser):
+    """Two staff members at once, a bearer that ends and somebody without the right."""
+    it = begin_with_staff(world, browser)
+    page, main = it.page, it.main
+    alex, jo, sam = (world.people[name] for name in ("alex", "jo", "sam"))
+    world.sql("""UPDATE fedis.instance SET title='Ours',description='Start',languages='{de,en}';
+        INSERT INTO fedis.report_rules(description) VALUES ('Be kind'),('No advertising')""")
+    page.goto(FEDIS + WORKSPACE)
+    sign_in(page, alex)
+    main.get_by_role("button", name="@alex").click()
+    at(page, WORKSPACE, "Moderation")
+    # A change by SQL names nobody.
+    expect(main).to_contain_text("by an operator or a former member of staff")
+    save = main.get_by_role("button", name="Save texts").or_(
+        main.get_by_role("button", name="Save anyway")
+    )
+    rules = it.section("Rules")
+    title = main.get_by_label("Name", exact=True)
+
+    # Two staff members at once. Jo needs no other login either.
+    other = begin_with_access(world, browser, "jo")
+    second, desk = other.page, other.main
+    second.goto(FEDIS + "/admin")
+    sign_in(second, jo)
+    at(second, "/admin", "Moderation")
+    second.get_by_role("navigation", name="Main").get_by_role(
+        "link", name="Moderation"
+    ).click()
+    at(second, WORKSPACE, "Moderation")
+    expect(desk.get_by_label("Name", exact=True)).to_have_value("Ours")
+    title.fill("Alex's garden")
+    save.press("Enter")
+    it.said("Texts saved. Visitors see them now.")
+    # Another field does not get in the way, the same one does.
+    desk.get_by_label("Short description").fill("By Jo")
+    press(desk, "Save texts")
+    other.said("Texts saved. Visitors see them now.")
+    expect(desk.get_by_label("Name", exact=True)).to_have_value("Alex's garden")
+    expect(desk).to_contain_text("Settings last changed by @team on")
+    main.get_by_label("Short description").fill("By Alex")
+    title.fill("Garden")
+    save.press("Enter")
+    warning = main.get_by_role("alert")
+    expect(warning).to_contain_text(
+        "Someone else has changed the short description since you opened this page."
+    )
+    expect(main.get_by_label("Short description")).to_have_value("By Alex")
+    expect(main).to_contain_text("Settings last changed by @team on")
+    assert it.documents()["two"]["title"] == "Alex's garden"
+    inspect(page)
+    press(main, "Use their version")
+    it.said("Now you see their version.")
+    expect(main.get_by_label("Short description")).to_have_value("By Jo")
+    page.get_by_role("button", name="Undo").press("Enter")
+    expect(main.get_by_label("Short description")).to_have_value("By Alex")
+    save.press("Enter")
+    it.said("Texts saved. Visitors see them now.")
+    two = it.documents()["two"]
+    assert (two["title"], two["description"]) == ("Garden", "By Alex")
+
+    # The same rule, changed and then retired by the other one
+    theirs = it.section("Rules", second)
+    press(theirs, "Edit rule 1")
+    press(rules, "Edit rule 1")
+    rules.get_by_label("Rule 1", exact=True).fill("Alex says be kind")
+    theirs.get_by_label("Rule 1", exact=True).fill("Jo says be kind")
+    press(theirs, "Save rule")
+    other.said("Rule saved.")
+    press(rules, "Save rule")
+    expect(rules.get_by_role("alert")).to_contain_text("“Jo says be kind”")
+    expect(rules.get_by_label("Rule 1", exact=True)).to_have_value("Alex says be kind")
+    assert it.documents()["rules"][0]["text"] == "Jo says be kind"
+    press(rules, "Save anyway")
+    it.said("Rule saved.")
+    press(theirs, "Retire rule 1")
+    other.answer(
+        "Retire rule 1?",
+        "Retire rule 1",
+        "Someone else has just changed this rule, so it is still there. "
+        "Read it again first.",
+    )
+    expect(theirs).to_contain_text("Alex says be kind")
+    press(rules, "Edit rule 1")
+    rules.get_by_label("Rule 1", exact=True).fill("Always be kind")
+    press(theirs, "Retire rule 1")
+    other.answer("Retire rule 1?", "Retire rule 1", "Rule retired.")
+    press(rules, "Save rule")
+    expect(rules.get_by_role("alert")).to_contain_text("has retired this rule")
+    inspect(page)
+    rules.get_by_role("listitem").get_by_role("button", name="Add rule").press("Enter")
+    it.said("Rule added. Visitors see it now.")
+    listed = [rule["text"] for rule in it.documents()["rules"]]
+    assert listed == ["No advertising", "Always be kind"]
+
+    # In German at the width of a phone
+    phone = other.page
+    phone.set_viewport_size({"width": 390, "height": 844})
+    phone.evaluate("localStorage.setItem('fedis-language', 'de')")
+    phone.goto(FEDIS + "/settings")
+    phone.get_by_role("navigation").get_by_role("button", name="@team").click()
+    phone.get_by_role("link", name="Moderation").click()
+    at(phone, WORKSPACE, "Moderation")
+    expect(desk.get_by_role("button", name="Texte speichern")).to_be_visible()
+    inspect(phone)
+    phone.get_by_role("navigation").get_by_role("button", name="@team").click()
+    phone.get_by_role("link", name="Über diesen Server").click()
+    at(phone, "/about", "Über diesen Server")
+    expect(desk).to_contain_text("Sprachen hier: Deutsch und Englisch")
+    inspect(phone)
+
+    # The bearer ends while Alex is typing.
+    title.fill("Typed before the end")
+    it.end_bearers()
+    save.press("Enter")
+    window = it.dialog("Confirm that it's you")
+    expect(window).to_contain_text("Staff work needs a fresh login.")
+    inspect(page)
+    press(window, "Close")
+    it.closed()
+    expect(save).to_be_focused()
+    expect(title).to_have_value("Typed before the end")
+    assert it.documents()["two"]["title"] == "Garden"
+    save.press("Enter")
+    it.confirm(alex)
+    it.said("Texts saved. Visitors see them now.")
+    it.closed()
+    assert it.documents()["two"]["title"] == "Typed before the end"
+    it.keep()
+
+    # An old login shows nothing. That of somebody else does not help.
+    it.end_bearers()
+    it.visit(page, WORKSPACE, "Moderation")
+    expect(main).to_contain_text("Staff work needs a login from the last five minutes.")
+    expect(main.get_by_role("textbox")).to_have_count(0)
+    inspect(page)
+    # Fedis refuses everybody else as long as a login is open.
+    world.sql("DELETE FROM fedis.browser_sessions")
+    press(main, "Confirm that it's you")
+    it.confirm(sam)
+    expect(window.get_by_role("alert")).to_have_text(
+        "This login has no staff rights for @alex. Use your own."
+    )
+    # Sam is staff as well, but not for this. The routes stay closed.
+    seat = world.sql("""SELECT membership_id FROM fedis.staff_profiles p
+        JOIN fedis.users u ON u.id=p.user_id WHERE u.email='sam@one.test'""")
+    elevate = {"action": "elevate", "membership": seat}
+    bearer = hide(post(page, "/browser", elevate, 200)["access_token"])
+    before = it.documents()
+    for method, path, body in (
+        ("GET", "/instance", None),
+        ("PATCH", "/instance", {"title": "Sam's"}),
+        ("GET", "/rules", None),
+        ("POST", "/rules", {"text": "Sam's"}),
+        ("DELETE", f"/rules/{before['rules'][0]['id']}", None),
+    ):
+        call(page, method, ADMIN + path, body, status=403, bearer=bearer)
+    assert it.documents() == before
+    press(window, "Close")
+    it.closed()
+    expect(main.get_by_role("textbox")).to_have_count(0)
+    world.sql("DELETE FROM fedis.browser_sessions")
+    press(main, "Confirm that it's you")
+    it.confirm(alex)
+    expect(title).to_have_value("Typed before the end")
+    it.closed()
+
+    # Sam does not even see the place.
+    stranger, _ = elsewhere(world, browser, "sam")
+    stranger.goto(FEDIS + WORKSPACE)
+    at(stranger, WORKSPACE, "Moderation")
+    expect(stranger.get_by_role("main")).to_contain_text(
+        "@sam isn't appointed as staff for this page."
+    )
+    navigation = stranger.get_by_role("navigation", name="Main")
+    expect(navigation.get_by_role("link", name="Inbox")).to_be_visible()
+    expect(navigation.get_by_role("link", name="Moderation")).to_have_count(0)
+    inspect(stranger)
+
+    # Alex loses the appointment while typing. The text stays.
+    page.reload()
+    title.fill("Too late")
+    world.sql("""SELECT fedis.set_staff(id,NULL,'{}','{}') FROM fedis.users
+        WHERE email='alex@one.test'""")
+    save.press("Enter")
+    it.confirm(alex)
+    expect(window.get_by_role("alert")).to_contain_text("has no staff rights")
+    press(window, "Close")
+    it.closed()
+    expect(title).to_have_value("Too late")
+    assert it.documents() == before
+    assert {event["who"] for event in it.events()} == {alex.email, jo.email}
 
 
 TEAM = "/settings/team"
@@ -10920,7 +11401,8 @@ def main():
         "app access": give_access,
     }
     parts |= {"team": cooperate, "lost profile": dismiss, "alerts": ring}
-    parts |= {"team changes hands": change_hands}
+    parts |= {"team changes hands": change_hands, "instance": govern}
+    parts |= {"staff at once": govern_together}
     # Only Chromium simulates what these need. One engine is enough for the rights.
     keys = {"rights": prove_rights}
     keys |= {"ways to sign in": add_ways, "security key": add_key, "recovery": recover}

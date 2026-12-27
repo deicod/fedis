@@ -33,6 +33,8 @@ const hashtag: Area = () => import("../read/Hashtag.svelte");
 const publicPosts: Area = () => import("../read/Public.svelte");
 const lists: Area = () => import("../read/Lists.svelte");
 const list: Area = () => import("../read/List.svelte");
+const server: Area = () => import("../read/Server.svelte");
+const workspace: Area = () => import("../staff/Workspace.svelte");
 const handover: Area = () => import("../read/Handover.svelte");
 const composer: Area = () => import("../write/Write.svelte");
 const share: Area = () => import("../write/Share.svelte");
@@ -94,8 +96,9 @@ export const routes: Record<string, Route> = {
   "/settings/{*page}": { area: unknown },
   "/recover": { area: recover },
   "/appeal": { area: unfinished },
-  "/about": { area: unfinished },
-  "/admin": { area: unfinished, members: true },
+  "/about": { area: server },
+  "/admin": { area: workspace, members: true, wide: true },
+  "/admin/instance": { area: workspace, members: true, wide: true },
   "/admin/{*page}": { area: unknown, members: true },
 };
 

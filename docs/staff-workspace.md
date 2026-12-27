@@ -62,6 +62,11 @@ everybody also has `invite_users`. Fedis has no such invitations.
 The workspace opens on the queue. There is no dashboard. The number of
 waiting cases next to "Queue" is the only figure on the page.
 
+A place appears only with one of its permission bits. [`staff.ts`](../web/src/shell/staff.ts)
+lists the places that exist, so the entry "Moderation" leads to the first of them. Until the queue
+follows in [M14-06](tasks/m14.md#m14-06) that is the instance, and staff without `manage_instance`
+have no entry yet. [`Workspace.svelte`](../web/src/staff/Workspace.svelte) is the frame around every place.
+
 ## One case, one page
 
 ```text
@@ -212,6 +217,9 @@ serve these routes. All of them need `manage_instance`. Reading needs the scope
 | `registrations` | The [sign-up switch](administration.md#public-signup) |
 | Rule `text` | 1,000 characters, 50 current rules |
 
+`mail_delivery` in the answer says whether this server can send email. Without it nobody could confirm an
+address, so `"registrations": true` returns 422, also as a repetition. Closing always works.
+
 An empty text or list clears a setting. `null` and unknown fields return 422.
 Send the displayed revision in `X-Instance-Revision` or `X-Rule-Revision`.
 A stale one returns 409 and changes nothing. A change by SQL also raises the revision
@@ -227,6 +235,24 @@ somebody was writing, as in the reference.
 
 The audit events `manage_instance` and `manage_rule` record revision, old and new values.
 The contact address and the long texts appear only by name under `changed`.
+
+### Editing them in the workspace
+
+`/admin/instance` shows the settings beside a preview of [`/about`](web-client.md#about-the-instance), then the rules and the switch
+for sign-up. Above them stands who changed a setting last and when. For a rule only the audit trail knows that.
+
+- The page reads the settings right before each change and sends only what somebody has changed on it. Two people
+  who edit different settings do not notice each other. If both have changed the same one, nothing is sent.
+  The page names it, keeps the typed text and offers "Save anyway" and "Use their version".
+- A rule that a colleague has changed meanwhile stays open with both versions. If it has been retired, the text
+  can become a new rule. Nobody can retire a rule in words they have not seen.
+- After a lost answer the page compares first, so nothing is added twice and the own change does not look like that
+  of a colleague.
+- A name, a contact address or a text that Fedis would refuse stays in its field and is not sent. Only Fedis knows
+  whether the contact profile exists.
+- Opening sign-up asks first and says that nobody approves an account, that new accounts can post at once and that they
+  stay. Closing it says that codes on their way stop working. Without mail delivery the button rests and the text
+  says what an operator has to do.
 
 ## Left out
 

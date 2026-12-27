@@ -9,11 +9,15 @@
   import { preferences } from "../shell/preferences.svelte.ts";
   import Title from "../shell/Title.svelte";
   import { explain } from "../words/failures.ts";
+  import { about } from "../words/about.ts";
   import { frontDoor } from "../words/front-door.ts";
   import { publicPosts } from "../words/public.ts";
   import { shell } from "../words/shell.ts";
   import { signingIn } from "../words/signing-in.ts";
-  import { LOCAL } from "./links.ts";
+  import Content from "./Content.svelte";
+  import { plain } from "./content.ts";
+  import Introduction from "./Introduction.svelte";
+  import { ABOUT, LOCAL } from "./links.ts";
   import Posts from "./Posts.svelte";
 
   const api = getApi();
@@ -34,6 +38,9 @@
 
 <div class={{ start }}>
   <Title text={start ? (server?.title ?? location.host) : shell().signIn} />
+  {#if start && server?.description}
+    <Content post={plain(server.description)} />
+  {/if}
   <p>
     {api.reason
       ? explain(api.reason, preferences.language)
@@ -55,6 +62,18 @@
       <h2>{words.followers}</h2>
       <p>{words.followersText}</p>
     </section>
+
+    {#if server}
+      <Introduction
+        email={server.contact.email}
+        contact={server.contact.account?.acct ?? ""}
+        rules={server.rules.map((rule) => rule.text)}
+      />
+    {/if}
+    <p class="links">
+      <a href={ABOUT}>{about().title}</a>
+      <a href="{ABOUT}#privacy">{about().policy}</a>
+    </p>
 
     <p class="hint">{shell().unfinishedText}</p>
     <p class="hint"><a href={license}>{words.license}</a></p>
@@ -100,6 +119,18 @@
 
   .closed h2 {
     color: var(--heather);
+  }
+
+  .links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 var(--space-6);
+  }
+
+  .links a {
+    display: grid;
+    align-items: center;
+    min-block-size: 2.75rem;
   }
 
   .hint {

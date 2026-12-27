@@ -107,6 +107,18 @@ fn fresh(body: Value) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
+/// JSON that PostgreSQL has written
+fn plain(body: String) -> Response {
+    (
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_TYPE, "application/json"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 /// A missing field stays as it is. `null` is no value for any of them.
 fn given<'de, D: Deserializer<'de>, T: Deserialize<'de>>(input: D) -> Result<Option<T>, D::Error> {
     T::deserialize(input).map(Some)
@@ -274,11 +286,11 @@ impl Staff {
 
 type Outcome = (i32, Option<String>);
 
-/// Run one of the staff functions in a transaction of its own.
+/// Run one of the staff functions in a transaction of its own and return its JSON.
 async fn run(
     instance: &Instance,
     query: sqlx::query::QueryAs<'_, sqlx::Postgres, Outcome, sqlx::postgres::PgArguments>,
-) -> Result<Response, Response> {
+) -> Result<String, Response> {
     let operation = async {
         let mut tx = instance.pool.begin().await.map_err(|_| unavailable())?;
         crate::database::check_session(&mut tx, &instance.domain)
@@ -293,14 +305,7 @@ async fn run(
             _ => return Err(error(StatusCode::FORBIDDEN)),
         };
         tx.commit().await.map_err(|_| unavailable())?;
-        Ok((
-            [
-                (header::CACHE_CONTROL, "no-store"),
-                (header::CONTENT_TYPE, "application/json"),
-            ],
-            payload,
-        )
-            .into_response())
+        Ok(payload)
     };
     tokio::time::timeout(Duration::from_secs(3), operation)
         .await
@@ -314,21 +319,28 @@ async fn settings(
     let read = request.method() == Method::GET;
     let staff = enter(&instance, request, SETTINGS_BODY).await?;
     let expected = revision(&staff.headers, "x-instance-revision", !read)?;
-    if read {
+    let mail = instance.passkeys.has_mail();
+    let page = if read {
         let query = sqlx::query_as("SELECT 200, fedis.read_instance($1)").bind(staff.digest);
-        return run(&instance, query).await;
-    }
-    let patch = staff
-        .json::<Patch>()?
-        .checked(&instance.domain)
-        .ok_or_else(invalid)?;
-    let query = sqlx::query_as(
-        "SELECT * FROM fedis.change_instance($1,jsonb_strip_nulls($2::text::jsonb),$3)",
-    )
-    .bind(staff.digest)
-    .bind(json!(patch).to_string())
-    .bind(expected);
-    run(&instance, query).await
+        run(&instance, query).await?
+    } else {
+        let patch = staff
+            .json::<Patch>()?
+            .checked(&instance.domain)
+            // Nobody could confirm an address.
+            .filter(|patch| mail || patch.registrations != Some(true))
+            .ok_or_else(invalid)?;
+        let query = sqlx::query_as(
+            "SELECT * FROM fedis.change_instance($1,jsonb_strip_nulls($2::text::jsonb),$3)",
+        )
+        .bind(staff.digest)
+        .bind(json!(patch).to_string())
+        .bind(expected);
+        run(&instance, query).await?
+    };
+    let mut page: Value = serde_json::from_str(&page).map_err(|_| unavailable())?;
+    page["mail_delivery"] = json!(mail);
+    Ok(fresh(page))
 }
 
 async fn collection(
@@ -360,7 +372,7 @@ async fn change(
         let query = sqlx::query_as("SELECT 200, fedis.read_rules($1,$2)")
             .bind(staff.digest)
             .bind(id);
-        return run(&instance, query).await;
+        return run(&instance, query).await.map(plain);
     }
     let text = if method == Method::DELETE {
         None
@@ -373,5 +385,5 @@ async fn change(
         .bind(id)
         .bind(text)
         .bind(expected);
-    run(&instance, query).await
+    run(&instance, query).await.map(plain)
 }
