@@ -1735,3 +1735,41 @@ intent. An isolated HTTPS browser followed that route to `/appeal`.
 The probe covered notification parsing and the browser intent. Device push
 delivery and the Android app's sign-in were outside this probe.
 [Android notification card](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/ui/displayitems/NotificationWithButtonStatusDisplayItem.java)
+
+### M14-13 Server rules
+
+The Mastodon v5.0.4 container at the digest pinned by
+[`mastodon.sh`](experiments/mastodon.sh) and the Fedis 0.8.0 test build
+answered the same domain-rule lifecycle on disposable instances. HTTP
+reads and successful writes return 200. The entity fields `id`,
+`domain`, `digest`, `created_at`, `severity`, `reject_media`,
+`reject_reports`, `private_comment`, `public_comment` and `obfuscate`
+match on the common path with both scopes and supplied comments. IDs
+are decimal strings, names use ASCII IDNA, timestamps are UTC with
+milliseconds, and the digest is lowercase SHA-256 of the stored name.
+Omitting the level on creation selects silence. Deletion returns
+200 with `{}`, and a later lookup returns 404.
+
+Both use descending ID order. `max_id` and `since_id` are exclusive,
+and `min_id` selects the closest newer page and ignores `since_id`.
+Pagination returns a `prev` link for nonempty pages and a `next` link
+for a full page. Fedis writes the applied limit into both links.
+The [Fedis test](../tests/serve/domains.rs) walks 1,000 rules in both
+directions and checks the search filter in the links.
+
+| Case | Mastodon v5.0.4 | Fedis |
+| --- | --- | --- |
+| Extra entity fields | Ten fields above | Also `revision` and `source` |
+| Omitted comments | `null` | Empty strings |
+| PUT with a write-only bearer | Includes stored comments | Includes comments with read access |
+| Duplicate or weaker child on creation | 422 with `existing_domain_block` | 409 for a duplicate, and an independent rule for a child |
+| Overlap after updating a parent | Longest hostname wins | Strongest level wins, and media and report refusals accumulate |
+| Stale `X-Domain-Revision` | Header ignored | 409 on PUT or DELETE |
+| Creation on the local domain | Accepted a no-op rule | 422 for the local domain and its ancestors |
+| Scoped staff | Federation role covers the list | Live exact-domain grant filters rules and comments |
+
+The reference check used loopback HTTP with synthetic OAuth credentials
+and tested rule precedence against its model. It did not run Mastodon's
+Sidekiq enforcement. Fedis checked public and home feeds and a home
+event stream with stored peer posts, plus cached image reads and signed
+Flag delivery using an isolated TLS fixture.

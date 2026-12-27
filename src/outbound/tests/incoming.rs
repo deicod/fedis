@@ -1707,13 +1707,35 @@ async fn remote_media_cache() -> Result<(), sqlx::Error> {
     assert_eq!(read(public, 2, "full", false).await, 404);
     assert_eq!(log.requests.lock().unwrap().len(), 4);
     assert_eq!(read(public, 3, "full", false).await, 404);
-    let child = change_domain(
+    let rule = change_domain(&pool, "peer.test", None, Some(r#"{"severity":"noop"}"#)).await;
+    assert_eq!(read(public, 1, "full", false).await, 200);
+    change_domain(
         &pool,
         "peer.test",
-        None,
+        Some(rule),
         Some(r#"{"severity":"silence","reject_reports":true}"#),
     )
     .await;
+    assert_eq!(read(public, 1, "full", false).await, 200);
+    let requests = log.requests.lock().unwrap().len();
+    change_domain(
+        &pool,
+        "peer.test",
+        Some(rule),
+        Some(r#"{"severity":"suspend"}"#),
+    )
+    .await;
+    assert_eq!(read(public, 1, "full", false).await, 404);
+    assert_eq!(log.requests.lock().unwrap().len(), requests);
+    change_domain(
+        &pool,
+        "peer.test",
+        Some(rule),
+        Some(r#"{"severity":"silence"}"#),
+    )
+    .await;
+    assert_eq!(read(public, 1, "full", false).await, 200);
+
     let block = async {
         timeout(Duration::from_secs(10), log.stalled.notified())
             .await
@@ -1723,17 +1745,17 @@ async fn remote_media_cache() -> Result<(), sqlx::Error> {
                 .fetch_one(&mut admin)
                 .await
                 .unwrap();
-        let parent = change_domain(
+        change_domain(
             &pool,
-            "test",
-            None,
-            Some(r#"{"severity":"noop","reject_media":true}"#),
+            "peer.test",
+            Some(rule),
+            Some(r#"{"reject_media":true}"#),
         )
         .await;
         log.resume.notify_one();
-        (parent, lease)
+        lease
     };
-    let (status, (parent, lease)) = tokio::join!(read(public, 4, "full", false), block);
+    let (status, lease) = tokio::join!(read(public, 4, "full", false), block);
     assert_eq!(status, 404);
     assert_eq!(read(public, 1, "full", false).await, 404);
     // Even direct stale publication with the original lease must fail.
@@ -1747,14 +1769,20 @@ async fn remote_media_cache() -> Result<(), sqlx::Error> {
         .fetch_one(&mut admin)
         .await?
     );
-    change_domain(&pool, "test", Some(parent), None).await;
+    change_domain(
+        &pool,
+        "peer.test",
+        Some(rule),
+        Some(r#"{"reject_media":false}"#),
+    )
+    .await;
     assert!(
         !sqlx::query_scalar::<_, bool>("SELECT fedis.permit_origins($1,$1,'report')")
             .bind(ACTOR)
             .fetch_one(&pool)
             .await?
     );
-    change_domain(&pool, "peer.test", Some(child), None).await;
+    change_domain(&pool, "peer.test", Some(rule), None).await;
     assert_eq!(read(restricted, 1, "full", true).await, 200);
     let revoke = async {
         timeout(Duration::from_secs(10), log.stalled.notified())
@@ -1887,7 +1915,7 @@ async fn incoming_flags() -> Result<(), sqlx::Error> {
     domain_admin(&mut admin).await?;
     let rule = change_domain(
         &pool,
-        "test",
+        "peer.test",
         None,
         Some(r#"{"severity":"noop","reject_reports":true}"#),
     )
@@ -1920,7 +1948,7 @@ async fn incoming_flags() -> Result<(), sqlx::Error> {
             .fetch_one(&mut admin)
             .await?
     );
-    change_domain(&pool, "test", Some(rule), None).await;
+    change_domain(&pool, "peer.test", Some(rule), None).await;
     doc["object"] = json!([alice,ACTOR,{"id":format!("{alice}/70001")},format!("{alice}/70002"),format!("{ACTOR}/70003"),"https://unknown.test/x"]);
     doc["content"] = json!("<b>plain text</b>");
     assert_eq!(post(&doc).await, 202);

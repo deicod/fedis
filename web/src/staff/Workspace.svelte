@@ -16,6 +16,7 @@
   import People from "./People.svelte";
   import Person from "./Person.svelte";
   import Queue from "./Queue.svelte";
+  import Servers from "./Servers.svelte";
 
   /** The frame around every place for staff, with the login that they need */
   const api = getApi();
@@ -65,6 +66,8 @@
       <Queue {desk} closed={address === CLOSED} />
     {:else if chosen.name === "people"}
       <People {desk} />
+    {:else if chosen.name === "servers"}
+      <Servers {desk} />
     {:else}
       <Instance {desk} />
     {/if}

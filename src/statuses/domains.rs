@@ -1,8 +1,16 @@
 use super::*;
+use crate::{
+    domain_policy::normalize,
+    pagination::{Cursor, Request},
+};
 use axum::{
     extract::{Path, RawQuery},
     http::Method,
 };
+
+const READ: [&str; 2] = ["admin:read", "admin:read:domain_blocks"];
+const WRITE: [&str; 2] = ["admin:write", "admin:write:domain_blocks"];
+const ENDPOINT: &str = "/api/v1/admin/domain_blocks";
 
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -45,7 +53,6 @@ fn parse(headers: &HeaderMap, body: &[u8], creating: bool) -> Option<Rule> {
         return None;
     };
     if rule.domain.is_some() != creating
-        || (creating && rule.severity.is_none())
         || rule
             .severity
             .as_deref()
@@ -58,26 +65,97 @@ fn parse(headers: &HeaderMap, body: &[u8], creating: bool) -> Option<Rule> {
         return None;
     }
     if creating {
-        rule.domain = Some(crate::domain_policy::normalize(rule.domain.as_deref()?).ok()?);
+        rule.domain = Some(normalize(rule.domain.as_deref()?).ok()?);
     }
     Some(rule)
 }
 
-pub(crate) async fn collection(
+pub(crate) async fn list(
     State(instance): State<Instance>,
-    method: Method,
     RawQuery(query): RawQuery,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
-    let mut before = None;
-    for (name, value) in url::form_urlencoded::parse(query.as_deref().unwrap_or("").as_bytes()) {
-        if name != "max_id" || before.is_some() || method != Method::GET {
-            return Err(error(StatusCode::BAD_REQUEST));
+    let invalid = || error(StatusCode::BAD_REQUEST);
+    let query = query.unwrap_or_default();
+    let scan = Request::domain_blocks(&query).ok_or_else(invalid)?;
+    let mut given = vec![];
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        if key == "q" {
+            if !given.is_empty() {
+                return Err(invalid());
+            }
+            given.push((
+                "q".to_owned(),
+                normalize(value.trim()).map_err(|_| invalid())?,
+            ));
         }
-        before = Some(status_id(&value).ok_or_else(|| error(StatusCode::BAD_REQUEST))?);
     }
-    request(instance, method, None, before, headers, body).await
+    if !body.is_empty() || headers.contains_key("x-domain-revision") {
+        return Err(error(StatusCode::UNPROCESSABLE_ENTITY));
+    }
+    let profile = verification::profile(&instance, headers, &READ).await?;
+    let found = sqlx::query_as("SELECT * FROM fedis.read_domains($1,NULL,$2,$3,$4,$5,$6)")
+        .bind(profile.digest.as_slice())
+        .bind(given.first().map(|(_, value)| value.as_str()))
+        .bind(scan.above.map_or(0, Cursor::get))
+        .bind(scan.below.map(Cursor::get))
+        .bind(scan.ascending)
+        .bind(scan.limit as i32);
+    let Value::Array(page) = reports::run(&instance, found).await? else {
+        return Err(error(StatusCode::SERVICE_UNAVAILABLE));
+    };
+    let link = reports::links(
+        &format!("https://{}{ENDPOINT}", instance.domain),
+        &given,
+        scan.limit,
+        page.len() == scan.limit,
+        &page,
+    );
+    let mut response = json_response(Value::Array(page));
+    if let Some(link) = link.and_then(|link| link.parse().ok()) {
+        response.headers_mut().insert(header::LINK, link);
+    }
+    Ok(response)
+}
+
+pub(crate) async fn preview(
+    State(instance): State<Instance>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let invalid = || error(StatusCode::BAD_REQUEST);
+    let query = query.unwrap_or_default();
+    let mut domain = None;
+    let mut count_follows = false;
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "domain" if domain.is_none() => {
+                domain = Some(normalize(value.trim()).map_err(|_| invalid())?);
+            }
+            "count_follows" if !count_follows && value == "1" => count_follows = true,
+            _ => return Err(invalid()),
+        }
+    }
+    let domain = domain.ok_or_else(invalid)?;
+    let profile = verification::profile(&instance, headers, &READ).await?;
+    let found = sqlx::query_as("SELECT * FROM fedis.preview_domain($1,$2,$3)")
+        .bind(profile.digest.as_slice())
+        .bind(domain)
+        .bind(count_follows);
+    reports::run(&instance, found).await.map(json_response)
+}
+
+pub(crate) async fn create(
+    State(instance): State<Instance>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Response> {
+    if query.is_some_and(|query| !query.is_empty()) {
+        return Err(error(StatusCode::BAD_REQUEST));
+    }
+    change(instance, Method::POST, None, headers, body).await
 }
 
 pub(crate) async fn item(
@@ -88,26 +166,28 @@ pub(crate) async fn item(
     body: Bytes,
 ) -> Result<Response, Response> {
     let id = status_id(&id).ok_or_else(|| error(StatusCode::NOT_FOUND))?;
-    request(instance, method, Some(id), None, headers, body).await
+    if method != Method::GET {
+        return change(instance, method, Some(id), headers, body).await;
+    }
+    if !body.is_empty() || headers.contains_key("x-domain-revision") {
+        return Err(error(StatusCode::UNPROCESSABLE_ENTITY));
+    }
+    let profile = verification::profile(&instance, headers, &READ).await?;
+    let found = sqlx::query_as("SELECT * FROM fedis.read_domains($1,$2,NULL,0,NULL,false,1)")
+        .bind(profile.digest.as_slice())
+        .bind(id);
+    reports::run(&instance, found).await.map(json_response)
 }
 
-async fn request(
+async fn change(
     instance: Instance,
     method: Method,
     id: Option<i64>,
-    before: Option<i64>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
-    let read = method == Method::GET;
-    let scopes = if read {
-        ["admin:read", "admin:read:domain_blocks"]
-    } else {
-        ["admin:write", "admin:write:domain_blocks"]
-    };
-    let profile = verification::profile(&instance, headers.clone(), &scopes).await?;
+    let profile = verification::profile(&instance, headers.clone(), &WRITE).await?;
     let invalid = || error(StatusCode::UNPROCESSABLE_ENTITY);
-    let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
     let patch = match method {
         Method::POST | Method::PUT => {
             Some(parse(&headers, &body, id.is_none()).ok_or_else(invalid)?)
@@ -117,7 +197,7 @@ async fn request(
     };
     let mut revisions = headers.get_all("x-domain-revision").iter();
     let expected = match revisions.next() {
-        Some(value) if !read && id.is_some() && revisions.next().is_none() => Some(
+        Some(value) if id.is_some() && revisions.next().is_none() => Some(
             value
                 .to_str()
                 .ok()
@@ -127,44 +207,15 @@ async fn request(
         Some(_) => return Err(invalid()),
         None => None,
     };
-    let operation = async {
-        let mut tx = instance.pool.begin().await.map_err(|_| unavailable())?;
-        crate::database::check_session(&mut tx, &instance.domain)
-            .await
-            .map_err(|_| unavailable())?;
-        let (code, payload): (i32, Option<String>) = if read {
-            sqlx::query_as("SELECT 200,fedis.read_domains($1,$2,$3)")
-                .bind(profile.digest.as_slice())
-                .bind(id)
-                .bind(before)
-                .fetch_one(&mut *tx)
-                .await
-        } else {
-            sqlx::query_as("SELECT * FROM fedis.change_domain($1,$2,$3,$4::text::jsonb,$5)")
-                .bind(profile.digest.as_slice())
-                .bind(id)
-                .bind(patch.as_ref().and_then(|r| r.domain.as_deref()))
-                .bind(patch.as_ref().map(|r| json!(r).to_string()))
-                .bind(expected)
-                .fetch_one(&mut *tx)
-                .await
-        }
-        .map_err(|_| unavailable())?;
-        if code == 409 {
-            return Err(error(StatusCode::CONFLICT));
-        }
-        let payload = payload.ok_or_else(|| error(StatusCode::NOT_FOUND))?;
-        tx.commit().await.map_err(|_| unavailable())?;
-        Ok((
-            [
-                (header::CACHE_CONTROL, "no-store"),
-                (header::CONTENT_TYPE, "application/json"),
-            ],
-            payload,
-        )
-            .into_response())
-    };
-    tokio::time::timeout(Duration::from_secs(3), operation)
-        .await
-        .map_err(|_| unavailable())?
+    let found = sqlx::query_as("SELECT * FROM fedis.change_domain($1,$2,$3,$4::text::jsonb,$5)")
+        .bind(profile.digest.as_slice())
+        .bind(id)
+        .bind(patch.as_ref().and_then(|r| r.domain.as_deref()))
+        .bind(patch.as_ref().map(|r| json!(r).to_string()))
+        .bind(expected);
+    reports::run(&instance, found).await.map(json_response)
+}
+
+fn json_response(body: Value) -> Response {
+    ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }

@@ -161,6 +161,7 @@ keep working.
 | `/admin/reports`, `/admin/reports?resolved=1`, `/admin/reports/7` | [Waiting cases, closed cases](staff-workspace.md#working-through-the-queue) and one of them |
 | `/admin/appeals/7` | [One appeal](staff-workspace.md#answering-an-appeal) next to the same queue |
 | `/admin/accounts`, `/admin/accounts?q=alex&restricted=1`, `/admin/accounts/7` | [Profiles that staff look for](staff-workspace.md#looking-up-people) and one of them |
+| `/admin/domain_blocks` | [Server rules](staff-workspace.md#managing-servers) |
 
 `/signup`, `/enroll` and `/oauth/consent` remain [server pages](web-design.md#pages-of-the-server).
 

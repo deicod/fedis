@@ -19,6 +19,8 @@ const PLACES = {
   queue: { href: "/admin/reports", bit: QUEUE.cases | QUEUE.appeals },
   // manage_users
   people: { href: "/admin/accounts", bit: 1 << 10 },
+  // manage_federation
+  servers: { href: "/admin/domain_blocks", bit: 1 << 5 },
   // manage_settings
   instance: { href: "/admin/instance", bit: 1 << 6 },
 };

@@ -5538,6 +5538,8 @@ mod appeals;
 mod cases;
 #[path = "serve/deletions.rs"]
 mod deletions;
+#[path = "serve/domains.rs"]
+mod domains;
 #[path = "serve/edits.rs"]
 mod edits;
 #[path = "serve/finding.rs"]
@@ -10632,7 +10634,7 @@ async fn domain_rules() -> Result<(), sqlx::Error> {
     call("POST", "", 1, parent, 409);
     call("GET", &path, 1, "", 403);
     call("GET", &path, 3, "", 404);
-    assert_eq!(call("GET", "", 3, "", 200), serde_json::json!([]));
+    call("GET", "", 3, "", 403);
     let page = call("GET", "", 2, "", 200);
     assert_eq!(page[0]["private_comment"], "sensitive");
     assert_eq!(page[0]["source"], "manual");
@@ -10665,7 +10667,12 @@ async fn domain_rules() -> Result<(), sqlx::Error> {
         .execute(&mut db)
         .await?;
     call("POST", "", 1, parent, 503);
-    assert_eq!(call("GET", "", 2, "", 200), serde_json::json!([]));
+    call("GET", "", 2, "", 503);
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT NOT EXISTS(SELECT FROM fedis.domain_rules)")
+            .fetch_one(&mut db)
+            .await?
+    );
     Ok(())
 }
 

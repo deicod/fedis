@@ -104,6 +104,7 @@ export const routes: Record<string, Route> = {
   "/admin/accounts": { area: workspace, members: true },
   "/admin/accounts/{id}": { area: workspace, members: true, detail: true },
   "/admin/appeals/{id}": { area: workspace, members: true, detail: true },
+  "/admin/domain_blocks": { area: workspace, members: true },
   "/admin/instance": { area: workspace, members: true, wide: true },
   "/admin/reports": { area: workspace, members: true },
   "/admin/reports/{id}": { area: workspace, members: true, detail: true },
