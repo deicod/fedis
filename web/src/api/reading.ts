@@ -233,6 +233,19 @@ export async function peoplePage(
 export const instance = (api: Connection, options: Options = {}) =>
   api.read<Instance, Instance>("/api/v2/instance", options, body);
 
+/** One of the long texts about the instance. Without one it is empty. */
+export interface Long {
+  /** HTML of Fedis from a plain text */
+  content: string;
+  updated_at: string | null;
+}
+
+export const introduction = (api: Connection, options: Options = {}) =>
+  api.read<Long, Long>("/api/v1/instance/extended_description", options, body);
+
+export const privacyPolicy = (api: Connection, options: Options = {}) =>
+  api.read<Long, Long>("/api/v1/instance/privacy_policy", options, body);
+
 /** How many entries of the inbox nobody has read yet, up to 100 */
 export const unread = (api: Connection, options: Options = {}) =>
   api.read<{ count: number }, number>(

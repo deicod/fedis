@@ -75,8 +75,9 @@ Duplicate or invalid input rolls back the appointment and profile.
 ## Public signup
 
 Set up the first administrator and [mail delivery](#mail-delivery) first.
-Staff with `manage_instance` open and close registration with `registrations` in
-[the instance settings](staff-workspace.md#reading-and-changing-the-settings).
+Staff with `manage_instance` open and close registration under "Moderation" in the web client or with `registrations` in
+[the instance settings](staff-workspace.md#reading-and-changing-the-settings). Fedis refuses to open it for them
+as long as mail delivery is missing.
 Alternatively, connect to the database as the table owner or database administrator and run
 
 ```sql

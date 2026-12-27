@@ -110,7 +110,8 @@ Lists have no entry in the bottom bar. There they are in the menu behind
 "You", next to the profile, the settings and the keyboard shortcuts. Every menu
 opens where there is more room and scrolls if that is too little, as on a phone
 held sideways. The menu
-leads to saved and liked posts on every screen.
+leads to saved and liked posts and to the page about this server on every screen.
+"Moderation" is in the rail and, on a phone, in the same menu. It appears only for a profile that is appointed as staff.
 Visitors see only "Home", "Search", "Sign in" and "You". "Sign in" is absent where the page
 itself is the sign-in.
 
@@ -235,6 +236,22 @@ has to know what an icon or a badge means.
 - Members appear by the profile they were invited by. Without one they are "Member 2 without a known profile", numbered by the age of
   their membership.
 - The rows of a member show role and exceptions. Everything else is in the dialog.
+
+### The front door and the page about this server
+
+- The front door begins with the name and the short description, then the sign-in. The rules and the contact follow below
+  the two audiences, the recent posts come last.
+- Number the rules, so that people can refer to one.
+- Say on the page about this server what is missing, such as "This server has published no privacy policy." Never
+  fill the gap with a text that nobody has decided on.
+
+### The staff workspace
+
+- The title is "Moderation", and the places stand below it like the parts of a page.
+- Above the settings stands who changed one last and when.
+- The preview stands beside the fields, below them on a phone. It is the public page itself.
+- Each rule has "Edit" and "Retire". "Retire" says that the rule doesn't come back, only as a new one.
+- A button that Fedis would refuse, such as "Open sign-up" without mail delivery, stays in its place next to the reason.
 
 ### Pages of the server
 
@@ -409,6 +426,15 @@ and name the effect.
 | Empty home | Follow someone to fill this page. Search by name or handle. |
 | Home still in preparation | Fedis is still preparing this page. Try again in a moment. |
 | Case changed by a colleague | Someone else changed this case. This is its current state. |
+| Staff page without a recent login | Staff work needs a login from the last five minutes. It then lasts for half an hour. |
+| Login without staff rights | This login has no staff rights for @alex. Use your own. |
+| Staff rights withdrawn during the work | Your staff rights don't cover this any more. Ask whoever runs this server. |
+| Settings saved | Texts saved. Visitors see them now. |
+| Rule changed by a colleague | Someone else has changed this rule since you began. It now says: “Be polite” If you save anyway, your version replaces it. |
+| Rule retired by a colleague | Someone else has retired this rule. Your text is still here, and you can add it as a new rule. |
+| Before a rule is retired | Visitors no longer see it, and new reports can't name it. Cases keep its words. It can't come back, you can only add it as a new rule. |
+| Before sign-up opens | Anyone who confirms an email address can then create an account and post at once. Nobody approves it first, so expect more reports. If you close sign-up later, these accounts stay. |
+| Sign-up without mail delivery | This server can't send email, so nobody could confirm an address. An operator has to set up mail delivery before you can open sign-up. |
 
 A refused value keeps its place. Its field names the problem and takes the
 focus. Everything else that goes wrong stands above the button.

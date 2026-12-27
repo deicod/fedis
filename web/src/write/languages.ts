@@ -20,18 +20,7 @@ export function languages(
   shown: string,
   known: string[],
 ): { yours: Choice[]; others: Choice[] } {
-  const names = new Intl.DisplayNames(shown, {
-    type: "language",
-    fallback: "none",
-  });
-  const name = (tag: string) => {
-    try {
-      return names.of(tag);
-    } catch {
-      // Fedis accepts more tags than a browser, such as zh-cmn.
-      return undefined;
-    }
-  };
+  const name = naming(shown);
   const choice = (tag: string): Choice => ({ tag, name: name(tag) ?? tag });
   const own = navigator.languages.flatMap((tag) => base(tag) ?? []);
   const yours = [...new Set([...known, ...own])].map(choice);
@@ -42,6 +31,22 @@ export function languages(
     .filter(({ name }) => !named.has(name) && named.add(name))
     .sort((a, b) => a.name.localeCompare(b.name, shown));
   return { yours, others };
+}
+
+/** Names languages in another one, as far as the browser knows them */
+export function naming(shown: string): (tag: string) => string | undefined {
+  const names = new Intl.DisplayNames(shown, {
+    type: "language",
+    fallback: "none",
+  });
+  return (tag) => {
+    try {
+      return names.of(tag);
+    } catch {
+      // Fedis accepts more tags than a browser, such as zh-cmn.
+      return undefined;
+    }
+  };
 }
 
 function base(tag: string): string | undefined {

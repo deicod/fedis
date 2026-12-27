@@ -44,6 +44,8 @@ export interface Credentials extends Account {
   };
   /** Whether searches find words of the bio */
   discoverable: boolean;
+  /** What the person can do as staff. Its bits are those of the reference. */
+  role?: { permissions: string };
 }
 
 export interface Relationship {
@@ -255,6 +257,9 @@ export interface Instance {
   title: string;
   description: string;
   version: string;
+  contact: { email: string; account: Account | null };
+  languages: string[];
+  rules: { id: string; text: string }[];
   registrations: { enabled: boolean; url?: string };
   configuration: {
     accounts: ProfileLimits;

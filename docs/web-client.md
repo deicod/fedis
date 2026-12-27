@@ -155,8 +155,9 @@ keep working.
 | `/search?q=…`, `/search?q=…&type=accounts` | [Search](#searching), with the best results or all of one kind |
 | `/authorize_interaction?uri=…` | [Open a person or post](#arriving-from-another-server) that another server handed over |
 | `/recover` | [Recover access](#recovering-access) with an email and a recovery code |
-| `/settings`, `/settings/…`, `/appeal`, `/about` | Your account and this instance |
-| `/admin`, `/admin/…` | [Staff workspace](staff-workspace.md) |
+| `/about`, `/about#privacy` | [What this instance says about itself](#about-the-instance) and its privacy policy |
+| `/settings`, `/settings/…`, `/appeal` | Your account |
+| `/admin`, `/admin/instance` | [Staff workspace](staff-workspace.md#five-places) with its first place, and the settings of the instance |
 
 `/signup`, `/enroll` and `/oauth/consent` remain [server pages](web-design.md#pages-of-the-server).
 
@@ -300,6 +301,33 @@ Persistent browser storage would hand a token to [any injected
 script](https://cheatsheetseries.owasp.org/cheatsheets/HTML5_Security_Cheat_Sheet.html#local-storage).
 Mastodon's web client also uses a [token owned by the login session](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/session_activation.rb#L59-L73).
 Fedis adds an expiry and keeps it out of the page source.
+
+### Staff work
+
+[`Desk`](../web/src/api/staff.ts) is the only way to the staff API. It keeps the staff bearer in the memory of the tab, bound to the
+acting profile, so another profile, a sign-out and a reload each leave none. No other request can use it.
+
+- A page of the workspace that opens uses a login of the last five minutes without a word. If there is none, the
+  page shows a button and nothing else. It never opens a dialog by itself.
+- Fedis refuses an ended bearer before it does anything. The page then asks for a login in a dialog, keeps
+  everything that has been typed and repeats the request once.
+- Closing the dialog changes nothing. A login without staff rights for this profile gets a sentence of its own.
+- Whoever loses the appointment keeps the text on screen, but can no longer save it.
+
+## About the instance
+
+Everybody can read `/about`, which the front door and the menu behind "You" link. It shows name, domain, short
+description, rules, contact, languages, the long text and the privacy policy. The front door has the name, the short
+description, the rules and the contact. [`Introduction.svelte`](../web/src/read/Introduction.svelte) serves both and the
+[preview for staff](staff-workspace.md#editing-them-in-the-workspace).
+
+- `/about` says so if there are no rules, no contact or no privacy policy. The front door leaves out what is missing.
+- The long texts arrive as HTML and pass through the same [filter](#untrusted-content) as posts. Rules and the short
+  description are plain text. `paragraphs` in [`content.ts`](../web/src/read/content.ts) escapes them and makes links of
+  addresses, as Fedis does with the long texts. The preview uses it for all of them, so hashtags become links only once
+  they are saved.
+- `configuration.urls` in [`/api/v2/instance`](compatibility.md#m14-03-addresses-of-the-public-pages) leads other
+  clients to both addresses.
 
 ## Managing sign-in and access
 
@@ -1171,7 +1199,7 @@ violation, an uncaught error, a request to another origin or a finding of
 The drill visits Chromium, Firefox and WebKit in turn. In each it rehearses
 every part of the client, writes, edits and deletes posts, votes, likes, boosts
 and saves, adds files, answers others, reads the inbox, decides who gets through, follows, mutes and blocks
-people, sorts them into lists, edits a profile, manages sign-in and access, changes a team, receives alerts, hands a team over and then tells one story twice, by keyboard alone and in German at
+people, sorts them into lists, edits a profile, manages sign-in and access, changes a team, receives alerts, hands a team over, edits the settings of the instance and then tells one story twice, by keyboard alone and in German at
 the width of a phone. A visitor follows a
 shared link, signs in, reads for the team and loses access while reading. Each part begins with an empty database.
 Most tasks need [only some parts](tasks/README.md#how-much-to-check).

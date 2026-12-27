@@ -1311,8 +1311,20 @@ one deleted rule and a suspended contact. Names, types and nesting of the fields
 
 Fedis has no policy template because it would promise something nobody has decided. `updated_at` has
 the reference's format without fractions of a second.
-Statistics, thumbnail, icons, source address and the addresses of the public pages are still missing.
-The [about page](tasks/m14.md#m14-03) follows with the workspace.
+Statistics, thumbnail, icons and source address are still missing.
+
+### M14-03 Addresses of the public pages
+
+`configuration.urls` in `/api/v2/instance` names the pages of the [web client](web-client.md#about-the-instance). The
+[v5.0.4 serializer](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/rest/instance_serializer.rb) always
+sends five addresses.
+
+| Field | Mastodon v5.0.4 | Fedis |
+| --- | --- | --- |
+| `about` | `/about` | `/about` |
+| `privacy_policy` | `/privacy-policy` | `/about#privacy`, because both are on one page |
+| `status`, `terms_of_service` | `null` without a setting | Absent |
+| Without the web client | Not possible | `about` and `privacy_policy` are absent, because nobody would answer there |
 
 ### M13-08 A team changes hands
 

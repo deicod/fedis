@@ -9,6 +9,7 @@
   import { hasDrafts } from "./drafts.ts";
   import { entries, orders } from "./entries.ts";
   import { getApi, getLive } from "./places.svelte.ts";
+  import { staffPlaces } from "./staff.ts";
 
   interface Props {
     /** The address on screen, or that of the list behind a detail */
@@ -35,6 +36,8 @@
           { name: "search", href: entries.search },
         ] as const),
   );
+  /** Only for the profile that is appointed as staff */
+  const moderation = $derived(staffPlaces(acting?.account)[0]?.href);
   const current = ({ membership }: Profile) =>
     membership === acting?.membership;
   const words = $derived(shell());
@@ -55,6 +58,11 @@
       {/if}
     </a>
   {/each}
+  {#if moderation && wide.current}
+    <a href={moderation} aria-current={here("/admin") ? "page" : undefined}>
+      <Icon name="moderation" />{words.moderation}
+    </a>
+  {/if}
   {#if onsignin}
     <button type="button" onclick={onsignin}>
       <Icon name="key" />{words.signIn}
@@ -77,9 +85,13 @@
         <a href="/@{acting.account.acct}/followers">{words.people}</a>
         <a href={entries.saved}>{words.saved}</a>
         <a href={entries.liked}>{words.liked}</a>
-        {#if !wide.current}<a href={entries.lists}>{words.lists}</a>{/if}
+        {#if !wide.current}
+          <a href={entries.lists}>{words.lists}</a>
+          {#if moderation}<a href={moderation}>{words.moderation}</a>{/if}
+        {/if}
       {/if}
       <a href="/settings">{words.settings}</a>
+      <a href="/about">{words.about}</a>
       <button type="button" onclick={onshortcuts}>{words.shortcuts}</button>
       {#if acting && api.session!.profiles.length > 1}
         <div class="profiles" role="group" aria-labelledby={id}>

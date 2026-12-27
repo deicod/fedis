@@ -27,6 +27,8 @@ export const shell = catalog({
     offline:
       "There is no live connection. New posts can take longer to appear.",
     settings: "Settings",
+    about: "About this server",
+    moderation: "Moderation",
     shortcuts: "Keyboard shortcuts",
     loading: "Loading…",
     close: "Close",
@@ -85,6 +87,8 @@ export const shell = catalog({
     offline:
       "Es besteht keine Live-Verbindung. Neue Beiträge erscheinen womöglich später.",
     settings: "Einstellungen",
+    about: "Über diesen Server",
+    moderation: "Moderation",
     shortcuts: "Tastenkürzel",
     loading: "Lädt …",
     close: "Schließen",

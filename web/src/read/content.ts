@@ -1,4 +1,4 @@
-import type { Link } from "./links.ts";
+import { type Link, web } from "./links.ts";
 
 interface Policy {
   createHTML(html: string): string;
@@ -104,6 +104,65 @@ export function rebuild(
     }
   }
 }
+
+/** Where an address begins and what never belongs to one */
+const ADDRESS = /(?<![-\w@./])https?:\/\/[^\s\p{Cf}<>"\\`“”„«»]+/giu;
+
+/**
+ * The HTML of a plain text with paragraphs, in which addresses become links.
+ * Fedis does the same with the long texts of an instance as soon as they are
+ * saved. Everything else that others send comes as HTML.
+ */
+export function paragraphs(text: string): string {
+  let html = "";
+  for (const part of text.replace(/\r\n?/g, "\n").split(/\n[ \t]*\n\s*/)) {
+    let done = 0;
+    let inside = "";
+    for (const { 0: found, index } of part.matchAll(ADDRESS)) {
+      const address = trim(found);
+      if (!web(address)?.hostname.includes(".")) continue;
+      inside += escape(part.slice(done, index));
+      inside += `<a href="${escape(address)}">${escape(address)}</a>`;
+      done = index + address.length;
+    }
+    inside += escape(part.slice(done));
+    if (inside.trim()) html += `<p>${inside.replace(/\n/g, "<br>")}</p>`;
+  }
+  return html;
+}
+
+/**
+ * Some signs belong to an address only if more of it follows. A closing bracket
+ * needs its counterpart inside the address.
+ */
+function trim(address: string): string {
+  const count = (sign: string) => address.split(sign).length;
+  const spare = new Map(
+    ["()", "[]", "{}"].map(([open, close]) => [
+      close!,
+      count(close!) - count(open!),
+    ]),
+  );
+  let end = address.length;
+  for (; end; end--) {
+    const last = address[end - 1]!;
+    const left = spare.get(last) ?? 0;
+    if (left > 0) spare.set(last, left - 1);
+    else if (!".,;:!?'’…".includes(last)) break;
+  }
+  return address.slice(0, end);
+}
+
+const escape = (text: string) =>
+  text.replace(/[&<>"]/g, (sign) => `&#${sign.charCodeAt(0)};`);
+
+/** A plain text as something to show like a post */
+export const plain = (text: string) => ({
+  content: paragraphs(text),
+  language: null,
+  mentions: [],
+  tags: [],
+});
 
 /** The text of a post in one line without its links */
 export function excerpt(html: string): string {

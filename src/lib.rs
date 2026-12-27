@@ -166,6 +166,12 @@ async fn discovery(
     };
     let mut configuration = limit.configuration();
     configuration["urls"] = json!({"streaming": instance.streaming_url()});
+    // The client has the only pages about the instance.
+    if web::offered() {
+        let about = format!("https://{}/about", instance.domain);
+        configuration["urls"]["privacy_policy"] = json!(format!("{about}#privacy"));
+        configuration["urls"]["about"] = json!(about);
+    }
     alerts.describe(&mut configuration);
     // Android gates S256 on level 3. This is a response format hint only,
     // never a client identity or an exception to OAuth validation.
