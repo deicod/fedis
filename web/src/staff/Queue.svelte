@@ -100,9 +100,10 @@
     if (ended && !cases.locked) turn();
     ended = cases.locked;
   });
-  // A case that leaves takes the focus along. The next one gets it.
+  // Whatever leaves one of both lists takes the focus along. The next one gets it.
   $effect.pre(() => {
-    if ((rows ?? others) && document.activeElement)
+    const shown = [others, rows].some(Boolean);
+    if (shown && document.activeElement)
       void keepFocus(document.activeElement)();
   });
 

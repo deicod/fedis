@@ -10281,6 +10281,23 @@ https://elsewhere.test/ \u202egnihtemos\u2067 """
     actions = it.recorded("alex")
     assert actions.count("approve") == len(RETURNS), actions
 
+    # A colleague answers the one with the focus. A minute later the next one has it.
+    # Only here a clock is wrong, because the inspection needs real frames.
+    waiting = [it.decide(alex, "sensitive") for _ in range(2)]
+    for appeal in waiting:
+        it.object_to(appeal, f"Number {appeal}")
+    second.clock.install()
+    second.goto(FEDIS + CASES)
+    expect(rows(second)).to_have_count(3)
+    second.keyboard.press("j")
+    expect(rows(second).first.get_by_role("article")).to_be_focused()
+    for appeal, left in zip(waiting, (2, 1), strict=True):
+        body = {"action": "approve"}
+        call(page, "POST", f"/api/v1{APPEALS}/{appeal}", body, bearer=alex[1])
+        second.clock.fast_forward(61_000)
+        expect(rows(second)).to_have_count(left)
+        expect(rows(second).first.get_by_role("article")).to_be_focused()
+
     # Rejected, and the reviewer has taken the decision
     limit = it.decide(alex, "silence")
     it.object_to(limit, "Why?")
@@ -10366,7 +10383,7 @@ https://elsewhere.test/ \u202egnihtemos\u2067 """
 
     # Answered ones stand before the closed cases, the last one first.
     page.goto(f"{FEDIS}{CASES}?resolved=1")
-    expect(rows(page)).to_have_count(13)
+    expect(rows(page)).to_have_count(15)
     expect(rows(page).first).to_contain_text("Approved")
     expect(rows(page).filter(has_text="Why?")).to_contain_text("Rejected")
     expect(rows(page).filter(has_text="Who is faster?")).to_contain_text("a colleague")
