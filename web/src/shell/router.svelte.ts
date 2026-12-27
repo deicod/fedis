@@ -45,6 +45,27 @@ export class Router {
     return (this.detail ?? this.list)!;
   }
 
+  /** Close the second pane and return to the list, even from a nested detail. */
+  closeDetail(): boolean {
+    if (!navigation || !this.#wide.matches || !this.list || !this.detail)
+      return false;
+    const { address } = this.list;
+    const index = navigation.currentEntry?.index ?? 0;
+    const entry = navigation
+      .entries()
+      .findLast(({ index: at, sameDocument, url }) => {
+        if (at >= index || !sameDocument || !url) return false;
+        const { pathname, search } = new URL(url);
+        return pathname + search === address;
+      });
+    const { finished } = entry
+      ? navigation.traverseTo(entry.key)
+      : navigation.navigate(address, { history: "replace" });
+    // Another navigation may begin before this one has finished.
+    void finished?.catch(() => {});
+    return true;
+  }
+
   stop(): void {
     this.#stop.abort();
     clearTimeout(this.#pause);

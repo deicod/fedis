@@ -3,6 +3,7 @@
   import type { Account } from "../api/entities.ts";
   import { Failure } from "../api/failure.ts";
   import { Live } from "../api/live.svelte.ts";
+  import Close from "../parts/Close.svelte";
   import Dialog from "../parts/Dialog.svelte";
   import type Report from "../read/Report.svelte";
   import { shell } from "../words/shell.ts";
@@ -54,6 +55,24 @@
     return live?.badge ? `(${live.badge}) ${name}` : name;
   });
 
+  function onkeydown(event: KeyboardEvent) {
+    if (
+      event.key !== "Escape" ||
+      event.defaultPrevented ||
+      event.isComposing ||
+      event.repeat ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      (event.target instanceof Element &&
+        event.target.closest("input, select, textarea, [contenteditable]")) ||
+      document.querySelector(":modal, :popover-open")
+    )
+      return;
+    if (router.closeDetail()) event.preventDefault();
+  }
+
   async function openReport(account: Account, post?: string) {
     const { href } = location;
     // WebKit 27.2 stops for good if the click itself asks for code that needs
@@ -104,6 +123,7 @@
 <svelte:head>
   <title>{title}</title>
 </svelte:head>
+<svelte:window {onkeydown} />
 
 <a class="skip" href="#content">{shell().skip}</a>
 <Navigation
@@ -133,6 +153,14 @@
         class={{ beside: router.list, slides: router.slides }}
         aria-label={router.detail.title || undefined}
       >
+        {#if router.list}
+          <div class="dismiss">
+            <Close
+              label={shell().closeDetail}
+              onclick={() => router.closeDetail()}
+            />
+          </div>
+        {/if}
         <Page place={router.detail} />
       </section>
     {/key}
@@ -170,6 +198,10 @@
     min-inline-size: 0;
     max-inline-size: 38rem;
     padding: var(--space-6) var(--space-4);
+  }
+
+  .dismiss {
+    display: none;
   }
 
   .skip {
@@ -218,6 +250,11 @@
       scroll-padding-block-end: var(--space-2);
       overscroll-behavior: contain;
       border-inline-start: 1px solid var(--rule);
+    }
+
+    .dismiss {
+      display: flex;
+      justify-content: flex-end;
     }
   }
 
