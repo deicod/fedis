@@ -130,7 +130,7 @@ the list. [`Cases`](../web/src/staff/cases.svelte.ts) holds what both show, so a
   cancelled, because the next case would replace it. While a save is in flight, the correction stays open.
 - After closing, the next case opens, first the newer and then the older ones, without those that a colleague has taken. It takes the
   place of the closed one in the history, so a step back leads to the queue. A directly opened case first loads the waiting list if
-  needed. "Undo" reopens the case and returns to it.
+  needed. The lookup reads farther if needed without keeping extra pages in the queue. "Undo" reopens the case and returns to it.
 - When the bearer ends, queue, case and correction stay as they are. The queue says why it is no longer read and offers the login.
   A step on the case asks for it in a dialog and then goes on. A case that is opened after that shows nothing but the button.
 - `j`, `k` and Enter work in the queue and between the reported posts as in every list.

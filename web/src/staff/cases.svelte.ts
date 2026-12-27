@@ -78,12 +78,41 @@ export class Cases {
     return rows && `${rows.length}${this.more("waiting") ? "+" : ""}`;
   }
 
-  /** The case to go on with. Those of a colleague are in good hands. */
-  next(id: string): string | undefined {
-    const others = (this.rows("waiting") ?? []).filter(
-      (one) => one.id !== id && (!one.assigned || one.assigned_to_self),
+  /** Find the next available case, without keeping pages that nobody sees. */
+  async next(
+    desk: Desk,
+    id: string,
+    options: Asking = {},
+  ): Promise<string | undefined> {
+    await this.#running;
+    if (!this.#lists.waiting) await this.load(desk, "waiting", options);
+    const available = (one: Case) =>
+      one.id !== id && (!one.assigned || one.assigned_to_self);
+    const others = (this.rows("waiting") ?? []).filter(available);
+    const later = others.find((one) => order(one.id, id) > 0);
+    const list = this.#lists.waiting;
+    if (later || !list?.more) return (later ?? others[0])?.id;
+
+    return this.#run(
+      desk,
+      async (bearer) => {
+        let earlier = others[0]?.id;
+        const { signal } = options;
+        for (let at = list.ids.at(-1); at;) {
+          const page = await api.openCases(bearer, at, { signal });
+          for (const one of page.cases) {
+            if (!available(one)) continue;
+            if (order(one.id, id) > 0) return one.id;
+            earlier ??= one.id;
+          }
+          const last = page.cases.at(-1)?.id;
+          if (!page.more || !last || order(last, at) <= 0) break;
+          at = last;
+        }
+        return earlier;
+      },
+      options,
     );
-    return (others.find((one) => order(one.id, id) > 0) ?? others[0])?.id;
   }
 
   /**

@@ -145,17 +145,11 @@
         trouble = { at: "state", text: words.newer };
         return;
       }
-      let next = signal.aborted ? undefined : cases.next(id);
-      if (
-        !signal.aborted &&
-        !next &&
-        (cases.count === undefined || cases.more("waiting"))
-      ) {
-        await cases
-          .load(desk, "waiting", { signal, quiet: true })
-          .catch(() => {});
-        next = cases.next(id);
-      }
+      const next = signal.aborted
+        ? undefined
+        : await cases
+            .next(desk, id, { signal, quiet: true })
+            .catch(() => undefined);
       // A step back leads to the queue and not through all closed cases.
       if (next && !signal.aborted) location.replace(caseAddress(next));
       else settle(pressed);

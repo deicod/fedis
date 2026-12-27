@@ -307,15 +307,31 @@ test("the selected case follows when a colleague reopens it", async () => {
 });
 
 test("the next case is an older one last and never that of a colleague", async () => {
-  expect(cases.next("3")).toBeUndefined();
+  expect(cases.count).toBeUndefined();
   move("4", "assign_to_self");
   move("5", "assign_to_self", true);
-  await cases.load(desk, "waiting");
-  expect(cases.next("3")).toBe("5");
-  expect(cases.next("5")).toBe("1");
+  expect(await cases.next(desk, "3")).toBe("5");
+  expect(await cases.next(desk, "5")).toBe("1");
   for (const id of ["1", "2", "3", "5"]) await cases.step(desk, id, "resolve");
-  expect(cases.next("5")).toBeUndefined();
+  expect(await cases.next(desk, "5")).toBeUndefined();
   expect(waiting()).toEqual(["4"]);
+});
+
+test("the next case can be beyond pages of colleagues' assignments", async () => {
+  size = 2;
+  move("3", "assign_to_self");
+  move("4", "assign_to_self");
+  await cases.load(desk, "waiting");
+  calls.length = 0;
+  expect(await cases.next(desk, "2")).toBe("5");
+  expect(paths()).toEqual(["GET ?min_id=2", "GET ?min_id=4"]);
+  expect(waiting()).toEqual(["1", "2"]);
+
+  move("5", "assign_to_self");
+  expect(await cases.next(desk, "2")).toBe("1");
+  move("2", "assign_to_self");
+  await cases.load(desk, "waiting");
+  expect(await cases.next(desk, "1")).toBeUndefined();
 });
 
 test("a correction survives other changes and asks about the same one", async () => {
