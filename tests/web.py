@@ -31,6 +31,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import admin
+import case_drill
 import playwright
 from playwright.sync_api import expect, sync_playwright
 
@@ -592,7 +593,7 @@ def public_key():
     return base64.urlsafe_b64encode(pair.stdout[-65:]).decode().rstrip("=")
 
 
-def start(stack, report, develop):
+def start(stack, report, develop, *, case_story=False):
     """Start an empty instance with its members and the browser's gateway."""
     volume = admin.docker("volume", "create")
     stack.callback(admin.docker, "volume", "rm", volume)
@@ -610,6 +611,8 @@ def start(stack, report, develop):
     config["FEDIS_TOTP_KEY"] = secrets.token_hex(32)
     config["FEDIS_PUSH_KEY"] = secrets.token_hex(32)
     config["FEDIS_VAPID_PUBLIC_KEY"] = public_key()
+    if case_story:
+        config["FEDIS_ACTOR_KEY"] = hide(secrets.token_hex(32))
     browsers = None
     hidden.update(
         config[key]
@@ -642,14 +645,22 @@ def start(stack, report, develop):
     if develop:
         proxy.vite = start_vite(stack)
 
-    def invite(name, profile):
+    def invite(name, profile, *, staff=True):
         email = f"{name}@one.test"
         admin.mailboxes.add(email)
-        handoff = run("admin", "create", "--username", profile, "--email", email)
+        if staff:
+            answer = run("admin", "create", "--username", profile, "--email", email)
+            handoff = hide(answer.splitlines()[-1])
+        else:
+            handoff = hide(secrets.token_hex(32))
+            digest = hashlib.sha256(handoff.encode()).hexdigest()
+            sql(
+                f"SELECT fedis.provision_owner('{email}','{profile}',decode('{digest}','hex'))"
+            )
         people[name] = SimpleNamespace(
             email=email,
             profile=profile,
-            handoff=hide(handoff.splitlines()[-1]),
+            handoff=handoff,
             password=hide(secrets.token_hex(16)),
             passkey=None,
             key=None,
@@ -658,10 +669,12 @@ def start(stack, report, develop):
 
     people = {}
     for name, profile in (("alex", "alex"), ("jo", "team"), ("sam", "sam")):
-        invite(name, profile)
+        invite(name, profile, staff=not case_story or name in case_drill.STAFF)
     service("serve")
     service("worker")
     return SimpleNamespace(
+        work=work,
+        api_port=proxy.app_port,
         sql=sql,
         services=services,
         browsers=browsers,
@@ -2785,7 +2798,7 @@ def lose_connection(page):
         at(page, "/settings", "Settings")
 
 
-def elsewhere(world, browser, name, **options):
+def elsewhere(world, browser, name, *, prepare=None, **options):
     """Sign somebody in on another computer. Return a page and the calls of a profile."""
     secret = hide(secrets.token_hex(32))
     digest = hashlib.sha256(secret.encode()).hexdigest()
@@ -2797,6 +2810,8 @@ def elsewhere(world, browser, name, **options):
     flags = {"secure": True, "httpOnly": True, "sameSite": "Strict"}
     context.add_cookies([cookie | flags])
     page = context.new_page()
+    if prepare:
+        prepare(page)
     page.goto(FEDIS + "/settings")
     choice = act(page)
 
@@ -10641,6 +10656,481 @@ def read_audit_log(world, browser):
     inspect(scoped)
 
 
+def browser_case(world, browser, *, viewport):
+    """Follow three anonymous reports about Sam, and appeal one of the decisions."""
+    drill = case_drill.Drill(world, hide, admin.wait_for)
+    owner_name = case_drill.OWNER
+    removed_post, _ = drill.posts
+
+    def watch_staff(who, tab):
+        def watch_admin(response):
+            path = urlsplit(response.url).path
+            if response.ok and path.startswith(ADMIN + "/"):
+                request = response.request
+                drill.record(who, request.method, path, request.post_data_json)
+
+        def watch_body(request):
+            path = urlsplit(request.url).path
+            if not (path.startswith(ADMIN + "/") or "/notifications" in path):
+                return
+            response = request.response()
+            if response.headers.get("content-type", "").startswith("application/json"):
+                body = response.json()
+                drill.anonymous(body)
+                if response.ok and path == "/api/v2/notifications/unread_count":
+                    drill.record_staff_badge(who, body["count"])
+
+        def watch_live(socket):
+            def received(frame):
+                event = json.loads(frame)
+                if event.get("event") == "notification":
+                    alert = json.loads(event["payload"])
+                    drill.anonymous(alert)
+                    assert alert["type"] == "admin.report"
+                    drill.record_staff_stream(who)
+
+            socket.on("framereceived", received)
+
+        tab.on("response", watch_admin)
+        tab.on("requestfinished", watch_body)
+        tab.on("websocket", watch_live)
+
+    def badge(tab):
+        expect(tab).to_have_title(re.compile(r"^\(1\) "))
+
+    tabs = {}
+    for who in (
+        *case_drill.REPORTERS,
+        owner_name,
+        case_drill.FOLLOWER,
+        *case_drill.STAFF,
+    ):
+        prepare = partial(watch_staff, who) if who in case_drill.STAFF else None
+        tab, _ = elsewhere(world, browser, who, prepare=prepare, viewport=viewport)
+        tabs[who] = tab
+    tabs["visitor"] = new_context(world, browser, viewport=viewport).new_page()
+    alex, jo = (tabs[who] for who in case_drill.STAFF)
+
+    def observe(step, **changes):
+        drill.compare(step, **changes)
+        for who in (*case_drill.REPORTERS, owner_name, case_drill.FOLLOWER, "visitor"):
+            tab = tabs[who]
+            with tab.expect_response(
+                lambda response: (
+                    urlsplit(response.url).path == "/api/v1/timelines/public"
+                    and response.ok
+                )
+            ):
+                tab.goto(FEDIS + "/public", wait_until="commit")
+            expect(tab.get_by_role("heading", level=1)).to_have_text("Public posts")
+            feed = tab.locator("#list")
+            expect(feed.get_by_role("button", name="Refresh")).to_be_visible()
+            limited = drill.state["limited"] and who not in (
+                owner_name,
+                case_drill.FOLLOWER,
+            )
+            numbers = (removed_post["id"], drill.posts[1]["id"], case_drill.PEER_POST)
+            visible = (
+                not drill.state["removed"] and not limited,
+                not limited,
+                not drill.state["blocked"],
+            )
+            for number, appears in zip(numbers, visible, strict=True):
+                expect(feed.locator(f"[data-id='{number}']")).to_have_count(
+                    int(appears)
+                )
+        say(f"Role views agree {step}")
+
+    def keyboard(tab, control, key="Enter"):
+        reach(tab, control, wait_for_paint=True)
+        tab.keyboard.press(key)
+
+    def open_case(tab, number):
+        here = case_of(tab, number, owner_name)
+        drill.anonymous(tab.locator("body").inner_html())
+        return here
+
+    observe("before reports")
+    for index, who in enumerate(case_drill.REPORTERS):
+        tab = tabs[who]
+        path = (
+            f"/@{owner_name}/{removed_post['id']}" if index == 0 else f"/@{owner_name}"
+        )
+        tab.goto(FEDIS + path)
+        detail = tab.locator("#detail")
+        within = (
+            detail.locator(f"[data-id='{removed_post['id']}']")
+            if index == 0
+            else detail.locator("header").first
+        )
+        press(within, "More")
+        press(tab, f"Report @{owner_name}")
+        dialog = tab.get_by_role("dialog", name=f"Report @{owner_name}")
+        radio = dialog.get_by_role("radio", name="It breaks a rule of this server")
+        radio.press("Space")
+        dialog.get_by_label(case_drill.RULE).press("Space")
+        if index == 0:
+            expect(
+                dialog.get_by_role("checkbox", name=case_drill.POST_WORDS[0])
+            ).to_be_checked()
+            inspect(tab)
+        dialog.get_by_label("Comment").fill(case_drill.REASONS[index])
+        press(dialog, "Send report")
+        expect(tab.get_by_role("dialog", name="Report sent")).to_be_visible()
+        drill.saved_reports(index + 1)
+        observe(case_drill.REASONS[index])
+
+    drill.peer.report(drill.actor)
+    first, second, third = drill.saved_reports(3)
+    drill.peer.report(drill.actor)
+    admin.wait_for(
+        lambda: (
+            world.sql("SELECT count(*) FROM fedis.jobs WHERE kind='incoming_flag'")
+            == "0"
+        )
+    )
+    drill.saved_reports(3)
+    observe("after the peer report and its redelivery")
+    for tab in (alex, jo):
+        badge(tab)
+
+    def queue(tab):
+        with tab.expect_response(
+            lambda response: (
+                urlsplit(response.url).path == ADMIN + "/reports" and response.ok
+            )
+        ) as cases:
+            tab.goto(FEDIS + CASES)
+        cases.value.finished()
+        at(tab, CASES, "Moderation")
+        badge(tab)
+        drill.anonymous(tab.locator("body").inner_html())
+
+    for who, tab in zip(case_drill.STAFF, (alex, jo), strict=True):
+        # A fresh authentication fixture lets the page obtain its own staff bearer.
+        session = hide(secrets.token_hex(32))
+        digest = hashlib.sha256(session.encode()).hexdigest()
+        world.sql(f"""
+            INSERT INTO fedis.browser_sessions(digest,user_id,method,authenticated_at,idle_until,ends_at)
+            VALUES (decode('{digest}','hex'),{drill.users[who]},'password_totp',clock_timestamp(),
+                now()+interval '30 minutes',now()+interval '12 hours');
+        """)
+        tab.context.add_cookies(
+            [
+                {
+                    "name": "__Host-fedis",
+                    "value": session,
+                    "url": FEDIS + "/",
+                    "secure": True,
+                    "httpOnly": True,
+                    "sameSite": "Strict",
+                }
+            ]
+        )
+        queue(tab)
+
+    def case_link(tab, number):
+        return tab.locator(f'#list a[href="{CASES}/{number}"]')
+
+    inspect(alex)
+    for tab, number, reported_by in (
+        (alex, first, "someone on this server"),
+        (jo, second, "someone on this server"),
+    ):
+        keyboard(tab, case_link(tab, number))
+        detail = open_case(tab, number)
+        expect(detail).to_contain_text(f"Reported by {reported_by}")
+        press(detail, "Take")
+        expect(detail).to_contain_text("You have taken this case.")
+        observe(f"after assignment of case {number}")
+    queue(jo)
+    keyboard(jo, case_link(jo, first))
+    expect(open_case(jo, first)).to_contain_text("A colleague has taken this case.")
+
+    def decide(tab, number, choice, button, result):
+        queue(tab)
+        reach(tab, case_link(tab, number), wait_for_paint=True)
+        started = time.monotonic()
+        tab.keyboard.press("Enter")
+        detail = case_of(tab, number, owner_name)
+        opened = time.monotonic()
+        default = detail.get_by_role("radio", name="Only close the case")
+        reach(tab, default, wait_for_paint=True)
+        selection = detail.get_by_role("radio", name=choice, exact=True)
+        for _ in range(detail.get_by_role("radio").count()):
+            if selection.evaluate("node => node === document.activeElement"):
+                break
+            tab.keyboard.press("ArrowRight")
+        expect(selection).to_be_focused()
+        expect(selection).to_be_checked()
+        reach(
+            tab,
+            detail.get_by_role("button", name=button, exact=True),
+            wait_for_paint=True,
+        )
+        submitted = time.monotonic()
+        tab.keyboard.press("Enter")
+        expect(notice_of(tab)).to_contain_text(result)
+        expect(notice_of(tab)).to_contain_text("Case closed.")
+        finished = time.monotonic()
+        say(
+            f"Keyboard {choice} at {viewport['width']} px took {(finished - started) * 1000:.0f} ms "
+            f"(opening {(opened - started) * 1000:.0f}, keys {(submitted - opened) * 1000:.0f}, "
+            f"confirmation {(finished - submitted) * 1000:.0f} ms)"
+        )
+
+    inspect(jo)
+    decide(alex, first, "Remove posts", "Remove post and close case", "Post removed.")
+    observe("after post removal", removed=True)
+    decide(jo, second, "Limit", "Limit and close case", "@sam limited.")
+    observe("after profile limit", limited=True)
+
+    queue(alex)
+    keyboard(alex, case_link(alex, third))
+    detail = open_case(alex, third)
+    expect(detail).to_contain_text(f"Reported by {case_drill.PEER}")
+    press(detail, "Close case")
+    expect(notice_of(alex)).to_contain_text("Case closed.")
+    observe("after closing the peer report")
+
+    owner = tabs[owner_name]
+    owner.clock.install()
+    owner.goto(FEDIS + "/notifications")
+    at(owner, "/notifications", "Inbox")
+    expect(
+        owner.get_by_role("link", name="Read the decision and appeal")
+    ).to_have_count(2)
+    owner.get_by_role("link", name="Read the decision and appeal").first.press("Enter")
+    at(owner, "/appeal", "Decisions and appeals")
+    owner.get_by_label("Email address").fill(world.people[owner_name].email)
+    admin.stages.put("ok")
+    press(owner, "Send me a code")
+    proof = hide(admin.received.get(timeout=30)[1])
+    field = owner.get_by_label("Code from the email")
+    expect(field).to_be_focused()
+    field.fill(proof)
+    field.press("Enter")
+    card = owner.get_by_role("article", name="@sam limited")
+    expect(card).to_contain_text(case_drill.RULE)
+    expect(owner.get_by_role("article", name="Post by @sam removed")).to_be_visible()
+    press(card, "Appeal")
+    reason = card.get_by_role("textbox", name="Why should this decision change?")
+    expect(reason).to_be_focused()
+    reason.fill(case_drill.APPEAL)
+    inspect(owner)
+    press(card, "Send appeal")
+    expect(card.get_by_role("status")).to_contain_text("You have appealed.")
+    expect(card.get_by_role("status")).to_be_focused()
+    # Keep the mailed-code view open while the other browsers look at the results.
+    tabs[owner_name], _ = elsewhere(world, browser, owner_name, viewport=viewport)
+    observe("after submitting the appeal", appeal="pending")
+
+    appeal = world.sql(
+        "SELECT decision FROM fedis.appeals WHERE submitted_at IS NOT NULL"
+    )
+    queue(alex)
+    keyboard(alex, alex.locator(f'#list a[href="{APPEALS}/{appeal}"]'))
+    at(alex, f"{APPEALS}/{appeal}", "Appeal about @sam")
+    detail = alex.locator("#detail")
+    expect(detail).to_contain_text(case_drill.APPEAL)
+    press(detail, "Approve")
+    confirmation = alex.get_by_role("dialog", name="Approve this appeal?")
+    expect(confirmation).to_be_visible()
+    inspect(alex)
+    press(confirmation, "Approve")
+    expect(notice_of(alex)).to_have_text("Appeal approved.")
+    expect(detail.get_by_text(re.compile(r"^Approved .* by you$"))).to_be_focused()
+    observe("after approving the appeal", limited=False, appeal="approved")
+
+    main = jo.get_by_role("main")
+    queue(jo)
+    press_link(main, "Servers")
+    address = "/admin/domain_blocks"
+    at(jo, address, "Moderation")
+    press(main, "New server rule")
+    main.get_by_label("Domain", exact=True).fill(case_drill.PEER)
+    main.get_by_role("radio", name="Suspend").press("Space")
+    main.get_by_label("Refuse incoming reports").press("Space")
+    press(main, "Save rule")
+    confirmation = jo.get_by_role("dialog", name=f"Suspend {case_drill.PEER}?")
+    expect(confirmation).to_contain_text("1 active follow")
+    inspect(jo)
+    press(confirmation, "Suspend")
+    expect(notice_of(jo)).to_have_text("Server rule saved.")
+    drill.peer.report(drill.actor, status=401, extra=True)
+    drill.saved_reports(3)
+    observe("after suspending the peer", blocked=True)
+
+    press_link(main, "Instance")
+    at(jo, "/admin/instance", "Moderation")
+    edit = main.get_by_role("button", name="Edit rule 1")
+    reach(jo, edit, wait_for_paint=True)
+    jo.keyboard.press("Enter")
+    rule = main.get_by_role("textbox", name="Rule 1")
+    expect(rule).to_be_focused()
+    rule.fill(case_drill.NEW_RULE)
+    inspect(jo)
+    press(main, "Save rule")
+    expect(notice_of(jo)).to_have_text("Rule saved.")
+    observe("after editing the instance rule", edited=True)
+
+    log = f"{AUDIT}?limit=200"
+    jo.goto(FEDIS + log)
+    at(jo, log, "Moderation")
+    for who, action in (
+        ("alex", "removed post"),
+        ("jo", "limited the profile"),
+        ("alex", "approved appeal"),
+        ("jo", "added server rule"),
+        ("jo", "changed instance rule"),
+    ):
+        expect(
+            main.get_by_text(re.compile(rf"Login #{drill.users[who]} {action}")), action
+        ).to_have_count(1)
+    drill.anonymous(main.inner_html())
+    inspect(jo)
+    observe("after reading the audit log")
+    owner.bring_to_front()
+    owner.clock.fast_forward(30_000)
+    expect(card).to_contain_text("The appeal was approved.")
+    expect(card).to_contain_text(case_drill.RULE)
+    expect(card).not_to_contain_text(case_drill.NEW_RULE)
+    drill.anonymous(owner.get_by_role("main").inner_text())
+    drill.checked_decisions(post=1, limit=1, approved=1)
+    drill.checked_writes(
+        [
+            ("alex", "assign_to_self", first),
+            ("jo", "assign_to_self", second),
+            ("alex", "post_action", first),
+            ("alex", "resolve", first),
+            ("jo", "account_action", second),
+            ("jo", "resolve", second),
+            ("alex", "resolve", third),
+            ("alex", "approve", second),
+            ("jo", "manage_domain", None),
+            ("jo", "manage_rule", None),
+        ]
+    )
+    drill.checked_audit()
+    assert drill.stream_alerts == dict.fromkeys(case_drill.STAFF, 1)
+
+
+def rest_case(world, _browser):
+    """Run the common steps through a separate v5.0.4-shaped admin REST client."""
+    drill = case_drill.Drill(world, hide, admin.wait_for)
+    drill.compare("before reports")
+    for index, who in enumerate(case_drill.REPORTERS):
+        drill.member(
+            who,
+            "POST",
+            "/reports",
+            {
+                "account_id": drill.owner,
+                "category": "violation",
+                "rule_ids": [drill.rule_id],
+                "comment": case_drill.REASONS[index],
+                "status_ids": [drill.posts[0]["id"]] if index == 0 else [],
+            },
+        )
+        drill.saved_reports(index + 1)
+        drill.compare(case_drill.REASONS[index])
+    drill.peer.report(drill.actor)
+    first, second, third = drill.saved_reports(3)
+    drill.compare("after the peer report")
+    alex, jo = (
+        case_drill.MastodonAdmin(
+            drill, who, drill.token(who, "admin:read admin:write", hide)
+        )
+        for who in case_drill.STAFF
+    )
+
+    queue = alex.request(
+        "GET", f"/reports?resolved=false&target_account_id={drill.owner}"
+    )
+    assert {one["id"] for one in queue} == {first, second, third}
+    for staff, number in ((alex, first), (jo, second)):
+        case = staff.request("GET", f"/reports/{number}")
+        assert case["account"]["id"] == "-99"
+        assert case["target_account"]["id"] == drill.owner
+        assert staff.request("POST", f"/reports/{number}/assign_to_self")[
+            "assigned_account"
+        ]
+        drill.compare(f"after assignment of case {number}")
+    assert jo.request("GET", f"/reports/{first}")["assigned_account"]["id"] == "-99"
+    assert alex.request("POST", f"/reports/{first}/resolve")["action_taken"]
+    drill.compare("after closing the report about the post")
+    assert jo.request("GET", f"/accounts/{drill.owner}")["id"] == drill.owner
+    decision = jo.request(
+        "POST",
+        f"/accounts/{drill.owner}/action",
+        {
+            "type": "silence",
+            "report_id": second,
+            "send_email_notification": False,
+        },
+    )
+    drill.compare("after profile limit", limited=True)
+    assert jo.request("POST", f"/reports/{second}/resolve")["action_taken"]
+    drill.compare("after closing the second local report")
+    case = alex.request("GET", f"/reports/{third}")
+    assert case_drill.PEER in case["account"]["account"]["acct"]
+    assert alex.request("POST", f"/reports/{third}/resolve")["action_taken"]
+    drill.compare("after closing the peer report")
+
+    # The claimant can still use the public mailed-code flow in this fixture.
+    # The compatible admin client has no route to answer that appeal.
+    admin.stages.put("ok")
+    drill.http.api(
+        "POST",
+        "/appeals",
+        {"action": "link", "email": world.people[case_drill.OWNER].email},
+        status=204,
+    )
+    proof = hide(admin.received.get(timeout=30)[1])
+    notices = drill.http.api("POST", "/appeals", {"action": "inbox", "proof": proof})
+    assert [notice["id"] for notice in notices] == [decision["id"]]
+    drill.anonymous(notices)
+    drill.http.api(
+        "POST",
+        "/appeals",
+        {
+            "action": "submit",
+            "proof": proof,
+            "id": decision["id"],
+            "message": case_drill.APPEAL,
+        },
+        status=204,
+    )
+    drill.compare("after the owner's appeal", appeal="pending")
+    assert jo.request("GET", "/domain_blocks") == []
+    block = jo.request(
+        "POST",
+        "/domain_blocks",
+        {
+            "domain": case_drill.PEER,
+            "severity": "suspend",
+            "reject_reports": True,
+        },
+    )
+    assert jo.request("GET", f"/domain_blocks/{block['id']}")["severity"] == "suspend"
+    drill.peer.report(drill.actor, status=401, extra=True)
+    drill.saved_reports(3)
+    drill.compare("after suspending the peer", blocked=True)
+    drill.checked_decisions(post=0, limit=1, approved=0)
+    drill.checked_writes(
+        [
+            ("alex", "assign_to_self", first),
+            ("jo", "assign_to_self", second),
+            ("alex", "resolve", first),
+            ("jo", "account_action", second),
+            ("jo", "resolve", second),
+            ("alex", "resolve", third),
+            ("jo", "manage_domain", None),
+        ]
+    )
+    drill.checked_audit()
+
+
 def answer_appeals(world, browser):
     """Approve an appeal against every kind of decision and compare what the page has
     announced with what is back. Then race a colleague and lose an answer."""
@@ -12971,7 +13461,7 @@ def set_scene(world, browser):
     )
 
 
-def reach(page, control, key="Tab"):
+def reach(page, control, key="Tab", *, wait_for_paint=False):
     """Press this key until a control has the focus. Every stop on the way is marked."""
     expect(control).to_be_visible()
     for _ in range(100):
@@ -12979,6 +13469,18 @@ def reach(page, control, key="Tab"):
             return
         page.keyboard.press(key)
         lost = page.evaluate(MARKED)
+        if lost and wait_for_paint:
+            # WebKit can deliver the key before painting the scroll to the field.
+            lost = page.evaluate(f"""async () => {{
+                const marked = ({MARKED});
+                const end = performance.now() + 250;
+                let lost;
+                do {{
+                    await new Promise(requestAnimationFrame);
+                    lost = marked();
+                }} while (lost && performance.now() < end);
+                return lost;
+            }}""")
         assert not lost, f"nobody sees the focus on {lost}"
     raise AssertionError(f"{key} does not lead to {control}")
 
@@ -14255,11 +14757,13 @@ def run_engine(stack, engine, part, visit):
         findings.append(": ".join(finding))
 
     say(f"{engine}: starting an empty instance for the {part}")
-    world = start(stack, report, develop=False)
+    case = part in CASE_PARTS
+    world = start(stack, report, develop=False, case_story=case)
     driver = stack.enter_context(sync_playwright())
     chromium = driver.chromium.launch()
     try:
-        seed(world, chromium)
+        if not case:
+            seed(world, chromium)
         browser = chromium
         if engine != "chromium":
             browser = getattr(driver, engine).launch()
@@ -14274,6 +14778,15 @@ def run_engine(stack, engine, part, visit):
     assert not findings, "the client caused findings"
     search_logs(world)
     say(f"{engine}: {part} passed")
+
+
+CASE_PARTS = {
+    "case by keyboard": partial(browser_case, viewport={"width": 1280, "height": 720}),
+    "case at phone width": partial(
+        browser_case, viewport={"width": 390, "height": 844}
+    ),
+    "case via REST": rest_case,
+}
 
 
 def develop(stack):
@@ -14360,6 +14873,7 @@ def main():
         "story by keyboard": partial(tell, language="en"),
         "story in German": partial(tell, language="de"),
     }
+    parts |= CASE_PARTS
     if options.part:
         unknown = set(options.part) - parts.keys()
         if unknown or options.dev:
@@ -14374,7 +14888,8 @@ def main():
             partial(run_engine, engine=engine, part=part, visit=visit)
             for engine in ([options.engine] if options.engine else ENGINES)
             for part, visit in parts.items()
-            if engine == "chromium" or part not in keys
+            if (engine == "chromium" or part not in keys)
+            and (visit is not rest_case or engine == (options.engine or ENGINES[0]))
         ]
     )
     shared = tempfile.gettempdir()

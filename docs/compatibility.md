@@ -1844,3 +1844,13 @@ producer with synthetic accounts, and loopback requests to both notification
 APIs. Fedis also checked signed peer reports, verified public activation,
 WebSocket delivery and encrypted push to disposable endpoints. The comparison
 did not exercise native client rendering or real providers.
+
+### M14-17 Moderation case rehearsal
+
+A separate REST client uses v5.0.4 admin requests against disposable Fedis
+data. It reads and assigns reports, limits a profile, closes each case and
+suspends the server of a signed Flag. The [staff API contract](staff-workspace.md#a-case-through-a-v504-client)
+records which parts of the browser workflow require Fedis extensions. The
+route check uses the pinned v5.0.4 source and the earlier endpoint comparisons
+on this page. In the rehearsal, the peer is a test ActivityPub actor with its
+own key and Fedis serves every REST response.
