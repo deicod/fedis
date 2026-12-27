@@ -119,3 +119,63 @@ pub(crate) async fn apply(
         .await
         .map_err(|_| unavailable())?
 }
+
+/// Remove a single post, cover its media or take either back.
+pub(crate) async fn apply_to_post(
+    State(instance): State<Instance>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Response> {
+    let input = parse(&headers, &body);
+    let profile =
+        verification::profile(&instance, headers, &["admin:write", "admin:write:accounts"]).await?;
+    let missing = || error(StatusCode::NOT_FOUND);
+    let invalid = || error(StatusCode::UNPROCESSABLE_ENTITY);
+    let post = status_id(&id).ok_or_else(missing)?;
+    let input = input.ok_or_else(invalid)?;
+    let parse_id = |s: &str| status_id(s).ok_or_else(invalid);
+    let report = input.report_id.as_deref().map(parse_id).transpose()?;
+    let reversal = input.decision_id.as_deref().map(parse_id).transpose()?;
+    let fits = match input.r#type.as_str() {
+        "delete" | "mark_as_sensitive" => reversal.is_none(),
+        "reverse" => reversal.is_some() && report.is_none() && input.text.is_empty(),
+        _ => false,
+    };
+    if !fits
+        || input.user_id.is_some()
+        || input.confirm_profiles.is_some()
+        || input.text.contains('\0')
+        || input.text.chars().count() > 1000
+    {
+        return Err(invalid());
+    }
+    let unavailable = |_| error(StatusCode::SERVICE_UNAVAILABLE);
+    let operation = async {
+        let mut tx = instance.pool.begin().await.map_err(unavailable)?;
+        crate::database::check_session(&mut tx, &instance.domain)
+            .await
+            .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE))?;
+        let decision =
+            sqlx::query_scalar::<_, Option<i64>>("SELECT fedis.post_action($1,$2,$3,$4,$5,$6)")
+                .bind(profile.digest.as_slice())
+                .bind(post)
+                .bind(input.r#type)
+                .bind(report)
+                .bind(input.text)
+                .bind(reversal)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(unavailable)?
+                .ok_or_else(missing)?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok((
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"id":decision.to_string()})),
+        )
+            .into_response())
+    };
+    tokio::time::timeout(Duration::from_secs(3), operation)
+        .await
+        .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE))?
+}

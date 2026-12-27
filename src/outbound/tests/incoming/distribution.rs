@@ -582,3 +582,294 @@ async fn fetched_quote_distribution() -> Result<(), sqlx::Error> {
     }
     Ok(())
 }
+
+/// Staff authority for the only local profile over these authors
+async fn appoint(db: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(
+        "UPDATE fedis.oauth_applications SET scopes=scopes||ARRAY['admin:write'];
+        SELECT fedis.set_staff(user_id,id,ARRAY['instance_admin'],ARRAY['instance']) FROM fedis.account_memberships;
+        INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
+            SELECT repeat('s',32)::bytea,repeat('s',32)::bytea,m.id,a.id,a.grant_generation,'https://a.test/end',ARRAY['admin:write']
+            FROM fedis.account_memberships m JOIN fedis.oauth_applications a ON a.id>0 LIMIT 1;",
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+/// Everything that leaves, also behind deliveries that are refused
+async fn outgoing(
+    db: &mut PgConnection,
+    pool: &PgPool,
+) -> Result<Vec<(String, Value)>, sqlx::Error> {
+    let mut sent = vec![];
+    drain(pool, "expand").await?;
+    for _ in 0..20 {
+        sent.extend(take(pool).await?);
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM fedis.deliveries WHERE outcome='pending')",
+        )
+        .fetch_one(&mut *db)
+        .await?;
+        if !waiting {
+            return Ok(sent);
+        }
+    }
+    panic!("deliveries keep waiting")
+}
+async fn decide(pool: &PgPool, post: i64, action: &str, lifted: Option<i64>) -> Option<i64> {
+    sqlx::query_scalar("SELECT fedis.post_action(repeat('s',32)::bytea,$1,$2,NULL,'',$3)")
+        .bind(post)
+        .bind(action)
+        .bind(lifted)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A Delete goes out once. Nothing announces the post again after a restore.
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn removed_post_distribution() -> Result<(), sqlx::Error> {
+    let (_cluster, mut db, pool) = local_database().await;
+    owner(&mut db).await?;
+    follow(&mut db).await?;
+    appoint(&mut db).await?;
+    for (visibility, early) in [("public", false), ("public", true), ("followers", false)] {
+        let post: i64 = sqlx::query_scalar(
+            r#"SELECT fedis.publish(repeat('b',32)::bytea,NULL,'poll','',false,'en',$1,'{}',
+            spec => '{"options":["yes","no"],"multiple":false,"hide_totals":false,"expires_in":600}')"#,
+        )
+        .bind(visibility)
+        .fetch_one(&pool)
+        .await?;
+        drain(&pool, "expand").await?;
+        let (_, create) = take(&pool).await?.unwrap();
+        assert_eq!(create["type"], "Create");
+
+        // Somebody elsewhere has liked it, but doesn't follow the author.
+        sqlx::query(
+            "INSERT INTO fedis.interactions(account_id,post_id,kind)
+             SELECT fedis.cache_actor('https://fan.test/users/fan','fan','fan.test','fan','pem','https://fan.test/inbox',NULL),$1,'favourite'",
+        )
+        .bind(post)
+        .execute(&mut db)
+        .await?;
+
+        // A boost that still waits for its delivery never arrives.
+        let boost = async |adding: bool| {
+            sqlx::query("SELECT fedis.change_boost(repeat('b',32)::bytea,$1,$2)")
+                .bind(post)
+                .bind(adding)
+                .execute(&pool)
+                .await
+        };
+        if visibility == "public" {
+            boost(true).await?;
+            drain(&pool, "expand").await?;
+        }
+
+        // The Delete still arrives if staff changes its mind before.
+        let removal = decide(&pool, post, "delete", None).await.unwrap();
+        if early {
+            assert_eq!(
+                decide(&pool, post, "reverse", Some(removal)).await,
+                Some(removal)
+            );
+        }
+        let mut inboxes = vec![];
+        for (inbox, delete) in outgoing(&mut db, &pool).await? {
+            assert_eq!(delete["type"], "Delete");
+            assert_eq!(delete["object"]["id"], create["object"]["id"]);
+            inboxes.push(inbox);
+        }
+        inboxes.sort();
+        let fan = ["https://fan.test/inbox", "https://peer.test/inbox"];
+        assert_eq!(inboxes, fan[usize::from(visibility != "public")..]);
+        if !early {
+            assert_eq!(
+                decide(&pool, post, "reverse", Some(removal)).await,
+                Some(removal)
+            );
+        }
+
+        // Neither the restore nor a boost, a vote, an edit or the end of the poll.
+        if visibility == "public" {
+            boost(false).await?;
+            outgoing(&mut db, &pool).await?;
+            boost(true).await?;
+            assert!(outgoing(&mut db, &pool).await?.is_empty());
+            boost(false).await?;
+            assert!(outgoing(&mut db, &pool).await?.is_empty());
+        }
+        sqlx::query("SELECT fedis.vote(repeat('b',32)::bytea,id,ARRAY[0]) FROM fedis.polls WHERE post_id=$1")
+            .bind(post)
+            .execute(&mut db)
+            .await?;
+        assert!(outgoing(&mut db, &pool).await?.is_empty());
+        sqlx::query("SELECT fedis.edit_status($1,repeat('b',32)::bytea,'edited')")
+            .bind(post)
+            .execute(&pool)
+            .await?;
+        sqlx::query("UPDATE fedis.polls SET expires_at=now()-interval '1 second' WHERE post_id=$1")
+            .bind(post)
+            .execute(&mut db)
+            .await?;
+        assert_eq!(drain(&pool, "poll_close").await?, 1);
+        assert!(outgoing(&mut db, &pool).await?.is_empty(), "{visibility}");
+        // The writer of home still knows who followed at the publication.
+        let bound: bool = sqlx::query_scalar(
+            "SELECT count(*)=3 AND bool_and(c.last_follower IS NOT NULL) AND count(payload)=0
+             FROM fedis.outbound_creates c JOIN fedis.post_events e ON e.id=c.event WHERE e.post_id=$1",
+        )
+        .bind(post)
+        .fetch_one(&mut db)
+        .await?;
+        assert!(bound);
+        // A cover has no version of its own and travels with nothing.
+        decide(&pool, post, "mark_as_sensitive", None)
+            .await
+            .unwrap();
+        assert!(outgoing(&mut db, &pool).await?.is_empty());
+    }
+    Ok(())
+}
+
+const LIVE: &str = "SELECT count(*) FROM fedis.posts WHERE deleted_at IS NULL";
+/// Do what the queue does with an activity and count the posts afterwards.
+async fn process(
+    db: &mut PgConnection,
+    pool: &PgPool,
+    doc: &Value,
+    call: &'static str,
+) -> Result<i64, sqlx::Error> {
+    let work: i64 = sqlx::query_scalar(
+        "INSERT INTO fedis.inbox(sender,key_id,target,body)
+         VALUES($1,'key','https://local.test/inbox',$2) RETURNING id",
+    )
+    .bind(ACTOR)
+    .bind(doc.to_string().into_bytes())
+    .fetch_one(&mut *db)
+    .await?;
+    sqlx::query(call).bind(work).execute(pool).await?;
+    sqlx::query_scalar(LIVE).fetch_one(db).await
+}
+
+/// A waiting quote request carries the text, so it ends with the removal.
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn removed_quote_request() -> Result<(), sqlx::Error> {
+    let (_cluster, mut db, pool) = local_database().await;
+    owner(&mut db).await?;
+    follow(&mut db).await?;
+    appoint(&mut db).await?;
+    let note = json!({"type":"Create","actor":ACTOR,"id":"https://peer.test/create",
+        "object":{"type":"Note","attributedTo":ACTOR,"id":"https://peer.test/n","content":"first",
+        "published":"2026-01-01T00:00:00Z","to":[PUBLIC],
+        "interactionPolicy":{"canQuote":{"manualApproval":[PUBLIC]}}}});
+    process(&mut db, &pool, &note, "SELECT fedis.import_note($1)").await?;
+    let target: i64 = sqlx::query_scalar("SELECT id FROM fedis.posts")
+        .fetch_one(&mut db)
+        .await?;
+    for removed in [false, true] {
+        let quote: i64 = sqlx::query_scalar(
+            "SELECT fedis.publish(repeat('b',32)::bytea,NULL,$2,'',false,'en','public','{}',quoted=>$1)",
+        )
+        .bind(target)
+        .bind(format!("quote {removed}"))
+        .fetch_one(&pool)
+        .await?;
+        if removed {
+            let removal = decide(&pool, quote, "delete", None).await.unwrap();
+            assert_eq!(
+                decide(&pool, quote, "reverse", Some(removal)).await,
+                Some(removal)
+            );
+        }
+        let kinds: Vec<_> = outgoing(&mut db, &pool)
+            .await?
+            .iter()
+            .map(|(_, doc)| doc["type"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            kinds.contains(&"QuoteRequest".to_owned()),
+            !removed,
+            "{kinds:?}"
+        );
+        assert_eq!(kinds.contains(&"Delete".to_owned()), removed, "{kinds:?}");
+        assert!(!removed || kinds.iter().all(|k| k == "Delete"), "{kinds:?}");
+    }
+    Ok(())
+}
+
+/// A removed post from elsewhere stays away and nobody hears of it.
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn removed_remote_post() -> Result<(), sqlx::Error> {
+    let (_cluster, mut db, pool) = local_database().await;
+    owner(&mut db).await?;
+    follow(&mut db).await?;
+    appoint(&mut db).await?;
+    sqlx::query("INSERT INTO fedis.local_follows(follower,followed,active) SELECT a.id,r.account_id,true FROM fedis.remote_actors r CROSS JOIN fedis.accounts a WHERE a.username='alice'")
+        .execute(&mut db)
+        .await?;
+    let uri = format!("{ACTOR}/statuses/1");
+    let activity = |kind: &str, id: &str, updated: Value| {
+        json!({"@context":"https://www.w3.org/ns/activitystreams","type":kind,"id":format!("{uri}/{id}"),
+            "actor":ACTOR,"to":PUBLIC,"cc":format!("{ACTOR}/followers"),"object":{"type":"Note","id":uri,
+            "attributedTo":ACTOR,"content":"<p>unwanted</p>","to":PUBLIC,"cc":format!("{ACTOR}/followers"),
+            "published":"2026-01-01T00:00:00Z","updated":updated}})
+    };
+    let import = "SELECT fedis.import_note($1)";
+    let create = activity("Create", "activity", Value::Null);
+    assert_eq!(process(&mut db, &pool, &create, import).await?, 1);
+    let post: i64 = sqlx::query_scalar("SELECT id FROM fedis.posts")
+        .fetch_one(&mut db)
+        .await?;
+    let removal = decide(&pool, post, "delete", None).await.unwrap();
+    assert_eq!(decide(&pool, post, "delete", None).await, None);
+    assert_eq!(decide(&pool, post, "reverse", Some(removal)).await, None);
+
+    // The same Note again, a new activity for it, an edit and the deletion by
+    // its author change nothing.
+    assert_eq!(process(&mut db, &pool, &create, import).await?, 0);
+    let again = activity("Create", "again", Value::Null);
+    assert_eq!(process(&mut db, &pool, &again, import).await?, 0);
+    let edit = activity("Update", "edit", json!("2026-01-02T00:00:00Z"));
+    assert_eq!(
+        process(
+            &mut db,
+            &pool,
+            &edit,
+            "SELECT * FROM fedis.update_note($1,NULL,NULL)"
+        )
+        .await?,
+        0
+    );
+    let end = json!({"type":"Delete","id":format!("{uri}/delete"),"actor":ACTOR,"object":uri});
+    assert_eq!(
+        process(&mut db, &pool, &end, "SELECT fedis.delete_note($1)").await?,
+        0
+    );
+    receive(
+        &pool,
+        json!({"@context":"https://www.w3.org/ns/activitystreams","type":"Announce",
+        "id":format!("{ACTOR}/statuses/2/activity"),"actor":ACTOR,"object":uri,
+        "published":"2026-01-02T00:00:00Z","to":PUBLIC,"cc":format!("{ACTOR}/followers")}),
+    )
+    .await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(LIVE)
+            .fetch_one(&mut db)
+            .await?,
+        0
+    );
+    assert!(outgoing(&mut db, &pool).await?.is_empty());
+    let quiet: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT FROM fedis.outbound_deletes) AND NOT EXISTS(SELECT FROM fedis.deliveries)
+         AND NOT EXISTS(SELECT FROM fedis.removed_posts) AND NOT EXISTS(SELECT FROM fedis.appeals)",
+    )
+    .fetch_one(&mut db)
+    .await?;
+    assert!(quiet);
+    Ok(())
+}

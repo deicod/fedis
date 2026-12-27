@@ -64,13 +64,17 @@ pub(super) fn routes() -> Router<Instance> {
         .layer(DefaultBodyLimit::max(8192))
 }
 
-/// Remove a batch of alerts that have reached their age.
+/// Remove a batch of alerts that have reached their age and the private
+/// copies of posts that can no longer come back.
 pub(super) async fn expire(pool: &PgPool, domain: &str) -> Result<(), sqlx::Error> {
     let mut conn = pool.acquire().await?;
     database::check_session(&mut conn, domain)
         .await
         .map_err(|e| sqlx::Error::Protocol(e.into()))?;
     sqlx::query("SELECT fedis.expire_alerts()")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("SELECT fedis.expire_removed_posts()")
         .execute(&mut *conn)
         .await?;
     Ok(())

@@ -284,7 +284,8 @@ Clear all other fields to null, remove revisions and recipients, invalidate
 pending publish and edit work and enqueue removal atomically. Keep event
 references by ID and version without copying bodies. Workers must check
 the marker before applying stale work. No edit, retry or new publish can
-restore the post. Physical expiry of deleted data in backups and retention
+restore the post. Only staff can, for a post that
+[staff removed](staff-workspace.md#what-a-restored-post-gets-back). Physical expiry of deleted data in backups and retention
 of remote replay markers remain open. M4 has no remote ingestion or delivery.
 
 ### Expected local checks

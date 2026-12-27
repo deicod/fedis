@@ -1215,6 +1215,13 @@ pub(super) fn migrations() -> Vec<Migration> {
             SqlStr::from_static(include_str!("../../migrations/0165_report_pages.sql")),
             false,
         ),
+        Migration::new(
+            166,
+            "post actions".into(),
+            MigrationType::Simple,
+            SqlStr::from_static(include_str!("../../migrations/0166_post_actions.sql")),
+            false,
+        ),
     ]
 }
 
@@ -1988,10 +1995,12 @@ mod tests {
                 ("outbound_creates".into(), "fedis_migrator".into()),
                 ("outbound_deletes".into(), "fedis_migrator".into()),
                 ("owner_proofs".into(), "fedis_migrator".into()),
+                ("parked_alerts".into(), "fedis_migrator".into()),
                 ("passkey_challenges".into(), "fedis_migrator".into()),
                 ("passkeys".into(), "fedis_migrator".into()),
                 ("pending_authorizations".into(), "fedis_migrator".into()),
                 ("polls".into(), "fedis_migrator".into()),
+                ("post_decisions".into(), "fedis_migrator".into()),
                 ("post_events".into(), "fedis_migrator".into()),
                 ("post_media".into(), "fedis_migrator".into()),
                 ("post_quotes".into(), "fedis_migrator".into()),
@@ -2016,6 +2025,7 @@ mod tests {
                 ("remote_cache".into(), "fedis_migrator".into()),
                 ("remote_documents".into(), "fedis_migrator".into()),
                 ("remote_profiles".into(), "fedis_migrator".into()),
+                ("removed_posts".into(), "fedis_migrator".into()),
                 ("report_flags".into(), "fedis_migrator".into()),
                 ("report_media".into(), "fedis_migrator".into()),
                 ("report_posts".into(), "fedis_migrator".into()),
@@ -2208,7 +2218,8 @@ mod tests {
                 (162, true),
                 (163, true),
                 (164, true),
-                (165, true)
+                (165, true),
+                (166, true)
             ]
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fedis.instance")
