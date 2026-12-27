@@ -14,6 +14,7 @@ import { register } from "../shell/worker.ts";
 
 /** In the order of the page. Likes and boosts can wait until the next visit. */
 export const TYPES: Types = {
+  moderation_warning: true,
   mention: true,
   quote: true,
   follow_request: true,
@@ -94,7 +95,9 @@ export class Alerts {
   /** Compare what Fedis knows with this browser. */
   async #look(options?: Options): Promise<void> {
     const known = await subscribed(this.#api, options);
-    if (known) this.#saved = { ...TYPES, ...known.alerts };
+    // A type that came later is off until somebody chooses it.
+    if (known)
+      this.#saved = { ...TYPES, moderation_warning: false, ...known.alerts };
     const registration = await navigator.serviceWorker.getRegistration();
     const device = await registration?.pushManager.getSubscription();
     this.#active =

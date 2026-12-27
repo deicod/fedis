@@ -5,6 +5,7 @@ import { open, openSignIn, type Reader, routes } from "./places.svelte.ts";
 vi.mock("../read/FrontDoor.svelte", () => ({ default: "door" }));
 vi.mock("../account/Choice.svelte", () => ({ default: "choice" }));
 vi.mock("../account/SignIn.svelte", () => ({ default: "sign-in" }));
+vi.mock("../account/Appealing.svelte", () => ({ default: "appeal" }));
 vi.mock("../read/Home.svelte", () => ({ default: "home" }));
 vi.mock("../read/Profile.svelte", () => ({ default: "profile" }));
 vi.mock("../read/Server.svelte", () => ({ default: "server" }));
@@ -76,6 +77,14 @@ test("who asks decides what an address shows", async () => {
   for (const reader of ["visitor", "member"] as const) {
     expect(await shown("/@alex", reader)).toEqual(["/@alex", true, "profile"]);
     expect(await shown("/about", reader)).toEqual(["/about", false, "server"]);
+  }
+  // Somebody whose only profile is suspended has none to choose.
+  for (const reader of ["visitor", "undecided", "member"] as const) {
+    expect(await shown("/appeal", reader)).toEqual([
+      "/appeal",
+      false,
+      "appeal",
+    ]);
   }
   for (const address of ["/", "/about", "/@alex/42"]) {
     const expected = [address, false, "choice"];

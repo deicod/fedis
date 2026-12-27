@@ -257,7 +257,7 @@ async fn come_back(files: bool) {
                 ]
             })
             .collect();
-        // These go on without it.
+        // These go on without it. Check the moderation warning separately.
         let rest: Vec<_> = [
             format!("/api/v1/statuses/{parent}/context"),
             format!("/api/v1/accounts/{alice}/statuses?limit=40"),
@@ -271,8 +271,8 @@ async fn come_back(files: bool) {
                 "/api/v1/timelines/public?limit=40",
                 "/api/v1/timelines/tag/zebra",
                 "/api/v2/search?q=zebra&type=statuses",
-                "/api/v1/notifications?limit=40",
-                "/api/v2/notifications?limit=40",
+                "/api/v1/notifications?limit=40&exclude_types[]=moderation_warning",
+                "/api/v2/notifications?limit=40&exclude_types[]=moderation_warning",
                 "/api/v2/notifications/policy",
                 "/api/v1/notifications/requests",
                 "/api/v1/favourites",
@@ -284,7 +284,7 @@ async fn come_back(files: bool) {
         let extra = [
             format!("/api/v1/statuses/{quoting}"),
             format!("/api/v1/accounts/{alice}"),
-            "/api/v1/notifications/unread_count".to_owned(),
+            "/api/v1/notifications/unread_count?exclude_types[]=moderation_warning".to_owned(),
         ];
         let all: Vec<_> = gone.iter().chain(&rest).chain(&extra).cloned().collect();
         let before = views(&all);
@@ -397,6 +397,20 @@ async fn come_back(files: bool) {
             assert_eq!(views(&all), before, "round {round}");
             settle(&mut db).await;
             assert_eq!(views(&all), before, "round {round}");
+            let warnings = |key| {
+                let (code, body) = get("/api/v1/notifications?types[]=moderation_warning", key);
+                assert_eq!(code, 200);
+                serde_json::from_str::<Vec<Value>>(&body).unwrap()
+            };
+            let own = warnings(ALICE);
+            assert_eq!(own.len(), round + 1);
+            let latest = &own[0]["moderation_warning"];
+            assert_eq!(latest["id"], decision);
+            assert_eq!(latest["action"], "delete_statuses");
+            assert_eq!(latest["status_ids"], json!([post]));
+            assert_eq!(latest["text"], "");
+            assert!(warnings(BOB).is_empty());
+            assert!(warnings(CAROL_READS).is_empty());
             let back: Value = serde_json::from_str(&event(&mut home, "status.update")).unwrap();
             assert_eq!(&back["id"], post);
         }

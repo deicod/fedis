@@ -60,6 +60,10 @@ const PAGES: &[&str] = &[
     "/admin/{*page}",
 ];
 
+/// Where apps look for a decision that the inbox tells of. Everybody reads and
+/// answers theirs on one page.
+const STRIKE: &str = "/disputes/strikes/{id}";
+
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
     img-src 'self' blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self'; \
     manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; \
@@ -129,6 +133,7 @@ fn build(files: &[File]) -> Router {
     PAGES
         .iter()
         .fold(router, |router, path| router.route(path, get(show)))
+        .route(STRIKE, get(strike))
         .route("/assets/{file}", get(asset))
         .with_state(Arc::new(Client { page, assets }))
 }
@@ -140,6 +145,10 @@ struct Client {
 
 async fn show(State(client): State<Arc<Client>>, request: HeaderMap) -> Response {
     client.page.respond(&request)
+}
+
+async fn strike() -> impl IntoResponse {
+    (StatusCode::FOUND, [(header::LOCATION, "/appeal")])
 }
 
 async fn asset(State(client): State<Arc<Client>>, uri: Uri, request: HeaderMap) -> Response {
@@ -369,6 +378,13 @@ mod tests {
         ] {
             assert_eq!(site.status("GET", path).await, 200, "{path}");
         }
+        // Apps lead an owner here from the alert about a decision.
+        let decision = site.send("GET", "/disputes/strikes/12", "").await;
+        assert_eq!(
+            (decision.status, decision.header("location")),
+            (302, "/appeal")
+        );
+        assert_eq!(empty.status("GET", "/disputes/strikes/12").await, 404);
         for path in [
             "/index.html",
             "/index.html.br",

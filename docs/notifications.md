@@ -79,6 +79,27 @@ Both notification APIs now return the same `account` as posts do. Until 0143 it 
 `created_at`, `note`, `header` and other required fields, and Mastodon for Android showed
 an error in place of every notification.
 
+### Moderation warnings
+
+Migration 0171 queues one `moderation_warning` notification per local
+profile decision in the same transaction as the
+[private notice](moderation.md#appeal-inbox-and-review). The worker writes
+the warning to the affected profile's inbox. Owners use the mailed code
+while their profile is suspended or their login is frozen. A current owner sees a
+warning only if their membership received the original notice. This applies
+to lists, detail, groups, counts, streams and device delivery. A limited
+profile's own warnings stay visible. A new owner sees warnings for decisions
+that arrive during their ownership.
+
+The affected profile is both `account` and `moderation_warning.target_account`.
+The warning contains the decision ID, action, creation time, any post ID tied
+to a post decision, and the appeal state. `text` is empty. The appeal's text
+is visible only to its author. With a `supported_types[]` list that omits
+`moderation_warning`, the response also supplies a `fallback` with a browser
+link when Fedis serves the web client. Apps that open `/disputes/strikes/{id}`
+reach `/appeal`. See the
+[v5.0.4 comparison](compatibility.md#m14-12-moderation-warnings).
+
 ## Filtering and requests
 
 Apply blocks, notification mutes, muted conversations, [moderation rules](moderation.md#restrictions-and-appeals)

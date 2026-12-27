@@ -154,8 +154,9 @@ keep working.
 | `/search?q=…`, `/search?q=…&type=accounts` | [Search](#searching), with the best results or all of one kind |
 | `/authorize_interaction?uri=…` | [Open a person or post](#arriving-from-another-server) that another server handed over |
 | `/recover` | [Recover access](#recovering-access) with an email and a recovery code |
+| `/appeal` | [Decisions and appeals](#decisions-and-appeals), with a code sent to your email |
 | `/about`, `/about#privacy` | [What this instance says about itself](#about-the-instance) and its privacy policy |
-| `/settings`, `/settings/…`, `/appeal` | Your account |
+| `/settings`, `/settings/…` | Your account |
 | `/admin`, `/admin/instance` | [Staff workspace](staff-workspace.md#five-places) with its first place, and the settings of the instance |
 | `/admin/reports`, `/admin/reports?resolved=1`, `/admin/reports/7` | [Waiting cases, closed cases](staff-workspace.md#working-through-the-queue) and one of them |
 | `/admin/appeals/7` | [One appeal](staff-workspace.md#answering-an-appeal) next to the same queue |
@@ -383,6 +384,24 @@ Every sign-in form leads to `/recover`, also the one for an app and that of `/en
 - Somebody who is still signed in here finds a link to [sign-in and access](#managing-sign-in-and-access) and may sign out first.
   Recovery needs a browser that Fedis doesn't know, and signing out by itself could take the last access.
 - A browser that cannot read creation options in JSON says so before anybody uses up a code.
+
+## Decisions and appeals
+
+Open `/appeal` from a moderation warning, Settings or a failed sign-in. It
+works for a visitor, a frozen login and a login with no profile to use.
+Request a code by email or enter the one you have. The newest code works
+for 15 minutes. A request returns the same answer for any address.
+
+The page shows decisions newest first with their reasons, rule text, effects,
+deadlines and appeal outcomes. It refreshes while visible every 30 seconds
+and when the reader returns to the tab. Each decision allows one appeal of
+up to 2,000 characters, shared by its eligible owners. They all see its
+outcome. The page shows the submitted text only to its author. The code and
+unsent text stay in the open page's memory. A new code opens a fresh reading of
+the inbox.
+
+See the [appeal API](moderation.md#appeal-inbox-and-review) for the return
+codes and the rules that decide who can read or submit.
 
 ## Working as a team
 
@@ -1235,6 +1254,7 @@ people, reports them, sorts them into lists, edits a profile, manages sign-in an
 the width of a phone. A visitor follows a
 shared link, signs in, reads for the team and loses access while reading. Each part begins with an empty database.
 Most tasks need [only some parts](tasks/README.md#how-much-to-check).
+Repeat `--part` with the names of the parts to run a selection.
 Name one engine after the image to run only that. `--story` skips all but the story
 and takes about a minute and a half per engine instead of about fifteen. Virtual
 passkeys exist only in Chromium, so only there the drill adds passkeys, passwords and security

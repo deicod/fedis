@@ -7,6 +7,7 @@
   import Button from "../parts/Button.svelte";
   import Icon, { type IconName } from "../parts/Icon.svelte";
   import { now } from "../shell/clock.ts";
+  import { APPEAL } from "../shell/entries.ts";
   import { keepFocus } from "../shell/moving.ts";
   import { notices } from "../shell/notices.svelte.ts";
   import { getApi, getLive } from "../shell/places.svelte.ts";
@@ -41,9 +42,11 @@
     quote: "quote",
     reblog: "boost",
     favourite: "like",
+    moderation_warning: "moderation",
   };
 
   const post = $derived(alert.post ? store.post(alert.post) : undefined);
+  const warning = $derived(alert.type === "moderation_warning");
   const people = $derived(
     alert.people.flatMap((person) => store.account(person) ?? []),
   );
@@ -65,6 +68,8 @@
         return ["pending", "rejected"].includes(post?.quote?.state ?? "")
           ? did.quoteRequest
           : did.quote;
+      case "moderation_warning":
+        return words().warned[alert.warning ?? ""] ?? words().decided;
       default:
         return did[type];
     }
@@ -120,7 +125,7 @@
 <article aria-labelledby={uid} tabindex="-1" data-at={alert.id} {@attach watch}>
   <header>
     <span class="kind">
-      {#if post || people.length !== 1}
+      {#if post || warning || people.length !== 1}
         <Icon
           name={post?.visibility === "direct" ? "direct" : ICONS[alert.type]}
         />
@@ -130,7 +135,8 @@
     </span>
     <div>
       <h2 id={uid}>
-        {#each people as person, n (person.id)}
+        <!-- The own profile is the sender of a decision about it. -->
+        {#each warning ? [] : people as person, n (person.id)}
           {n ? (rest ? ", " : ` ${words().and} `) : ""}<a
             href={personAddress(person.acct)}
             data-open={post ? undefined : ""}
@@ -176,6 +182,8 @@
     </a>
   {:else if post}
     <Post id={post.id} within />
+  {:else if warning}
+    <a class="decision" data-open href={APPEAL}>{words().read}</a>
   {:else if alert.type === "follow_request"}
     {#if denied}
       <p class="denied">{denied}</p>
@@ -282,6 +290,7 @@
 
   /* The rest stands below the sentence. A whole post needs the width. */
   .own,
+  .decision,
   .decisions,
   .denied {
     margin-inline-start: calc(2.75rem + var(--space-3));
@@ -297,6 +306,13 @@
     color: var(--quiet);
     overflow-wrap: anywhere;
     text-decoration: none;
+  }
+
+  .decision {
+    display: grid;
+    align-items: center;
+    justify-self: start;
+    min-block-size: 2.75rem;
   }
 
   .decisions {

@@ -222,7 +222,8 @@ export type AlertType =
   | "status"
   | "quote"
   | "reblog"
-  | "favourite";
+  | "favourite"
+  | "moderation_warning";
 
 /** Alerts about the same thing, or a single one */
 export interface AlertGroup {
@@ -234,6 +235,8 @@ export interface AlertGroup {
   /** Up to eight people, the latest first */
   sample_account_ids: string[];
   status_id?: string;
+  /** A decision about the own profile, in the words of the reference */
+  moderation_warning?: { action: string };
 }
 
 export interface Revision {

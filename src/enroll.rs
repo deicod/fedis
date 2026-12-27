@@ -17,10 +17,12 @@ pub async fn page() -> impl IntoResponse {
     browser_page(with_recovery(include_str!("enroll.html"), web::offered()))
 }
 
-/// Lead whoever lost the passkey on. The page for that belongs to the client.
+/// Lead whoever lost the passkey on. The pages for that belong to the client.
+/// The second link appears after every failed sign-in, whatever the reason.
 pub(super) fn with_recovery(html: &str, offered: bool) -> String {
-    let link = r#"<p class="lost"><a href="/recover">I can't sign in any more</a></p>"#;
-    html.replace("<!-- recovery -->", if offered { link } else { "" })
+    let links = r#"<p class="lost"><a href="/recover">I can't sign in any more</a></p>
+  <p id="decided" class="lost" hidden><a href="/appeal">Read decisions about my profile or login</a></p>"#;
+    html.replace("<!-- recovery -->", if offered { links } else { "" })
 }
 
 fn browser_page(html: String) -> impl IntoResponse {
@@ -119,9 +121,10 @@ mod tests {
             include_str!("enroll.html"),
             include_str!("oauth_login.html"),
         ] {
-            let link = r#"href="/recover""#;
-            assert!(super::with_recovery(html, true).contains(link));
-            assert!(!super::with_recovery(html, false).contains(link));
+            for link in [r#"href="/recover""#, r#"hidden><a href="/appeal""#] {
+                assert!(super::with_recovery(html, true).contains(link));
+                assert!(!super::with_recovery(html, false).contains(link));
+            }
         }
     }
 

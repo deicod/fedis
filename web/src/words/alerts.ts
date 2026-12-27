@@ -31,6 +31,7 @@ export const alerts = catalog<Texts>({
     show: "Show alerts",
     types: "What you want to hear about",
     type: {
+      moderation_warning: "Decisions about this profile",
       mention: "Mentions and replies",
       quote: "Quotes and requests to quote you",
       follow_request: "Follow requests",
@@ -69,6 +70,7 @@ export const alerts = catalog<Texts>({
     show: "Hinweise zeigen",
     types: "Wovon du hören möchtest",
     type: {
+      moderation_warning: "Entscheidungen zu diesem Profil",
       mention: "Erwähnungen und Antworten",
       quote: "Zitate und Anfragen, dich zu zitieren",
       follow_request: "Follow-Anfragen",

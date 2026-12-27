@@ -10528,6 +10528,139 @@ def answer_within_rights(world, browser):
     it.guest.close()
 
 
+def appeal_a_decision(world, browser):
+    """Use isolated mail and appeal as an owner, a former owner and a frozen login."""
+    it = begin_with_cases(world, browser)
+    it.enter(it.page, "alex", "@alex")
+    staff = act_as_staff(it.page)
+    sam, jo = (world.people[name] for name in ("sam", "jo"))
+    sam_id = world.sql("SELECT id FROM fedis.users WHERE email='sam@one.test'")
+    team = it.ids["team"]
+    world.sql(f"""INSERT INTO fedis.account_memberships(account_id,user_id,role)
+        VALUES ({team},{sam_id},'owner')""")
+
+    def decide(profile, kind, **fields):
+        path = f"/api/v1/admin/accounts/{it.ids[profile]}/action"
+        body = {"type": kind, "text": "Private decision text"} | fields
+        return call(it.page, "POST", path, body, bearer=staff)["id"]
+
+    def open_as(email, page=None, code=None):
+        if page is None:
+            page = new_context(world, browser).new_page()
+            page.goto(FEDIS + "/appeal")
+        at(page, "/appeal", "Decisions and appeals")
+        page.get_by_label("Email address").fill(email)
+        if code is None:
+            admin.stages.put("ok")
+        press(page, "Send me a code")
+        field = page.get_by_label("Code from the email")
+        expect(field).to_be_focused()
+        expect(page.get_by_role("main").get_by_role("status")).to_contain_text(
+            "If there are decisions"
+        )
+        if code is None:
+            code = hide(admin.received.get(timeout=30)[1])
+        field.fill(f" {code.upper()} ")
+        field.press("Enter")
+        return page
+
+    unknown = open_as("unknown@one.test", code="wrong")
+    expect(unknown.get_by_role("alert")).to_contain_text("This code doesn't work.")
+    assert world.sql("SELECT count(*) FROM fedis.appeal_keys") == "0"
+    unknown.context.close()
+
+    case = it.file("team", "Confidential case text", category="violation", rules=(1,))
+    decision = decide("team", "silence", report_id=case)
+    admin.wait_for(
+        lambda: (
+            world.sql(f"""SELECT EXISTS (SELECT FROM fedis.notifications
+            WHERE kind='moderation_warning' AND source_event_id={decision})""")
+            == "t"
+        )
+    )
+    owner = new_context(world, browser).new_page()
+    owner.goto(FEDIS)
+    sign_in(owner, jo)
+    owner.goto(FEDIS + "/notifications")
+    at(owner, "/notifications", "Inbox")
+    owner.get_by_role("link", name="Read the decision and appeal").press("Enter")
+    open_as(jo.email, owner)
+    card = owner.get_by_role("article", name="@team limited")
+    expect(card).to_contain_text("Be kind")
+    expect(card).to_contain_text("hides the profile from search and public feeds")
+    expect(card).to_contain_text("The appeal deadline is")
+    for private in (
+        "Private decision text",
+        "Confidential case text",
+        "peer.test",
+        "@alex",
+    ):
+        expect(card).not_to_contain_text(private)
+    inspect(owner)
+
+    other = new_context(world, browser).new_page()
+    other.clock.install()
+    other.goto(FEDIS + "/appeal")
+    open_as(sam.email, other)
+    same = other.get_by_role("article", name="@team limited")
+    expect(same).to_be_visible()
+    press(card, "Appeal")
+    text = card.get_by_role("textbox", name="Why should this decision change?")
+    expect(text).to_be_focused()
+    text.fill("My appeal is private to me.")
+    press(card, "Send appeal")
+    expect(card.get_by_role("status")).to_contain_text("You have appealed.")
+    expect(card.get_by_role("status")).to_be_focused()
+    other.bring_to_front()
+    other.clock.fast_forward(31_000)
+    expect(same.get_by_role("status")).to_contain_text("Another owner has appealed.")
+    expect(same).not_to_contain_text("My appeal is private to me.")
+    expect(same.get_by_role("button", name="Appeal", exact=True)).to_have_count(0)
+    call(
+        it.page,
+        "POST",
+        f"/api/v1{APPEALS}/{decision}",
+        {"action": "approve"},
+        bearer=staff,
+    )
+    other.clock.fast_forward(31_000)
+    expect(same.get_by_role("status")).to_contain_text("The appeal was approved.")
+
+    world.sql(
+        f"DELETE FROM fedis.account_memberships WHERE account_id={team} AND user_id={sam_id}"
+    )
+    other.clock.fast_forward(31_000)
+    expect(
+        other.get_by_text("There are no decisions for you here.", exact=False)
+    ).to_be_visible()
+
+    decide("sam", "disable", user_id=sam_id, confirm_profiles=it.ids["sam"])
+    frozen = new_context(world, browser, color_scheme="dark").new_page()
+    frozen.goto(FEDIS)
+    link = frozen.get_by_role("link", name="Read decisions about my profile or login")
+    expect(link).to_have_count(0)
+    with frozen.expect_response("**/password") as unknown:
+        enter_password(frozen, "unknown@one.test", "not a password")
+    expect(link).to_be_visible()
+    with frozen.expect_response("**/password") as denied:
+        enter_password(frozen, sam.email, sam.password)
+    assert denied.value.status == unknown.value.status
+    expect(frozen.get_by_label("Password")).to_have_attribute("aria-invalid", "true")
+    link.press("Enter")
+    open_as(sam.email, frozen)
+    freeze = frozen.get_by_role("article", name="Your login frozen")
+    expect(freeze).to_be_visible()
+    press(freeze, "Appeal")
+    freeze.get_by_role("textbox").fill("Please restore my sign-in.")
+    press(freeze, "Send appeal")
+    expect(freeze.get_by_role("status")).to_contain_text("You have appealed.")
+    frozen.evaluate("localStorage.setItem('fedis-language', 'de')")
+    frozen.reload()
+    at(frozen, "/appeal", "Entscheidungen und Einsprüche")
+    expect(frozen.get_by_role("button", name="Code anfordern")).to_be_visible()
+    inspect(frozen)
+
+
 def begin_with_team(world, browser):
     """Jo owns the team, Alex writes for it, and Sam has only an own profile."""
     it = begin_with_access(world, browser, "jo")
@@ -13682,6 +13815,7 @@ def main():
     parser.add_argument("engine", nargs="?", choices=ENGINES)
     parser.add_argument("--story", action="store_true", help="skip the rehearsal")
     parser.add_argument("--dev", action="store_true", help="keep running with Vite")
+    parser.add_argument("--part", action="append", help="run only the named part")
     options = parser.parse_args()
     if not __debug__ or os.getenv("DEBUG") or os.getenv("PWDEBUG"):
         sys.exit("Run with assertions enabled and debugging disabled")
@@ -13717,6 +13851,7 @@ def main():
     parts |= {"decisions within rights": judge_within_rights}
     parts |= {"people": look_up, "people within rights": look_up_within_rights}
     parts |= {"appeals": answer_appeals, "appeals within rights": answer_within_rights}
+    parts |= {"appealing a decision": appeal_a_decision}
     # Only Chromium simulates what these need. One engine is enough for the rights.
     keys = {"rights": prove_rights}
     keys |= {"ways to sign in": add_ways, "security key": add_key, "recovery": recover}
@@ -13727,6 +13862,13 @@ def main():
         "story by keyboard": partial(tell, language="en"),
         "story in German": partial(tell, language="de"),
     }
+    if options.part:
+        unknown = set(options.part) - parts.keys()
+        if unknown or options.dev:
+            parser.error(
+                f"unavailable parts: {', '.join(sorted(unknown or options.part))}"
+            )
+        parts = {name: parts[name] for name in options.part}
     steps = (
         [develop]
         if options.dev

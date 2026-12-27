@@ -12,6 +12,8 @@ interface Route {
   area: Area;
   /** Visitors sign in at this address and then find the page there. */
   members?: boolean;
+  /** Also opens before somebody has chosen a profile, or without any */
+  always?: boolean;
   /** Opens next to the list it was chosen from if there is space */
   detail?: boolean;
   /** Takes the space next to it as long as nothing opens there */
@@ -19,7 +21,6 @@ interface Route {
 }
 
 const unknown: Area = () => import("./Unknown.svelte");
-const unfinished: Area = () => import("./Unfinished.svelte");
 const frontDoor: Area = () => import("../read/FrontDoor.svelte");
 const home: Area = () => import("../read/Home.svelte");
 const profile: Area = () => import("../read/Profile.svelte");
@@ -42,6 +43,7 @@ const share: Area = () => import("../write/Share.svelte");
 const choice: Area = () => import("../account/Choice.svelte");
 const signIn: Area = () => import("../account/SignIn.svelte");
 const recover: Area = () => import("../account/Recover.svelte");
+const appealing: Area = () => import("../account/Appealing.svelte");
 
 /** Every address in PAGES of src/web.rs, in the same notation */
 export const routes: Record<string, Route> = {
@@ -96,7 +98,7 @@ export const routes: Record<string, Route> = {
   },
   "/settings/{*page}": { area: unknown },
   "/recover": { area: recover },
-  "/appeal": { area: unfinished },
+  "/appeal": { area: appealing, always: true },
   "/about": { area: server },
   "/admin": { area: workspace, members: true },
   "/admin/accounts": { area: workspace, members: true },
@@ -206,7 +208,7 @@ export function open(address: string, reader: Reader): Place | undefined {
         ([name, value]) => [name, decodeURIComponent(value)] as const,
       );
       const shown =
-        reader === "undecided"
+        reader === "undecided" && !route.always
           ? { area: choice }
           : reader === "visitor" && route.members
             ? { area: frontDoor }

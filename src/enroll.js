@@ -35,6 +35,7 @@ function action(id, failure, run) {
       await run();
     } catch {
       statusLine.textContent = failure;
+      if (id === "login" && field("decided")) field("decided").hidden = false;
     } finally {
       buttons.forEach(button => button.disabled = false);
     }

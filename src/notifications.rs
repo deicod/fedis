@@ -102,14 +102,12 @@ fn options(raw: &str, count: bool) -> Result<Value, Status> {
             "account_id" | "max_id" | "min_id" | "since_id" => opts[name] = json!(decimal(&value)?),
             "include_filtered" => opts[name] = json!(matches!(value.as_ref(), "true" | "1")),
             "expand_accounts" => opts[name] = json!(value),
-            "types" | "exclude_types" | "grouped_types" => {
+            "types" | "exclude_types" | "grouped_types" | "supported_types" => {
                 if opts[name].is_null() {
                     opts[name] = json!([])
                 }
                 opts[name].as_array_mut().ok_or(BAD)?.push(json!(value));
             }
-            // All currently produced types are baseline in Mastodon v5.0.4.
-            "supported_types" => (),
             "timeline" if value == "notifications" => opts["notifications"] = json!(true),
             _ => (),
         }
@@ -285,8 +283,43 @@ async fn execute(
     if matches!(op, "groups" | "group_show" | "group_accounts") {
         value = value["body"].take();
     }
+    if let Some(known) = opts["supported_types"].as_array() {
+        explain(&mut value, known, &instance.domain, crate::web::offered());
+    }
     crate::tracking::filter(&mut value);
     Ok((cache, links, Json(value)).into_response())
+}
+
+/// Tell an app that names the types it knows what the others are about. Every
+/// app knows the rest of ours, because they are baseline in Mastodon v5.0.4.
+fn explain(value: &mut Value, known: &[Value], domain: &str, offered: bool) {
+    const WARNING: &str = "moderation_warning";
+    if known.iter().any(|name| name == WARNING) {
+        return;
+    }
+    // Several entries, several groups or one entry
+    let value = if value.get("notification_groups").is_some() {
+        &mut value["notification_groups"]
+    } else {
+        value
+    };
+    let alerts = match value {
+        Value::Array(alerts) => alerts.as_mut_slice(),
+        one => std::slice::from_mut(one),
+    };
+    for alert in alerts.iter_mut().filter(|alert| alert["type"] == WARNING) {
+        let summary = match alert[WARNING]["id"].as_str() {
+            Some(id) if offered => format!(
+                r#"This app can't show it. <a href="https://{domain}/disputes/strikes/{id}">Read the decision</a>."#
+            ),
+            _ => "This app can't show it.".to_owned(),
+        };
+        alert["fallback"] = json!({
+            "title": "You have received a moderation warning.",
+            "summary": summary,
+            "description": null,
+        });
+    }
 }
 
 async fn page(instance: Instance, headers: HeaderMap, raw: Option<String>, op: &str) -> Response {
@@ -329,19 +362,46 @@ async fn clear(State(i): State<Instance>, h: HeaderMap) -> Response {
         .await
         .unwrap_or_else(error)
 }
-async fn item(i: Instance, h: HeaderMap, id: String, op: &str) -> Response {
-    let Ok(id) = decimal(&id) else {
-        return error(Status::NOT_FOUND);
-    };
-    execute(&i, &h, op, json!({"id":id}), "")
-        .await
-        .unwrap_or_else(error)
+/// All that somebody can say about a single entry: the types that the app knows
+fn known(raw: &str, mut opts: Value) -> Result<Value, Status> {
+    if raw.len() > 8192 {
+        return Err(BAD);
+    }
+    let types: Vec<_> = url::form_urlencoded::parse(raw.as_bytes())
+        .filter_map(|(key, value)| {
+            matches!(key.as_ref(), "supported_types" | "supported_types[]").then_some(value)
+        })
+        .collect();
+    if !types.is_empty() {
+        opts["supported_types"] = json!(types);
+    }
+    Ok(opts)
 }
-async fn show(State(i): State<Instance>, h: HeaderMap, Path(id): Path<String>) -> Response {
-    item(i, h, id, "show").await
+async fn item(
+    i: Instance,
+    h: HeaderMap,
+    id: String,
+    raw: Option<String>,
+    op: &str,
+) -> Result<Response, Response> {
+    let id = decimal(&id).map_err(|_| error(Status::NOT_FOUND))?;
+    let opts = known(raw.as_deref().unwrap_or_default(), json!({"id":id})).map_err(error)?;
+    execute(&i, &h, op, opts, "").await.map_err(error)
 }
-async fn dismiss(State(i): State<Instance>, h: HeaderMap, Path(id): Path<String>) -> Response {
-    item(i, h, id, "dismiss").await
+async fn show(
+    State(i): State<Instance>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    RawQuery(q): RawQuery,
+) -> Result<Response, Response> {
+    item(i, h, id, q, "show").await
+}
+async fn dismiss(
+    State(i): State<Instance>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, Response> {
+    item(i, h, id, None, "dismiss").await
 }
 
 async fn groups(State(i): State<Instance>, h: HeaderMap, RawQuery(q): RawQuery) -> Response {
@@ -359,14 +419,24 @@ async fn group(i: Instance, h: HeaderMap, key: String, q: Option<String>, op: &s
         return error(Status::NOT_FOUND);
     }
     let raw = q.unwrap_or_default();
-    let Ok(mut opts) = options(&raw, false) else {
+    // Only the people of a group come in pages.
+    let opts = match op {
+        "group_accounts" => options(&raw, false),
+        _ => known(&raw, json!({"limit":40})),
+    };
+    let Ok(mut opts) = opts else {
         return error(BAD);
     };
     opts["key"] = json!(key);
     execute(&i, &h, op, opts, &raw).await.unwrap_or_else(error)
 }
-async fn group_show(State(i): State<Instance>, h: HeaderMap, Path(key): Path<String>) -> Response {
-    group(i, h, key, None, "group_show").await
+async fn group_show(
+    State(i): State<Instance>,
+    h: HeaderMap,
+    Path(key): Path<String>,
+    RawQuery(q): RawQuery,
+) -> Response {
+    group(i, h, key, q, "group_show").await
 }
 async fn group_dismiss(
     State(i): State<Instance>,

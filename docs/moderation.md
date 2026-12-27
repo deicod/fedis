@@ -310,6 +310,10 @@ For a [single post](staff-workspace.md#acting-on-one-post) the notice also has i
 `status_id` and `copies_deleted`, which is true after a removal because
 copies on other servers don't come back. It never repeats the text.
 
+The [decisions page](web-client.md#decisions-and-appeals) works without a
+login. Inboxes for usable profiles also get a
+[moderation warning](notifications.md#moderation-warnings).
+
 Send JSON to `POST /appeals` without a session or OAuth grant.
 
 1. Send `{"action":"link","email":"alice@one.test"}`. The response is 204
@@ -318,6 +322,11 @@ Send JSON to `POST /appeals` without a session or OAuth grant.
    proof replaces the previous one and grants no ordinary access.
 2. Send `{"action":"inbox","proof":"…"}` for up to ten notices, newest
    first. Use the last decimal string ID as `before` for the next page.
+   A wrong or expired code returns 404. A valid code with no decisions the
+   reader may see returns `[]`. Each notice includes `username`, `created_at`,
+   `lifted_at`, `can_appeal`, `submitted_at`, `approved` and `message`.
+   Other eligible owners see the state of an appeal and receive `null` for its
+   message. A former owner loses access to both the notice and submission.
 3. Send `{"action":"submit","proof":"…","id":"12","message":"…"}`
    with up to 2,000 characters before 480 hours have elapsed. Success
    returns 204. All recipients share one submission per decision.

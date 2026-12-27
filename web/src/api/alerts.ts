@@ -20,6 +20,8 @@ export interface Alert {
   /** Those the entry names, the latest first */
   people: string[];
   post: string | undefined;
+  /** What was decided about the own profile */
+  warning: string | undefined;
   at: string;
   asOf: number;
 }
@@ -51,6 +53,7 @@ export const alerts = (
       count: group.notifications_count,
       people: [...new Set(group.sample_account_ids)].slice(0, NAMED),
       post: group.status_id,
+      warning: group.moderation_warning?.action,
       at: group.latest_page_notification_at,
       asOf,
     }));

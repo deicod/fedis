@@ -1,11 +1,13 @@
 //! Staff page through appeals and answer them.
 use super::{
     cases::{CAROL, DORA, appoint, keys, staff},
-    mutes::publish,
+    event_stream::{line, open as listen},
+    mutes::{publish, settle},
     relationships::{act, scopes, sql},
     *,
 };
 use serde_json::{Value, json};
+use std::io::BufReader;
 
 const APPEALS: &str = "/api/v1/admin/appeals";
 const JSON: &str = "application/json";
@@ -54,7 +56,11 @@ fn decide(path: &str, body: Value) -> String {
 
 /// The way of the affected person, whose proof has arrived by mail
 fn submit(id: &str, message: &str) -> u16 {
-    let body = json!({"action":"submit","proof":"proof","id":id,"message":message});
+    submit_as("proof", id, message)
+}
+
+fn submit_as(proof: &str, id: &str, message: &str) -> u16 {
+    let body = json!({"action":"submit","proof":proof,"id":id,"message":message});
     let answer = post_with_headers("/appeals", JSON, &body.to_string(), "");
     answer[9..12].parse().unwrap()
 }
@@ -531,4 +537,357 @@ async fn page_through_appeals() {
         answer.contains(r#""scopes":["admin:read:appeals","admin:write:appeals"]"#),
         "{answer}"
     );
+}
+
+const ALERTS: &str = "/api/v1/notifications";
+const GROUPS: &str = "/api/v2/notifications";
+/// Another owner of Alice's profile, who has a profile of his own as well
+const OWNER: u8 = 20;
+const EDITOR: u8 = 21;
+
+/// Let the person behind an account act for another profile.
+async fn join(db: &mut sqlx::PgConnection, person: i64, profile: i64, role: &str, key: u8) {
+    sql(
+        db,
+        &format!(
+            "WITH member AS (INSERT INTO fedis.account_memberships(user_id,account_id,role)
+                 SELECT user_id,{profile},'{role}' FROM fedis.account_memberships
+                 WHERE account_id={person} AND role='owner' RETURNING id)
+             INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,
+                 grant_generation,callback,scopes)
+             SELECT sha256('{key:064x}'),sha256('code{key}'),member.id,a.id,a.grant_generation,
+                 'https://a.test/end',ARRAY['read','write']
+             FROM member JOIN fedis.oauth_applications a ON a.id>0"
+        ),
+    )
+    .await;
+}
+
+fn alerts(key: u8) -> Vec<Value> {
+    let page = feed(&format!("{ALERTS}?types[]=moderation_warning"), key, 200).1;
+    page.as_array().unwrap().clone()
+}
+
+/// What every entry says, the newest first
+fn actions(key: u8) -> Vec<String> {
+    let action = |alert: &Value| {
+        let action = &alert["moderation_warning"]["action"];
+        action.as_str().unwrap().to_owned()
+    };
+    alerts(key).iter().map(action).collect()
+}
+
+fn unread(path: &str, key: u8) -> Value {
+    feed(&format!("{path}/unread_count"), key, 200).1["count"].clone()
+}
+
+fn notices(proof: &str) -> (u16, Value) {
+    let body = json!({"action":"inbox","proof":proof}).to_string();
+    let answer = post_with_headers("/appeals", JSON, &body, "");
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    (
+        head[9..12].parse().unwrap(),
+        serde_json::from_str(body).unwrap(),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn warnings_reach_owners() {
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, [alice, bob, _, dora], peers) =
+        staff(|[alice, _]| vec![("read_report", alice)]).await;
+    join(&mut db, bob, alice, "owner", OWNER).await;
+    join(&mut db, dora, alice, "editor", EDITOR).await;
+    let [disputed, covered] = ["disputed", "covered"].map(|text| publish(1, text, ""));
+    let case = act(
+        "/api/v1/reports",
+        JSON,
+        &json!({"account_id":alice.to_string(),"status_ids":[disputed],"comment":"confidential","category":"spam"}).to_string(),
+        2,
+    )
+    .1["id"]
+        .clone();
+    settle(&mut db).await;
+    let before = [1, OWNER, EDITOR, 2].map(|key| unread(ALERTS, key));
+
+    // The limit comes first. It must not hide what follows from the profile itself.
+    let profile = format!("accounts/{alice}");
+    let mut decisions = vec![];
+    for (path, body) in [
+        (
+            &profile,
+            json!({"type":"silence","report_id":case,"text":"private note"}),
+        ),
+        (&profile, json!({"type":"none","text":"private note"})),
+        (&profile, json!({"type":"sensitive"})),
+        (
+            &format!("statuses/{covered}"),
+            json!({"type":"mark_as_sensitive"}),
+        ),
+        (&format!("statuses/{disputed}"), json!({"type":"delete"})),
+        // Nobody here hears about these two.
+        (&format!("accounts/{}", peers[0]), json!({"type":"silence"})),
+        (&format!("accounts/{bob}"), json!({"type":"suspend"})),
+    ] {
+        decisions.push(decide(path, body));
+        settle(&mut db).await;
+    }
+    let [limit, cover] = [0, 3].map(|n| decisions[n].clone());
+
+    let all = [
+        "delete_statuses",
+        "mark_statuses_as_sensitive",
+        "sensitive",
+        "none",
+        "silence",
+    ];
+    assert_eq!(actions(1), all);
+    assert_eq!(actions(OWNER), all);
+    assert_eq!(actions(EDITOR), [""; 0]);
+    let number = |count: &Value| count.as_i64().unwrap();
+    let now = [1, OWNER, EDITOR].map(|key| number(&unread(ALERTS, key)));
+    let more = |n: usize| number(&before[n]) + if n < 2 { 5 } else { 0 };
+    assert_eq!(now, [more(0), more(1), more(2)]);
+    assert_eq!(unread(GROUPS, EDITOR), before[2]);
+
+    // Exactly the fields of the reference, without the note, the case or anybody else
+    let found = alerts(1);
+    let entry = found.last().unwrap();
+    let id = entry["id"].as_str().unwrap();
+    let own = feed("/api/v1/accounts/verify_credentials", 1, 200).1;
+    assert_eq!(
+        keys(entry),
+        [
+            "account",
+            "created_at",
+            "group_key",
+            "id",
+            "moderation_warning",
+            "type"
+        ]
+    );
+    assert_eq!(entry["type"], "moderation_warning");
+    assert_eq!(entry["group_key"], format!("ungrouped-{id}"));
+    let mut warning = entry["moderation_warning"].clone();
+    for account in [&entry["account"], &warning["target_account"]] {
+        assert_eq!(account["id"], own["id"]);
+        assert_eq!(account["acct"], "alice");
+    }
+    assert!(
+        warning["created_at"]
+            .as_str()
+            .is_some_and(|time| time.len() == 24 && time.ends_with('Z'))
+    );
+    for gone in ["target_account", "created_at"] {
+        warning.as_object_mut().unwrap().remove(gone).unwrap();
+    }
+    assert_eq!(
+        warning,
+        json!({"id":limit,"action":"silence","text":"","status_ids":null,"appeal":null})
+    );
+    assert_eq!(
+        found[1]["moderation_warning"]["status_ids"],
+        json!([covered])
+    );
+    let text = json!(found).to_string();
+    for hidden in ["private note", "confidential", "carol", "bob"] {
+        assert!(!text.contains(hidden), "{hidden}");
+    }
+
+    // The same in every other route
+    assert_eq!(&feed(&format!("{ALERTS}/{id}"), 1, 200).1, entry);
+    feed(&format!("{ALERTS}/{id}"), EDITOR, 404);
+    let groups = |query: &str, key: u8| {
+        feed(&format!("{GROUPS}{query}"), key, 200).1["notification_groups"].clone()
+    };
+    for page in [
+        groups("?types[]=moderation_warning", 1)[4].clone(),
+        groups(&format!("/ungrouped-{id}"), 1)[0].clone(),
+    ] {
+        assert_eq!(page["moderation_warning"], entry["moderation_warning"]);
+        assert_eq!(page["sample_account_ids"], json!([own["id"]]));
+        assert_eq!(page["notifications_count"], 1);
+    }
+    assert_eq!(groups("?types[]=moderation_warning", EDITOR), json!([]));
+    feed(&format!("{GROUPS}/ungrouped-{id}"), EDITOR, 404);
+
+    // Apps that name the types they know get a text for the rest.
+    for (query, explained) in [
+        ("", false),
+        ("supported_types[]=moderation_warning", false),
+        ("supported_types[]=mention", true),
+        ("supported_types[]=", true),
+    ] {
+        for alert in [
+            feed(&format!("{ALERTS}?{query}"), 1, 200).1[0].clone(),
+            feed(&format!("{ALERTS}/{id}?{query}"), 1, 200).1,
+            groups(&format!("?{query}"), 1)[0].clone(),
+            groups(&format!("/ungrouped-{id}?{query}"), 1)[0].clone(),
+        ] {
+            assert_eq!(alert["type"], "moderation_warning");
+            if explained {
+                assert_eq!(
+                    keys(&alert["fallback"]),
+                    ["description", "summary", "title"]
+                );
+            } else {
+                assert!(alert.get("fallback").is_none(), "{query} {alert}");
+            }
+        }
+    }
+
+    // Only whoever wrote an appeal reads it again, the others see its state.
+    proof(&mut db).await;
+    assert_eq!(submit(&limit, "please"), 204);
+    let appeal = |key: u8| alerts(key).last().unwrap()["moderation_warning"]["appeal"].clone();
+    assert_eq!(appeal(1), json!({"text":"please","state":"pending"}));
+    assert_eq!(appeal(OWNER), json!({"text":"","state":"pending"}));
+    assert_eq!(answer(&limit, "reject", CAROL).0, 200);
+    assert_eq!(appeal(1)["state"], "rejected");
+    assert_eq!(submit(&cover, "please"), 204);
+    assert_eq!(answer(&cover, "approve", CAROL).0, 200);
+    assert_eq!(
+        alerts(OWNER)[1]["moderation_warning"]["appeal"]["state"],
+        "approved"
+    );
+
+    // An open stream says the same to owners and nothing to the editor.
+    let [mut owner, mut editor] = [1, EDITOR].map(|key| listen("user/notification", key));
+    decide(&profile, json!({"type":"none"}));
+    settle(&mut db).await;
+    let latest = alerts(1)[0].clone();
+    act(
+        &format!("/api/v1/statuses/{covered}/favourite"),
+        JSON,
+        "{}",
+        3,
+    );
+    let first = |stream: &mut BufReader<TcpStream>| {
+        while line(stream) != "event: notification" {}
+        let data = line(stream);
+        serde_json::from_str::<Value>(data.strip_prefix("data: ").unwrap()).unwrap()
+    };
+    assert_eq!(first(&mut owner), latest);
+    assert_eq!(first(&mut editor)["type"], "favourite");
+
+    // Each owner dismisses alone. Another role ends what belongs to an owner.
+    let latest = latest["id"].as_str().unwrap();
+    act(&format!("{ALERTS}/{latest}/dismiss"), JSON, "{}", 1);
+    assert_eq!((alerts(1).len(), alerts(OWNER).len()), (5, 6));
+    let role = |key: &str, role: &str| {
+        format!(
+            "UPDATE fedis.account_memberships SET role='{role}' WHERE id=(SELECT membership_id
+             FROM fedis.user_tokens WHERE token_digest=sha256('{key}'))"
+        )
+    };
+    let member = format!("{OWNER:064x}");
+    let keep = "ALTER TABLE fedis.account_memberships DISABLE TRIGGER revoke_grants";
+    sql(&mut db, &format!("{keep}; {}", role(&member, "manager"))).await;
+    assert_eq!(alerts(OWNER).len(), 0);
+    // An owner who comes later has not received the earlier notices.
+    let editor = format!("{EDITOR:064x}");
+    sql(&mut db, &role(&editor, "owner")).await;
+    assert_eq!(alerts(EDITOR).len(), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19 and free loopback port 8080"]
+async fn notices_for_owners() {
+    let _port = HTTP_PORT.lock().await;
+    let (_cluster, _server, mut db, [alice, bob, ..], _) =
+        staff(|[alice, _]| vec![("read_report", alice)]).await;
+    join(&mut db, bob, alice, "owner", OWNER).await;
+    sql(
+        &mut db,
+        "INSERT INTO fedis.appeal_keys SELECT id,sha256(split_part(email,'@',1)::bytea),
+             now()+interval '1 hour' FROM fedis.users;
+         INSERT INTO fedis.appeal_keys SELECT id,sha256('proof'),now()+interval '1 hour'
+             FROM fedis.users WHERE email='alice@one.test'
+         ON CONFLICT (user_id) DO UPDATE SET digest=excluded.digest",
+    )
+    .await;
+    // A wrong code is not an empty inbox.
+    assert_eq!(notices("wrong").0, 404);
+    assert_eq!(notices("proof"), (200, json!([])));
+
+    let profile = format!("accounts/{alice}");
+    let [old, late, open] =
+        ["none", "sensitive", "silence"].map(|kind| decide(&profile, json!({"type":kind})));
+    let first = notices("proof").1[0].clone();
+    assert_eq!(
+        keys(&first),
+        [
+            "account_id",
+            "action",
+            "approved",
+            "can_appeal",
+            "created_at",
+            "deadline",
+            "id",
+            "lifted_at",
+            "message",
+            "reason",
+            "route",
+            "rules",
+            "submitted_at",
+            "username"
+        ]
+    );
+    assert_eq!(
+        json!([
+            first["id"],
+            first["username"],
+            first["can_appeal"],
+            first["lifted_at"]
+        ]),
+        json!([open, "alice", true, null])
+    );
+
+    // One of two owners appeals. The other one sees that, but not the text.
+    assert_eq!(submit_as("wrong", &open, "wrong code"), 404);
+    assert_eq!(submit(&open, "only mine"), 204);
+    assert_eq!(submit_as("bob", &open, "another appeal"), 404);
+    let [mine, theirs] = ["proof", "bob"].map(|proof| notices(proof).1[0].clone());
+    assert_eq!(mine["message"], "only mine");
+    assert_eq!(theirs["message"], Value::Null);
+    for notice in [mine, theirs] {
+        assert_eq!(notice["can_appeal"], false);
+        assert!(notice["submitted_at"].is_string());
+    }
+    assert_eq!(answer(&open, "approve", CAROL).0, 200);
+    let done = notices("bob").1[0].clone();
+    assert_eq!(done["approved"], true);
+    assert!(done["lifted_at"].is_string());
+
+    // The last moment counts, the first one after it doesn't.
+    let due = |id: &str, at: &str| {
+        format!("UPDATE fedis.appeals SET deadline=clock_timestamp(){at} WHERE decision={id}")
+    };
+    sql(&mut db, &due(&late, "+interval '1 minute'")).await;
+    assert_eq!(notices("proof").1[1]["can_appeal"], true);
+    assert_eq!(submit(&late, "in time"), 204);
+    sql(&mut db, &due(&old, "")).await;
+    assert_eq!(notices("proof").1[2]["can_appeal"], false);
+    assert_eq!(submit(&old, "too late"), 404);
+
+    // Whoever owns the profile no more has a valid code and cannot appeal.
+    let fresh = decide(&profile, json!({"type":"none"}));
+    sql(
+        &mut db,
+        &format!(
+            "UPDATE fedis.account_memberships SET role='manager' WHERE account_id={alice}
+             AND user_id=(SELECT id FROM fedis.users WHERE email='bob@one.test')"
+        ),
+    )
+    .await;
+    assert_eq!(notices("bob"), (200, json!([])));
+    assert_eq!(submit_as("bob", &fresh, "former owner"), 404);
+    assert_eq!(submit(&fresh, "current owner"), 204);
+    sql(
+        &mut db,
+        "UPDATE fedis.appeal_keys SET expires=clock_timestamp()",
+    )
+    .await;
+    assert_eq!(notices("proof").0, 404);
 }

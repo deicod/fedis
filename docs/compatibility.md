@@ -1697,3 +1697,41 @@ are missing in every other account of Fedis. Pages, links and codes are the expe
 | An unknown field in an action | Ignored | 422 |
 | Cases about the account after an action | Closed, except after a warning | Open, one named by `report_id` with a new revision |
 | Action against somebody with a higher role | 403 | Allowed with the grant for the account |
+
+### M14-12 Moderation warnings
+
+An isolated Mastodon v5.0.4 instance returned the same notification and
+warning fields as Fedis for v1 entries and v2 lists and detail. Both use an
+ungrouped entry, the affected profile for the sender and target, decimal
+string IDs, `null` for an absent appeal and `text` and `state` for a pending
+appeal. Both add `fallback` with `title`, `summary` and `description` when
+the client sends `supported_types[]` without `moderation_warning`. See the
+[v1 serializer](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/rest/notification_serializer.rb),
+[v2 serializer](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/rest/notification_group_serializer.rb)
+and [warning serializer](https://github.com/mastodon/mastodon/blob/v5.0.4/app/serializers/rest/account_warning_serializer.rb).
+
+Fedis returns empty warning text to keep the staff note private. An appeal's
+author reads its text, and other eligible owners get its state with empty
+text. `status_ids` names the post acted on for a post decision. The reference
+can include reported posts on an account decision. The ordinary Fedis account
+fields also apply inside the warning. For the limited profile in this check,
+Fedis included `limited` and left out `discoverable`, `feature_approval`,
+`group`, `header_description`, `hide_collections`, `indexable`,
+`last_status_at`, `noindex`, `roles`, `show_featured`, `show_media` and
+`show_media_replies`. The fallback uses Fedis wording. Its link and the
+reference's strike path open the same mailed-code page at `/appeal`.
+
+Unmodified Elk v1.0.1 signed in to the disposable Fedis instance and fetched
+the v1 warning. It sends no `supported_types[]` in that request, and its
+notification card renders neither this warning type nor an appeal link.
+The warning also appeared in Fedis's inbox. [Elk's notification card](https://github.com/elk-zone/elk/blob/v1.0.1/app/components/notification/NotificationCard.vue)
+
+Mastodon for Android v2.13.8 built from `12a3700` accepted the actual
+Fedis v1 entry, v2 page and v2 group detail in an offline Android 35
+emulator. A local fixture passed the responses to the app's notification
+models and moderation card. It selected the limited-account text and its
+Learn more button opened the expected `/disputes/strikes/{id}` browser
+intent. An isolated HTTPS browser followed that route to `/appeal`.
+The probe covered notification parsing and the browser intent. Device push
+delivery and the Android app's sign-in were outside this probe.
+[Android notification card](https://github.com/mastodon/mastodon-android/blob/v2.13.8/mastodon/src/main/java/org/joinmastodon/android/ui/displayitems/NotificationWithButtonStatusDisplayItem.java)
