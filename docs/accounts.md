@@ -268,8 +268,8 @@ grants](authentication.md#m11-03-browser-grants), pending proofs, staged
 factors, invitations in both directions, codes and user grants across
 all profiles. It records the database login, user ID, previous state and
 time in private `fedis.disablement_history` in the same transaction.
-Memberships and enrolled factors remain in place. Reactivation and
-succession are outside M3.
+Memberships and enrolled factors remain in place. Staff can end only
+[their own freeze](staff-workspace.md#lifting-a-restriction). Succession is outside M3.
 
 ### Team invitations
 

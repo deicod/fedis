@@ -168,7 +168,14 @@ struct Filter {
     source: Option<i64>,
     target: Option<i64>,
     /// As sent, for the links
-    given: BTreeMap<String, String>,
+    given: Vec<(String, String)>,
+}
+
+pub(super) fn means_yes(value: &str) -> bool {
+    !matches!(
+        value,
+        "" | "0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF"
+    )
 }
 
 impl Filter {
@@ -182,12 +189,9 @@ impl Filter {
             }
         }
         let on = |name| {
-            given.get(name).is_some_and(|value: &String| {
-                !matches!(
-                    value.as_str(),
-                    "" | "0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF"
-                )
-            })
+            given
+                .get(name)
+                .is_some_and(|value: &String| means_yes(value))
         };
         let account = |name| {
             given
@@ -201,7 +205,7 @@ impl Filter {
             },
             source: account("account_id"),
             target: account("target_account_id"),
-            given,
+            given: given.into_iter().collect(),
         })
     }
 }
@@ -254,7 +258,13 @@ pub(crate) async fn list(
         return Err(error(StatusCode::SERVICE_UNAVAILABLE));
     };
     finish(&instance, &service, &mut cases).await;
-    let link = links(&instance.domain, &filter, scan.limit, &page, &cases);
+    let link = links(
+        &format!("https://{}/api/v1/admin/reports", instance.domain),
+        &filter.given,
+        scan.limit,
+        page["more"] == true,
+        &cases,
+    );
     let mut response = ([(header::CACHE_CONTROL, "no-store")], Json(cases)).into_response();
     if let Some(link) = link.and_then(|link| link.parse().ok()) {
         response.headers_mut().insert(header::LINK, link);
@@ -263,30 +273,30 @@ pub(crate) async fn list(
 }
 
 /// Like the reference, lead on only from a page that was full. Every page with
-/// a case leads back to newer ones.
-fn links(
-    domain: &str,
-    filter: &Filter,
+/// an entry leads back to newer ones.
+pub(super) fn links(
+    endpoint: &str,
+    given: &[(String, String)],
     limit: usize,
-    page: &Value,
-    cases: &[Value],
+    more: bool,
+    page: &[Value],
 ) -> Option<String> {
-    let mut endpoint = url::Url::parse(&format!("https://{domain}/api/v1/admin/reports")).ok()?;
-    endpoint.query_pairs_mut().extend_pairs(&filter.given);
-    let target = |rel: &str, key: &str, case: &Value| {
+    let mut endpoint = url::Url::parse(endpoint).ok()?;
+    endpoint.query_pairs_mut().extend_pairs(given);
+    let target = |rel: &str, key: &str, entry: &Value| {
         let mut url = endpoint.clone();
         url.query_pairs_mut()
             .append_pair("limit", &limit.to_string())
-            .append_pair(key, case["id"].as_str()?);
+            .append_pair(key, entry["id"].as_str()?);
         Some(format!(r#"<{url}>; rel="{rel}""#))
     };
-    let newer = target("prev", "min_id", cases.first()?)?;
-    if page["more"] != true {
+    let newer = target("prev", "min_id", page.first()?)?;
+    if !more {
         return Some(newer);
     }
     Some(format!(
         "{}, {newer}",
-        target("next", "max_id", cases.last()?)?
+        target("next", "max_id", page.last()?)?
     ))
 }
 
@@ -418,7 +428,7 @@ type Outcome = (i32, Option<String>);
 
 /// Run one of the staff functions in a transaction of its own. Nothing leaves
 /// before its audit event is safe.
-async fn run(
+pub(super) async fn run(
     instance: &Instance,
     query: sqlx::query::QueryAs<'_, sqlx::Postgres, Outcome, sqlx::postgres::PgArguments>,
 ) -> Result<Value, Response> {

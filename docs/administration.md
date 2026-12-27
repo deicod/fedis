@@ -140,7 +140,7 @@ example ID is 1. Always obtain the actual user ID from the list.
 | `admin reissue 1` | Print a new 15-minute handoff for a pending login. Invalidate the previous handoff, confirmation, queued mail and ceremony. |
 | `admin grant 1` | Appoint a pending or active user on their original, unsuspended owner membership. Refuse an existing staff appointment. |
 | `admin revoke 1` | Withdraw the administrator appointment immediately, including admin OAuth codes and tokens. Ordinary access continues. |
-| `admin disable 1` | Disable login across all profiles and invalidate sessions, grants and outstanding login proofs. Existing roles remain dormant. Revoke separately to remove the appointment. |
+| `admin disable 1` | Disable login across all profiles and invalidate sessions, grants and outstanding login proofs. Existing roles remain dormant. Revoke separately to remove the appointment. A login that staff have frozen can be disabled too. After that staff can't [enable](staff-workspace.md#lifting-a-restriction) it any more. |
 
 Grant and revoke are recorded as `set_staff` and `remove_staff` with the
 operator login, user, timestamp and appointment state. Replace a scoped

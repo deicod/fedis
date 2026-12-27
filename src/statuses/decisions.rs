@@ -5,12 +5,21 @@ use axum::extract::Path;
 #[serde(deny_unknown_fields)]
 struct Action {
     r#type: String,
+    #[serde(default, deserialize_with = "filled")]
     report_id: Option<String>,
     user_id: Option<String>,
     confirm_profiles: Option<String>,
     decision_id: Option<String>,
-    #[serde(default)]
-    text: String,
+    text: Option<String>,
+    // From the reference. Fedis has no presets and sends no email about a decision.
+    #[serde(default, deserialize_with = "filled")]
+    warning_preset_id: Option<String>,
+    send_email_notification: Option<serde::de::IgnoredAny>,
+}
+
+/// The reference takes an empty ID for a missing one.
+fn filled<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(input)?.filter(|id| !id.is_empty()))
 }
 
 fn parse(headers: &HeaderMap, body: &[u8]) -> Option<Action> {
@@ -60,15 +69,20 @@ pub(crate) async fn apply(
         .as_deref()
         .map(|list| list.split(',').map(parse_id).collect::<Result<Vec<_>, _>>())
         .transpose()?;
-    if input.text.contains('\0') || input.text.chars().count() > 1000 {
+    let text = input.text.unwrap_or_default();
+    if text.contains('\0') || text.chars().count() > 1000 {
         return Err(invalid());
     }
+    let freeze = input.r#type == "disable";
     match input.r#type.as_str() {
-        "disable" if person.is_some() && reversal.is_none() => (),
+        "disable" if reversal.is_none() && (person.is_some() || confirmed.is_none()) => (),
         _ if person.is_some() || confirmed.is_some() => return Err(invalid()),
         "none" | "silence" | "sensitive" | "suspend" if reversal.is_none() => (),
-        "reverse" if reversal.is_some() && report.is_none() && input.text.is_empty() => (),
+        "reverse" if reversal.is_some() && report.is_none() && text.is_empty() => (),
         _ => return Err(invalid()),
+    }
+    if input.warning_preset_id.is_some() {
+        return Err(missing());
     }
     let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE);
     let operation = async {
@@ -76,25 +90,27 @@ pub(crate) async fn apply(
         crate::database::check_session(&mut tx, &instance.domain)
             .await
             .map_err(|_| unavailable())?;
-        let result = if let Some(person) = person {
-            let (decision, profiles) = sqlx::query_as::<_, (Option<i64>, Vec<i64>)>(
+        let result = if freeze {
+            let (decision, profiles) = sqlx::query_as::<_, (Option<i64>, Option<Vec<i64>>)>(
                 "SELECT decision,profiles FROM fedis.freeze_login($1,$2,$3,$4,$5,$6)",
             )
             .bind(profile.digest.as_slice())
             .bind(subject)
             .bind(person)
             .bind(report)
-            .bind(input.text)
+            .bind(text)
             .bind(confirmed)
             .fetch_optional(&mut *tx)
             .await
             .map_err(|_| unavailable())?
             .ok_or_else(missing)?;
-            match decision {
-                Some(id) => json!({"id":id.to_string()}),
-                None => {
+            match (decision, profiles, person) {
+                (Some(id), ..) => json!({"id":id.to_string()}),
+                (None, Some(profiles), Some(person)) => {
                     json!({"user_id":person.to_string(),"profiles":profiles.iter().map(i64::to_string).collect::<Vec<_>>()})
                 }
+                // Nobody has named a login, and the profile leaves open which one is meant.
+                _ => return Err(invalid()),
             }
         } else {
             let decision = sqlx::query_scalar::<_, Option<i64>>(
@@ -104,7 +120,7 @@ pub(crate) async fn apply(
             .bind(subject)
             .bind(input.r#type)
             .bind(report)
-            .bind(input.text)
+            .bind(text)
             .bind(reversal)
             .fetch_one(&mut *tx)
             .await
@@ -137,16 +153,19 @@ pub(crate) async fn apply_to_post(
     let parse_id = |s: &str| status_id(s).ok_or_else(invalid);
     let report = input.report_id.as_deref().map(parse_id).transpose()?;
     let reversal = input.decision_id.as_deref().map(parse_id).transpose()?;
+    let text = input.text.unwrap_or_default();
     let fits = match input.r#type.as_str() {
         "delete" | "mark_as_sensitive" => reversal.is_none(),
-        "reverse" => reversal.is_some() && report.is_none() && input.text.is_empty(),
+        "reverse" => reversal.is_some() && report.is_none() && text.is_empty(),
         _ => false,
     };
     if !fits
         || input.user_id.is_some()
         || input.confirm_profiles.is_some()
-        || input.text.contains('\0')
-        || input.text.chars().count() > 1000
+        || input.warning_preset_id.is_some()
+        || input.send_email_notification.is_some()
+        || text.contains('\0')
+        || text.chars().count() > 1000
     {
         return Err(invalid());
     }
@@ -162,7 +181,7 @@ pub(crate) async fn apply_to_post(
                 .bind(post)
                 .bind(input.r#type)
                 .bind(report)
-                .bind(input.text)
+                .bind(text)
                 .bind(reversal)
                 .fetch_one(&mut *tx)
                 .await

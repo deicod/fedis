@@ -1671,3 +1671,29 @@ and plain text there.
 `bash docs/experiments/mastodon-pair.sh author` sent a public post with a name, an address and a
 hashtag to an isolated Mastodon v5.0.4. Its API returned the same three links and no other
 element than Fedis.
+
+### M14-08 Accounts for staff
+
+On 2026-12-27 an isolated Mastodon v5.0.4 answered 94 requests for its own admin account lists in both versions, 25 lifts
+of every kind and 21 actions with every documented field. Its account and role have no field that Fedis lacks, except those that
+are missing in every other account of Fedis. Pages, links and codes are the expected values in `tests/serve/accounts.rs`.
+
+| Request | Mastodon v5.0.4 | Fedis |
+| --- | --- | --- |
+| `email`, `ip` as filter | Finds local accounts | Nobody |
+| `pending=true`, `status=pending` | Every local account, also suspended ones | Nobody, because nobody waits for an approval |
+| `sensitized=true` in the first version | Ignored | Works |
+| `remote=false`, `staff=false` | Read as true | Read as false |
+| `username=%`, `username=_nn` | Wildcards | Ordinary characters |
+| `by_domain=PEER.test` | Nobody | As in lower case |
+| `role_ids[]` in page links | Missing, so the next page has no filter | Repeated |
+| `limit=0`, `limit=x` | 500 | 400 |
+| `email`, `ip`, `ips` of a local account | Shown | Empty |
+| `ips` of a remote account | `null` | `[]` |
+| `disabled` | The only login of the profile | No member of the profile can sign in |
+| `disable` for a remote account | 500 | 422 |
+| `disable` once more | 200 and another strike | 404 |
+| `enable` for a login disabled by an operator | Enabled | 200, but it stays disabled |
+| An unknown field in an action | Ignored | 422 |
+| Cases about the account after an action | Closed, except after a warning | Open |
+| Action against somebody with a higher role | 403 | Allowed with the grant for the account |

@@ -246,8 +246,8 @@ Already queued federation payloads retain their original snapshot.
 Mastodon [maps `disable` to a user](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/admin/account_action.rb#L86-L90).
 For a shared profile Fedis must never guess which [login](accounts.md#ownership-and-access-changes)
 to freeze. Reject an ambiguous account-based request with `422`. Require an
-explicit user target for a login freeze. Show the affected profiles before
-confirmation. A profile suspension leaves unrelated profiles usable.
+explicit user target for a login freeze unless [nobody else is affected](staff-workspace.md#deciding-about-an-account).
+Show the affected profiles before confirmation. A profile suspension leaves unrelated profiles usable.
 
 For `type=disable`, send the decimal `user_id` of a member of the target
 account. Display the returned `profiles` array of decimal account IDs.
@@ -259,6 +259,9 @@ confirmation records the moderator and affected user, calls
 [`disable_user`](accounts.md#disabling-a-login) and returns the decision
 `id`. Revoked tokens lose push subscriptions by cascade and live writers
 exit on the next grant check. Profile `reverse` cannot reactivate a login.
+Staff lift the freeze with [`enable`](staff-workspace.md#lifting-a-restriction). `fedis.login_freezes` keeps when it ended.
+An operator who [disables the login](administration.md#operator-commands-and-recovery) meanwhile takes over, and then neither
+staff nor an appeal reactivate it. An approved appeal only ends the freeze that it is about.
 
 Send `type=suspend` for the whole profile. The first active decision hides
 the account and invalidates its authorization codes, tokens, push
@@ -465,6 +468,7 @@ gets a database-generated request UUID. Grant snapshots include membership,
 appointment time and ordered action and target pairs. Invalid nonnumeric
 ID targets and domain targets with unexpected characters become null.
 `post_action` and the `reverse_action` of a post name author, post, decision and kind.
+`list_accounts` names the filters and found accounts, `read_account` the account.
 Staff decisions have no linked case.
 
 Call `fedis.read_audit(token_digest, session_digest, user_id, event_id)`

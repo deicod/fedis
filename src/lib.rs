@@ -602,9 +602,25 @@ async fn serve_configured(
                 .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
+            "/api/v1/admin/accounts",
+            get(statuses::accounts::first_list).head(reject),
+        )
+        .route(
+            "/api/v2/admin/accounts",
+            get(statuses::accounts::list).head(reject),
+        )
+        .route(
+            "/api/v1/admin/accounts/{id}",
+            get(statuses::accounts::show).head(reject),
+        )
+        .route(
             "/api/v1/admin/accounts/{id}/action",
             axum::routing::post(statuses::decisions::apply)
                 .layer(axum::extract::DefaultBodyLimit::max(36 * 1024)),
+        )
+        .route(
+            "/api/v1/admin/accounts/{id}/{command}",
+            axum::routing::post(statuses::accounts::lift),
         )
         .route(
             "/api/v1/admin/statuses/{id}/action",
