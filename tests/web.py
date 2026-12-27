@@ -8674,6 +8674,74 @@ def case_of(tab, case, name):
     return detail
 
 
+def staff_alert_inbox(world, browser):
+    """The report and sign-up entries lead an appointed member to the queues."""
+    world.sql("""SELECT fedis.set_staff(m.user_id,m.id,ARRAY['instance_admin'],ARRAY['instance'])
+        FROM fedis.account_memberships m JOIN fedis.users u ON u.id=m.user_id
+        JOIN fedis.accounts a ON a.id=m.account_id
+        WHERE a.username='team' AND u.email='alex@one.test';
+        SELECT fedis.set_staff(id,NULL,'{}','{}') FROM fedis.users WHERE email='jo@one.test';""")
+    ordinary, submit = elsewhere(world, browser, "jo")
+    sam = world.sql("SELECT id FROM fedis.accounts WHERE username='sam'")
+    case = submit("team")(
+        "POST", "/reports", {"account_id": sam, "comment": "Synthetic case comment"}
+    )["id"]
+    # The passkey activation itself is exercised with local mail in the Rust drill.
+    world.sql("""SELECT fedis.provision_owner('newcomer@one.test','newcomer',sha256('fixture'));
+        UPDATE fedis.users SET state='active',handoff_digest=NULL,handoff_expires_at=NULL
+            WHERE email='newcomer@one.test';
+        SELECT fedis.queue_staff_alert('admin.sign_up',id,clock_timestamp())
+            FROM fedis.accounts WHERE username='newcomer';""")
+    alerts = """SELECT coalesce(string_agg(n.kind,',' ORDER BY n.kind),'')
+        FROM fedis.notifications n JOIN fedis.account_memberships m ON m.id=n.staff_member_id
+        JOIN fedis.users u ON u.id=m.user_id WHERE u.email='alex@one.test'"""
+    try:
+        admin.wait_for(lambda: world.sql(alerts) == "admin.report,admin.sign_up")
+    except RuntimeError as error:
+        found = world.sql(alerts)
+        queued = world.sql("""SELECT coalesce(string_agg(kind,','),'') FROM fedis.jobs
+            WHERE kind IN ('admin.report','admin.sign_up')""")
+        raise AssertionError(
+            f"Alex's staff alerts: {found}. Pending jobs: {queued}."
+        ) from error
+
+    page = new_context(world, browser).new_page()
+    page.goto(FEDIS + "/notifications")
+    sign_in(page, world.people["alex"])
+    page.get_by_role("main").get_by_role("button", name="@team").click()
+    at(page, "/notifications", "Inbox")
+    expect(page.get_by_role("heading", name="New report", exact=True)).to_be_visible()
+    expect(
+        page.get_by_role("heading", name=re.compile("newcomer.*signed up"))
+    ).to_be_visible()
+    expect(page.get_by_role("main")).not_to_contain_text("Synthetic case comment")
+    inspect(page)
+    page.get_by_role("link", name="Open the case").press("Enter")
+    expect(page).to_have_url(FEDIS + f"/admin/reports/{case}")
+
+    page.evaluate("localStorage.setItem('fedis-language','de')")
+    page.goto(FEDIS + "/notifications")
+    expect(page.get_by_role("heading", name="Neue Meldung", exact=True)).to_be_visible()
+    expect(
+        page.get_by_role("heading", name=re.compile("newcomer.*hat sich registriert"))
+    ).to_be_visible()
+    inspect(page)
+    page.get_by_role("link", name="Personenliste öffnen").press("Enter")
+    expect(page).to_have_url(FEDIS + "/admin/accounts")
+
+    ordinary.goto(FEDIS + "/notifications")
+    at(ordinary, "/notifications", "Inbox")
+    expect(ordinary.get_by_role("link", name="Open the case")).to_have_count(0)
+    expect(ordinary.get_by_role("link", name="Open the people queue")).to_have_count(0)
+    world.sql(
+        "SELECT fedis.set_staff(id,NULL,'{}','{}') FROM fedis.users WHERE email='alex@one.test'"
+    )
+    page.goto(FEDIS + "/notifications")
+    at(page, "/notifications", "Eingang")
+    expect(page.get_by_role("link", name="Fall öffnen")).to_have_count(0)
+    expect(page.get_by_role("link", name="Personenliste öffnen")).to_have_count(0)
+
+
 def work_through(world, browser):
     """Read hostile cases, open evidence one by one and finish 50 cases by keyboard."""
     it = begin_with_cases(world, browser)
@@ -13471,12 +13539,27 @@ def ring(world, browser):
     expect(switch).to_be_checked()
     assert devices() == [alex]
     inspect(page)
+    # The persistent confirmation covers the last choices on a short screen.
+    notice_of(page).locator("..").get_by_role("button", name="Close", exact=True).press(
+        "Enter"
+    )
+    for label in ("New reports", "New sign-ups"):
+        staff_alert = main.get_by_role("checkbox", name=label, exact=True)
+        expect(staff_alert).not_to_be_checked()
+        staff_alert.press("Space")
+        expect(staff_alert).to_be_checked()
     likes = main.get_by_role("checkbox", name="Likes", exact=True)
     expect(likes).not_to_be_checked()
     likes.click()
     main.get_by_role("checkbox", name="New followers").click()
     chosen = "SELECT preferences->'alerts' FROM fedis.push_subscriptions"
-    wanted = {"favourite": True, "follow": False, "mention": True}
+    wanted = {
+        "favourite": True,
+        "follow": False,
+        "mention": True,
+        "admin.report": True,
+        "admin.sign_up": True,
+    }
     admin.wait_for(lambda: wanted.items() <= json.loads(world.sql(chosen)).items())
     page.reload()
     expect(switch).to_be_checked()
@@ -13489,6 +13572,12 @@ def ring(world, browser):
     switch.click()
     expect(notice_of(page)).to_have_text("Alerts are on.")
     assert devices() == sorted([alex, team], key=int)
+    expect(main.get_by_role("checkbox", name="New reports", exact=True)).to_have_count(
+        0
+    )
+    expect(main.get_by_role("checkbox", name="New sign-ups", exact=True)).to_have_count(
+        0
+    )
     switch.click()
     expect(notice_of(page)).to_have_text("Alerts are off.")
     assert devices() == [alex]
@@ -14249,7 +14338,11 @@ def main():
     parts |= {"team": cooperate, "lost profile": dismiss, "alerts": ring}
     parts |= {"team changes hands": change_hands, "instance": govern}
     parts |= {"staff at once": govern_together}
-    parts |= {"cases": work_through, "cases at once": work_together}
+    parts |= {
+        "cases": work_through,
+        "cases at once": work_together,
+        "staff alerts": staff_alert_inbox,
+    }
     parts |= {"decisions": judge, "decisions at once": judge_together}
     parts |= {"decisions within rights": judge_within_rights}
     parts |= {"people": look_up, "people within rights": look_up_within_rights}

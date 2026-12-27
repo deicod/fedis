@@ -321,6 +321,7 @@ async fn blocks_during_a_stalled_deletion() {
             .route(Update::Batch(vec![Change {
                 target: original.parse().unwrap(),
                 recipient_id: None,
+                staff_member_id: None,
                 version: 2,
                 event: "delete".into(),
             }]))

@@ -12,6 +12,7 @@
   import { notices } from "../shell/notices.svelte.ts";
   import { getApi, getLive } from "../shell/places.svelte.ts";
   import { preferences } from "../shell/preferences.svelte.ts";
+  import { caseAddress, PEOPLE } from "../shell/staff.ts";
   import { explain } from "../words/failures.ts";
   import { inbox as words } from "../words/inbox.ts";
   import { relating } from "../words/relating.ts";
@@ -43,14 +44,17 @@
     reblog: "boost",
     favourite: "like",
     moderation_warning: "moderation",
+    "admin.report": "moderation",
+    "admin.sign_up": "you",
   };
 
   const post = $derived(alert.post ? store.post(alert.post) : undefined);
   const warning = $derived(alert.type === "moderation_warning");
+  const report = $derived(alert.type === "admin.report");
   const people = $derived(
-    alert.people.flatMap((person) => store.account(person) ?? []),
+    report ? [] : alert.people.flatMap((person) => store.account(person) ?? []),
   );
-  const rest = $derived(alert.count - people.length);
+  const rest = $derived(report ? 0 : alert.count - people.length);
   /** Only the own post can be told by its first words. */
   const own = $derived(alert.type === "favourite" || alert.type === "reblog");
   const did = $derived.by(() => {
@@ -60,6 +64,7 @@
       case "follow":
       case "favourite":
       case "reblog":
+      case "admin.sign_up":
         return did[type](count === 1);
       case "mention":
         if (post?.visibility === "direct") return did.direct;
@@ -184,6 +189,12 @@
     <Post id={post.id} within />
   {:else if warning}
     <a class="decision" data-open href={APPEAL}>{words().read}</a>
+  {:else if report && alert.report}
+    <a class="decision" data-open href={caseAddress(alert.report)}>
+      {words().openCase}
+    </a>
+  {:else if alert.type === "admin.sign_up"}
+    <a class="decision" data-open href={PEOPLE}>{words().openPeople}</a>
   {:else if alert.type === "follow_request"}
     {#if denied}
       <p class="denied">{denied}</p>

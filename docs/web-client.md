@@ -813,6 +813,12 @@ answer.
 Private mentions appear only to members who may read them, because Fedis leaves them out for
 everybody else. The time of the post opens the conversation.
 
+[Staff alerts](notifications.md#staff-alerts) appear for the appointed person on the
+designated profile. A report links to its case beside the queue, where the report
+comment and any evidence can be read under the queue's usual grants. Sign-ups
+link to People. The device settings offer separate opt-ins for reports and
+sign-ups to profiles whose roles include that work.
+
 ### People who wait
 
 Whatever the [policy](notifications.md#requests-and-policy-in-m12-15) holds back waits as a request.

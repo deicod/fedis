@@ -83,8 +83,8 @@ settings, so `manage_instance` needs `admin:write` as a whole.
    unassigning, resolving and reopening. Require `admin:read:reports` or
    `admin:write:reports` as appropriate, or the corresponding parent scope.
    Keep assignment separate from resolution. Index open reports by target
-   and ID. Group notifications for repeated reports while retaining each
-   independent submission.
+   and ID. The [staff inbox](notifications.md#staff-alerts) alerts reviewers
+   when a target gets its first unresolved case. The queue retains each report.
 5. Check the report target and expected revision. Commit the decision,
    affected report transitions, restrictions, audit events and
    [pending work](jobs.md#claiming-and-finishing-work) together. Increment

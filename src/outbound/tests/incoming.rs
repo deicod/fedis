@@ -1949,6 +1949,12 @@ async fn incoming_flags() -> Result<(), sqlx::Error> {
             .await?
     );
     change_domain(&pool, "peer.test", Some(rule), None).await;
+    sqlx::query(
+        "SELECT fedis.set_staff(user_id,id,ARRAY['instance_admin'],ARRAY['instance'])
+        FROM fedis.account_memberships",
+    )
+    .execute(&mut admin)
+    .await?;
     doc["object"] = json!([alice,ACTOR,{"id":format!("{alice}/70001")},format!("{alice}/70002"),format!("{ACTOR}/70003"),"https://unknown.test/x"]);
     doc["content"] = json!("<b>plain text</b>");
     assert_eq!(post(&doc).await, 202);
@@ -1964,6 +1970,34 @@ async fn incoming_flags() -> Result<(), sqlx::Error> {
     doc["object"] = json!("https://unknown.test/x");
     assert_eq!(post(&doc).await, 202);
     drain(&mut admin).await;
+    timeout(Duration::from_secs(10), async {
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM fedis.notifications WHERE kind='admin.report'",
+        )
+        .fetch_one(&mut admin)
+        .await
+        .unwrap()
+            != 2
+        {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (status, inbox): (i32, String) = sqlx::query_as(
+        "SELECT * FROM fedis.individual_notifications(
+        repeat('b',32)::bytea,'list','{\"limit\":40}')",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let inbox: Vec<serde_json::Value> = serde_json::from_str(&inbox).unwrap();
+    assert_eq!((status, inbox.len()), (200, 2));
+    for alert in inbox {
+        assert_eq!(alert["type"], "admin.report");
+        assert_eq!(alert["account"]["username"], "peer.test");
+        assert_eq!(alert["account"]["url"], "https://peer.test/");
+        assert!(alert["account"]["id"].as_str().unwrap().starts_with('-'));
+    }
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     let cases:Vec<(String,String,Option<i64>)>=sqlx::query_as("SELECT username,comment,post_id FROM fedis.reports r JOIN fedis.accounts a ON a.id=r.target LEFT JOIN fedis.report_posts e ON e.report_id=r.id ORDER BY username")

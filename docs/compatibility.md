@@ -1290,7 +1290,7 @@ Elk 1.0.1 and Mastodon for Android 2.13.8 still sign in as an administrator and 
 `tests/elk.py` ran once with the administrator from `admin create` and once after `admin revoke`. The app signed in
 twice in an emulator and stored `5876` and `0` as numbers. With the bits for reports or people it offers filters for
 the alerts `admin.report` and `admin.sign_up` in its settings. Fedis accepts these names and
-[sends such alerts later](tasks/m14.md#m14-16).
+[sends them to appointed staff](notifications.md#staff-alerts).
 
 ### M14-02 Instance settings and rules
 
@@ -1818,3 +1818,29 @@ has no corresponding JSON route. Fedis uses the same web address and
 
 The reference comparison uses the pinned [filter](https://github.com/mastodon/mastodon/blob/v5.0.4/app/models/admin/action_log_filter.rb)
 and [row template](https://github.com/mastodon/mastodon/blob/v5.0.4/app/views/admin/action_logs/_action_log.html.haml).
+
+### M14-16 Staff alerts
+
+The isolated Mastodon v5.0.4 container kept 12 reports about one account and
+returned one `admin.report` alert. Its embedded `report` already showed the
+case as closed. Two synthetic sign-ups appeared as two individual alerts and
+one group, with unread counts of two in v1 and one in v2. Both Fedis and
+Mastodon use `ungrouped-<id>` for reports and `admin.sign_up-<hour>` for
+sign-ups. The sign-up key works in a v5.0.4 group URL with its dot encoded
+as `%2E`. Fedis also accepts the literal dot.
+
+| Field or behavior | Mastodon v5.0.4 | Fedis |
+| --- | --- | --- |
+| `report` on v1 alerts and v2 groups | Report entity, including current resolution, category, comment, target account and evidence IDs | Same fields, with the case queue's target account visibility rules |
+| `account` and group samples for a report | Reporting account | The reporting server, using the same anonymous ID as the queue |
+| `admin.sign_up` entity | The new account without an embedded report | Same layout after public activation |
+| `supported_types[]=mention` | Fallback with title, summary and null description. The sign-up title counts at most eight sample accounts. | Same layout. The sign-up title counts the whole visible group. Names are escaped and the summary links to the Fedis queue if the web client is offered. |
+| Explicitly supported type or omitted `supported_types` | Regular entity without fallback | Same |
+| Previously delivered report after role removal | Still readable in the reference probe | Unavailable after the appointment ends |
+| People who receive alerts | Users with `manage_reports` or `manage_users` | The designated membership with `read_report` or `moderate_account` on the target, or a live instance appointment |
+
+The reference check used the report HTTP API, the sign-up notification
+producer with synthetic accounts, and loopback requests to both notification
+APIs. Fedis also checked signed peer reports, verified public activation,
+WebSocket delivery and encrypted push to disposable endpoints. The comparison
+did not exercise native client rendering or real providers.

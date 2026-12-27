@@ -312,6 +312,121 @@ fn nested_form() {
 
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19"]
+async fn staff_push_is_private_and_checks_withdrawal() -> Result<(), sqlx::Error> {
+    let (_cluster, mut db, instance) = database_fixture().await?;
+    let receiver = crate::outbound::tests::Fixture::start().await;
+    let signing = p256::ecdsa::SigningKey::from_slice(&[42; 32]).unwrap();
+    let public = URL_SAFE_NO_PAD.encode(signing.verifying_key().to_sec1_point(false).as_bytes());
+    let sender = delivery::Sender {
+        service: Service {
+            keys: Some((XChaCha20Poly1305::new(&[1; 32].into()), public)),
+            transport: receiver.transport,
+        },
+        signing,
+    };
+    sqlx::raw_sql("INSERT INTO fedis.user_tokens(token_digest,code_digest,membership_id,application_id,grant_generation,callback,scopes)
+        SELECT sha256(convert_to(lpad('4',64,'0'),'UTF8')),sha256('4'),m.id,a.id,a.grant_generation,'https://app.test',ARRAY['push']
+        FROM fedis.account_memberships m JOIN fedis.oauth_applications a ON a.id>0 WHERE m.id=1;
+        SELECT fedis.set_staff(user_id,id,ARRAY['instance_admin'],ARRAY['instance'])
+        FROM fedis.account_memberships WHERE role='editor';").execute(&mut db).await?;
+
+    let (key, auth) = ece::generate_keypair_and_auth_secret().unwrap();
+    for (i, path) in [(1, "appointed"), (4, "teammate")] {
+        let digest = Sha256::digest(format!("{i:064x}"));
+        let (sealed, origin) = sender.service.seal(&digest, json!({
+            "standard":true,"endpoint":format!("https://peer.test/{path}"),
+            "keys":{"auth":URL_SAFE_NO_PAD.encode(auth),"p256dh":URL_SAFE_NO_PAD.encode(key.pub_as_raw().unwrap())}
+        })).await.unwrap();
+        let result: i32 = sqlx::query_scalar(
+            "SELECT code FROM fedis.push_subscription($1,'POST',$2,
+            '{\"policy\":\"all\",\"alerts\":{\"admin.report\":true,\"admin.sign_up\":true}}')",
+        )
+        .bind(digest.as_slice())
+        .bind(sealed)
+        .fetch_one(&instance.pool)
+        .await?;
+        assert_eq!(result, 200);
+        sqlx::query("SELECT fedis.bind_provider(revision,$2) FROM fedis.push_subscriptions WHERE token_digest=$1")
+            .bind(digest.as_slice()).bind(origin).execute(&mut db).await?;
+    }
+    sqlx::raw_sql("INSERT INTO fedis.reports(reporter,membership_id,target,comment,category,rules)
+        SELECT b.account_id,b.id,a.account_id,'private case comment','other','[]'
+        FROM fedis.account_memberships a CROSS JOIN fedis.account_memberships b WHERE a.id=1 AND b.id=2;
+        SELECT fedis.queue_staff_alert('admin.sign_up',account_id,clock_timestamp()) FROM fedis.account_memberships WHERE id=2;")
+        .execute(&mut db).await?;
+    let apply = async |kind: &str| -> Result<(), sqlx::Error> {
+        let jobs = crate::jobs::claim(&instance.pool, "one.test", kind, 1).await?;
+        let [job] = jobs.as_slice() else {
+            panic!("expected one staff alert job")
+        };
+        assert!(
+            job.finish(&instance.pool, "one.test", async |tx| {
+                crate::jobs::process_batch(kind, job, tx).await
+            })
+            .await?
+        );
+        Ok(())
+    };
+    apply("admin.report").await?;
+    apply("admin.sign_up").await?;
+    let pending: Vec<(i64, String, i64)> = sqlx::query_as("SELECT n.id,n.kind,s.membership_id FROM fedis.push_attempts w
+        JOIN fedis.notifications n ON n.id=w.notification_id JOIN fedis.push_subscriptions s USING(revision) ORDER BY n.id")
+        .fetch_all(&mut db).await?;
+    assert_eq!(pending.len(), 2);
+    let claim = async |db: &mut sqlx::PgConnection| {
+        // The separate provider tests exercise cooldown. This fixture sends immediately.
+        sqlx::query("UPDATE fedis.push_providers SET ready_at=clock_timestamp()")
+            .execute(db)
+            .await?;
+        sqlx::query_as::<_, (i64, i64)>("SELECT job_id,generation FROM fedis.claim_jobs('push',1)")
+            .fetch_one(&instance.pool)
+            .await
+    };
+    for (id, kind, member) in pending {
+        assert_eq!(member, 3);
+        let (job, generation) = claim(&mut db).await?;
+        sender
+            .deliver(&instance.pool, "one.test", job, generation)
+            .await?;
+        let requests = receiver.log.requests.lock().unwrap();
+        let request = requests.last().unwrap();
+        assert_eq!(request.uri(), "/appointed");
+        let body = ece::decrypt(&key.raw_components().unwrap(), &auth, request.body()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({
+                "notification_id":id,"notification_type":kind,"icon":"https://one.test/push/icon.svg",
+                "preferred_locale":"en","title":"New notification","body":"Open Fedis to view it."
+            })
+        );
+    }
+
+    sqlx::query(
+        "SELECT fedis.queue_staff_alert('admin.sign_up',account_id,clock_timestamp())
+        FROM fedis.account_memberships WHERE id=1",
+    )
+    .execute(&mut db)
+    .await?;
+    apply("admin.sign_up").await?;
+    let (job, generation) = claim(&mut db).await?;
+    sqlx::query(
+        "SELECT fedis.set_staff(user_id,NULL,'{}','{}') FROM fedis.account_memberships WHERE id=3",
+    )
+    .execute(&mut db)
+    .await?;
+    assert_eq!(
+        sender
+            .run(&instance.pool, "one.test", job, generation)
+            .await
+            .unwrap(),
+        ("skip", 0)
+    );
+    assert_eq!(receiver.log.requests.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker with postgres:19"]
 async fn private_alert() -> Result<(), sqlx::Error> {
     use p256::ecdsa::{Signature, SigningKey, signature::Verifier};
 
