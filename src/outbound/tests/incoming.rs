@@ -2284,6 +2284,126 @@ async fn remote_link_cards() -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+#[ignore = "requires Docker with postgres:19"]
+async fn remote_thread_link_cards_without_images() -> Result<(), sqlx::Error> {
+    use crate::statuses;
+    use axum::{
+        Extension,
+        extract::{Path, State},
+        http::HeaderMap,
+    };
+    use serde_json::Value;
+
+    let (_cluster, mut admin, pool) = local_database().await;
+    owner(&mut admin).await?;
+    sqlx::query("UPDATE fedis.user_tokens SET token_digest=sha256(repeat('b',64)::bytea)")
+        .execute(&mut admin)
+        .await?;
+    let author: i64 = sqlx::query_scalar(
+        "SELECT fedis.cache_actor($1,'Bob','peer.test',$2,'pem',$1 || '/inbox',NULL)",
+    )
+    .bind(ACTOR)
+    .bind(KID)
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO fedis.posts(id,author_id,object_uri,url,published_at,received_at,content_html,audience,reply_to_uri)
+         SELECT 100000+n,$1,$2||'/statuses/'||n,$2||'/statuses/'||n,now(),now(),
+             '<p><a href=\"https://news.test/story\">Story</a></p>','public',
+             CASE WHEN n > 1 THEN $2||'/statuses/'||(n-1) END
+         FROM generate_series(1,3) n",
+    )
+    .bind(author)
+    .bind(ACTOR)
+    .execute(&mut admin)
+    .await?;
+
+    let Fixture { transport, log } = Fixture::start().await;
+    let status = |n: u32| {
+        json!({
+            "id":n.to_string(),"uri":format!("{ACTOR}/statuses/{n}"),
+            "account":{"uri":ACTOR},"visibility":"public","sensitive":false,
+            "favourites_count":5,
+            "card":{"type":"link","url":"https://news.test/story","title":format!("Story {n}"),
+                    "description":"Text preview","image":null,"html":"<iframe></iframe>"}
+        })
+    };
+    for (path, body) in [
+        ("/api/v1/statuses/2/context", json!({"descendants":[]})),
+        (
+            "/api/v1/statuses?id%5B%5D=1&id%5B%5D=3",
+            json!([status(1), status(3)]),
+        ),
+        ("/api/v1/statuses?id%5B%5D=2", json!([status(2)])),
+    ] {
+        log.documents
+            .lock()
+            .unwrap()
+            .insert(path.into(), ("application/json", body));
+    }
+    let instance = preview_instance(pool.clone(), "local.test".into());
+    let (_, service) = crate::incoming::build(
+        pool,
+        instance.domain.clone(),
+        [1; 32].into(),
+        true,
+        transport,
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", "b".repeat(64)).parse().unwrap(),
+    );
+    let body = async |r: axum::response::Response| -> Value {
+        serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap()
+    };
+    let thread = |headers| {
+        statuses::context(
+            Extension(service.clone()),
+            State(instance.clone()),
+            Path("100002".into()),
+            headers,
+        )
+    };
+    let detail = |id: &str| {
+        statuses::show(
+            Extension(service.clone()),
+            State(instance.clone()),
+            Path(id.into()),
+            headers.clone(),
+        )
+    };
+
+    let guest = body(thread(HeaderMap::new()).await.unwrap()).await;
+    assert!(guest["descendants"][0]["card"].is_null());
+    assert!(log.requests.lock().unwrap().is_empty());
+
+    let context = body(thread(headers.clone()).await.unwrap()).await;
+    let ancestor = &context["ancestors"][0];
+    let reply = &context["descendants"][0];
+    for (post, title) in [(ancestor, "Story 1"), (reply, "Story 3")] {
+        let card = &post["card"];
+        assert_eq!(card["title"], title);
+        assert_eq!(card["description"], "Text preview");
+        assert_eq!(card.get("image"), Some(&Value::Null));
+        assert_eq!(card["html"], "");
+        assert_eq!(post["favourites_count"], 0);
+    }
+    let guest = body(thread(HeaderMap::new()).await.unwrap()).await;
+    assert_eq!(guest["descendants"][0]["card"], reply["card"]);
+    assert_eq!(
+        body(detail("100003").await.unwrap()).await["card"],
+        reply["card"]
+    );
+    let opened = body(detail("100002").await.unwrap()).await;
+    assert_eq!(opened["card"]["title"], "Story 2");
+    assert_eq!(opened["card"].get("image"), Some(&Value::Null));
+    assert_eq!(log.requests.lock().unwrap().len(), 3);
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires local Docker with postgres:19"]
 async fn remote_profile_parts() -> Result<(), sqlx::Error> {
