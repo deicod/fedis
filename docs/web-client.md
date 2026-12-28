@@ -1028,6 +1028,8 @@ list holds something else, such as the entries of the inbox.
 [`Conversation.svelte`](../web/src/read/Conversation.svelte) keeps its place by
 the same rules, in the second pane or in the window.
 
+- A post in a list has a **View conversation** link next to its time.
+  The author's name and picture open their profile.
 - The chosen post appears first. A post from a list is there at once. Whatever
   surrounds it follows, because the
   [search for remote replies](federation.md#remote-profile-views) can take six
@@ -1124,6 +1126,9 @@ Treat names, posts, reports and links from anywhere as hostile input.
   links, lists, quotes, code and emphasis into new elements. Keep no
   attribute except an `http` or `https` link target. Quotes and lists nest
   at most four deep and text survives any depth.
+- Find plain-text HTTP and HTTPS addresses in posts outside anchors and code,
+  using the same address rules as instance text. The browser builds the links
+  locally.
 - Never use [`{@html}`](https://svelte.dev/docs/svelte/@html).
   [Trusted Types](https://developer.mozilla.org/en-US/docs/Web/API/Trusted_Types_API)
   leave two ways to create HTML, Svelte's own templates and this parser.

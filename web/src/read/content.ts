@@ -59,15 +59,22 @@ const DEEPEST = 100;
 export function rebuild(
   html: string,
   lead: (address: string | null, text: string) => Link | undefined,
+  linkText = false,
 ): DocumentFragment {
   const template = document.createElement("template");
   // A fragment has no properties that a name inside it could replace.
   template.innerHTML = policy.createHTML(html);
   const result = document.createDocumentFragment();
-  copy(template.content, result, 0, 0);
+  copy(template.content, result, 0, 0, linkText);
   return result;
 
-  function copy(from: Node, to: Node, depth: number, nested: number): void {
+  function copy(
+    from: Node,
+    to: Node,
+    depth: number,
+    nested: number,
+    linkText: boolean,
+  ): void {
     if (depth > DEEPEST) {
       room(to).append(from.textContent ?? "");
       return;
@@ -76,7 +83,10 @@ export function rebuild(
       if (node instanceof Text) {
         // Line breaks between paragraphs are no text.
         const between = block(node.previousSibling) || block(node.nextSibling);
-        if (!between || node.data.trim()) room(to).append(node.data);
+        if (!between || node.data.trim()) {
+          if (linkText) appendLinks(room(to), node.data);
+          else room(to).append(node.data);
+        }
         continue;
       }
       // A form can hide its own properties behind the names of its fields.
@@ -91,17 +101,30 @@ export function rebuild(
         room(to).append(anchor(link));
         continue;
       }
+      // Code and the text of a refused anchor keep their original meaning.
+      const linkInside = linkText && !node.matches("a, pre, code");
       const container = node.matches(CONTAINERS);
       const name = KEPT.get(node.localName);
       if (!name || (container && nested === NESTED)) {
-        copy(node, to, depth + 1, nested);
+        copy(node, to, depth + 1, nested, linkInside);
         continue;
       }
       const item = name === "li";
       const element = document.createElement(item && !list(to) ? "div" : name);
       (item ? to : room(to)).appendChild(element);
-      copy(node, element, depth + 1, nested + Number(container));
+      copy(node, element, depth + 1, nested + Number(container), linkInside);
     }
+  }
+
+  function appendLinks(to: ParentNode, text: string) {
+    let done = 0;
+    for (const { index, address } of addresses(text)) {
+      const link = lead(address, address);
+      if (!link) continue;
+      to.append(text.slice(done, index), anchor(link));
+      done = index + address.length;
+    }
+    to.append(text.slice(done));
   }
 }
 
@@ -119,6 +142,18 @@ const HOST = new RegExp(
 );
 const REST = new RegExp(`[/?#][^${OUTSIDE}]*`, "uy");
 
+function* addresses(text: string) {
+  let done = 0;
+  for (const { 0: host, index } of text.matchAll(HOST)) {
+    if (index < done) continue;
+    REST.lastIndex = index + host.length;
+    const address = host + trim(REST.exec(text)?.[0] ?? "");
+    if (!web(address)) continue;
+    done = index + address.length;
+    yield { index, address };
+  }
+}
+
 /**
  * The HTML of a plain text with paragraphs, in which addresses become links.
  * Fedis does the same with the long texts of an instance as soon as they are
@@ -129,10 +164,7 @@ export function paragraphs(text: string): string {
   for (const part of text.replace(/\r\n?/g, "\n").split(/\n[ \t]*\n\s*/)) {
     let done = 0;
     let inside = "";
-    for (const { 0: host, index } of part.matchAll(HOST)) {
-      REST.lastIndex = index + host.length;
-      const address = host + trim(REST.exec(part)?.[0] ?? "");
-      if (index < done || !web(address)) continue;
+    for (const { index, address } of addresses(part)) {
       inside += escape(part.slice(done, index));
       inside += `<a href="${escape(address)}">${escape(address)}</a>`;
       done = index + address.length;

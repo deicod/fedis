@@ -7,10 +7,12 @@
 
   interface Props {
     post: Pick<Post, "content" | "language" | "mentions" | "tags">;
+    /** Link addresses left in the text of a post. */
+    linkText?: boolean;
     /** Make a link of a text that is nothing but an address. */
     bare?: boolean;
   }
-  let { post, bare = false }: Props = $props();
+  let { post, linkText = false, bare = false }: Props = $props();
   const { store } = getApi();
   // A like or a boost must not replace what somebody reads or selects.
   const html = $derived(post.content);
@@ -19,7 +21,7 @@
     untrack(() => {
       const follow = (address: string | null, text: string) =>
         lead(address, text, post, store);
-      node.replaceChildren(rebuild(html, follow));
+      node.replaceChildren(rebuild(html, follow, linkText));
       const text = node.textContent.trim();
       if (!bare || /\s/.test(text) || !web(text)) return;
       node.replaceChildren(anchor(follow(text, text)!));
