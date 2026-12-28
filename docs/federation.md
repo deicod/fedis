@@ -144,12 +144,15 @@ and media policy. Never embed remote HTML or use a client-supplied image URL.
 An authenticated context read may spend six seconds finding public and
 unlisted replies to a visible public remote status. Use the origin's context
 as hints for up to 16 missing replies among the first 64 descendants.
-Fetch the Create for numeric status IDs or the Note itself for GoToSocial
-ULIDs with a signed GET at the author's origin. Wrap a standalone Note
-for the importer using its own addressing and a synthetic activity ID.
-Verify the author via WebFinger and require the exact parent in the visible
-thread. Preserve unlisted visibility when Public is in `cc` only. Private
-replies and unverified claims cannot be imported through this path.
+Fetch the Create for Mastodon status URIs with a signed GET. For GoToSocial
+ULIDs and Misskey `/notes/` URIs, fetch the standalone Note and require an
+author at the same origin. Wrap the Note for the importer using its own
+addressing and a synthetic activity ID. Verify the author via WebFinger and
+require the exact parent in the visible thread. When the actor's WebFinger
+returns a handle on another domain, confirm that handle and actor on that
+domain too. Reuse an author verified during the lookup and fill profile cards
+after importing the replies. Preserve unlisted visibility when Public is in
+`cc` only. Import only public and unlisted replies with verified authors.
 Keep stored replies available if a peer is offline. Return the bounded
 visible descendants depth first so that each branch stays together.
 
