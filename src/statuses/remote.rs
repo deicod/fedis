@@ -316,7 +316,7 @@ fn is_ulid(id: &str) -> bool {
 }
 
 struct Reply<'a> {
-    author: Url,
+    author: Option<Url>,
     url: Url,
     src: &'a str,
     parent: &'a str,
@@ -324,13 +324,24 @@ struct Reply<'a> {
 
 impl<'a> Reply<'a> {
     fn new(src: &'a str, parent: &'a str, local: &str) -> Option<Self> {
-        let (author, id) = origin(src, local)?;
-        let url = if status_id(id).is_some() {
-            discovery::endpoint(&format!("{src}/activity")).ok()?
-        } else if is_ulid(id) {
-            discovery::endpoint(src).ok()?
-        } else {
+        let note = discovery::endpoint(src).ok()?;
+        if note.domain()? == local || note.port().is_some() || note.query().is_some() {
             return None;
+        }
+        let (author, url) = match origin(src, local) {
+            Some((actor, id)) if status_id(id).is_some() => (
+                Some(actor),
+                discovery::endpoint(&format!("{src}/activity")).ok()?,
+            ),
+            Some((actor, id)) if is_ulid(id) => (Some(actor), note),
+            _ => {
+                // Misskey's Note URI names the post independently of the actor.
+                let id = note.path().strip_prefix("/notes/")?;
+                if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    return None;
+                }
+                (None, note)
+            }
         };
         Some(Self {
             author,
@@ -396,6 +407,7 @@ pub(super) async fn replies(
         .await;
     }
     let mut attempts = 0;
+    let mut authors = HashMap::new();
     for child in children.iter().take(64) {
         if !readable_reply(child) {
             continue;
@@ -434,7 +446,7 @@ pub(super) async fn replies(
         }
         if timeout(
             Duration::from_secs(3),
-            import(instance, service, token, &signer, reply),
+            import(instance, service, token, &signer, reply, &mut authors),
         )
         .await
         .is_ok_and(|r| r.is_some())
@@ -442,6 +454,17 @@ pub(super) async fn replies(
             parents.insert(key, src);
         }
     }
+    // An unavailable profile should leave time for the rest of the thread.
+    stream::iter(authors)
+        .for_each_concurrent(4, |(author, (id, handle))| async move {
+            crate::profiles::refresh(
+                instance,
+                service,
+                &json!({"id":id.to_string(),"acct":handle,"uri":author.as_str()}),
+            )
+            .await;
+        })
+        .await;
     Some(())
 }
 
@@ -456,6 +479,7 @@ async fn import(
         src,
         parent,
     }: Reply<'_>,
+    authors: &mut HashMap<Url, (i64, String)>,
 ) -> Option<()> {
     let mut fetched: Value = discovery::read(
         &service.transport,
@@ -467,26 +491,31 @@ async fn import(
     .await
     .ok()?;
     crate::addresses::identify(&mut fetched, &instance.domain);
-    let create = if src == url.as_str() {
+    let (author, create) = if src == url.as_str() {
+        let named = discovery::endpoint(fetched["attributedTo"].as_str()?).ok()?;
+        if named.origin() != url.origin() || author.is_some_and(|expected| expected != named) {
+            return None;
+        }
         // Use an internal envelope for the existing Note importer. Copy
         // addressing only from the author's Note, never from context hints.
         let mut envelope = json!({"type":"Create","id":format!("{src}#fedis-thread"),
-            "actor":author.as_str()});
+            "actor":named.as_str()});
         for key in ["to", "cc"] {
             if let Some(value) = fetched.get(key) {
                 envelope[key] = value.clone();
             }
         }
         envelope["object"] = fetched;
-        envelope
+        (named, envelope)
     } else {
+        let author = author?;
         if fetched["id"] != url.as_str()
             || fetched["actor"] != author.as_str()
             || fetched["type"] != "Create"
         {
             return None;
         }
-        fetched
+        (author, fetched)
     };
     let note = &create["object"];
     if note["type"] != "Note"
@@ -498,15 +527,20 @@ async fn import(
     {
         return None;
     }
-    let (id, handle) = discovery::boost_author(
-        &instance.pool,
-        &service.transport,
-        &instance.domain,
-        &author,
-        signer,
-    )
-    .await
-    .ok()?;
+    let (id, new_handle) = if let Some((id, _)) = authors.get(&author) {
+        (*id, None)
+    } else {
+        let (id, handle) = discovery::boost_author(
+            &instance.pool,
+            &service.transport,
+            &instance.domain,
+            &author,
+            signer,
+        )
+        .await
+        .ok()?;
+        (id, Some(handle))
+    };
     sqlx::query_scalar::<_, Option<i64>>("SELECT fedis.thread_create($1,$2,$3,$4)")
         .bind(id)
         .bind(token.as_slice())
@@ -515,13 +549,9 @@ async fn import(
         .fetch_one(&mut *crate::profiles::connection(instance).await.ok()?)
         .await
         .ok()??;
-
-    crate::profiles::refresh(
-        instance,
-        service,
-        &json!({"id":id.to_string(),"acct":handle,"uri":author.as_str()}),
-    )
-    .await;
+    if let Some(handle) = new_handle {
+        authors.insert(author, (id, handle));
+    }
     Some(())
 }
 

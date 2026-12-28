@@ -314,8 +314,18 @@ pub(crate) async fn boost_author(
     let handle = format!("{}@{host}", actor.preferred_username.to_ascii_lowercase());
     let (name, _) = account(&handle, local)?;
     let (canonical, href) = finger(transport, &handle, local).await?;
-    if !canonical.eq_ignore_ascii_case(&handle) || href != url.as_str() {
+    if href != url.as_str() {
         return Err(Error::Invalid);
+    }
+    // The actor's server can delegate the account to a different domain.
+    // Both WebFinger records must name this actor, with the same username.
+    if !canonical.eq_ignore_ascii_case(&handle) {
+        let (canonical_name, _) = account(&canonical, local)?;
+        if !canonical_name.eq_ignore_ascii_case(name)
+            || finger(transport, &canonical, local).await? != (canonical, href)
+        {
+            return Err(Error::Invalid);
+        }
     }
     let id = cache(pool, transport, url, &actor, name, host).await?;
     Ok((id, handle))

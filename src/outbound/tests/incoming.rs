@@ -3669,6 +3669,35 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
     let branch = format!("{other}/statuses/{ulid}");
     let nested = format!("{owner}/statuses/103");
     let leaf = format!("{owner}/statuses/104");
+    let misskey = "https://next.test/notes/a16b8c2ad32f4000";
+    let forged = "https://next.test/notes/a16b8c2ad32f4001";
+    // The actor and canonical account can live on different domains.
+    let finger = |domain: &str, actor: &str| {
+        put(
+            &format!("/.well-known/webfinger?resource=acct%3Ajo%40{domain}"),
+            "application/jrd+json",
+            json!({"subject":"acct:jo@peer.test","links":[{"rel":"self","type":ap,"href":actor}]}),
+        );
+    };
+    finger("next.test", owner);
+    finger("peer.test", ACTOR);
+    let federation = service.as_ref().unwrap();
+    let signer = federation
+        .load_signer("https://local.test/actor")
+        .await
+        .unwrap();
+    assert_eq!(
+        discovery::boost_author(
+            &pool,
+            &federation.transport,
+            "local.test",
+            &url::Url::parse(owner).unwrap(),
+            &signer,
+        )
+        .await,
+        Err(discovery::Error::Invalid)
+    );
+    finger("peer.test", owner);
     put(
         "/users/lea",
         ap,
@@ -3687,6 +3716,14 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
         json!({"type":"Note","attributedTo":other,"id":branch,"to":public,
             "published":"2026-01-02T00:00:00Z","inReplyTo":root,"content":"<p>First</p>"}),
     );
+    for (uri, author) in [(misskey, owner), (forged, ACTOR)] {
+        put(
+            url::Url::parse(uri).unwrap().path(),
+            ap,
+            json!({"type":"Note","attributedTo":author,"id":uri,"to":[public],
+                "published":"2026-01-05T00:00:00Z","inReplyTo":root,"content":"<p>Standalone reply</p>"}),
+        );
+    }
     put(
         "/api/v1/statuses/1/context",
         "application/json",
@@ -3696,7 +3733,9 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
             {"id":"9","uri":leaf,"visibility":"public","in_reply_to_id":"8"},
             {"id":"10","uri":reply,"visibility":"public","in_reply_to_id":"1","content":"unverified"},
             {"id":"11","uri":wrong,"visibility":"public","in_reply_to_id":"1"},
-            {"id":"12","uri":format!("{owner}/statuses/105"),"visibility":"unlisted","in_reply_to_id":"7"}
+            {"id":"12","uri":format!("{owner}/statuses/105"),"visibility":"unlisted","in_reply_to_id":"7"},
+            {"id":"13","uri":misskey,"visibility":"public","in_reply_to_id":"1"},
+            {"id":"14","uri":forged,"visibility":"public","in_reply_to_id":"1"}
         ]}),
     );
     for (n, parent, to, cc) in [
@@ -3733,13 +3772,14 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
             headers.clone(),
         )
     };
+    let hits = count();
     let context = body(thread().await.unwrap()).await;
     let rows = context["descendants"].as_array().unwrap();
     assert_eq!(
         rows.iter()
             .map(|r| r["uri"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        [&branch, &nested, &leaf, &reply]
+        [branch.as_str(), &nested, &leaf, &reply, misskey]
     );
     assert_eq!(rows[0]["in_reply_to_id"], key);
     assert_eq!(rows[1]["in_reply_to_id"], rows[0]["id"]);
@@ -3747,6 +3787,7 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
     assert_eq!(rows[2]["in_reply_to_id"], rows[1]["id"]);
     assert_eq!(rows[3]["content"], "<p>Verified reply</p>");
     assert_eq!(rows[3]["in_reply_to_id"], key);
+    assert_eq!(rows[4]["in_reply_to_id"], key);
     assert_eq!(rows[3]["account"]["followers_count"], 73);
     assert_eq!(
         rows[3]["account"]["avatar"],
@@ -3755,13 +3796,25 @@ async fn remote_profile() -> Result<(), sqlx::Error> {
             rows[3]["account"]["id"].as_str().unwrap()
         )
     );
-    assert!(
-        log.requests
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|r| r.uri().path().ends_with(ulid) && r.headers().contains_key("signature"))
-    );
+    {
+        let requests = log.requests.lock().unwrap();
+        for path in [ulid, "a16b8c2ad32f4000"] {
+            assert!(requests[hits..].iter().any(|r| {
+                r.uri().path().ends_with(path) && r.headers().contains_key("signature")
+            }));
+        }
+        assert_eq!(
+            requests[hits..]
+                .iter()
+                .filter(|r| r.uri().path() == "/users/jo")
+                .count(),
+            1
+        );
+        assert!(requests[hits..].iter().any(|r| {
+            r.uri().query() == Some("resource=acct%3Ajo%40peer.test")
+                && r.headers()["host"] == "peer.test"
+        }));
+    }
     assert_eq!(body(thread().await.unwrap()).await, context);
     assert!(
         log.requests
