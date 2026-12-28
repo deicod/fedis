@@ -638,6 +638,7 @@ async fn apply(
     Ok(Some(status.unwrap_or_else(|| json!({"id":id.to_string()}))))
 }
 
+#[derive(Clone, Copy)]
 enum Read {
     Status,
     Source,
@@ -711,23 +712,36 @@ async fn read(
         )
         .await;
     }
-    let single = matches!(mode, Read::Status);
     match tokio::time::timeout(Duration::from_secs(3), lookup(&instance, id, digest, mode)).await {
         // A member who can read the post but not edit it
         Ok(Ok(Some(Value::Null))) => Err(error(StatusCode::FORBIDDEN)),
         Ok(Ok(Some(mut status))) => {
-            if single && let Some(service) = service {
-                remote::enrich(
-                    service,
-                    &instance,
-                    std::slice::from_mut(&mut status),
-                    if digest.is_some() {
-                        remote::Fetch::All
-                    } else {
-                        remote::Fetch::Cached
-                    },
-                )
-                .await;
+            if let Some(service) = service {
+                match mode {
+                    Read::Status => {
+                        let fetch = if digest.is_some() {
+                            remote::Fetch::All
+                        } else {
+                            remote::Fetch::Cached
+                        };
+                        remote::enrich(
+                            service,
+                            &instance,
+                            std::slice::from_mut(&mut status),
+                            fetch,
+                        )
+                        .await;
+                    }
+                    Read::Context => {
+                        let fetch = if digest.is_some() {
+                            remote::Fetch::Links
+                        } else {
+                            remote::Fetch::Cached
+                        };
+                        remote::enrich_context(service, &instance, &mut status, fetch).await;
+                    }
+                    _ => {}
+                }
             }
             Ok((cache, Json(status)).into_response())
         }

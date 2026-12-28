@@ -130,15 +130,17 @@ policy before fetching a picture. Sensitive accounts omit both images.
 For authenticated home, list and single-status reads, request public
 Mastodon metadata for at most 40 public posts per origin on four origins
 within 1.2 seconds. Apply the same budget to public HTTPS links on
-authenticated profile timelines. Split each origin's requests into batches
+authenticated profile timelines and across the visible ancestors and replies
+of an authenticated thread read. Split each origin's requests into batches
 of at most 20 IDs to respect Mastodon's statuses index limit. Concurrent
 readers can wait for an in-flight lookup within the same deadline. Anonymous
-profile and status reads reuse cached metadata only.
+profile, status and thread reads reuse cached metadata only.
 Verify the URI, numeric ID and account URI for each batch. Use the
 larger of each local and origin count to avoid counting the same reaction
 twice. Cache results in memory for two minutes and back off misses for
 30 seconds. Only display link cards for HTTPS links in the visible post.
-The local preview endpoint can renew the metadata and rechecks visibility
+Cards without a preview image carry `image: null`. For cards with an image,
+the local preview endpoint can renew the metadata and rechecks visibility
 and media policy. Never embed remote HTML or use a client-supplied image URL.
 
 An authenticated context read may spend six seconds finding public and

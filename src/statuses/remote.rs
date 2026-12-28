@@ -35,7 +35,7 @@ struct Metadata {
 
 struct Card {
     link: Url,
-    image: Url,
+    image: Option<Url>,
     title: String,
     description: String,
     width: u64,
@@ -52,7 +52,10 @@ impl Card {
         if let Some(clean) = crate::tracking::card(link.as_str()) {
             link = discovery::endpoint(&clean).ok()?;
         }
-        let image = discovery::endpoint(c["image"].as_str()?).ok()?;
+        let image = match &c["image"] {
+            Value::Null => None,
+            image => Some(discovery::endpoint(image.as_str()?).ok()?),
+        };
         let text = |key: &str, limit| {
             let raw = c[key].as_str().unwrap_or_default();
             (raw.len() <= limit && !raw.contains('\0')).then(|| raw.to_owned())
@@ -79,8 +82,12 @@ impl Card {
     }
 
     fn render(&self, local: &str, id: &str) -> Value {
+        let image = self
+            .image
+            .as_ref()
+            .map(|_| format!("https://{local}/api/v1/statuses/{id}/preview"));
         json!({"url":self.link.as_str(),"type":"link","title":self.title,"description":self.description,
-            "image":format!("https://{local}/api/v1/statuses/{id}/preview"),
+            "image":image,
             "width":self.width,"height":self.height,"author_name":"","author_url":"",
             "provider_name":self.link.domain().unwrap_or_default(),"provider_url":"","html":"","embed_url":"","authors":[]})
     }
@@ -206,41 +213,42 @@ pub(super) enum Fetch {
     All,
 }
 
-pub(super) async fn enrich(
+async fn fetch_metadata<'a>(
     service: &Service,
     instance: &Instance,
-    posts: &mut [Value],
+    posts: impl Iterator<Item = &'a Value>,
     fetch: Fetch,
 ) {
+    if matches!(fetch, Fetch::Cached) {
+        return;
+    }
     let local = &instance.domain;
     let mut groups = HashMap::<String, Vec<(&str, i64)>>::new();
     let (done, pending) = watch::channel(());
     let mut waits = vec![];
-    if !matches!(fetch, Fetch::Cached) {
-        for post in posts.iter().flat_map(|p| [p, &p["reblog"]]) {
-            if matches!(fetch, Fetch::Links)
-                && (post.get("card").is_some()
-                    || post["sensitive"] != false
-                    || !post["content"]
-                        .as_str()
-                        .is_some_and(|s| s.contains("https://")))
-            {
-                continue;
-            }
-            let Some((uri, actor, id)) = public_status(post, local) else {
-                continue;
-            };
-            let host = actor.origin().ascii_serialization();
-            if (groups.len() >= 4 && !groups.contains_key(&host))
-                || groups.get(&host).is_some_and(|batch| batch.len() >= 40)
-            {
-                continue;
-            }
-            match service.status_cache.claim(uri.into(), Some(&pending)) {
-                Claim::New => groups.entry(host).or_default().push((uri, id)),
-                Claim::Pending(wait) if !wait.same_channel(&pending) => waits.push(wait),
-                _ => {}
-            }
+    for post in posts.flat_map(|p| [p, &p["reblog"]]) {
+        if matches!(fetch, Fetch::Links)
+            && (post.get("card").is_some()
+                || post["sensitive"] != false
+                || !post["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("https://")))
+        {
+            continue;
+        }
+        let Some((uri, actor, id)) = public_status(post, local) else {
+            continue;
+        };
+        let host = actor.origin().ascii_serialization();
+        if (groups.len() >= 4 && !groups.contains_key(&host))
+            || groups.get(&host).is_some_and(|batch| batch.len() >= 40)
+        {
+            continue;
+        }
+        match service.status_cache.claim(uri.into(), Some(&pending)) {
+            Claim::New => groups.entry(host).or_default().push((uri, id)),
+            Claim::Pending(wait) if !wait.same_channel(&pending) => waits.push(wait),
+            _ => {}
         }
     }
     let _ = timeout(Duration::from_millis(1200), async {
@@ -260,16 +268,53 @@ pub(super) async fn enrich(
         }
     })
     .await;
+}
+
+pub(super) async fn enrich(
+    service: &Service,
+    instance: &Instance,
+    posts: &mut [Value],
+    fetch: Fetch,
+) {
+    fetch_metadata(service, instance, posts.iter(), fetch).await;
     // The client may open the profile directly from this embedded account.
     // Re-read sanitized cards after the batch, including boosted originals.
     if !matches!(fetch, Fetch::Cached)
-        && posts
-            .iter()
-            .flat_map(|p| [p, &p["reblog"]])
-            .any(|p| p["account"]["followers_count"].is_null() && public_status(p, local).is_some())
+        && posts.iter().flat_map(|p| [p, &p["reblog"]]).any(|p| {
+            p["account"]["followers_count"].is_null()
+                && public_status(p, &instance.domain).is_some()
+        })
     {
         super::decorate_authors(instance, posts).await;
     }
+    apply_cached(service, &instance.domain, posts.iter_mut(), true);
+}
+
+pub(super) async fn enrich_context(
+    service: &Service,
+    instance: &Instance,
+    context: &mut Value,
+    fetch: Fetch,
+) {
+    let Some(context) = context.as_object_mut() else {
+        return;
+    };
+    // Ancestors and descendants share the same request budget.
+    let posts = context.values().filter_map(Value::as_array).flatten();
+    fetch_metadata(service, instance, posts, fetch).await;
+    let posts = context
+        .values_mut()
+        .filter_map(Value::as_array_mut)
+        .flatten();
+    apply_cached(service, &instance.domain, posts, false);
+}
+
+fn apply_cached<'a>(
+    service: &Service,
+    local: &str,
+    posts: impl Iterator<Item = &'a mut Value>,
+    include_counts: bool,
+) {
     let Ok(entries) = service.status_cache.entries.lock() else {
         return;
     };
@@ -287,18 +332,21 @@ pub(super) async fn enrich(
             if *expiry <= Instant::now() {
                 continue;
             }
-            if cfg!(all(target_os = "linux", target_arch = "x86_64"))
-                && let Some(card) = meta.card.as_ref().filter(|c| c.matches(p))
+            if let Some(card) = &meta.card
+                && (card.image.is_none() || cfg!(all(target_os = "linux", target_arch = "x86_64")))
+                && card.matches(p)
                 && let Some(id) = p["id"].as_str()
             {
                 p["card"] = card.render(local, id);
             }
-            // Local and remote sets overlap. Do not sum them.
-            for (key, n) in FIELDS.iter().zip(&meta.counts) {
-                if let Some(n) = n
-                    && u64::from(*n) > p[*key].as_u64().unwrap_or_default()
-                {
-                    p[*key] = json!(n);
+            if include_counts {
+                // Local and remote sets overlap. Do not sum them.
+                for (key, n) in FIELDS.iter().zip(&meta.counts) {
+                    if let Some(n) = n
+                        && u64::from(*n) > p[*key].as_u64().unwrap_or_default()
+                    {
+                        p[*key] = json!(n);
+                    }
                 }
             }
         }
@@ -607,11 +655,12 @@ pub(crate) async fn preview(
         .await;
         source().await.ok_or_else(missing)?
     };
+    let image = image.ok_or_else(missing)?;
     let result =
         crate::uploads::files::picture(&instance, &service, &uploads, &headers, &actor, &image)
             .await
             .map_err(super::error)?;
-    if source().await != Some((actor.clone(), image.clone())) {
+    if source().await != Some((actor.clone(), Some(image.clone()))) {
         return Err(missing());
     }
     service
