@@ -62,6 +62,7 @@
   const quote = $derived(
     part === "quote" || part === "quoting" ? undefined : post?.quote,
   );
+  const showConversation = $derived(!part && !details);
   /** A post takes the focus as a whole. A part belongs to something else. */
   const name = $derived(
     part
@@ -101,12 +102,16 @@
         </a>
       </svelte:element>
       <p class="facts">
-        <a href={postAddress(author.acct, post.id)}>
+        <a
+          class={{ "open-conversation": showConversation }}
+          href={postAddress(author.acct, post.id)}
+        >
           <time datetime={post.created_at}>
             {details
               ? exact(post.created_at, preferences.language)
               : when(post.created_at, now(), preferences.language)}
           </time>
+          {#if showConversation}<span>{words().openConversation}</span>{/if}
         </a>
         <span class="audience"><Icon name={post.visibility} />{audience}</span>
         <!-- The opened post says when, next to its earlier versions. -->
@@ -134,7 +139,7 @@
       </Button>
     {/if}
     {#if open || !post.spoiler_text}
-      <Content {post} />
+      <Content {post} linkText />
       {#if post.poll}<Poll {post} part={!!part} />{/if}
       {#if post.media_attachments.length}
         <!-- Whoever opened the warning has already decided. -->
@@ -271,6 +276,19 @@
 
   .audience {
     gap: var(--space-1);
+  }
+
+  .open-conversation {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 0 var(--space-2);
+    align-items: center;
+    min-block-size: 2rem;
+  }
+
+  .open-conversation span {
+    color: var(--pine);
+    text-decoration: underline;
   }
 
   .restricted > header .audience {

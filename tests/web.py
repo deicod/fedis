@@ -376,6 +376,7 @@ WORDS = {
     },
     "de": {
         "conversation": "Unterhaltung",
+        "open_conversation": "Unterhaltung ansehen",
         "home": "Start",
         "sign_in": "Anmelden",
         "hidden": "Dieser Beitrag ist weg oder für dich nicht sichtbar.",
@@ -1672,6 +1673,128 @@ def close_details(world, browser):
     direct.keyboard.press("Escape")
     expect(direct).to_have_url(FEDIS + path)
     context.close()
+
+
+def open_from_home(world, browser):
+    """Follow a visible conversation link by mouse, keyboard and touch."""
+    writer, caller = elsewhere(world, browser, "alex")
+    number = world.posts["alex", "public"]
+    path = f"/@alex/{number}"
+    replies = {}
+    for audience in ("public", "private"):
+        replies[audience] = caller("alex")(
+            "POST",
+            "/statuses",
+            {
+                "status": f"The {audience} reply",
+                "visibility": audience,
+                "in_reply_to_id": number,
+            },
+        )["id"]
+
+    def check_replies(page, signed_in):
+        at(page, path, "Conversation")
+        detail = page.locator("#detail")
+        expect(detail.locator(f"[data-id='{replies['public']}']")).to_be_visible()
+        expect(detail.locator(f"[data-id='{replies['private']}']")).to_have_count(
+            1 if signed_in else 0
+        )
+
+    def home(**options):
+        page, _ = elsewhere(world, browser, "sam", **options)
+        page.goto(FEDIS + "/home")
+        at(page, "/home", "Home")
+        return page, in_list(page, number)
+
+    desktop, post = home(viewport={"width": 1280, "height": 720})
+    profile = post.get_by_role("heading").get_by_role("link")
+    profile.click()
+    expect(desktop).to_have_url(FEDIS + "/@alex")
+    desktop.go_back()
+    opener = post.get_by_role("link", name=re.compile("View conversation"))
+    expect(opener.get_by_text("View conversation", exact=True)).to_be_visible()
+    expect(opener).to_have_attribute("href", path)
+    opener.click()
+    check_replies(desktop, True)
+    desktop.go_back()
+    profile.focus()
+    desktop.keyboard.press("Tab")
+    expect(opener).to_be_focused()
+    desktop.keyboard.press("Enter")
+    check_replies(desktop, True)
+    desktop.go_back()
+    reply = post.get_by_role("link", name="Reply", exact=True)
+    expect(reply).to_have_attribute("href", f"/publish?reply={number}")
+    reply.press("Enter")
+    at(desktop, f"/publish?reply={number}", "Reply to @alex")
+
+    phone, post = home(viewport={"width": 390, "height": 844}, has_touch=True)
+    opener = post.get_by_role("link", name=re.compile("View conversation"))
+    expect(opener.get_by_text("View conversation", exact=True)).to_be_visible()
+    opener.tap()
+    check_replies(phone, True)
+
+    visitor = new_context(world, browser).new_page()
+    visitor.goto(FEDIS + path)
+    check_replies(visitor, False)
+    for page in (writer, desktop, phone, visitor):
+        page.context.close()
+
+
+def post_links(world, browser):
+    """Link text from stored posts and incoming Notes while reading Home."""
+    older = world.posts["alex", "public"]
+    remote = world.posts["carol", "public"]
+    rich = world.posts["alex", "unlisted"]
+    world.sql(f"""WITH previous(text) AS (VALUES (
+            'Read (https://one.test/about) or http://news.test/story. '
+            'Examples: javascript:sample data:text/plain,sample ftp://news.test/story '
+            '//news.test/story https://name@news.test/story'))
+        UPDATE fedis.posts SET source_text=previous.text,
+            content_html='<p>' || fedis.escape_html(previous.text) || '</p>',
+            spoiler_text='Reading links' FROM previous WHERE id={older};
+        UPDATE fedis.posts SET content_html=fedis.note_html($note$
+            <p>Carol sent https://news.test/letter?q=1&amp;page=2!</p>$note$)
+            WHERE id={remote};
+        UPDATE fedis.posts SET content_html=$html$<p><code>https://news.test/code</code>
+            <a href="javascript:sample"><em>https://news.test/example</em></a>
+            <a href="https://news.test/original">Original words</a></p>
+            <pre>https://news.test/listing</pre>$html$ WHERE id={rich};""")
+    page, _ = elsewhere(world, browser, "sam")
+    page.goto(FEDIS + "/home")
+    at(page, "/home", "Home")
+    stored = in_list(page, older)
+    website = stored.get_by_role("link", name="one.test/about", exact=True)
+    expect(stored.get_by_text("Reading links", exact=True)).to_be_visible()
+    expect(stored.locator(":scope > div a")).to_have_count(0)
+    stored.get_by_role("button", name="Show post").click()
+    expect(website).to_have_attribute("href", FEDIS + "/about")
+    expect(stored.locator(":scope > div a")).to_have_count(2)
+    expect(
+        stored.get_by_role("link", name="news.test/story", exact=True)
+    ).to_have_attribute("href", "http://news.test/story")
+    expect(stored).to_contain_text(
+        "javascript:sample data:text/plain,sample ftp://news.test/story "
+        "//news.test/story https://name@news.test/story"
+    )
+
+    letter = in_list(page, remote)
+    expect(
+        letter.get_by_role("link", name="news.test/letter?q=1&page=2")
+    ).to_have_attribute("href", "https://news.test/letter?q=1&page=2")
+    expect(letter).to_contain_text("news.test/letter?q=1&page=2!")
+    safety = in_list(page, rich)
+    expect(safety.locator(":scope > div a")).to_have_count(1)
+    expect(
+        safety.get_by_role("link", name="Original words (news.test)")
+    ).to_have_attribute("href", "https://news.test/original")
+    expect(safety.locator("code")).to_have_text("https://news.test/code")
+    expect(safety.locator("em")).to_have_text("https://news.test/example")
+    expect(safety.locator("pre")).to_have_text("https://news.test/listing")
+    # The drill's request and gateway watchers forbid contacts to other origins.
+    website.click()
+    at(page, "/about", "About this server")
+    page.context.close()
 
 
 def read_home(world, page):
@@ -13768,7 +13891,7 @@ def tell(world, browser, language):
         step(page, "j", asked)
         page.keyboard.press("o")
     else:
-        question.locator("a:has(time)").click()
+        question.get_by_role("link", name=words.open_conversation).click()
     at(page, shared, words.conversation)
     expect(detail.get_by_role("article")).to_have_count(3)
     page.go_back()
@@ -14899,6 +15022,7 @@ def main():
     # Each part starts with fresh data.
     parts = {"rehearsal": rehearse, "composer": compose, "replies": reply}
     parts["close details"] = close_details
+    parts |= {"open conversation from Home": open_from_home, "post links": post_links}
     parts |= {"quotes": quote, "polls": poll, "files": attach}
     parts |= {"stray files": stray, "edits": amend}
     parts |= {"deletions": withdraw, "reactions": respond, "saved posts": collect}

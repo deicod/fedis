@@ -3,6 +3,7 @@ import { catalog } from "./catalog.ts";
 export const words = catalog({
   en: {
     conversation: "Conversation",
+    openConversation: "View conversation",
     boosted: "boosted this",
     public: "Public",
     unlisted: "Quiet public",
@@ -107,6 +108,7 @@ export const words = catalog({
   },
   de: {
     conversation: "Unterhaltung",
+    openConversation: "Unterhaltung ansehen",
     boosted: "hat das geteilt",
     public: "Öffentlich",
     unlisted: "Öffentlich (still)",
