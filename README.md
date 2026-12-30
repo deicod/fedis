@@ -224,3 +224,10 @@ python3 docs/tasks/brief.py --check
 ```
 
 For changes under `web/` also run the [client's commands](#web-client).
+
+## License
+
+Fedis is licensed under the GNU Affero General Public License, version 3
+(AGPL-3.0-only). See [LICENSE](LICENSE) for the full license text.
+
+Copyright (C) 2026 Darko Luketic <info@icod.de>.

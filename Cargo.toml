@@ -2,6 +2,8 @@
 name = "fedis"
 version = "0.9.4"
 edition = "2024"
+authors = ["Darko Luketic <info@icod.de>"]
+license = "AGPL-3.0-only"
 
 [dependencies]
 curl = "0.4.51"
